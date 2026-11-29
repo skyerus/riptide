@@ -287,6 +287,8 @@ final class WorkspaceState {
         return configuredModel(profile, bearer: bearer)
     }
 
+    func preparedRemoteModel(for workspaceID: String) -> AgentChatModel? { remoteModels[workspaceID] }
+
     func preloadRecentMainChat() async {
         guard !attemptedMainChatPreload, !Task.isCancelled else { return }
         attemptedMainChatPreload = true

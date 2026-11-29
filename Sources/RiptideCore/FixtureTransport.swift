@@ -25,6 +25,7 @@ public actor FixtureTransport: ACPTransport {
     private let file: URL?
     private let pace: Duration
     private let historyDelay: Duration
+    private let catalogDelay: Duration
     private let pairingDemo: Bool
     private let progressDemo: Bool
     private let compactionDemo: Bool
@@ -56,13 +57,14 @@ public actor FixtureTransport: ACPTransport {
     }
 
     public init(target: AgentTarget, file: URL? = nil, pace: Duration = .milliseconds(280),
-                catalog: [String] = [], historyDelay: Duration = .zero, pairingDemo: Bool = false,
+                catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 timeoutOnSteer: Bool = false) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.file = file
         self.pace = pace
         self.historyDelay = historyDelay
+        self.catalogDelay = catalogDelay
         self.pairingDemo = pairingDemo
         self.progressDemo = progressDemo
         self.compactionDemo = compactionDemo
@@ -127,6 +129,7 @@ public actor FixtureTransport: ACPTransport {
                                           "_meta": ["riptide.app/attachments": .integer(1)]]
                 ]))
             case "session/list":
+                if catalogDelay > .zero { try await Task.sleep(for: catalogDelay) }
                 emit(.reply(id, result: ["sessions": .array(sessions.map { session in
                     ["sessionId": .string(session.id), "title": .string(session.title), "cwd": .string(cwd)]
                 })]))

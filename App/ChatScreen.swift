@@ -30,10 +30,18 @@ struct ChatScreen: View {
     @Environment(WorkspaceState.self) private var workspace
 
     private var agentName: String { workspace.agent(model.target.id)?.name ?? model.target.name }
-    private var title: String { model.title(for: initialChatID ?? model.target.mainSessionID) }
-    private var chatActionsAvailable: Bool { !landing && !couldNotOpen && model.selected.loaded }
+    private var title: String {
+        let id = chatKey.chat
+        if id == model.target.mainSessionID { return model.title(for: id) }
+        return model.sessions.first { $0.id == id }?.title ?? workspace.displayName(for: chatKey)
+    }
+    private var chatActionsAvailable: Bool { !landing && !couldNotOpen && isSelected && chatState.loaded }
 
-    private var chatKey: WorkspaceChatID { .init(workspace: model.target.id, chat: model.selectedID) }
+    private var chatKey: WorkspaceChatID {
+        .init(workspace: model.target.id, chat: initialChatID ?? model.target.mainSessionID)
+    }
+    private var chatState: AgentChatModel.ChatState { model.state(for: chatKey.chat) }
+    private var isSelected: Bool { model.selectedID == chatKey.chat }
     private var dictationTranscriber: DictationTranscriber? {
         if let voiceRemote, let bearer = remoteStore?.bearer(for: voiceRemote),
            let dictation = voiceRemote.makeHermesDictation(credential: bearer) {
@@ -43,12 +51,12 @@ struct ChatScreen: View {
     }
 
     private var pickerIsOpen: Bool {
-        showModelPicker && !resolvingInitialChat && composerSettings.hasChoices
+        showModelPicker && isSelected && composerSettings.hasChoices
     }
 
     private var composerSettings: ChatComposerSettings {
-        let chatID = model.selectedID
-        let chat = model.selected
+        let chatID = chatKey.chat
+        let chat = chatState
         return .init(options: chat.configOptions, reportedModelName: chat.modelName, configuring: chat.configuring,
                      working: chat.working, error: chat.configError) { id, value in
             await model.setConfigOption(id, value: value, sessionID: chatID)
@@ -57,20 +65,16 @@ struct ChatScreen: View {
     }
 
     private var hasVisiblePairingRequest: Bool {
-        model.selected.permissions.contains { HermesPairingInvitation($0) != nil } && pairingConnector() != nil
-    }
-
-    private var resolvingInitialChat: Bool {
-        landing && model.selectedID != (initialChatID ?? model.target.mainSessionID)
+        chatState.permissions.contains { HermesPairingInvitation($0) != nil } && pairingConnector() != nil
     }
 
     private var awaitingHistory: Bool {
-        resolvingInitialChat || (!model.selected.loaded && model.selected.error == nil &&
-                                 !model.selected.hasDisplayHistory && model.selected.permissions.isEmpty)
+        let chat = chatState
+        return !chat.loaded && chat.error == nil && !chat.hasDisplayHistory && chat.permissions.isEmpty
     }
 
     private var disconnectedChat: WorkspaceChatID? {
-        guard scenePhase == .active, !landing, !couldNotOpen, model.selected.connectionLost else { return nil }
+        guard scenePhase == .active, !landing, !couldNotOpen, isSelected, chatState.connectionLost else { return nil }
         return chatKey
     }
 
@@ -108,10 +112,10 @@ struct ChatScreen: View {
                         SideChatsButton(action: showSideChats)
                     }
                     if chatActionsAvailable {
-                        if model.selected.transcript.hasCompletedToolCalls {
+                        if chatState.transcript.hasCompletedToolCalls {
                             ToolCallsMenuButton(showsCompletedCalls: $showsCompletedToolCalls)
                         }
-                        FollowUpButton(chat: chatKey, title: model.title)
+                        FollowUpButton(chat: chatKey, title: title)
                         if let remote = voiceRemote, remote.canOpenHermesScreen,
                            let credential = remoteStore?.bearer(for: remote) {
                             Button("Open Hermes browser", systemImage: "macwindow") {
@@ -131,9 +135,9 @@ struct ChatScreen: View {
                 .disabled(!chatActionsAvailable && showSideChats == nil)
                 .accessibilityIdentifier("chat-actions")
                 if voiceRemote != nil {
-                    Button("Call in this chat", systemImage: "phone") { startCall() }
+                    Button("Call in this chat", systemImage: "phone") { startCall(in: chatKey) }
                         .labelStyle(.iconOnly)
-                        .disabled(!model.selected.loaded || !workspace.calls.canOpen(chat: chatKey))
+                        .disabled(!isSelected || !chatState.loaded || !workspace.calls.canOpen(chat: chatKey))
                         .accessibilityIdentifier("native-call-in-chat")
                         .contextMenu {
                             Button("New voice chat", systemImage: "plus.bubble") {
@@ -141,14 +145,15 @@ struct ChatScreen: View {
                                 guard remoteStore.hasVoiceRoute(for: voiceRemote) else { pairingVoice = true; return }
                                 Task {
                                     if await model.createChat(openClaw: voiceRemote.kind == .openClaw) {
-                                        startCall()
-                                        workspace.open(model.target.id, chat: model.selectedID)
+                                        let created = WorkspaceChatID(workspace: chatKey.workspace, chat: model.selectedID)
+                                        startCall(in: created)
+                                        workspace.open(created.workspace, chat: created.chat)
                                     } else if let error = model.listError {
                                         voiceError = error
                                     }
                                 }
                             }
-                            .disabled(!model.selected.loaded || model.creatingChat || model.selected.working || !workspace.calls.canOpen())
+                            .disabled(!isSelected || !chatState.loaded || model.creatingChat || chatState.working || !workspace.calls.canOpen())
                             Button("Voice settings", systemImage: "gearshape") { showVoiceSettings = true }
                         }
                 }
@@ -204,22 +209,17 @@ struct ChatScreen: View {
             landing = false
             visit()
         }
-        .onChange(of: model.selectedID) {
-            if !landing { couldNotOpen = false }
-            showsCompletedToolCalls = false
-            visit()
-        }
-        .onChange(of: model.selected.working) { showsCompletedToolCalls = false }
+        .onChange(of: chatState.working) { showsCompletedToolCalls = false }
         .onChange(of: hasVisiblePairingRequest) {
             if hasVisiblePairingRequest, workspace.drafts[chatKey].isEmpty { composerFocused = false }
         }
-        .onChange(of: model.title) { visit() }
-        .onChange(of: model.selected.loaded) { visit() }
+        .onChange(of: title) { visit() }
+        .onChange(of: chatState.loaded) { visit() }
         .task(id: disconnectedChat) {
             if let disconnectedChat { await model.open(disconnectedChat.chat) }
         }
         .onDisappear {
-            workspace.leave(.init(workspace: model.target.id, chat: initialChatID ?? model.target.mainSessionID))
+            workspace.leave(chatKey)
         }
     }
 
@@ -252,8 +252,9 @@ struct ChatScreen: View {
 
     private var chat: some View {
         let chatKey = self.chatKey
-        let settings = resolvingInitialChat ? ChatComposerSettings() : composerSettings
-        let selected = model.selected
+        let settings = isSelected ? composerSettings : ChatComposerSettings()
+        let selected = chatState
+        let loading = awaitingHistory
         let attachments = Binding(get: { workspace.drafts[attachments: chatKey] },
                                   set: { workspace.drafts[attachments: chatKey] = $0 })
         let canSteer = selected.canSteer && attachments.wrappedValue.isEmpty
@@ -264,83 +265,80 @@ struct ChatScreen: View {
         case .queue: "Queue a message"
         }
         let draft = Binding(get: { workspace.drafts[chatKey] }, set: { workspace.drafts[chatKey] = $0 })
-        return ZStack {
-            transcript.id(model.selectedID)
-                .opacity(awaitingHistory ? 0 : 1)
-                .accessibilityHidden(awaitingHistory || pickerIsOpen)
-                .allowsHitTesting(!awaitingHistory)
-            if awaitingHistory {
-                ChatHistorySkeleton().transition(.opacity)
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: awaitingHistory)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !resolvingInitialChat {
-                VStack(spacing: 0) {
-                    ComposerQueue(messages: selected.queuedMessages, sendingID: selected.sendingQueuedID,
-                                  waitingForConnection: !selected.loaded && !selected.queuePaused,
-                                  paused: model.selected.queuePaused, canResume: model.selected.loaded,
-                                  remove: { model.removeQueuedMessage($0, in: chatKey.chat) },
-                                  resume: { model.resumeQueue(in: chatKey.chat) })
-                    if let error = model.selected.steeringError, !model.selected.replyTimedOut {
-                        Text(error)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 4)
-                            .accessibilityIdentifier("chat-steering-status")
-                    }
-                    if selected.replyTimedOut && !selected.working {
-                        HStack {
-                            Text("Reply timed out").foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Continue") {
-                                let followUp = model.selected.uncertainFollowUp
-                                if model.continueAfterTimeout(in: chatKey.chat),
-                                   let followUp, draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == followUp {
-                                    draft.wrappedValue = ""
-                                }
-                            }
-                            .accessibilityIdentifier("chat-continue-after-timeout")
-                            .disabled(selected.steering || !selected.loaded)
-                        }
-                        .font(.footnote)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 6)
-                    }
-                    ChatComposer(
-                        prompt: prompt,
-                        chatID: chatKey.chat,
-                        draft: draft,
-                        attachments: attachments,
-                        modelPickerVisible: $showModelPicker,
-                        editorFocus: $composerFocused,
-                        acceptsImages: selected.acceptsImages,
-                        attachmentByteLimit: ChatAttachment.acpByteLimit,
-                        attachmentsAvailable: selected.loaded,
-                        privateFileTransfer: workspace.privateFileTransfer(for: chatKey.workspace),
-                        settings: settings,
-                        context: selected.context,
-                        ready: selected.loaded || selected.hasDisplayHistory || model.canQueueWhileConnecting(in: chatKey.chat),
-                        canDictate: selected.loaded,
-                        canSubmit: canSubmit(in: chatKey.chat),
-                        transcribe: dictationTranscriber,
-                        submission: submission, stopping: selected.stopping,
-                        stop: selected.canStop ? { Task { await model.stop() } } : nil,
-                        enqueue: canSteer ? { submitDraft(draft, attachments: attachments, in: chatKey, queue: true) } : nil
-                    ) {
-                        submitDraft(draft, attachments: attachments, in: chatKey, queue: submission == .queue)
-                    }
+        return transcript
+        .accessibilityHidden(loading || pickerIsOpen)
+        .allowsHitTesting(!loading)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { content in
+            content.opacity(loading ? 0 : 1)
+                .overlay {
+                    if loading { ChatHistorySkeleton().transition(.opacity) }
                 }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                ComposerQueue(messages: selected.queuedMessages, sendingID: selected.sendingQueuedID,
+                              waitingForConnection: !selected.loaded && !selected.queuePaused,
+                              paused: selected.queuePaused, canResume: isSelected && selected.loaded,
+                              remove: { model.removeQueuedMessage($0, in: chatKey.chat) },
+                              resume: { model.resumeQueue(in: chatKey.chat) })
+                if let error = selected.steeringError, !selected.replyTimedOut {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .accessibilityIdentifier("chat-steering-status")
+                }
+                if selected.replyTimedOut && !selected.working {
+                    HStack {
+                        Text("Reply timed out").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Continue") {
+                            let followUp = selected.uncertainFollowUp
+                            if model.continueAfterTimeout(in: chatKey.chat),
+                               let followUp, draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == followUp {
+                                draft.wrappedValue = ""
+                            }
+                        }
+                        .accessibilityIdentifier("chat-continue-after-timeout")
+                        .disabled(selected.steering || !selected.loaded || !isSelected)
+                    }
+                    .font(.footnote)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
+                }
+                ChatComposer(
+                    prompt: prompt,
+                    chatID: chatKey.chat,
+                    draft: draft,
+                    attachments: attachments,
+                    modelPickerVisible: $showModelPicker,
+                    editorFocus: $composerFocused,
+                    acceptsImages: selected.acceptsImages,
+                    attachmentByteLimit: ChatAttachment.acpByteLimit,
+                    attachmentsAvailable: isSelected && selected.loaded,
+                    privateFileTransfer: workspace.privateFileTransfer(for: chatKey.workspace),
+                    settings: settings,
+                    context: selected.context,
+                    ready: selected.loaded || selected.hasDisplayHistory || model.canQueueWhileConnecting(in: chatKey.chat),
+                    canDictate: isSelected && selected.loaded,
+                    canSubmit: canSubmit(in: chatKey.chat),
+                    transcribe: dictationTranscriber,
+                    submission: submission, stopping: selected.stopping,
+                    stop: isSelected && selected.canStop ? { Task { await model.stop() } } : nil,
+                    enqueue: canSteer ? { submitDraft(draft, attachments: attachments, in: chatKey, queue: true) } : nil
+                ) {
+                    submitDraft(draft, attachments: attachments, in: chatKey, queue: submission == .queue)
+                }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
         }
         .modifier(ChatModelPicker(settings: settings, composerHeight: composerHeight,
                                   chatID: chatKey.chat, isExpanded: $showModelPicker))
     }
 
     private func visit() {
-        if !landing, !couldNotOpen, model.selected.loaded { workspace.visit(chatKey, title: model.title) }
+        if chatActionsAvailable { workspace.visit(chatKey, title: title) }
     }
 
     private struct BrowserHandoff: Identifiable {
@@ -362,19 +360,18 @@ struct ChatScreen: View {
         return request.options.first { $0.id == "choice-0" && $0.kind == "allow_once" && $0.name == "Browser handoff complete" }
     }
 
-    private func startCall() {
-        guard let voiceRemote, let remoteStore, model.selected.loaded else { return }
+    private func startCall(in chat: WorkspaceChatID) {
+        guard let voiceRemote, let remoteStore, model.selectedID == chat.chat, model.selected.loaded else { return }
         if let active = workspace.calls.active {
-            if active.chat == chatKey { workspace.calls.resume() }
+            if active.chat == chat { workspace.calls.resume() }
             return
         }
         guard remoteStore.hasVoiceRoute(for: voiceRemote) else { pairingVoice = true; return }
         do {
             let link = try remoteStore.voiceLink(for: voiceRemote)
-            let locator = chatKey
-            let call = NativeAgentCall(name: agentName, model: model, locator: locator, link: link, workspace: workspace) {
+            let call = NativeAgentCall(name: agentName, model: model, locator: chat, link: link, workspace: workspace) {
                 AnyView(Group {
-                    if model.selectedID == locator.chat {
+                    if model.selectedID == chat.chat {
                         ForEach(model.selected.permissions) { permissionCard($0) }
                     }
                 })
@@ -386,7 +383,7 @@ struct ChatScreen: View {
     }
 
     private var transcript: some View {
-        let chat = model.selected
+        let chat = chatState
         let history = chat.displayTranscript
         let latestUserMessageID = history.latestUserMessageID
         let firstActiveOutputID = history.firstActiveOutputID
@@ -399,7 +396,7 @@ struct ChatScreen: View {
         }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                if model.selected.loaded && model.selected.transcript.entries.isEmpty && calls.isEmpty {
+                if chat.loaded && chat.transcript.entries.isEmpty && calls.isEmpty {
                     Text("Start a conversation")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -419,8 +416,8 @@ struct ChatScreen: View {
                     case .message(.assistant, let text):
                         ChatMarkdown(
                             source: text,
-                            streaming: !entry.isAssistantProgress && model.selected.working && !transcriptEndsWithRunningTool &&
-                                model.selected.transcript.latestAssistantEntryID == entry.id,
+                            streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
+                                chat.transcript.latestAssistantEntryID == entry.id,
                             openLink: { openURL($0) }
                         )
                     case .tool(let activity):
@@ -444,26 +441,26 @@ struct ChatScreen: View {
                 if firstActiveOutputID == nil, let startedAt = chat.turnStartedAt {
                     WorkingTurnHeader(startedAt: startedAt)
                 }
-                ForEach(model.selected.permissions) { request in
+                ForEach(chat.permissions) { request in
                     permissionCard(request)
                 }
                 if !chat.loading, let error = chat.error {
                     Text(error).font(.footnote)
-                    if !model.selected.loaded {
-                        Button("Try again") { Task { await model.open(model.selectedID) } }
+                    if !chat.loaded {
+                        Button("Try again") { Task { await model.open(chatKey.chat) } }
                     }
                 }
-                if let notice = model.selected.notice {
+                if let notice = chat.notice {
                     Text(notice).font(.footnote).foregroundStyle(.secondary)
                 }
-                if !model.selected.plan.isEmpty {
-                    TurnPlanCard(steps: model.selected.plan)
+                if !chat.plan.isEmpty {
+                    TurnPlanCard(steps: chat.plan)
                 }
-                if model.selected.working && !hasVisiblePairingRequest {
-                    if let compaction = model.selected.transcript.activeCompaction {
+                if chat.working && !hasVisiblePairingRequest {
+                    if let compaction = chat.transcript.activeCompaction {
                         ContextCompactionLine(compaction: compaction)
                     } else {
-                        let calls = model.selected.transcript.activeToolCalls
+                        let calls = chat.transcript.activeToolCalls
                         let current = calls.last { $0.status == nil || $0.status == "in_progress" || $0.status == "pending" }
                         LiveTurnActivity(
                             currentTool: current.map { $0.title ?? "Tool call" },
@@ -482,12 +479,11 @@ struct ChatScreen: View {
         .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(viewport.follow.canScrollAutomatically ? .bottom : nil, for: .sizeChanges)
         .accessibilityIdentifier("chat-transcript")
-        .transcriptViewport($viewport, chat: chat.loaded || chat.hasDisplayHistory ? chatKey : nil,
-                            composerFocused: composerFocused, showsJumpToLatest: !pickerIsOpen)
+        .transcriptViewport($viewport, chat: chatKey, composerFocused: composerFocused, showsJumpToLatest: !pickerIsOpen)
     }
 
     private var transcriptEndsWithRunningTool: Bool {
-        guard let entry = model.selected.transcript.entries.last, case .tool(let tool) = entry.content else { return false }
+        guard let entry = chatState.transcript.entries.last, case .tool(let tool) = entry.content else { return false }
         return tool.status == "in_progress"
     }
 
