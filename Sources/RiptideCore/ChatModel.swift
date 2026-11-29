@@ -364,6 +364,7 @@ public final class AgentChatModel {
     @ObservationIgnored private var idleDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var idleTask: Task<Void, Never>?
     @ObservationIgnored private var historyCache: ChatHistoryCache?
+    @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
     @ObservationIgnored private var liveEventsDuringLoad: [String: [ACPEvent]] = [:]
     @ObservationIgnored private var openings: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogRefresh: (maximumPages: Int?, client: ACPClient, task: Task<Void, Never>)?
@@ -469,11 +470,13 @@ public final class AgentChatModel {
     }
 
     public init(target: AgentTarget, idleTimeout: Duration = .seconds(3_600), historyCache: ChatHistoryCache? = nil,
+                recentSideChats: @escaping @MainActor () -> [(id: String, title: String)] = { [] },
                 connect: @escaping @Sendable () -> ACPClient) {
         self.target = target
         selectedID = target.mainSessionID
         self.idleTimeout = idleTimeout
         self.historyCache = historyCache
+        self.recentSideChats = recentSideChats
         makeClient = connect
     }
 
@@ -726,6 +729,15 @@ public final class AgentChatModel {
     private func readSessions(using lookup: ACPClient, maximumPages: Int?) async -> Bool {
         listError = nil
         do {
+            guard try await lookup.supportsSessionListing() else {
+                let local = sessions.filter { unlistedNewChats.contains($0.id) }
+                let indexed = Set(local.map(\.id))
+                sessions = local + recentSideChats().compactMap { chat in
+                    guard chat.id != target.mainSessionID, !indexed.contains(chat.id) else { return nil }
+                    return SessionSummary(id: chat.id, title: chat.title, cwd: target.cwd)
+                }
+                return true
+            }
             let listed = try await lookup.sessions(maximumPages: maximumPages)
             let scoped = makeClient == nil ? listed : listed.filter { $0.cwd == target.cwd }
             let indexed = Set(scoped.map(\.id))

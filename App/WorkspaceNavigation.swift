@@ -187,7 +187,7 @@ private struct WorkspaceDestination: View {
             } else if route.workspace == WorkspaceState.localID, let agent = workspace.agent(route.workspace) {
                 CodexLiveScreen(endpoint: endpoint, showSavedChats: { showSideChats(agent) })
             }
-        } else if let profile = workspace.profile(route.workspace), profile.kind != .codex,
+        } else if let profile = workspace.profile(route.workspace), profile.kind.chatProtocol == .acpV1,
                   workspace.remotes.bearer(for: profile) != nil,
                   let model = workspace.preparedRemoteModel(for: route.workspace) {
             ChatScreen(model: model, voiceRemote: profile, remoteStore: workspace.remotes, initialChatID: route.chat,

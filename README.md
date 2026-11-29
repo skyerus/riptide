@@ -1,6 +1,10 @@
 # Riptide
 
-A native iPhone client for agents you already run. Tap an agent to return to its main chat; open **Chats** to start or revisit a separate conversation without disturbing the main one.
+A native iPhone client for the agents you already run. Pair Codex App Server, Hermes, OpenClaw, Devin CLI, Grok Build, or another compatible ACP v1 runtime. Open an agent’s Main Chat, switch to a side chat, or catch up across agents in Inbox. [Connector setup and compatibility](docs/agent-connectors.md)
+
+<img src="docs/screenshots/agent-connectors.png" alt="Riptide first-run connector choices on iPhone" width="235">
+<img src="docs/screenshots/pair-acp.png" alt="Riptide’s private ACP pairing form on iPhone" width="235">
+<img src="docs/screenshots/unified-agent-chat.png" alt="A paired ACP chat using Riptide’s iPhone composer and transcript" width="235">
 
 ## Run locally
 
@@ -72,14 +76,14 @@ The formatting follows [Codex’s open-source streaming](https://github.com/open
 
 `ACPClient` speaks ACP v1 JSON-RPC for initialization, session creation/listing/replay, prompts, cancellation and permission replies. The composer reads session configuration and usage events and only displays controls the backend reports. Its `ACPTransport` exchanges complete JSON-RPC messages; the demo implements the other end of that interface in process. Private remotes use certificate-validated WebSockets. The app does not ship live host settings, credentials or a hosted relay.
 
-Agent targets explicitly map to their backend's existing main session. Pairing checks that the backend lists that session in the selected workspace and advertises history replay. A missing main session is an error, not an instruction to create a replacement. On reconnect Riptide loads the same ID; the backend remains responsible for replay and for reissuing any pending approval. A request ID from a closed connection is never reused.
+Agent targets explicitly map to an existing main session. Hermes and OpenClaw pairing verify the session against the backend’s workspace catalog and require history replay. The other ACP connectors verify replay of the exact session and check its workspace against the server catalog when the backend advertises listing. On reconnect Riptide loads the same ID. The backend owns history replay and reissues any still-pending approval on the new connection.
 
 ## Pair private remotes
 
 On first launch, choose your agent type and connect it to open Inbox. To add another agent later, use **pencil → Pair remote**. For WebSocket connections, provide a private `wss://` endpoint, the absolute workspace on the host, and the endpoint’s capability token. ACP backends also require an existing main session ID. The token is not an OpenAI key: it stays in this device’s Keychain. Codex pairing binds the endpoint to the signed-in ChatGPT account/workspace; re-pair if that identity changes.
 
 - **Codex:** Keep an explicitly authenticated App Server WebSocket on host loopback behind a TLS proxy reachable only on your private network. Use the server’s capability-token mode; do not expose the app server to the internet. In the app, reopen a saved chat or make a new one. Reconnect rejoins by ID, loads up to the latest 30 turns, and displays approvals the server sends for that chat. Simple command approvals offer Allow once and Decline; review broader requests in native Codex.
-- **Hermes or OpenClaw:** Run the backend's supported ACP stdio command on your own host. `Host/acp_bridge.py` exposes one JSON-RPC object per WebSocket text frame on loopback `/acp`; it stores no transcripts and does not replace either backend. Install `Host/requirements.txt`, create a strong per-endpoint bearer in a mode-0600 file, and run `python Host/acp_bridge.py --token-file /path/to/token -- hermes acp` or the equivalent `openclaw acp` command. Put this listener behind your own private TLS proxy and forward the Authorization header. Run it under a least-privilege account; do not use a public ingress. Test `session/list`, `session/load`, and a one-time approval on the actual backend version. The stdio child closes on disconnect; only approvals the backend reissues on load can appear again. See [Hermes ACP internals](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/developer-guide/acp-internals.md) and [OpenClaw ACP compatibility](https://docs.openclaw.ai/cli/acp).
+- **ACP:** Run the runtime’s ACP stdio command on your own host, then use pinned SSH or the private WebSocket bridge. The [connector guide](docs/agent-connectors.md) lists launcher commands, session requirements, and the steps for adding a new runtime.
 
 ### Chat attachments
 

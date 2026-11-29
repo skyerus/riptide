@@ -1,15 +1,28 @@
 import Foundation
 
-public enum RemoteKind: String, Codable, CaseIterable, Sendable {
-    case codex, openClaw, hermes
+public enum RemoteKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case hermes, openClaw, codex, devinCLI, grokBuild, acp
+
+    public enum ChatProtocol: Sendable {
+        case codexAppServer, acpV1
+    }
+
+    public var id: Self { self }
 
     public var name: String {
         switch self {
         case .codex: "Codex"
         case .openClaw: "OpenClaw"
         case .hermes: "Hermes"
+        case .devinCLI: "Devin CLI"
+        case .grokBuild: "Grok Build"
+        case .acp: "ACP-compatible agent"
         }
     }
+
+    public var chatProtocol: ChatProtocol { self == .codex ? .codexAppServer : .acpV1 }
+    public var usesGenericACP: Bool { chatProtocol == .acpV1 && self != .hermes && self != .openClaw }
+    public var supportsNativeVoicePairing: Bool { self == .hermes || self == .openClaw }
 }
 
 public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
@@ -30,9 +43,9 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         guard !name.isEmpty, name.count <= 80,
               workspace.hasPrefix("/"), workspace.utf8.count <= 4_096,
               !workspace.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              kind == .codex || mainSessionID?.isEmpty == false else { return nil }
+              kind.chatProtocol == .codexAppServer || mainSessionID?.isEmpty == false else { return nil }
         if let sshHostFingerprint {
-            guard kind != .codex, let endpoint = Self.sshEndpoint(address), let pin = SSHHostPin(sshHostFingerprint) else { return nil }
+            guard kind.chatProtocol == .acpV1, let endpoint = Self.sshEndpoint(address), let pin = SSHHostPin(sshHostFingerprint) else { return nil }
             self.address = endpoint.url.absoluteString
             self.sshHostFingerprint = pin.fingerprint
         } else {
@@ -44,7 +57,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         self.kind = kind
         self.name = name
         self.workspace = workspace
-        self.mainSessionID = kind == .codex ? nil : mainSessionID
+        self.mainSessionID = kind.chatProtocol == .acpV1 ? mainSessionID : nil
     }
 
     public mutating func updateDisplayName(_ proposed: String) {
@@ -60,7 +73,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     }
 
     public mutating func bindCodexAccount(_ fingerprint: String) {
-        guard kind == .codex else { return }
+        guard kind.chatProtocol == .codexAppServer else { return }
         accountFingerprint = fingerprint
     }
 
@@ -90,15 +103,17 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public func makeACPClient(credential: String,
                               onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
                               onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil) -> ACPClient? {
-        guard kind != .codex, mainSessionID != nil else { return nil }
+        guard kind.chatProtocol == .acpV1, mainSessionID != nil else { return nil }
         if sshHostFingerprint != nil {
             return sshTransport(credential: credential, command: "riptide-acp").map {
                 ACPClient(transport: $0, restrictedSSH: true, requestsFastResume: kind == .hermes,
+                          requestsAssistantProgress: !kind.usesGenericACP,
                           onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
             }
         }
         guard let url = Self.secureURL(address), Self.validBearer(credential) else { return nil }
         return ACPClient(transport: RemoteWebSocketTransport(url: url, bearer: credential),
+                         requestsAssistantProgress: !kind.usesGenericACP,
                          onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
     }
 

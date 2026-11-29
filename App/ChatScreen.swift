@@ -134,7 +134,7 @@ struct ChatScreen: View {
                 }
                 .disabled(!chatActionsAvailable && showSideChats == nil)
                 .accessibilityIdentifier("chat-actions")
-                if voiceRemote != nil {
+                if voiceRemote?.kind.supportsNativeVoicePairing == true {
                     Button("Call in this chat", systemImage: "phone") { startCall(in: chatKey) }
                         .labelStyle(.iconOnly)
                         .disabled(!isSelected || !chatState.loaded || !workspace.calls.canOpen(chat: chatKey))

@@ -12,11 +12,16 @@ struct RemoteProfileTests {
     }
 
     @Test func acpRemotesRequireAnExplicitExistingMainID() {
-        for backend in [RemoteKind.hermes, .openClaw] {
+        for backend in RemoteKind.allCases where backend.chatProtocol == .acpV1 {
             #expect(RemoteProfile(kind: backend, name: "Remote", address: "wss://example.net", workspace: "/proj",
                                   mainSessionID: nil) == nil)
             #expect(RemoteProfile(kind: backend, name: "Remote", address: "wss://example.net", workspace: "/proj",
                                   mainSessionID: "existing")?.mainSessionID == "existing")
         }
+    }
+
+    @Test(arguments: [RemoteKind.acp, .devinCLI, .grokBuild])
+    func genericACPProfilesDoNotAdmitVendorVoiceEndpoints(backend: RemoteKind) {
+        #expect(NativeVoiceProfile(kind: backend, address: "https://example.net") == nil)
     }
 }

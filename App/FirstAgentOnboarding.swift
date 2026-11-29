@@ -3,20 +3,7 @@ import SwiftUI
 
 struct FirstAgentOnboarding: View {
     let remotes: RemoteStore
-    @State private var selection: Connector?
-
-    private struct Connector: Identifiable {
-        let kind: RemoteKind
-        let symbol: String
-        let connection: String
-        var id: RemoteKind { kind }
-
-        static let options: [Connector] = [
-            .init(kind: .hermes, symbol: "waveform", connection: "SSH or private ACP endpoint"),
-            .init(kind: .openClaw, symbol: "terminal", connection: "SSH or private ACP endpoint"),
-            .init(kind: .codex, symbol: "desktopcomputer", connection: "Private Codex App Server")
-        ]
-    }
+    @State private var selection: RemoteKind?
 
     var body: some View {
         ScrollView {
@@ -37,7 +24,7 @@ struct FirstAgentOnboarding: View {
                         .foregroundStyle(ChatTheme.muted)
                 }
                 VStack(spacing: 4) {
-                    ForEach(Connector.options) { connector in connectorRow(connector) }
+                    ForEach(RemoteKind.allCases) { connectorRow($0) }
                 }
                 Link(destination: URL(string: "https://github.com/skyerus/riptide#pair-private-remotes")!) {
                     Label("Host setup guide", systemImage: "arrow.up.right")
@@ -53,23 +40,23 @@ struct FirstAgentOnboarding: View {
             .frame(maxWidth: .infinity)
         }
         .background(ChatTheme.background.ignoresSafeArea())
-        .sheet(item: $selection) { connector in
-            PairRemoteScreen(store: remotes, initialKind: connector.kind)
+        .sheet(item: $selection) { kind in
+            PairRemoteScreen(store: remotes, initialKind: kind)
         }
     }
 
-    private func connectorRow(_ connector: Connector) -> some View {
+    private func connectorRow(_ kind: RemoteKind) -> some View {
         Button {
-            selection = connector
+            selection = kind
         } label: {
             HStack(spacing: 14) {
-                Image(systemName: connector.symbol)
+                Image(systemName: kind.connectorSymbol)
                     .font(.title3)
                     .frame(width: 30)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(connector.kind.name).font(.headline)
-                    Text(connector.connection)
+                    Text(kind.name).font(.headline)
+                    Text(kind.connectionDescription)
                         .font(.footnote)
                         .foregroundStyle(ChatTheme.muted)
                 }
@@ -85,8 +72,30 @@ struct FirstAgentOnboarding: View {
             .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(connector.kind.name)
-        .accessibilityHint(connector.connection)
-        .accessibilityIdentifier("connect-\(connector.kind.rawValue)")
+        .accessibilityLabel(kind.name)
+        .accessibilityHint(kind.connectionDescription)
+        .accessibilityIdentifier("connect-\(kind.rawValue)")
+    }
+}
+
+extension RemoteKind {
+    var connectorSymbol: String {
+        switch self {
+        case .hermes: "waveform"
+        case .openClaw: "terminal"
+        case .codex: "chevron.left.forwardslash.chevron.right"
+        case .devinCLI: "laptopcomputer"
+        case .grokBuild: "hammer"
+        case .acp: "link"
+        }
+    }
+
+    var connectionDescription: String {
+        switch self {
+        case .hermes, .openClaw: "SSH or private ACP endpoint"
+        case .codex: "Private Codex App Server"
+        case .devinCLI, .grokBuild: "ACP on your host"
+        case .acp: "Connect any compatible ACP v1 runtime"
+        }
     }
 }

@@ -107,6 +107,7 @@ public actor ACPClient {
     private let transport: any ACPTransport
     private let restrictedSSH: Bool
     private let requestsFastResume: Bool
+    private let requestsAssistantProgress: Bool
     private let onDisplayName: (@MainActor @Sendable (String) -> Void)?
     private let onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)?
     private var reader: Task<Void, Never>?
@@ -124,11 +125,13 @@ public actor ACPClient {
     private var newVoiceSessionKeys: [String: String]?
 
     public init(transport: any ACPTransport, restrictedSSH: Bool = false, requestsFastResume: Bool = false,
+                requestsAssistantProgress: Bool = true,
                 onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
                 onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil) {
         self.transport = transport
         self.restrictedSSH = restrictedSSH
         self.requestsFastResume = requestsFastResume
+        self.requestsAssistantProgress = requestsAssistantProgress
         self.onDisplayName = onDisplayName
         self.onProfilePhoto = onProfilePhoto
         (events, emit) = AsyncStream.makeStream()
@@ -140,6 +143,33 @@ public actor ACPClient {
         try await initialize()["loadSession"] == .boolean(true)
     }
 
+    /// `session/list` is optional in ACP v1. Callers that render a catalog can
+    /// use this to avoid treating its absence as a connection failure.
+    public func supportsSessionListing() async throws -> Bool {
+        if case .object? = try await initialize()["sessionCapabilities"]?["list"] { return true }
+        return false
+    }
+
+    /// Validates that a pinned ACP conversation can be reopened without relying on a
+    /// catalog. `session/list` is optional in ACP v1, so a host that omits it is
+    /// verified by loading the exact pinned session in its configured workspace.
+    /// Hosts that do advertise a catalog must still prove the ID and workspace
+    /// match before Riptide opens it.
+    public func validatePairing(sessionID: String, cwd: String) async throws {
+        guard try await canLoadSessions() else { throw ACPError.historyUnavailable }
+
+        if try await supportsSessionListing() {
+            let listed = try await sessions()
+            guard listed.contains(where: { $0.id == sessionID && $0.cwd == cwd }) else {
+                throw ACPError.rejected("The agent did not list that main chat in the paired workspace.")
+            }
+        }
+
+        // Loading is the authority for a host without session/list, and also proves
+        // that a listed session can actually replay/open. Do not create a fallback.
+        _ = try await load(sessionID: sessionID, cwd: cwd)
+    }
+
     public func close() async {
         reader?.cancel()
         disconnect()
@@ -147,8 +177,7 @@ public actor ACPClient {
     }
 
     public func sessions(maximumPages: Int? = nil) async throws -> [SessionSummary] {
-        let capabilities = try await initialize()
-        guard case .object? = capabilities["sessionCapabilities"]?["list"] else {
+        guard try await supportsSessionListing() else {
             throw ACPError.sessionListUnavailable
         }
         var sessions: [SessionSummary] = []
@@ -440,6 +469,7 @@ public actor ACPClient {
                 guard reply["protocolVersion"] == .integer(1) else { throw ACPError.protocolVersion }
                 return reply["agentCapabilities"] ?? [:]
             }
+            guard requestsAssistantProgress else { return try await negotiate(capabilities: [:]) }
             let progress = ["app.riptide.assistantProgress": JSON.boolean(true)]
             if restrictedSSH && requestsFastResume {
                 var metadata = progress

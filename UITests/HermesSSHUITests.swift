@@ -213,7 +213,7 @@ final class HermesSSHUITests: XCTestCase {
         fill(app.textFields["Name"], with: label)
         fill(app.textFields["pair-address"], with: endpoint)
         fill(app.textFields["Absolute workspace path"], with: workspace)
-        fill(app.textFields["Existing main chat ID"], with: session)
+        fill(app.textFields["pair-main-id"], with: session)
         fill(app.textFields["pair-ssh-fingerprint"], with: fingerprint)
         let copy = button("pair-ssh-public-key")
         reveal(copy)

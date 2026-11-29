@@ -8,7 +8,7 @@ public struct CodexLocalEndpoint: Sendable {
     private let accountFingerprint: String?
 
     public init?(remote: RemoteProfile, bearer: String) {
-        guard remote.kind == .codex, let url = RemoteProfile.secureURL(remote.address),
+        guard remote.kind.chatProtocol == .codexAppServer, let url = RemoteProfile.secureURL(remote.address),
               remote.workspace.hasPrefix("/"), RemoteProfile.validBearer(bearer) else { return nil }
         self.url = url
         self.bearer = bearer

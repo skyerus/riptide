@@ -32,13 +32,17 @@ final class RemoteStore {
                 await client.close()
                 throw error
             }
-        } else if let client = profile.makeACPClient(credential: credential) {
+        } else if let mainSessionID = profile.mainSessionID, let client = profile.makeACPClient(credential: credential) {
             do {
-                let chats = try await client.sessions()
-                guard chats.contains(where: { $0.id == profile.mainSessionID && $0.cwd == profile.workspace }) else {
-                    throw PairingFailure.mainNotFound
+                if profile.kind.usesGenericACP {
+                    try await client.validatePairing(sessionID: mainSessionID, cwd: profile.workspace)
+                } else {
+                    let chats = try await client.sessions()
+                    guard chats.contains(where: { $0.id == mainSessionID && $0.cwd == profile.workspace }) else {
+                        throw PairingFailure.mainNotFound
+                    }
+                    guard try await client.canLoadSessions() else { throw ACPError.historyUnavailable }
                 }
-                guard try await client.canLoadSessions() else { throw ACPError.historyUnavailable }
                 await client.close()
             } catch {
                 await client.close()
@@ -97,7 +101,7 @@ final class RemoteStore {
                 throw PairingFailure.invalid
             }
             admittedToken = try await client.pair()
-        case .codex:
+        case .codex, .devinCLI, .grokBuild, .acp:
             throw PairingFailure.invalid
         }
         try Task.checkCancellation()
