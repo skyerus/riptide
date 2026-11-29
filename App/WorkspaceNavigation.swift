@@ -188,8 +188,10 @@ private struct WorkspaceDestination: View {
                 CodexLiveScreen(endpoint: endpoint, showSavedChats: { showSideChats(agent) })
             }
         } else if let profile = workspace.profile(route.workspace), profile.kind != .codex,
-                  let bearer = workspace.remotes.bearer(for: profile) {
-            WorkspaceACPDestination(profile: profile, bearer: bearer, chatID: route.chat, showSideChats: showMainSideChats)
+                  workspace.remotes.bearer(for: profile) != nil,
+                  let model = workspace.preparedRemoteModel(for: route.workspace) {
+            ChatScreen(model: model, voiceRemote: profile, remoteStore: workspace.remotes, initialChatID: route.chat,
+                       showSideChats: showMainSideChats)
         } else {
             ContentUnavailableView("Workspace unavailable", systemImage: "lock",
                                    description: Text("Unlock this device or pair the remote again."))
@@ -200,27 +202,6 @@ private struct WorkspaceDestination: View {
         let locator = WorkspaceChatID(workspace: route.workspace, chat: chat)
         return CodexSavedChatScreen(endpoint: endpoint, initialChat: CodexChatSummary(id: chat, title: workspace.displayName(for: locator)),
                                    workspaceID: route.workspace)
-    }
-}
-
-private struct WorkspaceACPDestination: View {
-    let profile: RemoteProfile
-    let bearer: String
-    let chatID: String?
-    let showSideChats: (() -> Void)?
-    @Environment(WorkspaceState.self) private var workspace
-    @State private var model: AgentChatModel?
-
-    var body: some View {
-        Group {
-            if let model {
-                ChatScreen(model: model, voiceRemote: profile, remoteStore: workspace.remotes, initialChatID: chatID,
-                           showSideChats: showSideChats)
-            } else {
-                ChatHistorySkeleton()
-            }
-        }
-        .task { model = workspace.configuredModel(profile, bearer: bearer) }
     }
 }
 

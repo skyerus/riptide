@@ -489,7 +489,9 @@ public final class AgentChatModel {
         idleTask?.cancel()
     }
 
-    public var selected: ChatState { chats[selectedID] ?? ChatState() }
+    public var selected: ChatState { state(for: selectedID) }
+
+    public func state(for sessionID: String) -> ChatState { chats[sessionID] ?? ChatState() }
 
     public func removeCachedHistory() {
         historyCache?.removeWorkspace()

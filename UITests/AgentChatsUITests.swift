@@ -102,6 +102,45 @@ final class AgentChatsUITests: XCTestCase {
     }
 
     @MainActor
+    func testOpeningASavedSideChatKeepsTheComposerInPlace() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launch()
+        openMainChat(app, agent: "hermes")
+        app.openSideChats()
+        app.buttons["new-chat"].tap()
+        XCTAssertTrue(app.staticTexts["empty-chat"].waitForExistence(timeout: 5))
+        send("Release timing", in: app)
+        let reply = app.staticTexts["Saved separately"]
+        XCTAssertTrue(reply.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
+        app.terminate()
+
+        app.launchEnvironment["RIPTIDE_DELAYED_CHAT_CATALOG"] = "1"
+        app.launch()
+        let lastChat = app.buttons["inbox-last-opened-chat"]
+        XCTAssertTrue(lastChat.waitForExistence(timeout: 5))
+        lastChat.tap()
+
+        let skeleton = app.descendants(matching: .any).matching(identifier: "chat-history-skeleton").firstMatch
+        XCTAssertTrue(skeleton.waitForExistence(timeout: 3))
+        let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(composer.exists, "The composer should be in place while the chat is being found.")
+        XCTAssertEqual(title(app).label, "Release timing")
+        let loadingFrame = composer.frame
+        capture(app, as: "Saved side chat loading")
+
+        XCTAssertTrue(reply.waitForExistence(timeout: 8))
+        XCTAssertTrue(skeleton.waitForNonExistence(timeout: 2))
+        XCTAssertEqual(title(app).label, "Release timing")
+        XCTAssertEqual(composer.frame.minY, loadingFrame.minY, accuracy: 1)
+        XCTAssertGreaterThan(app.scrollViews["chat-transcript"].frame.intersection(reply.frame).height, 0)
+        XCTAssertFalse(app.buttons["jump-to-latest"].exists)
+        capture(app, as: "Saved side chat opened at latest")
+    }
+
+    @MainActor
     func testPairingCardsShowProgressRetryAndKeepDecisionsInTheChat() {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString

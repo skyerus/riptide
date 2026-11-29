@@ -104,7 +104,9 @@ struct RiptideApp: App {
             let compactionDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_CONTEXT_COMPACTION"] == "1"
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
-                                                historyDelay: historyDelay, pairingDemo: pairingDemo,
+                                                historyDelay: historyDelay,
+                                                catalogDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_CATALOG"] == "1" ? .seconds(5) : .zero,
+                                                pairingDemo: pairingDemo,
                                                 progressDemo: progressDemo, observedTurnDemo: observedTurnDemo,
                                                 compactionDemo: compactionDemo,
                                                 timeoutOnSteer: target.id == "hermes"
