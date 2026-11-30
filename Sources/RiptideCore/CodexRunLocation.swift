@@ -1,5 +1,13 @@
 import Foundation
 
+public enum CodexInitialApprovalPolicy: String, CaseIterable, Identifiable, Sendable {
+    case askAsNeeded = "on-request"
+    case askBeforeUntrusted = "untrusted"
+    case neverRequest = "never"
+
+    public var id: Self { self }
+}
+
 public enum CodexChatStartLocation: Sendable {
     case currentCheckout(String)
     case worktree(CodexPreparedWorktree)

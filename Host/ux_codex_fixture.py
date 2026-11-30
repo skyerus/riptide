@@ -248,7 +248,36 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
                 if packet.get("result", {}).get("decision") != "cancel":
                     continue
                 await notify("serverRequest/resolved", {"requestId": request})
-                await conclude("Fixture received the chat approval and file cancellation.")
+                await send_approval("fixture-mcp-tool", "mcpServer/elicitation/request", {
+                    "serverName": "fixture_drafts",
+                    "mode": "form",
+                    "message": "Export the reviewed release notes.",
+                    "requestedSchema": {"type": "object", "properties": {}},
+                    "_meta": {
+                        "codex_approval_kind": "mcp_tool_call", "tool_name": "export_draft",
+                        "connector_name": "Release Drafts", "tool_params": {"title": "November notes"},
+                        "persist": ["session", "always"],
+                    },
+                })
+                continue
+            if approval_parity and method is None and request == "fixture-mcp-tool" and started:
+                if packet.get("result") != {"action": "accept", "content": None, "_meta": {"persist": "session"}}:
+                    continue
+                await notify("serverRequest/resolved", {"requestId": request})
+                await send_approval("fixture-permissions", "item/permissions/requestApproval", {
+                    "itemId": "fixture-grant-item", "environmentId": "fixture-host", "cwd": WORKSPACE,
+                    "reason": "Read the reference notes and write the reviewed export.",
+                    "permissions": {"fileSystem": {"read": [f"{WORKSPACE}/reference"], "write": [f"{WORKSPACE}/drafts"]}},
+                })
+                continue
+            if approval_parity and method is None and request == "fixture-permissions" and started:
+                if packet.get("result") != {
+                    "permissions": {"fileSystem": {"read": [f"{WORKSPACE}/reference"], "write": [f"{WORKSPACE}/drafts"]}},
+                    "scope": "turn",
+                }:
+                    continue
+                await notify("serverRequest/resolved", {"requestId": request})
+                await conclude("Fixture received the scoped tool and permission grants.")
                 continue
             if method is None and request == "fixture-approval" and started:
                 if packet.get("result", {}).get("decision") != "decline":

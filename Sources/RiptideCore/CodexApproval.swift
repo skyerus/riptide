@@ -7,7 +7,7 @@ public enum CodexApprovalDecision: String, CaseIterable, Sendable {
 }
 
 public struct CodexChatApproval: Equatable, Identifiable, Sendable {
-    public enum Kind: Equatable, Sendable { case command, network, files, input, host }
+    public enum Kind: Equatable, Sendable { case command, network, files, mcpTool, permissions, input, host }
 
     public struct NetworkScope: Equatable, Sendable {
         public let host: String
@@ -61,6 +61,143 @@ public struct CodexChatApproval: Equatable, Identifiable, Sendable {
         }
     }
 
+    public struct MCPToolScope: Equatable, Sendable {
+        public let server: String
+        public let tool: String
+        public let connector: String?
+        public let environment: String?
+        public let arguments: String?
+        let offersSession: Bool
+
+        init?(_ params: JSON) {
+            let meta = params["_meta"]
+            let schema = params["requestedSchema"]
+            guard params["mode"] == "form",
+                  meta?["codex_approval_kind"] == "mcp_tool_call",
+                  meta?["codex_requires_user_input"] == nil || meta?["codex_requires_user_input"] == .boolean(false),
+                  case .object(let fields) = schema, fields["type"] == "object", fields["properties"] == [:],
+                  Set(fields.keys).isSubset(of: ["type", "properties", "required"]),
+                  fields["required"] == nil || fields["required"] == .array([]),
+                  let server = approvalText(params["serverName"], limit: 512, singleLine: true),
+                  let tool = approvalText(meta?["tool_name"], limit: 512, singleLine: true),
+                  approvalText(params["message"], limit: 4_096) != nil else { return nil }
+            let rawTurn = params["turnId"]
+            if let rawTurn, rawTurn != .null, approvalText(rawTurn, limit: 512, singleLine: true) == nil { return nil }
+            let rawEnvironment = params["environmentId"]
+            let environment = approvalText(rawEnvironment, limit: 512, singleLine: true)
+            if let rawEnvironment, rawEnvironment != .null, environment == nil { return nil }
+            let rawConnector = meta?["connector_name"] ?? meta?["connector_id"]
+            let connector = approvalText(rawConnector, limit: 512, singleLine: true)
+            if let rawConnector, rawConnector != .null, connector == nil { return nil }
+            let arguments: String?
+            if let rawArguments = meta?["tool_params"], rawArguments != .null {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+                guard let data = try? encoder.encode(rawArguments), data.count <= 16_384,
+                      let text = String(data: data, encoding: .utf8),
+                      text.unicodeScalars.allSatisfy({ safeApprovalScalar($0, lineBreaks: true) }) else { return nil }
+                arguments = text
+            } else {
+                arguments = nil
+            }
+            let persistence = meta?["persist"]
+            if let persistence, persistence != .null {
+                let modes = persistence.array ?? [persistence]
+                guard !modes.isEmpty, modes.allSatisfy({ $0 == "session" || $0 == "always" }) else { return nil }
+                offersSession = modes.contains("session")
+            } else {
+                offersSession = false
+            }
+            self.server = server
+            self.tool = tool
+            self.connector = connector
+            self.environment = environment
+            self.arguments = arguments
+        }
+    }
+
+    public struct PermissionScope: Equatable, Sendable {
+        public struct Path: Hashable, Sendable {
+            public enum Access: String, Sendable { case read, write }
+            public let path: String
+            public let access: Access
+        }
+
+        public let paths: [Path]
+        public let network: Bool
+        public let environment: String?
+        private let permissions: JSON
+
+        init?(_ params: JSON) {
+            guard case .object(let profile) = params["permissions"],
+                  Set(profile.keys).isSubset(of: ["fileSystem", "network"]) else { return nil }
+            var paths: [Path] = []
+            var grant: [String: JSON] = [:]
+            if let filesystem = profile["fileSystem"], filesystem != .null {
+                guard let filePaths = Self.filePaths(filesystem) else { return nil }
+                paths = filePaths
+                grant["fileSystem"] = filesystem
+            }
+            var network = false
+            if let scope = profile["network"], scope != .null {
+                guard scope == ["enabled": .boolean(true)] else { return nil }
+                network = true
+                grant["network"] = scope
+            }
+            guard network || !paths.isEmpty else { return nil }
+            let rawEnvironment = params["environmentId"]
+            let environment = approvalText(rawEnvironment, limit: 512, singleLine: true)
+            if let rawEnvironment, rawEnvironment != .null, environment == nil { return nil }
+            self.environment = environment
+            self.paths = paths
+            self.network = network
+            permissions = .object(grant)
+        }
+
+        func reply(_ decision: CodexApprovalDecision) -> JSON {
+            ["permissions": decision.grantsAccess ? permissions : [:],
+             "scope": decision == .acceptForSession ? "session" : "turn"]
+        }
+
+        private static func filePaths(_ value: JSON) -> [Path]? {
+            guard case .object(let fields) = value, Set(fields.keys).isSubset(of: ["read", "write", "entries", "globScanMaxDepth"]),
+                  fields["globScanMaxDepth"] == nil || fields["globScanMaxDepth"] == .null,
+                  let read = legacyPaths(fields["read"], access: .read),
+                  let write = legacyPaths(fields["write"], access: .write) else { return nil }
+            let legacy = read + write
+            guard let entries = fields["entries"], entries != .null else {
+                return (1...32).contains(legacy.count) && Set(legacy).count == legacy.count ? legacy : nil
+            }
+            guard let rows = entries.array, (1...32).contains(rows.count) else { return nil }
+            var paths: [Path] = []
+            for row in rows {
+                guard case .object(let item) = row, Set(item.keys) == ["path", "access"],
+                      let rawAccess = item["access"]?.string, let access = Path.Access(rawValue: rawAccess),
+                      case .object(let target) = item["path"], Set(target.keys) == ["type", "path"], target["type"] == "path",
+                      let path = concretePath(target["path"]) else { return nil }
+                paths.append(Path(path: path, access: access))
+            }
+            guard Set(paths).count == paths.count,
+                  read.isEmpty || Set(read) == Set(paths.filter { $0.access == .read }),
+                  write.isEmpty || Set(write) == Set(paths.filter { $0.access == .write }) else { return nil }
+            return paths
+        }
+
+        private static func legacyPaths(_ value: JSON?, access: Path.Access) -> [Path]? {
+            guard let value, value != .null else { return [] }
+            guard let rows = value.array, rows.count <= 32 else { return nil }
+            let paths = rows.compactMap { concretePath($0).map { Path(path: $0, access: access) } }
+            return paths.count == rows.count ? paths : nil
+        }
+
+        private static func concretePath(_ value: JSON?) -> String? {
+            guard let path = approvalText(value, limit: 4_096, singleLine: true),
+                  path.hasPrefix("/"), path != "/", !path.hasPrefix("//"),
+                  !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+            return path
+        }
+    }
+
     public let id = UUID()
     public let kind: Kind
     public let command: String?
@@ -69,6 +206,8 @@ public struct CodexChatApproval: Equatable, Identifiable, Sendable {
     public let network: NetworkScope?
     public let grantRoot: String?
     public let questions: [CodexInputQuestion]?
+    public let mcpTool: MCPToolScope?
+    public let permissionScope: PermissionScope?
     public internal(set) var fileChanges: [FileChange]?
 
     let turnID: String?
@@ -105,7 +244,18 @@ public struct CodexChatApproval: Equatable, Identifiable, Sendable {
         self.turnID = turnID
         self.command = command
         self.cwd = cwd
-        reason = params["reason"]?.string.map { String($0.prefix(1_200)) }
+        let mcpTool = method == "mcpServer/elicitation/request" ? MCPToolScope(params) : nil
+        let permissions = method == "item/permissions/requestApproval" && item != nil && cwd != nil
+            ? PermissionScope(params) : nil
+        self.mcpTool = mcpTool
+        permissionScope = permissions
+        reason = if mcpTool != nil {
+            approvalText(params["message"], limit: 4_096)
+        } else if permissions != nil {
+            approvalText(params["reason"], limit: 4_096)
+        } else {
+            params["reason"]?.string.map { String($0.prefix(1_200)) }
+        }
         network = context.flatMap(NetworkScope.init)
         grantRoot = approvalText(rawRoot, limit: 4_096, singleLine: true)
 
@@ -142,6 +292,21 @@ public struct CodexChatApproval: Equatable, Identifiable, Sendable {
             offeredDecisions = CodexApprovalDecision.allCases.filter { decision in
                 choices.contains(decision) && (!decision.grantsAccess || (item != nil && !hasRoot))
             }
+        case "mcpServer/elicitation/request":
+            kind = mcpTool == nil ? .host : .mcpTool
+            fileItem = nil
+            questions = nil
+            if let mcpTool {
+                offeredDecisions = mcpTool.offersSession && turnID?.isEmpty == false
+                    ? [.accept, .acceptForSession, .cancel] : [.accept, .cancel]
+            } else {
+                offeredDecisions = []
+            }
+        case "item/permissions/requestApproval":
+            kind = permissions == nil ? .host : .permissions
+            fileItem = nil
+            questions = nil
+            offeredDecisions = permissions == nil ? [] : [.accept, .acceptForSession, .decline]
         case "item/tool/requestUserInput":
             kind = .input
             fileItem = nil
@@ -156,6 +321,23 @@ public struct CodexChatApproval: Equatable, Identifiable, Sendable {
             questions = nil
             offeredDecisions = []
         }
+    }
+
+    func reply(_ decision: CodexApprovalDecision) -> JSON {
+        if let permissionScope { return permissionScope.reply(decision) }
+        if kind == .mcpTool {
+            switch decision {
+            case .accept:
+                return ["action": "accept", "content": .null]
+            case .acceptForSession:
+                return ["action": "accept", "content": .null, "_meta": ["persist": "session"]]
+            case .cancel:
+                return ["action": "cancel", "content": .null, "_meta": ["codex_approval_cancellation_reason": "user"]]
+            case .decline:
+                return ["action": "decline", "content": .null]
+            }
+        }
+        return ["decision": .string(decision.rawValue)]
     }
 }
 

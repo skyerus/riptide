@@ -501,6 +501,101 @@ struct ACPCapabilityTests {
         await client.close()
     }
 
+    @Test func codexScopedMCPApprovalsUseOnlyTheOfferedProtocolScope() {
+        let method = "mcpServer/elicitation/request"
+        let params: JSON = [
+            "mode": "form", "turnId": "turn", "serverName": "release_tools", "message": "Publish a draft?",
+            "requestedSchema": ["type": "object", "properties": [:]],
+            "_meta": ["codex_approval_kind": "mcp_tool_call", "tool_name": "publish_draft",
+                      "connector_name": "Drafts", "tool_params": ["draft": "Release notes"],
+                      "persist": .array(["session", "always"])]
+        ]
+        let approval = CodexChatApproval(method: method, params: params)
+        #expect(approval.kind == .mcpTool)
+        #expect(approval.mcpTool?.arguments?.contains("Release notes") == true)
+        #expect(approval.decisions == [.accept, .acceptForSession, .cancel])
+        #expect(approval.reply(.accept) == ["action": "accept", "content": .null])
+        #expect(approval.reply(.acceptForSession) == ["action": "accept", "content": .null, "_meta": ["persist": "session"]])
+        #expect(approval.reply(.cancel) == ["action": "cancel", "content": .null,
+                                           "_meta": ["codex_approval_cancellation_reason": "user"]])
+
+        guard case .object(var modified) = params,
+              case .object(var meta) = params["_meta"] else { return }
+        meta["persist"] = "always"
+        modified["_meta"] = .object(meta)
+        #expect(CodexChatApproval(method: method, params: .object(modified)).decisions == [.accept, .cancel])
+        modified["requestedSchema"] = ["type": "object", "properties": ["answer": ["type": "string"]]]
+        #expect(CodexChatApproval(method: method, params: .object(modified)).kind == .host)
+    }
+
+    @Test func codexPermissionGrantsReplyWithExactlyTheReviewedScope() async throws {
+        let chat: JSON = ["id": "selected", "cwd": "/disposable"]
+        let scope: JSON = ["fileSystem": [
+            "read": .array(["/disposable/reference"]), "write": .array(["/disposable/drafts"]),
+            "entries": .array([
+                ["path": ["type": "path", "path": "/disposable/reference"], "access": "read"],
+                ["path": ["type": "path", "path": "/disposable/drafts"], "access": "write"]
+            ])
+        ], "network": ["enabled": .boolean(true)]]
+        let params: JSON = [
+            "threadId": "selected", "turnId": "current", "itemId": "grant-item", "environmentId": "fixture",
+            "cwd": "/disposable", "permissions": scope
+        ]
+        let transport = ScriptedTransport { request in
+            let method = request["method"]?.string
+            if method == "initialized" { return [] }
+            let id = try #require(request["id"])
+            switch method {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read", "thread/resume": return [.reply(id, result: ["thread": chat])]
+            case "thread/turns/list":
+                return [
+                    .request("item/permissions/requestApproval", id: "grant-wire", params: params),
+                    .reply(id, result: ["data": .array([["id": "current", "status": "inProgress", "items": .array([])]])])
+                ]
+            case nil where id == "grant-wire":
+                #expect(request["result"] == ["permissions": scope, "scope": "turn"])
+                return [.notification("serverRequest/resolved", params: ["threadId": "selected", "requestId": id])]
+            default:
+                Issue.record("Unexpected scoped approval request")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        _ = try await client.openSavedChat("selected")
+        var events = client.chatEvents.makeAsyncIterator()
+        guard case .approval(let grant) = try await events.next() else {
+            Issue.record("Expected the permission request")
+            await client.close()
+            return
+        }
+        #expect(grant.kind == .permissions)
+        #expect(grant.permissionScope?.paths.map(\.path) == ["/disposable/reference", "/disposable/drafts"])
+        #expect(grant.permissionScope?.network == true)
+        #expect(grant.reply(.decline) == ["permissions": [:], "scope": "turn"])
+        #expect(grant.reply(.acceptForSession) == ["permissions": scope, "scope": "session"])
+        try await client.answer(grant, decision: .accept)
+        guard case .approvalResolved(let resolved) = try await events.next() else {
+            Issue.record("Expected the permission response to resolve")
+            await client.close()
+            return
+        }
+        #expect(resolved == grant.id)
+        await #expect(throws: CodexLiveError.expiredApproval) { try await client.answer(grant, decision: .acceptForSession) }
+        await client.close()
+
+        guard case .object(var invalid) = params else { return }
+        for path in ["/", "/./", "/disposable/../other"] {
+            invalid["permissions"] = ["fileSystem": ["write": .array([.string(path)])]]
+            #expect(CodexChatApproval(method: "item/permissions/requestApproval", params: .object(invalid)).kind == .host)
+        }
+        invalid["permissions"] = ["fileSystem": [
+            "write": .array(["/disposable/reference"]),
+            "entries": .array([["path": ["type": "path", "path": "/disposable/drafts"], "access": "write"]])
+        ]]
+        #expect(CodexChatApproval(method: "item/permissions/requestApproval", params: .object(invalid)).kind == .host)
+    }
+
     @Test func aSavedCodexChatCannotReopenAfterAccountSwitch() async throws {
         let transport = ScriptedTransport { request in
             let method = request["method"]?.string
@@ -649,7 +744,8 @@ struct ACPCapabilityTests {
                 ]
             case "turn/steer":
                 #expect(params?["expectedTurnId"] == "running")
-                if params?["input"]?.array?.first?["text"] == "send at completion" {
+                let text = params?["input"]?.array?.first?["text"]?.string
+                if text == "send at completion" || text == "steer at completion" {
                     return [.failure(id, code: -32600, message: "no active turn to steer")]
                 }
                 return [.reply(id, result: ["turnId": "running"])]
@@ -692,7 +788,13 @@ struct ACPCapabilityTests {
         await #expect(throws: CodexLiveError.self) {
             try await client.sendToSavedChat("start too soon", startOnly: true)
         }
-        #expect(try await client.sendToSavedChat("keep going") == .steered(turnID: "running"))
+        await #expect(throws: CodexLiveError.self) {
+            try await client.sendToSavedChat("do not steer a newer turn", expectedSteeringTurnID: "older")
+        }
+        #expect(try await client.sendToSavedChat("keep going", expectedSteeringTurnID: "running") == .steered(turnID: "running"))
+        await #expect(throws: CodexLiveError.self) {
+            try await client.sendToSavedChat("steer at completion", expectedSteeringTurnID: "running")
+        }
         #expect(try await client.sendToSavedChat("send at completion") == .started(turnID: "next"))
         await client.close()
     }

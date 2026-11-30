@@ -22,6 +22,8 @@ struct CodexLiveScreen: View {
     @State private var context: ContextUsage?
     @State private var viewport = TranscriptViewport()
     @State private var editorFocused = false
+    @State private var showFollowUpSettings = false
+    @AppStorage(CodexFollowUpPreference.key) private var followUpPreference = CodexFollowUpPreference.steer
 
     private var workingSince: Date? {
         if active { return watchedTurnStartedAt }
@@ -149,10 +151,13 @@ struct CodexLiveScreen: View {
             }
         }
         .background(ChatTheme.background.ignoresSafeArea())
-        .navigationTitle("Codex on this Mac")
+        .navigationTitle("Live Codex")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Codex settings", systemImage: "gearshape") { showFollowUpSettings = true }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("codex-follow-up-settings")
                 Button("Saved chats", systemImage: "bubble.left.and.bubble.right", action: showSavedChats)
                 .labelStyle(.iconOnly)
                 .accessibilityIdentifier("saved-codex-chats")
@@ -165,6 +170,7 @@ struct CodexLiveScreen: View {
                     .accessibilityIdentifier("call-codex")
             }
         }
+        .sheet(isPresented: $showFollowUpSettings) { CodexFollowUpSettings() }
         .task(id: attempt) { await watch() }
     }
 
@@ -178,16 +184,21 @@ struct CodexLiveScreen: View {
 
     private func composer(_ session: CodexWorkspaceSession) -> some View {
         let canSubmit = session.canManageWorkflow
+        let delivery = followUpPreference.delivery(activeTurnID: session.activeTurnID, queueOnly: session.queuesDuringTurn)
+        let submission = delivery.primary.submission
         return ChatComposer(
-            prompt: session.queuesDuringTurn ? "Queue a follow-up" : session.working ? "Follow up" : "Message Codex",
-            chatID: turn?.threadID, fieldID: "codex-steer-input", sendID: "codex-steer-send", draft: $draft, attachments: $attachments,
+            prompt: submission == .queue ? "Queue a follow-up" : session.working ? "Follow up" : "Message Codex",
+            chatID: turn?.threadID, fieldID: "codex-steer-input",
+            sendID: submission == .queue ? "codex-queue-send" : "codex-steer-send", draft: $draft, attachments: $attachments,
             modelPickerVisible: .constant(false), editorFocus: $editorFocused, context: session.context ?? context,
             canDictate: canSubmit, canSubmit: canSubmit,
             transcribe: DictationFixture.transcribe ?? endpoint.dictation.transcribe,
-            submission: session.queuesDuringTurn ? .queue : session.working ? .steer : .send,
-            enqueue: session.working && !session.queuesDuringTurn ? { submitDraft(queue: true) } : nil,
-            codexTools: composerTools(session),
-            submit: { submitDraft(queue: session.queuesDuringTurn) }
+            submission: submission,
+            followUpAlternative: delivery.alternate.map { alternate in
+                .init(submission: alternate.submission, action: { submitDraft(alternate) })
+            },
+            identifiesDictationSubmission: true, codexTools: composerTools(session),
+            submit: { submitDraft(delivery.primary) }
         )
     }
 
@@ -253,17 +264,18 @@ struct CodexLiveScreen: View {
         await peer.close()
     }
 
-    private func submitDraft(queue: Bool) {
+    private func submitDraft(_ delivery: CodexPromptDelivery) {
         guard let session, session.canManageWorkflow else { return }
         let message = ComposerDraft(text: $draft, files: $attachments, tools: composerTools(session)?.$selected)
         guard message.hasContent else { return }
         editorFocused = false
-        if queue {
+        if case .queue = delivery {
             session.enqueue(message.text, attachments: message.attachments, tools: message.tools)
             message.clear()
         } else {
             Task {
-                guard let delivery = await session.send(message.text, attachments: message.attachments, tools: message.tools) else { return }
+                guard let delivery = await session.send(message.text, attachments: message.attachments, tools: message.tools,
+                                                        expectedSteeringTurnID: delivery.steeringTurnID) else { return }
                 if case .steered(let id) = delivery { receipt = "Steering accepted · Turn \(id.suffix(8))" }
                 message.clear()
             }

@@ -8,7 +8,6 @@ struct WorkspaceNavigation: View {
     @State private var sideChatsAgent: WorkspaceAgent?
     @State private var drawerSelection: WorkspaceRoute?
     @State private var switcherSelection: WorkspaceRoute?
-    @State private var showingCodexProjects = false
     @State private var codexProjectsRequested = false
     @State private var selectedProject: UUID?
 
@@ -18,7 +17,7 @@ struct WorkspaceNavigation: View {
                 VoiceCallBar(call: call, resume: workspace.calls.resume)
             }
             NavigationStack(path: $workspace.path) {
-                WorkspaceSidebar(showCodexProjects: { showingCodexProjects = true })
+                WorkspaceSidebar(showCodexProjects: { workspace.showingCodexProjects = true })
                     .navigationDestination(for: WorkspaceRoute.self) { route in
                         WorkspaceDestination(route: route, showSideChats: { sideChatsAgent = $0 })
                             .id(route)
@@ -54,7 +53,7 @@ struct WorkspaceNavigation: View {
                 else { workspace.openMainChat(route.workspace) }
             } else if codexProjectsRequested {
                 codexProjectsRequested = false
-                showingCodexProjects = true
+                workspace.showingCodexProjects = true
             } else if let tab = workspace.sidebarRequested {
                 workspace.sidebarRequested = nil
                 workspace.showSidebar(tab)
@@ -70,7 +69,7 @@ struct WorkspaceNavigation: View {
             })
             .environment(workspace)
         }
-        .sheet(isPresented: $showingCodexProjects, onDismiss: {
+        .sheet(isPresented: $workspace.showingCodexProjects, onDismiss: {
             if let project = selectedProject {
                 selectedProject = nil
                 workspace.openMainChat(project.uuidString)
@@ -80,7 +79,7 @@ struct WorkspaceNavigation: View {
                 .flatMap { workspace.remotes.projectConnection(for: $0) }
             CodexProjectsScreen(initialHostID: host?.id) { project in
                 selectedProject = project
-                showingCodexProjects = false
+                workspace.showingCodexProjects = false
             }
             .environment(workspace)
         }

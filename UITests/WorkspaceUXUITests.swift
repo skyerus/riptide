@@ -197,7 +197,7 @@ final class WorkspaceUXUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Camera"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["Photos"].exists)
         XCTAssertTrue(app.buttons["Files"].exists)
-        captureAttachmentMenu(as: "Riptide attachment menu")
+        captureMenu(as: "Riptide attachment menu")
 
         app.buttons["Files"].tap()
         let browse = app.buttons["Browse"]
@@ -252,7 +252,7 @@ final class WorkspaceUXUITests: XCTestCase {
             XCTAssertTrue(app.buttons["Camera"].waitForExistence(timeout: 4))
             XCTAssertTrue(app.buttons["Photos"].exists)
             XCTAssertTrue(app.buttons["Files"].exists)
-            captureAttachmentMenu(as: name)
+            captureMenu(as: name)
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.2)).tap()
             XCTAssertTrue(app.buttons["Camera"].waitForNonExistence(timeout: 4))
         }
@@ -896,6 +896,59 @@ final class WorkspaceUXUITests: XCTestCase {
     }
 
     @MainActor
+    func testCodexCanSetQueueAsDefaultAndSteerOneFollowUp() throws {
+        continueAfterFailure = false
+        let (app, editor) = try openCodexFixture()
+        app.buttons["codex-chat-actions"].tap()
+        app.buttons["codex-follow-up-settings"].tap()
+        let queuePreference = app.buttons["Queue"]
+        XCTAssertTrue(queuePreference.waitForExistence(timeout: 5))
+        queuePreference.tap()
+        capture(app, as: "Codex default follow-up settings")
+        app.buttons["Done"].tap()
+
+        app.terminate()
+        app.launch()
+        app.openAgentMainChat("local-codex")
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        editor.typeText("Review the draft")
+        app.buttons["Send"].tap()
+        XCTAssertTrue(app.buttons["stop-codex-turn"].waitForExistence(timeout: 8))
+
+        let queuedPrompt = "finish without approval and check the conclusion"
+        let transcript = app.scrollViews["codex-saved-transcript"]
+        let primary = app.buttons["codex-queue-send"]
+        let options = app.buttons["codex-follow-up-options"]
+        editor.tap()
+        editor.typeText(queuedPrompt)
+        XCTAssertTrue(primary.exists)
+        XCTAssertEqual(primary.label, "Queue")
+        XCTAssertTrue(options.isEnabled)
+        primary.tap()
+        let queued = app.buttons["queued-messages"]
+        XCTAssertTrue(queued.waitForExistence(timeout: 5))
+        XCTAssertFalse(transcript.staticTexts[queuedPrompt].exists)
+
+        let steeredPrompt = "Focus on the opening paragraph"
+        editor.tap()
+        editor.typeText(steeredPrompt)
+        capture(app, as: "Queue is primary with one follow-up waiting")
+        options.tap()
+        let override = app.buttons["steer-follow-up"]
+        XCTAssertTrue(override.waitForExistence(timeout: 5))
+        captureMenu(as: "Steer this follow-up from the composer")
+        override.tap()
+        XCTAssertTrue(transcript.staticTexts[steeredPrompt].waitForExistence(timeout: 8))
+        XCTAssertTrue(queued.exists)
+        XCTAssertFalse(transcript.staticTexts[queuedPrompt].exists)
+
+        app.buttons["Decline"].tap()
+        XCTAssertTrue(transcript.staticTexts[queuedPrompt].waitForExistence(timeout: 8))
+        XCTAssertTrue(queued.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
     func testHermesTapSteersAndDictationCanQueue() {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
@@ -1064,7 +1117,31 @@ final class WorkspaceUXUITests: XCTestCase {
         let cancel = app.buttons["codex-approval-cancel"]
         XCTAssertTrue(cancel.waitForExistence(timeout: 5))
         cancel.tap()
-        XCTAssertTrue(app.staticTexts["Fixture received the chat approval and file cancellation."].waitForExistence(timeout: 8))
+        let reviewArguments = app.buttons["codex-approval-tool-arguments"]
+        XCTAssertTrue(reviewArguments.waitForExistence(timeout: 8))
+        let toolName = app.descendants(matching: .any)["codex-approval-tool-name"].firstMatch
+        XCTAssertEqual(toolName.value as? String, "export_draft")
+        XCTAssertFalse(app.buttons["Always allow"].exists)
+        capture(app, as: "Codex tool approval with chat scope")
+        reviewArguments.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "November notes"))
+            .firstMatch.waitForExistence(timeout: 5))
+        capture(app, as: "Codex tool arguments")
+        app.buttons["Done"].tap()
+        XCTAssertTrue(allowChat.waitForExistence(timeout: 5))
+        allowChat.tap()
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        confirmation.buttons["Confirm chat access"].tap()
+
+        XCTAssertTrue(app.staticTexts["Additional permissions"].waitForExistence(timeout: 8))
+        let read = app.descendants(matching: .any)["codex-approval-permission-read"].firstMatch
+        let write = app.descendants(matching: .any)["codex-approval-permission-write"].firstMatch
+        XCTAssertEqual(read.value as? String, "/riptide-ux-fixture/reference")
+        XCTAssertEqual(write.value as? String, "/riptide-ux-fixture/drafts")
+        XCTAssertEqual(allowOnce.label, "Allow for this turn")
+        capture(app, as: "Codex requested read and write permissions")
+        allowOnce.tap()
+        XCTAssertTrue(app.staticTexts["Fixture received the scoped tool and permission grants."].waitForExistence(timeout: 8))
     }
 
     @MainActor
@@ -1358,7 +1435,7 @@ final class WorkspaceUXUITests: XCTestCase {
     }
 
     @MainActor
-    private func captureAttachmentMenu(as name: String) {
+    private func captureMenu(as name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways

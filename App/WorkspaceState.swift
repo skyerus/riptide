@@ -11,9 +11,15 @@ enum WorkspaceTab: Hashable {
 struct WorkspaceRoute: Hashable {
     let workspace: String
     var chat: String?
-    var startsNewChat = false
+    var newChatRequestID: UUID?
     var hermesGroup: String?
     var opensMainChat = false
+
+    var startsNewChat: Bool { newChatRequestID != nil }
+
+    static func newCodexChat(in workspace: String) -> Self {
+        Self(workspace: workspace, newChatRequestID: UUID())
+    }
 }
 
 struct WorkspaceAgent: Identifiable, Equatable {
@@ -88,6 +94,7 @@ final class WorkspaceState {
     private(set) var inboxReset = 0
     var showingSwitcher = false
     var showingAlerts = false
+    var showingCodexProjects = false
     var sidebarRequested: WorkspaceTab?
     var alertsRequested = false
     private(set) var visibleChat: WorkspaceChatID? {
@@ -581,6 +588,30 @@ final class WorkspaceState {
         open(WorkspaceRoute(workspace: workspaceID, opensMainChat: true))
     }
 
+    func openCodexFromShortcut() -> Bool {
+        if let route = path.last, codexEndpoint(for: route.workspace) != nil {
+            return true
+        }
+        if let chat = recent.first(where: { codexEndpoint(for: $0.id.workspace) != nil && !isCodexArchived($0.id) }) {
+            open(chat.id.workspace, chat: chat.id.chat)
+            return true
+        }
+        if let profile = orderedProfiles.first(where: { $0.kind == .codex && codexEndpoint(for: $0.id.uuidString) != nil }) {
+            openMainChat(profile.id.uuidString)
+            return true
+        }
+        if localCodex != nil {
+            openMainChat(Self.localID)
+            return true
+        }
+        if !remotes.codexConnections.isEmpty {
+            showSidebar(.agents)
+            showingCodexProjects = true
+            return true
+        }
+        return false
+    }
+
     var hermesGroupSources: [WorkspaceAgent] { agents.filter { supportsHermesGroups($0.id) } }
 
     func supportsHermesGroups(_ workspaceID: String) -> Bool {
@@ -823,14 +854,16 @@ final class WorkspaceState {
     }
 
     func codexSession(endpoint: CodexLocalEndpoint, initialChat: CodexChatSummary?, workspaceID: String,
-                      isMainChat: Bool = false, startLocation: CodexChatStartLocation? = nil) -> CodexWorkspaceSession {
+                      isMainChat: Bool = false, startLocation: CodexChatStartLocation? = nil,
+                      initialApprovalPolicy: CodexInitialApprovalPolicy? = nil) -> CodexWorkspaceSession {
         if let initialChat, let existing = codexSessions[.init(workspace: workspaceID, chat: initialChat.id)] {
             retain(existing)
             return existing
         }
         if isMainChat, let pending = pendingCodexMainSessions[workspaceID] { return pending }
         let session = CodexWorkspaceSession(endpoint: endpoint, chat: initialChat, workspaceID: workspaceID,
-                                           workspace: self, startLocation: startLocation)
+                                           workspace: self, startLocation: startLocation,
+                                           initialApprovalPolicy: initialApprovalPolicy)
         if isMainChat, initialChat == nil { pendingCodexMainSessions[workspaceID] = session }
         retain(session)
         return session

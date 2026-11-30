@@ -174,7 +174,7 @@ struct ChatPicker: View {
 
     private var newChatButton: some View {
         Button {
-            if isCodex && attachedTo == nil { openRoute(.init(workspace: agent.id, startsNewChat: true)) }
+            if isCodex && attachedTo == nil { openRoute(.newCodexChat(in: agent.id)) }
             else { creating = true }
         } label: {
             HStack(spacing: 7) {

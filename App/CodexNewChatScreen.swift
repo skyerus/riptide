@@ -26,12 +26,15 @@ struct CodexNewChatScreen: View {
     @State private var requestID = UUID()
     @State private var startingWorktree = false
     @State private var startLocation: CodexChatStartLocation?
+    @State private var availableApprovalPolicies: [CodexInitialApprovalPolicy] = []
+    @State private var approvalPolicy: CodexInitialApprovalPolicy?
     @State private var started = false
 
     var body: some View {
         if started {
             CodexSavedChatScreen(endpoint: endpoint, initialChat: nil, workspaceID: workspaceID,
-                                 startLocation: startLocation, showSideChats: showSideChats)
+                                 startLocation: startLocation, initialApprovalPolicy: approvalPolicy,
+                                 showSideChats: showSideChats)
         } else {
             Form {
                 if let roots {
@@ -59,6 +62,18 @@ struct CodexNewChatScreen: View {
                             .accessibilityIdentifier("codex-run-location")
                         }
                         if location == .worktree { branchControl }
+                    }
+                    if !availableApprovalPolicies.isEmpty {
+                        Section("Permissions") {
+                            Picker("Approval requests", selection: $approvalPolicy) {
+                                Text("Host default").tag(nil as CodexInitialApprovalPolicy?)
+                                ForEach(availableApprovalPolicies) { policy in
+                                    Text(approvalLabel(policy)).tag(Optional(policy))
+                                }
+                            }
+                            .accessibilityIdentifier("codex-run-approval-policy")
+                            .disabled(startingWorktree)
+                        }
                     }
                     Section {
                         Button {
@@ -92,6 +107,7 @@ struct CodexNewChatScreen: View {
             .navigationTitle("New chat")
             .navigationBarTitleDisplayMode(.inline)
             .task(id: rootsAttempt) { await loadRoots() }
+            .task { await loadApprovalPolicies() }
             .task(id: BranchLoad(root: root, usesWorktree: location == .worktree, attempt: branchesAttempt)) {
                 await loadBranches()
             }
@@ -137,6 +153,21 @@ struct CodexNewChatScreen: View {
             if !Task.isCancelled { rootFailure = error.localizedDescription }
         }
         await client.close()
+    }
+
+    private func loadApprovalPolicies() async {
+        let client = endpoint.makeClient()
+        let allowed = (try? await client.initialApprovalPolicies()) ?? []
+        if !Task.isCancelled { availableApprovalPolicies = allowed }
+        await client.close()
+    }
+
+    private func approvalLabel(_ policy: CodexInitialApprovalPolicy) -> String {
+        switch policy {
+        case .askAsNeeded: "Ask when needed"
+        case .askBeforeUntrusted: "Ask before untrusted actions"
+        case .neverRequest: "Never request approval"
+        }
     }
 
     private func loadBranches() async {

@@ -6,6 +6,7 @@ import SwiftUI
 final class CodexWorkspaceSession {
     private let endpoint: CodexLocalEndpoint
     private let startLocation: CodexChatStartLocation?
+    private let initialApprovalPolicy: CodexInitialApprovalPolicy?
     let workspaceID: String
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private weak var workspace: WorkspaceState?
@@ -41,6 +42,7 @@ final class CodexWorkspaceSession {
     private var workflowTurnID: String?
     private var lastCompletedTurnID: String?
     private var unscopedTurnID: String?
+    private(set) var requiresOpeningCreatedChat = false
 
     var locator: WorkspaceChatID? { chat.map { .init(workspace: workspaceID, chat: $0.id) } }
     var working: Bool { activeTurnID != nil }
@@ -57,9 +59,10 @@ final class CodexWorkspaceSession {
     }
 
     init(endpoint: CodexLocalEndpoint, chat: CodexChatSummary?, workspaceID: String, workspace: WorkspaceState,
-         startLocation: CodexChatStartLocation? = nil) {
+         startLocation: CodexChatStartLocation? = nil, initialApprovalPolicy: CodexInitialApprovalPolicy? = nil) {
         self.endpoint = endpoint
         self.startLocation = startLocation
+        self.initialApprovalPolicy = initialApprovalPolicy
         self.chat = chat
         workingDirectory = chat?.workingDirectory
         self.workspaceID = workspaceID
@@ -76,11 +79,12 @@ final class CodexWorkspaceSession {
     }
 
     func start() {
-        guard listener == nil else { return }
+        guard listener == nil, !requiresOpeningCreatedChat else { return }
         let peer = endpoint.makeClient()
         let existing = chat
         let revision = workspace?.codexCatalogRevision(for: workspaceID)
         let startLocation = startLocation
+        let initialApprovalPolicy = initialApprovalPolicy
         client = peer
         issue = nil
         listener = Task { [weak self] in
@@ -90,7 +94,7 @@ final class CodexWorkspaceSession {
                     try Task.checkCancellation()
                     self?.setSnapshot(snapshot, peer: peer, revision: revision)
                 } else {
-                    let created = try await peer.createSavedChat(at: startLocation)
+                    let created = try await peer.createSavedChat(at: startLocation, approvalPolicy: initialApprovalPolicy)
                     try Task.checkCancellation()
                     self?.setChat(created, peer: peer, revision: revision)
                 }
@@ -107,6 +111,9 @@ final class CodexWorkspaceSession {
                 }
                 self?.finished(peer, message: Task.isCancelled ? nil : "Connection closed.")
             } catch {
+                if (error as? CodexLiveError) == .initialApprovalPolicyMismatch {
+                    self?.requiresOpeningCreatedChat = true
+                }
                 self?.finished(peer, message: Task.isCancelled ? nil : error.localizedDescription)
             }
             await peer.close()
@@ -166,9 +173,13 @@ final class CodexWorkspaceSession {
 
     @discardableResult
     func send(_ text: String, attachments: [ChatAttachment] = [], tools: [CodexComposerTool] = [],
-              queuedID: UUID? = nil) async -> CodexMessageDelivery? {
+              queuedID: UUID? = nil, expectedSteeringTurnID: String? = nil) async -> CodexMessageDelivery? {
         guard let client, canManageWorkflow, !queuesDuringTurn, queuedID == nil || !working,
               !text.isEmpty || !attachments.isEmpty || !tools.isEmpty else { return nil }
+        if let expectedSteeringTurnID, activeTurnID != expectedSteeringTurnID {
+            sendIssue = "The Codex turn changed. Your follow-up is still in the composer."
+            return nil
+        }
         sending = true
         sendingQueuedID = queuedID
         sendIssue = nil
@@ -182,7 +193,7 @@ final class CodexWorkspaceSession {
         do {
             let previousTurnID = activeTurnID
             let delivery = try await client.sendToSavedChat(text, attachments: attachments, tools: tools,
-                                                           startOnly: queuedID != nil)
+                                                           startOnly: queuedID != nil, expectedSteeringTurnID: expectedSteeringTurnID)
             guard self.client === client else { return nil }
             if case .started(let id) = delivery, activeTurnID == nil || activeTurnID == previousTurnID,
                lastCompletedTurnID != id {

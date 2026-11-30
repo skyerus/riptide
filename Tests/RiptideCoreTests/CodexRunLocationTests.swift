@@ -63,14 +63,36 @@ struct CodexRunLocationTests {
         }
     }
 
+    @Test func usesOnlyTheRequestedApprovalPolicyAndChecksTheHostReadback() async throws {
+        let script = Script()
+        let client = CodexLiveClient(transport: script.transport(), workspace: "/studio", projectID: "p")
+        #expect(try await client.initialApprovalPolicies() == [.askAsNeeded, .askBeforeUntrusted])
+        _ = try await client.createSavedChat(at: .currentCheckout("/studio"), approvalPolicy: .askBeforeUntrusted)
+        _ = try await client.createSavedChat(at: .currentCheckout("/studio"))
+        #expect(await script.startPolicies == ["untrusted", nil])
+        await client.close()
+
+        let changed = Script(overridePolicy: "on-request")
+        let other = CodexLiveClient(transport: changed.transport(), workspace: "/studio", projectID: "p")
+        await #expect(throws: CodexLiveError.initialApprovalPolicyMismatch) {
+            _ = try await other.createSavedChat(at: .currentCheckout("/studio"), approvalPolicy: .askBeforeUntrusted)
+        }
+        await other.close()
+    }
+
     private actor Script {
         private let denyWrite: Bool
+        private let overridePolicy: String?
         private var registered = false
         private var populated = false
         var addCount = 0
         var startedPaths: [String] = []
+        var startPolicies: [String?] = []
 
-        init(denyWrite: Bool = false) { self.denyWrite = denyWrite }
+        init(denyWrite: Bool = false, overridePolicy: String? = nil) {
+            self.denyWrite = denyWrite
+            self.overridePolicy = overridePolicy
+        }
 
         nonisolated func transport() -> Transport { Transport(script: self) }
 
@@ -79,6 +101,8 @@ struct CodexRunLocationTests {
             switch request["method"]?.string {
             case "initialize": return ["codexHome": "/codex"]
             case "account/read": return ["account": ["type": "chatgpt"]]
+            case "configRequirements/read":
+                return ["requirements": ["allowedApprovalPolicies": .array(["on-request", "untrusted"])]]
             case "project/read":
                 #expect(params["projectId"] == "p")
                 let roots: [JSON] = [["path": "/studio"], ["path": "/studio/docs"]]
@@ -135,7 +159,10 @@ struct CodexRunLocationTests {
                 #expect(params["ephemeral"] == .boolean(false))
                 let cwd = try #require(params["cwd"]?.string)
                 startedPaths.append(cwd)
-                return ["thread": ["id": "new", "projectId": "p", "cwd": .string(cwd)]]
+                let policy = params["approvalPolicy"]?.string
+                startPolicies.append(policy)
+                return ["thread": ["id": "new", "projectId": "p", "cwd": .string(cwd)],
+                        "approvalPolicy": .string(overridePolicy ?? policy ?? "on-request")]
             default: break
             }
             Issue.record("Unexpected request")

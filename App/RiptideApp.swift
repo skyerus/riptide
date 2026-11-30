@@ -9,6 +9,7 @@ struct RiptideApp: App {
     private let localCodex: CodexLocalEndpoint?
     private let remotes: RemoteStore
     @State private var workspace: WorkspaceState
+    @State private var showingCodexPairing = false
     #if DEBUG
     @State private var seededBusyInbox = false
     #endif
@@ -71,8 +72,24 @@ struct RiptideApp: App {
             .defaultAppStorage(preferences)
             .preferredColorScheme(.dark)
             .tint(ChatTheme.accent)
+            .sheet(isPresented: $showingCodexPairing) {
+                PairRemoteScreen(store: remotes, initialKind: .codex)
+            }
+            .onChange(of: CodexShortcutRoute.shared.pending, initial: true) {
+                if CodexShortcutRoute.shared.consume() {
+                    showingCodexPairing = !workspace.openCodexFromShortcut()
+                }
+            }
             .task { await seedBusyInbox() }
+            #if DEBUG
+            .task {
+                if ProcessInfo.processInfo.environment["RIPTIDE_TEST_OPEN_CODEX_SHORTCUT"] == "1" {
+                    _ = try? await OpenCodexInRiptideIntent().perform()
+                }
+            }
+            #endif
         }
+        .commands { CodexKeyboardCommands() }
     }
 
     @MainActor

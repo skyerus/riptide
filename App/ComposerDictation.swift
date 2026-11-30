@@ -22,7 +22,9 @@ struct MessageComposer<Options: View, Actions: View>: View {
     let dismissKeyboard: () -> Void
     let canSubmit: Bool
     let submitDraft: () -> Void
-    let queueDraft: (() -> Void)?
+    let dictationSubmission: ChatComposer.Submission
+    let alternative: ComposerAction.Alternative?
+    let showsAlternativeMenu: Bool
     let compact: Bool
     @ViewBuilder let options: () -> Options
     @ViewBuilder let actions: (_ canSend: Bool) -> Actions
@@ -33,6 +35,8 @@ struct MessageComposer<Options: View, Actions: View>: View {
     @State private var clipboard: [NSItemProvider] = []
 
     var body: some View {
+        let hasDraft = ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
+        let canSend = canSubmit && !importingAttachments && hasDraft
         ComposerSurface(focused: focused && !dictation.active, showsOptions: !dictation.active,
                         compact: compact && !dictation.active) {
             if dictation.active {
@@ -45,17 +49,22 @@ struct MessageComposer<Options: View, Actions: View>: View {
                         CodexComposerToolStrip(selection: codexTools.$selected)
                             .disabled(!canSubmit)
                     }
-                    ComposerEditor(text: $draft, focused: $focused, prompt: prompt,
-                                   identifier: editorIdentifier, enabled: editorEnabled) { providers in
-                        if canAttach { clipboard.append(contentsOf: providers) }
-                    }
-                    .overlay(alignment: .topLeading) {
-                        if draft.isEmpty {
-                            Text(prompt)
-                                .font(.body)
-                                .foregroundStyle(ChatTheme.muted)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+                    HStack(spacing: 0) {
+                        ComposerEditor(text: $draft, focused: $focused, prompt: prompt,
+                                       identifier: editorIdentifier, enabled: editorEnabled) { providers in
+                            if canAttach { clipboard.append(contentsOf: providers) }
+                        }
+                        .overlay(alignment: .topLeading) {
+                            if draft.isEmpty {
+                                Text(prompt)
+                                    .font(.body)
+                                    .foregroundStyle(ChatTheme.muted)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        if showsAlternativeMenu, hasDraft, let alternative {
+                            alternative.menu(disabled: !canSend)
                         }
                     }
                 }
@@ -75,10 +84,17 @@ struct MessageComposer<Options: View, Actions: View>: View {
                     control("Stop dictation", symbol: "stop.fill", identifier: "dictation-stop") {
                         dictation.finish(transcribe: transcribe, insert: insert)
                     }
-                    let queue = queueDraft.map { enqueue in
-                        { finish(transcribe, then: enqueue) }
+                    let dictatedAlternative = alternative.map { option in
+                        ComposerAction.Alternative(submission: option.submission) {
+                            finish(transcribe, then: option.action)
+                        }
                     }
-                    ComposerAction("Send", symbol: "arrow.up", disabled: !canSubmit || importingAttachments, queue: queue) {
+                    let disabled = !canSubmit || importingAttachments
+                    if showsAlternativeMenu, let dictatedAlternative {
+                        dictatedAlternative.menu(disabled: disabled)
+                    }
+                    ComposerAction(dictationSubmission.rawValue, symbol: dictationSubmission.symbol,
+                                   disabled: disabled, alternative: dictatedAlternative) {
                         finish(transcribe, then: submitDraft)
                     }
                     .accessibilityIdentifier("dictation-send")
@@ -90,8 +106,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
                         dictation.start()
                     }
                 }
-                actions(canSubmit && !importingAttachments &&
-                        ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent)
+                actions(canSend)
             }
         }
         .task(id: dictation.recording) {

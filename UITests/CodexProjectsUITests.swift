@@ -114,6 +114,14 @@ final class CodexProjectsUITests: XCTestCase {
         XCTAssertTrue(folder.waitForExistence(timeout: 6))
         folder.tap()
         app.buttons["/fixtures/studio/docs"].tap()
+        let approvalPicker = app.buttons["codex-run-approval-policy"]
+        XCTAssertTrue(approvalPicker.waitForExistence(timeout: 8))
+        approvalPicker.tap()
+        let approval = app.buttons["Ask before untrusted actions"]
+        XCTAssertTrue(approval.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Never request approval"].exists)
+        capture(app, "Approval policies allowed by the Codex host")
+        approval.tap()
         app.buttons["codex-run-start"].tap()
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "codex-composer").firstMatch.waitForExistence(timeout: 8))
     }

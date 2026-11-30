@@ -8,12 +8,15 @@ struct CodexApprovalCard: View {
     @State private var confirmSession = false
     @State private var sessionScope: CodexChatApproval?
     @State private var reviewFiles = false
+    @State private var reviewToolArguments = false
 
     private var title: String {
         switch approval.kind {
         case .command: "Command approval"
         case .network: "Network access approval"
         case .files: "File change approval"
+        case .mcpTool: "Tool approval"
+        case .permissions: "Additional permissions"
         case .input: "Input requested"
         case .host: "Approval requested"
         }
@@ -44,6 +47,32 @@ struct CodexApprovalCard: View {
                 Button("Review changes (\(files.count))") { reviewFiles = true }.buttonStyle(.bordered)
                     .accessibilityIdentifier("codex-approval-review-files")
             }
+            if let tool = approval.mcpTool {
+                LabeledContent("Server", value: tool.server)
+                if let connector = tool.connector { LabeledContent("Connector", value: connector) }
+                LabeledContent("Tool", value: tool.tool)
+                    .accessibilityLabel("Tool")
+                    .accessibilityValue(tool.tool)
+                    .accessibilityIdentifier("codex-approval-tool-name")
+                if let environment = tool.environment { LabeledContent("Environment", value: environment) }
+                if tool.arguments != nil {
+                    Button("Review tool arguments") { reviewToolArguments = true }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("codex-approval-tool-arguments")
+                }
+            }
+            if let permission = approval.permissionScope {
+                if let environment = permission.environment { LabeledContent("Environment", value: environment) }
+                if permission.network { Text("Network access to any host").font(.footnote) }
+                ForEach(permission.paths, id: \.self) { path in
+                    LabeledContent(path.access == .read ? "Read" : "Write") {
+                        Text(verbatim: path.path).font(.footnote.monospaced()).textSelection(.enabled)
+                    }
+                    .accessibilityLabel(path.access == .read ? "Read" : "Write")
+                    .accessibilityValue(path.path)
+                    .accessibilityIdentifier("codex-approval-permission-\(path.access.rawValue)")
+                }
+            }
             if let reason = approval.reason { Text(verbatim: reason).font(.footnote) }
             if !approval.canAllow && !approval.decisions.contains(.acceptForSession) {
                 Text(approval.isInput ? "Answer this request in Codex on the host." : "Review this action in Codex on the host.")
@@ -65,12 +94,19 @@ struct CodexApprovalCard: View {
             switch scope.kind {
             case .network: Text("Codex may access this host again during this chat.")
             case .files: Text("Codex may edit these files again during this chat.")
+            case .mcpTool: Text("Codex may run this tool with different arguments during this chat.")
+            case .permissions: Text("Codex may use the listed permissions during later turns in this chat.")
             default: Text("Codex may run this command again during this chat.")
             }
         }
         .sheet(isPresented: $reviewFiles) {
             if let files = approval.fileChanges {
                 CodexApprovalFileChanges(files: files)
+            }
+        }
+        .sheet(isPresented: $reviewToolArguments) {
+            if let arguments = approval.mcpTool?.arguments {
+                CodexApprovalToolArguments(arguments: arguments)
             }
         }
     }
@@ -93,7 +129,7 @@ struct CodexApprovalCard: View {
 
     private func label(for decision: CodexApprovalDecision) -> String {
         switch decision {
-        case .accept: "Allow once"
+        case .accept: approval.kind == .permissions ? "Allow for this turn" : "Allow once"
         case .acceptForSession: "Allow for this chat"
         case .decline: "Decline"
         case .cancel: "Cancel request"
@@ -124,6 +160,25 @@ private struct CodexApprovalFileChanges: View {
                 .padding()
             }
             .navigationTitle("Proposed file changes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+}
+
+private struct CodexApprovalToolArguments: View {
+    @Environment(\.dismiss) private var dismiss
+    let arguments: String
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(verbatim: arguments).font(.footnote.monospaced()).textSelection(.enabled).padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle("Tool arguments")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }

@@ -45,6 +45,8 @@ class ProjectsFixture:
             return {"codexHome": "/fixtures/codex-home"}
         if method == "account/read":
             return {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "projects-fixture"}}
+        if method == "configRequirements/read":
+            return {"requirements": {"allowedApprovalPolicies": ["untrusted", "on-request"]}}
         if method == "project/list":
             assert params["sortKey"] == "position"
             return {"data": list(self.projects.values()), "nextCursor": None}
@@ -117,7 +119,8 @@ class ProjectsFixture:
             identifier = f"{project['id']}-new"
             chat = self.chat(identifier, "New chat", project["id"], params["cwd"])
             self.chats[identifier] = chat
-            return {"thread": chat, "model": "gpt-6.2-sol", "effort": "medium"}
+            return {"thread": chat, "model": "gpt-6.2-sol", "effort": "medium",
+                    "approvalPolicy": params.get("approvalPolicy", "on-request")}
         if method == "thread/turns/list":
             chat = self.chats[params["threadId"]]
             return {"data": [] if chat["id"].endswith("-new") else [{

@@ -203,6 +203,35 @@ final class CodexLiveUITests: XCTestCase {
     }
 
     @MainActor
+    func testLiveCodexComposerCanQueueByDefaultAndSteerOneFollowUp() throws {
+        continueAfterFailure = false
+        let app = try openLiveCodexFixture(portKey: "RIPTIDE_UX_LIVE_FIXTURE_PORT", mode: "--live")
+        let editor = app.descendants(matching: .any).matching(identifier: "codex-steer-input").firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        app.buttons["codex-follow-up-settings"].tap()
+        let queuePreference = app.buttons["Queue"]
+        XCTAssertTrue(queuePreference.waitForExistence(timeout: 5))
+        queuePreference.tap()
+        app.buttons["Done"].tap()
+
+        editor.tap()
+        editor.typeText("Review the summary next")
+        app.buttons["codex-queue-send"].tap()
+        let queued = app.buttons["queued-messages"]
+        XCTAssertTrue(queued.waitForExistence(timeout: 5))
+
+        editor.tap()
+        editor.typeText("Check the first paragraph")
+        app.buttons["codex-follow-up-options"].tap()
+        let override = app.buttons["steer-follow-up"]
+        XCTAssertTrue(override.waitForExistence(timeout: 5))
+        capture(app, as: "Steer from the desktop watcher", wholeScreen: true)
+        override.tap()
+        XCTAssertTrue(app.staticTexts["codex-steer-receipt"].waitForExistence(timeout: 8))
+        XCTAssertTrue(queued.exists)
+    }
+
+    @MainActor
     func testDesktopWatcherShowsContextCompaction() throws {
         continueAfterFailure = false
         let app = try openLiveCodexFixture(portKey: "RIPTIDE_UX_COMPACTION_FIXTURE_PORT", mode: "--compaction")
@@ -319,8 +348,8 @@ final class CodexLiveUITests: XCTestCase {
     }
 
     @MainActor
-    private func capture(_ app: XCUIApplication, as name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+    private func capture(_ app: XCUIApplication, as name: String, wholeScreen: Bool = false) {
+        let attachment = XCTAttachment(screenshot: wholeScreen ? XCUIScreen.main.screenshot() : app.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)

@@ -87,7 +87,7 @@ On first launch, choose your agent type and connect it to open Inbox. To add ano
 
 On a Codex App Server that supports the native project API, pair the host once and select a project. Open **Codex projects** from Agents or the workspace switcher to open another project, register an existing folder, rename a project, or remove its registration. Riptide reads the host’s native project catalog. To see projects registered on a desktop, point the paired App Server at the same Codex home and account. Browse subfolders by entering a starting folder explicitly.
 
-To steer a turn already running in desktop Codex, pair with the App Server process that owns the turn. A separate server using the same Codex home can reopen saved chats from disk.
+To steer a running turn, pair with the App Server process that owns it. The [Unix-socket bridge](Host/codex_pairing.md#share-an-existing-app-server-over-its-unix-socket) can connect Riptide and the Codex terminal UI to the same daemon. A separate server using the same Codex home can reopen saved chats from disk.
 
 Older App Servers support **Pair a workspace path instead**. Existing path pairings keep their workspace and chat history. When that host gains the project API, open **Codex projects** to select projects with the existing credential.
 
@@ -95,7 +95,15 @@ On a Mac with a private Codex endpoint, [generate a Riptide pairing QR code](Hos
 
 In a Codex project, choose **Chats → New chat** to select a registered folder or create a detached worktree from a branch on the host. Worktree creation uses the host’s existing Git permissions and reports a denial from its sandbox.
 
+When the host reports its supported approval policies, choose **Approval requests** before starting a project chat. **Host default** inherits the existing configuration. The selection applies to the new chat.
+
 Open **Chats** to rename, pin, fork, archive, or restore a chat. A linked chat keeps its connection to the parent conversation on supported servers. **Switch** can find text inside Codex conversations across your opened projects. **Chat tools** includes status, Plan Mode, goals, compaction, and review. Approval cards show the scope of each supported command, network, or file request.
+
+Choose **Ask in linked chat** below a completed reply to select an excerpt and open an unsent draft in a linked chat. **Follow-up settings** sets the device default for Queue or Steer. Use the menu next to the composer while a turn is running to choose the other action for that message.
+
+Ordinary Codex tool approvals show the tool name and its arguments when provided. Permission requests show the network or concrete paths they grant and let you choose the supported turn or chat scope.
+
+The **Open Codex** App Shortcut opens your recent Codex chat or starts pairing. With a hardware keyboard in a Codex chat, use Command-N for a new chat. Command-Shift-K, R, P, A, and G open the chat list, rename, toggle pinning, ask to archive, and open review, respectively.
 
 From a changed file, open its current source on the host, add a file reference to the draft, or comment on a changed line. Source preview uses Python 3 in the paired App Server’s local environment. It opens UTF-8 text files up to 96 KiB inside the chat’s working directory under the host’s existing sandbox policy.
 

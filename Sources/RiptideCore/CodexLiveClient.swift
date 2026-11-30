@@ -109,6 +109,7 @@ public enum CodexLiveError: LocalizedError, Equatable {
     case wrongWorkspace, expiredApproval, notSignedIn, accountChanged, accountUnidentified
     case rejected(String), methodUnavailable(String), projectCatalogUnavailable
     case promptEditForkUnconfirmed
+    case initialApprovalPolicyMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -128,6 +129,7 @@ public enum CodexLiveError: LocalizedError, Equatable {
         case .rejected(let reason): reason
         case .projectCatalogUnavailable: "This Codex host doesn’t support projects in App Server."
         case .promptEditForkUnconfirmed: "Codex couldn’t confirm the new chat. Check Chats before trying again."
+        case .initialApprovalPolicyMismatch: "Codex created this chat with the host’s required approval policy. Open it from Chats."
         }
     }
 }
@@ -460,7 +462,23 @@ public actor CodexLiveClient {
         return rows
     }
 
-    public func createSavedChat(at location: CodexChatStartLocation? = nil) async throws -> CodexChatSummary {
+    public func initialApprovalPolicies() async throws -> [CodexInitialApprovalPolicy] {
+        try await connectForChatManagement()
+        let result = try await call("configRequirements/read", .null)
+        guard let requirements = result["requirements"] else { throw CodexLiveError.invalidResponse }
+        guard requirements == .null || requirements.isObject else { throw CodexLiveError.invalidResponse }
+        if requirements == .null || requirements["allowedApprovalPolicies"] == .null
+            || requirements["allowedApprovalPolicies"] == nil {
+            return CodexInitialApprovalPolicy.allCases
+        }
+        guard let allowed = requirements["allowedApprovalPolicies"]?.array else {
+            throw CodexLiveError.invalidResponse
+        }
+        return CodexInitialApprovalPolicy.allCases.filter { allowed.contains(.string($0.rawValue)) }
+    }
+
+    public func createSavedChat(at location: CodexChatStartLocation? = nil,
+                                approvalPolicy: CodexInitialApprovalPolicy? = nil) async throws -> CodexChatSummary {
         if reader == nil { try await connect(experimental: true) }
         if accountFingerprint != nil { _ = try await checkedAccount() }
         var params = try threadListScope()
@@ -482,11 +500,15 @@ public actor CodexLiveClient {
         } else if location != nil {
             throw CodexLiveError.wrongWorkspace
         }
+        if let approvalPolicy { params["approvalPolicy"] = .string(approvalPolicy.rawValue) }
         params["ephemeral"] = .boolean(false)
         let result = try await call("thread/start", .object(params))
         guard let thread = result["thread"], matchesWorkspace(thread),
               params["cwd"] == nil || thread["cwd"] == params["cwd"],
               let chat = CodexChatSummary(thread) else { throw CodexLiveError.invalidResponse }
+        if let approvalPolicy, result["approvalPolicy"] != .string(approvalPolicy.rawValue) {
+            throw CodexLiveError.initialApprovalPolicyMismatch
+        }
         threadID = chat.id
         composerCWD = chat.workingDirectory
         threadSettings = CodexThreadSettings(result)
@@ -645,9 +667,12 @@ public actor CodexLiveClient {
 
     @discardableResult
     public func sendToSavedChat(_ text: String, attachments: [ChatAttachment] = [],
-                                tools: [CodexComposerTool] = [], startOnly: Bool = false) async throws -> CodexMessageDelivery {
+                                tools: [CodexComposerTool] = [], startOnly: Bool = false,
+                                expectedSteeringTurnID: String? = nil) async throws -> CodexMessageDelivery {
         guard verifiedChat, let threadID, !submitting else { throw CodexLiveError.connectionClosed }
         let turnID = activeTurnID
+        let staleSteer = CodexLiveError.rejected("The Codex turn changed. Your follow-up is still in the composer.")
+        if let expectedSteeringTurnID, turnID != expectedSteeringTurnID { throw staleSteer }
         if let turnID, startOnly || workflowTurnID == turnID {
             throw CodexLiveError.rejected("Codex is already working on this chat.")
         }
@@ -657,6 +682,10 @@ public actor CodexLiveClient {
         if closed {
             await removeUnsentAttachments(directory)
             throw CodexLiveError.connectionClosed
+        }
+        if let expectedSteeringTurnID, activeTurnID != expectedSteeringTurnID {
+            await removeUnsentAttachments(directory)
+            throw staleSteer
         }
         if let current = activeTurnID, current != turnID {
             await removeUnsentAttachments(directory)
@@ -671,6 +700,10 @@ public actor CodexLiveClient {
                 return .steered(turnID: turnID)
             } catch CodexLiveError.rejected(let message)
                 where message == "no active turn to steer" && (activeTurnID == turnID || activeTurnID == nil) {
+                if expectedSteeringTurnID != nil {
+                    await removeUnsentAttachments(directory)
+                    throw staleSteer
+                }
                 // App Server explicitly rejected the input before the completion notification arrived.
             }
         }
@@ -787,7 +820,7 @@ public actor CodexLiveClient {
               !decision.grantsAccess || current == approval,
               responsesInFlight.insert(id).inserted else { throw CodexLiveError.expiredApproval }
         do {
-            try await send(JSON.reply(id, result: ["decision": .string(decision.rawValue)]))
+            try await send(JSON.reply(id, result: current.reply(decision)))
         } catch {
             responsesInFlight.remove(id)
             throw error
