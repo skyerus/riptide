@@ -29,6 +29,7 @@ public actor FixtureTransport: ACPTransport {
     private let pairingDemo: Bool
     private let progressDemo: Bool
     private let compactionDemo: Bool
+    private let reportsContextOnLoad: Bool
     private var timeoutOnSteer: Bool
     private var startObservedTurn: Bool
     private static let observedAdmissionID = "fixture-observed-reply"
@@ -59,7 +60,7 @@ public actor FixtureTransport: ACPTransport {
     public init(target: AgentTarget, file: URL? = nil, pace: Duration = .milliseconds(280),
                 catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
-                timeoutOnSteer: Bool = false) throws {
+                timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.file = file
         self.pace = pace
@@ -69,6 +70,7 @@ public actor FixtureTransport: ACPTransport {
         self.progressDemo = progressDemo
         self.compactionDemo = compactionDemo
         self.timeoutOnSteer = timeoutOnSteer
+        self.reportsContextOnLoad = reportsContextOnLoad
         startObservedTurn = observedTurnDemo
         cwd = target.cwd
         mainSessionID = target.mainSessionID
@@ -155,7 +157,7 @@ public actor FixtureTransport: ACPTransport {
                 for update in sessions[index].updates { stream(update, in: sessionID) }
                 let observing = turns[sessionID]?.id == JSON.null
                 if observing { reportObservedTurn(working: true, in: sessionID) }
-                reportUsage(for: sessions[index])
+                if reportsContextOnLoad { reportUsage(for: sessions[index]) }
                 emit(.reply(id, result: ["configOptions": configuration(sessions[index])]))
                 if observing, !approvals.values.contains(sessionID) {
                     begin(in: sessionID, id: .null, needsApproval: true)

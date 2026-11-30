@@ -215,7 +215,7 @@ public actor CodexLiveClient {
         if accountFingerprint != nil { _ = try await checkedAccount() }
         savedChat = true
         threadID = id
-        threadSettings = CodexThreadSettings(try await resumeSavedThread(id))
+        threadSettings = CodexThreadSettings(try await resumeSavedThread(id, restoreContext: true))
         let history = try await call("thread/turns/list", [
             "threadId": .string(id), "limit": .integer(30), "itemsView": "full", "sortDirection": "desc"
         ])
@@ -598,12 +598,17 @@ public actor CodexLiveClient {
         return lines
     }
 
-    private func resumeSavedThread(_ id: String) async throws -> JSON {
+    private func resumeSavedThread(_ id: String, restoreContext: Bool = false) async throws -> JSON {
         let params: JSON = ["threadId": .string(id), "includeTurns": .boolean(false)]
         let read = try await call("thread/read", params)
         guard read["thread"]?["id"]?.string == id,
               read["thread"]?["cwd"]?.string == workspace else { throw CodexLiveError.wrongWorkspace }
-        let resume = try await call("thread/resume", ["threadId": .string(id), "excludeTurns": .boolean(true)])
+        var resumeParams: [String: JSON] = ["threadId": .string(id), "excludeTurns": .boolean(true)]
+        if restoreContext {
+            // Give paginated servers a turn to associate with restored usage while keeping history bounded.
+            resumeParams["initialTurnsPage"] = ["limit": .integer(1), "sortDirection": "desc", "itemsView": "summary"]
+        }
+        let resume = try await call("thread/resume", .object(resumeParams))
         guard resume["thread"]?["id"]?.string == id,
               resume["thread"]?["cwd"]?.string == workspace else { throw CodexLiveError.wrongWorkspace }
         return resume

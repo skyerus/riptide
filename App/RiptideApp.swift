@@ -110,7 +110,9 @@ struct RiptideApp: App {
                                                 progressDemo: progressDemo, observedTurnDemo: observedTurnDemo,
                                                 compactionDemo: compactionDemo,
                                                 timeoutOnSteer: target.id == "hermes"
-                                                    && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1")
+                                                    && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1",
+                                                reportsContextOnLoad:
+                                                    ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_OMIT_CONTEXT_ON_LOAD"] != "1")
             return AgentChatModel(target: target, client: ACPClient(transport: transport))
         } catch {
             return AgentChatModel(target: target, unavailable: "Saved demo chats could not be opened.")

@@ -388,6 +388,7 @@ public final class AgentChatModel {
         public fileprivate(set) var supportsDictation = false
         fileprivate var supportsSteering = false
         public fileprivate(set) var context: ContextUsage?
+        fileprivate var contextRevision = 0
         public fileprivate(set) var configuring = false
         public fileprivate(set) var configError: String?
         public fileprivate(set) var loading = false
@@ -423,6 +424,16 @@ public final class AgentChatModel {
         }
         public var hasConfigChoices: Bool { configOptions.contains { !$0.choices.isEmpty } }
 
+        fileprivate var contextModel: String? {
+            configOptions.first { $0.category == .model }?.currentValue ?? reportedModelName
+        }
+
+        fileprivate mutating func setConfiguration(_ options: [SessionConfigOption], preservingContext: Bool = false) {
+            let previousModel = contextModel
+            configOptions = options
+            if !preservingContext, previousModel != nil, previousModel != contextModel { context = nil }
+        }
+
         fileprivate mutating func receive(_ event: ACPEvent, replaying: Bool = false) {
             switch event {
             case .turnActivity(_, let active, let admissionID):
@@ -453,9 +464,10 @@ public final class AgentChatModel {
                 transcript.apply(event)
                 plan = steps
             case .configOptions(_, let options):
-                configOptions = options
+                setConfiguration(options)
             case .context(_, let usage):
                 context = usage
+                contextRevision += 1
             case .permission(let request):
                 transcript.apply(event)
                 permissions.append(request)
@@ -834,7 +846,9 @@ public final class AgentChatModel {
         do {
             let options = try await client.setConfigOption(sessionID: sessionID, configID: configID, value: value,
                                                           isBoolean: option.isBoolean)
-            chats[sessionID]?.configOptions = options
+            guard self.client === client, let current = chats[sessionID] else { return }
+            // A usage notification can be applied before the configuration reply reaches this task.
+            chats[sessionID]?.setConfiguration(options, preservingContext: current.contextRevision != chat.contextRevision)
         } catch {
             chats[sessionID]?.configError = error.localizedDescription
         }
@@ -1214,6 +1228,7 @@ public final class AgentChatModel {
             chat.queuePaused = !chat.queuedMessages.isEmpty &&
                 (chat.queuePaused || chat.working || chat.queuedMessages.contains { !$0.waitingForConnection })
             chat.transcript.finishPrompt()
+            chat.context = nil
             chat.loading = false
             chat.loaded = false
             chat.submittingPrompt = false

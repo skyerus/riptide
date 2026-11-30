@@ -32,6 +32,7 @@ struct ChatComposer: View {
     var privateFileTransfer: PrivateFileTransfer?
     var settings = ChatComposerSettings()
     var context: ContextUsage? = nil
+    var contextChat: WorkspaceChatID? = nil
     var ready = true
     let canDictate: Bool
     let canSubmit: Bool
@@ -46,7 +47,13 @@ struct ChatComposer: View {
     let submit: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(WorkspaceState.self) private var workspace
     @State private var showContext = false
+
+    private var contextModel: String? { settings.options.first { $0.category == .model }?.currentValue ?? settings.reportedModelName }
+    private var displayedContext: ContextUsage? {
+        context ?? contextChat.flatMap { workspace.lastReportedContext(for: $0, model: contextModel) }
+    }
 
     var body: some View {
         let compact = submission != .send && draft.isEmpty && attachments.isEmpty
@@ -104,17 +111,27 @@ struct ChatComposer: View {
         .onChange(of: modelPickerVisible) {
             if modelPickerVisible { showContext = false }
         }
+        .onChange(of: context, initial: true) { recordContext() }
+        .onChange(of: contextChat) { recordContext() }
+        .onChange(of: contextModel) { recordContext() }
+    }
+
+    private func recordContext() {
+        if let context, let contextChat {
+            workspace.recordContext(context, for: contextChat, model: contextModel)
+        }
     }
 
     private var contextButton: some View {
-        Button {
+        let usage = displayedContext
+        return Button {
             modelPickerVisible = false
             showContext = true
         } label: {
             ZStack {
                 Circle().strokeBorder(ChatTheme.border, lineWidth: 2)
-                if let context {
-                    Circle().trim(from: 0, to: context.fraction)
+                if let usage {
+                    Circle().trim(from: 0, to: usage.fraction)
                         .stroke(ChatTheme.sidebarAccent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
@@ -125,16 +142,25 @@ struct ChatComposer: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Context window")
-        .accessibilityValue(context.map { $0.fraction.formatted(.percent.precision(.fractionLength(0))) + " used" } ?? "Usage unavailable")
+        .accessibilityValue(usage.map {
+            let percent = $0.fraction.formatted(.percent.precision(.fractionLength(0)))
+            return context == nil ? "\(percent) used when last reported" : "\(percent) used"
+        } ?? "Usage unavailable")
         .accessibilityIdentifier("context-usage")
         .popover(isPresented: $showContext, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Context window").font(.headline)
-                if let current = context {
+                if let current = usage {
                     Text("\(current.used.formatted()) of \(current.capacity.formatted()) tokens used")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("context-values")
+                    if context == nil {
+                        Text("Last reported by the agent")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("context-last-reported")
+                    }
                 } else {
                     Text("Token usage is unavailable for this chat.")
                         .font(.subheadline)

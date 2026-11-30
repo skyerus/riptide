@@ -141,7 +141,7 @@ public struct ContextUsage: Equatable, Sendable {
         min(Double(used) / Double(capacity), 1)
     }
 
-    init?(used: Int, capacity: Int) {
+    public init?(used: Int, capacity: Int) {
         guard used >= 0, capacity > 0 else { return nil }
         self.used = used
         self.capacity = capacity
