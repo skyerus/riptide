@@ -75,6 +75,15 @@ class AttentionRelayTests(unittest.TestCase):
         self.state.flush()
         self.assertEqual(self.sent, [(DEVICE, "main", "approval")])
 
+    def test_reply_delivery_queues_each_final_message_in_the_same_chat(self):
+        self.state.devices[DEVICE]["policy"]["replies"] = True
+        first = self.event("reply", eventID="first")
+        self.state.publish(first)
+        self.state.publish(self.event("reply", eventID="second"))
+        self.state.publish(first)
+        self.state.flush()
+        self.assertEqual(self.sent, [(DEVICE, "main", "reply"), (DEVICE, "main", "reply")])
+
     def test_short_focus_change_does_not_alert_until_desktop_is_actually_away(self):
         self.presence(True)
         self.state.publish(self.event())

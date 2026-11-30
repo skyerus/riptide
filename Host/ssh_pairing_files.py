@@ -138,10 +138,13 @@ def hermes_profile(agent, hermes):
     return None
 
 
+def ed25519_keys(source):
+    return set(re.findall(r"(?:^|[ \t])(ssh-ed25519) ([A-Za-z0-9+/=]+)(?=[ \t\r\n]|$)", source, re.M))
+
+
 def hermes_commands(source, hermes):
     """Yield transfers for fixed, restricted keys running the configured Hermes launcher."""
-    records = set(re.findall(r"(?:^|[ \t])(ssh-ed25519) ([A-Za-z0-9+/=]+)(?=[ \t\r\n]|$)", source, re.M))
-    for key in records:
+    for key in ed25519_keys(source):
         try:
             start, end, prefix, script, agent = key_command(source, key)
         except ValueError:
