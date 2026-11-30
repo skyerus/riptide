@@ -75,8 +75,8 @@ struct DiffPreview: View {
                 Image(systemName: "plus.forwardslash.minus").accessibilityHidden(true)
                 Text(title).font(.caption.weight(.semibold))
                 Spacer()
-                Text("+\(diff.additions)").foregroundStyle(foreground(.addition))
-                Text("−\(diff.deletions)").foregroundStyle(foreground(.deletion))
+                Text("+\(diff.additions)").foregroundStyle(DiffLineStyle.foreground(.addition))
+                Text("−\(diff.deletions)").foregroundStyle(DiffLineStyle.foreground(.deletion))
                 Button {
                     UIPasteboard.general.string = source
                     copied = true
@@ -103,8 +103,8 @@ struct DiffPreview: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 3)
-                            .foregroundStyle(foreground(line.kind))
-                            .background(background(line.kind))
+                            .foregroundStyle(DiffLineStyle.foreground(line.kind))
+                            .background(DiffLineStyle.background(line.kind))
                         }
                     }
                     .font(.system(.caption, design: .monospaced))
@@ -136,7 +136,10 @@ struct DiffPreview: View {
             .accessibilityHidden(true)
     }
 
-    private func foreground(_ kind: UnifiedDiff.Kind) -> Color {
+}
+
+enum DiffLineStyle {
+    static func foreground(_ kind: UnifiedDiff.Kind) -> Color {
         switch kind {
         case .addition: Color(red: 0.73, green: 0.83, blue: 0.69)
         case .deletion: ChatTheme.warning
@@ -146,7 +149,7 @@ struct DiffPreview: View {
         }
     }
 
-    private func background(_ kind: UnifiedDiff.Kind) -> Color {
+    static func background(_ kind: UnifiedDiff.Kind) -> Color {
         switch kind {
         case .addition: Color.green.opacity(0.12)
         case .deletion: Color.red.opacity(0.15)

@@ -7,22 +7,31 @@ import Security
 @Observable
 final class RemoteStore {
     private(set) var profiles: [RemoteProfile]
+    private(set) var codexHosts: [CodexRemoteHost]
     private var voices: [UUID: NativeVoiceProfile]
     private let defaults: UserDefaults
-    private let metadataKey = "riptide.remote-profiles.v1"
+    private let metadataKey = "riptide.remote-pairings.v2"
+    private let legacyMetadataKey = "riptide.remote-profiles.v1"
+    private struct Pairings: Codable {
+        let profiles: [RemoteProfile]
+        let codexHosts: [CodexRemoteHost]
+    }
     private let voiceKey = "riptide.native-voice-profiles.v1"
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
-        profiles = defaults.data(forKey: metadataKey)
+        let stored = defaults.data(forKey: metadataKey)
+            .flatMap { try? JSONDecoder().decode(Pairings.self, from: $0) }
+        profiles = stored?.profiles ?? defaults.data(forKey: legacyMetadataKey)
             .flatMap { try? JSONDecoder().decode([RemoteProfile].self, from: $0) } ?? []
+        codexHosts = stored?.codexHosts ?? []
         voices = defaults.data(forKey: voiceKey)
             .flatMap { try? JSONDecoder().decode([UUID: NativeVoiceProfile].self, from: $0) } ?? [:]
     }
 
     func pair(_ profile: RemoteProfile, credential: String) async throws {
         var paired = profile
-        if let endpoint = CodexLocalEndpoint(remote: profile, bearer: credential) {
+        if let endpoint = codexEndpoint(for: profile, credential: credential) {
             let client = endpoint.makeClient()
             do {
                 _ = try await client.listSavedChats()
@@ -52,7 +61,7 @@ final class RemoteStore {
             throw PairingFailure.invalid
         }
         try Task.checkCancellation()
-        let metadata = try JSONEncoder().encode(profiles + [paired])
+        let metadata = try encodePairings(profiles + [paired], codexHosts)
         try KeychainToken.save(credential, for: profile.id)
         defaults.set(metadata, forKey: metadataKey)
         profiles.append(paired)
@@ -62,12 +71,122 @@ final class RemoteStore {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         var updated = profiles
         updated[index].updateDisplayName(name)
-        guard updated[index].name != profiles[index].name, let metadata = try? JSONEncoder().encode(updated) else { return }
+        guard updated[index].name != profiles[index].name, let metadata = try? encodePairings(updated, codexHosts) else { return }
         defaults.set(metadata, forKey: metadataKey)
         profiles = updated
     }
 
-    func bearer(for profile: RemoteProfile) -> String? { KeychainToken.read(profile.id) }
+    func bearer(for profile: RemoteProfile) -> String? { KeychainToken.read(profile.codexHostID ?? profile.id) }
+
+    var codexConnections: [CodexProjectConnection] {
+        let hostIDs = Set(codexHosts.map(\.id))
+        return codexHosts.map(CodexProjectConnection.paired) + profiles.filter {
+            $0.kind == .codex && $0.codexHostID == nil && !hostIDs.contains($0.id)
+        }.map(CodexProjectConnection.legacy)
+    }
+
+    func projectConnection(for profile: RemoteProfile) -> CodexProjectConnection? {
+        guard profile.kind == .codex else { return nil }
+        return codexConnections.first { $0.id == (profile.codexHostID ?? profile.id) }
+    }
+
+    func projectEndpoint(for connection: CodexProjectConnection,
+                         verifiedFingerprint: String? = nil) throws -> CodexProjectEndpoint {
+        guard let current = codexConnections.first(where: { $0.id == connection.id }),
+              verifiedFingerprint == nil || current.accountFingerprint == nil || current.accountFingerprint == verifiedFingerprint,
+              let bearer = KeychainToken.read(current.id),
+              let endpoint = projectEndpoint(address: current.address, bearer: bearer,
+                                             accountFingerprint: verifiedFingerprint ?? current.accountFingerprint) else {
+            throw PairingFailure.keychain
+        }
+        return endpoint
+    }
+
+    func projectEndpoint(address: String, bearer: String, accountFingerprint: String? = nil) -> CodexProjectEndpoint? {
+        #if DEBUG
+        if let fixture = CodexProjectEndpoint(fixtureAddress: address, bearer: bearer, environment: ProcessInfo.processInfo.environment,
+                                              accountFingerprint: accountFingerprint) { return fixture }
+        #endif
+        return CodexProjectEndpoint(address: address, bearer: bearer, accountFingerprint: accountFingerprint)
+    }
+
+    func codexEndpoint(for profile: RemoteProfile, credential: String) -> CodexLocalEndpoint? {
+        #if DEBUG
+        if let fixture = CodexLocalEndpoint(projectFixture: profile, bearer: credential,
+                                            environment: ProcessInfo.processInfo.environment) { return fixture }
+        #endif
+        return CodexLocalEndpoint(remote: profile, bearer: credential)
+    }
+
+    func pairCodexHost(_ host: CodexRemoteHost, credential: String, project: CodexProject?) throws {
+        let added = project.map { [RemoteProfile(host: host, project: $0)] } ?? []
+        let updated = profiles + added
+        let hosts = codexHosts + [host]
+        let metadata = try encodePairings(updated, hosts)
+        try KeychainToken.save(credential, for: host.id)
+        defaults.set(metadata, forKey: metadataKey)
+        profiles = updated
+        codexHosts = hosts
+    }
+
+    func openCodexProject(_ project: CodexProject, on connection: CodexProjectConnection,
+                          accountFingerprint: String) throws -> UUID {
+        guard let current = codexConnections.first(where: { $0.id == connection.id }),
+              current.accountFingerprint == nil || current.accountFingerprint == accountFingerprint,
+              let host = CodexRemoteHost(id: current.id, name: current.name, address: current.address,
+                                         accountFingerprint: accountFingerprint) else {
+            throw CodexLiveError.accountChanged
+        }
+        let index = profiles.firstIndex { $0.codexHostID == host.id && $0.codexProjectID == project.id }
+        let profile = RemoteProfile(id: index.map { profiles[$0].id } ?? UUID(), host: host, project: project)
+        var updated = profiles
+        if let index { updated[index] = profile }
+        else { updated.append(profile) }
+        let hosts = codexHosts.contains(where: { $0.id == host.id }) ? codexHosts : codexHosts + [host]
+        try savePairings(updated, hosts)
+        return profile.id
+    }
+
+    func refreshSavedCodexProjects(_ projects: [CodexProject], on hostID: UUID) {
+        guard let host = codexHosts.first(where: { $0.id == hostID }) else { return }
+        let projectsByID = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
+        let updated = profiles.map { profile in
+            guard profile.codexHostID == hostID, let projectID = profile.codexProjectID,
+                  let project = projectsByID[projectID] else { return profile }
+            return RemoteProfile(id: profile.id, host: host, project: project)
+        }
+        if profiles != updated { try? savePairings(updated, codexHosts) }
+    }
+
+    func removeCodexProjectShortcuts(_ project: CodexProject, on hostID: UUID) throws -> [UUID] {
+        let removed = profiles.filter { $0.codexHostID == hostID && $0.codexProjectID == project.id }
+        let ids = Set(removed.map(\.id))
+        try savePairings(profiles.filter { !ids.contains($0.id) }, codexHosts)
+        return removed.map(\.id)
+    }
+
+    func disconnectCodexHost(_ host: CodexProjectConnection) throws -> [UUID] {
+        let removed = profiles.filter { $0.codexHostID == host.id || $0.id == host.id }
+        let ids = Set(removed.map(\.id))
+        let remaining = profiles.filter { !ids.contains($0.id) }
+        let hosts = codexHosts.filter { $0.id != host.id }
+        let metadata = try encodePairings(remaining, hosts)
+        try KeychainToken.remove(host.id)
+        defaults.set(metadata, forKey: metadataKey)
+        profiles = remaining
+        codexHosts = hosts
+        return removed.map(\.id)
+    }
+
+    private func encodePairings(_ profiles: [RemoteProfile], _ hosts: [CodexRemoteHost]) throws -> Data {
+        try JSONEncoder().encode(Pairings(profiles: profiles, codexHosts: hosts))
+    }
+
+    private func savePairings(_ profiles: [RemoteProfile], _ hosts: [CodexRemoteHost]) throws {
+        defaults.set(try encodePairings(profiles, hosts), forKey: metadataKey)
+        self.profiles = profiles
+        codexHosts = hosts
+    }
 
     func voice(for profile: RemoteProfile) -> NativeVoiceProfile? { voices[profile.id] }
 
@@ -159,9 +278,11 @@ final class RemoteStore {
 
     func forget(_ profile: RemoteProfile) throws {
         let remaining = profiles.filter { $0.id != profile.id }
-        let metadata = try JSONEncoder().encode(remaining)
+        let metadata = try encodePairings(remaining, codexHosts)
         let notificationCredential = profile.kind == .hermes && profile.sshHostFingerprint != nil ? bearer(for: profile) : nil
-        try KeychainToken.remove(profile.id)
+        if profile.codexHostID == nil, !codexHosts.contains(where: { $0.id == profile.id }) {
+            try KeychainToken.remove(profile.id)
+        }
         try KeychainToken.remove(profile.id, purpose: "voice")
         try KeychainToken.remove(profile.id, purpose: "hermes-talk")
         try KeychainToken.remove(profile.id, purpose: "openclaw-device")
@@ -179,6 +300,28 @@ final class RemoteStore {
             }
         }
     }
+}
+
+enum CodexProjectConnection: Identifiable {
+    case paired(CodexRemoteHost)
+    case legacy(RemoteProfile)
+
+    var id: UUID { switch self {
+        case .paired(let host): host.id
+        case .legacy(let profile): profile.id
+    } }
+    var name: String { switch self {
+        case .paired(let host): host.name
+        case .legacy(let profile): profile.name
+    } }
+    var address: String { switch self {
+        case .paired(let host): host.address
+        case .legacy(let profile): profile.address
+    } }
+    var accountFingerprint: String? { switch self {
+        case .paired(let host): host.accountFingerprint
+        case .legacy(let profile): profile.accountFingerprint
+    } }
 }
 
 enum NativeVoiceLink {

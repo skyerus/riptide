@@ -1,0 +1,340 @@
+import RiptideCore
+import SwiftUI
+
+struct CodexProjectsScreen: View {
+    let initialHostID: UUID?
+    let open: (UUID) -> Void
+    @Environment(WorkspaceState.self) private var workspace
+    @Environment(\.dismiss) private var dismiss
+    @State private var path = [UUID]()
+    @State private var initialized = false
+    @State private var disconnecting: CodexProjectConnection?
+    @State private var failure: String?
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            List {
+                if workspace.remotes.codexConnections.isEmpty {
+                    ContentUnavailableView("No paired Codex hosts", systemImage: "desktopcomputer")
+                }
+                ForEach(workspace.remotes.codexConnections) { connection in
+                    NavigationLink(value: connection.id) {
+                        Label(connection.name, systemImage: "desktopcomputer")
+                    }
+                    .contextMenu {
+                        Button("Disconnect host", systemImage: "link.badge.minus", role: .destructive) {
+                            disconnecting = connection
+                        }
+                    }
+                    .accessibilityIdentifier("codex-project-host-\(connection.name)")
+                }
+                if let failure { Text(failure).foregroundStyle(.secondary) }
+            }
+            .navigationTitle("Codex hosts")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { closeButton }
+            .navigationDestination(for: UUID.self) { id in
+                if let host = workspace.remotes.codexConnections.first(where: { $0.id == id }) {
+                    CodexProjectList(connection: host, open: open)
+                        .toolbar { closeButton }
+                }
+            }
+            .confirmationDialog("Disconnect this Codex host?", isPresented: Binding(
+                get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }
+            ), titleVisibility: .visible, presenting: disconnecting) { connection in
+                Button("Disconnect", role: .destructive) {
+                    do {
+                        for id in try workspace.remotes.disconnectCodexHost(connection) { workspace.forgot(id.uuidString) }
+                    } catch { failure = error.localizedDescription }
+                }
+            } message: { _ in
+                Text("This removes the credential and shortcuts from this iPhone. Projects and chats stay on the host.")
+            }
+        }
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            let hosts = workspace.remotes.codexConnections
+            if let id = initialHostID ?? (hosts.count == 1 ? hosts.first?.id : nil) { path = [id] }
+        }
+    }
+
+    private var closeButton: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+    }
+}
+
+private struct CodexProjectList: View {
+    let connection: CodexProjectConnection
+    let open: (UUID) -> Void
+    @Environment(WorkspaceState.self) private var workspace
+    @State private var catalog: CodexProjectCatalog?
+    @State private var loading = true
+    @State private var updating = false
+    @State private var unavailable = false
+    @State private var failure: String?
+    @State private var editing: CodexProjectEdit?
+    @State private var removing: CodexProject?
+
+    var body: some View {
+        List {
+            if let catalog {
+                Section {
+                    ForEach(catalog.projects) { project in
+                        Button {
+                            openProject(project, fingerprint: catalog.accountFingerprint)
+                        } label: {
+                            CodexProjectRow(project: project)
+                        }
+                        .contextMenu {
+                            Button("Rename", systemImage: "pencil") { editing = .rename(project) }
+                            Button("Remove from Codex", systemImage: "trash", role: .destructive) { removing = project }
+                        }
+                        .accessibilityIdentifier("codex-project-\(project.id)")
+                    }
+                    if catalog.projects.isEmpty {
+                        Text("There are no projects on this host yet.").foregroundStyle(.secondary)
+                    }
+                } header: { Text(connection.name) }
+                Section {
+                    Button("Add project", systemImage: "plus") { editing = .add }
+                        .accessibilityIdentifier("codex-add-project")
+                }
+            }
+            if loading { ProgressView("Loading projects…") }
+            if unavailable {
+                Section {
+                    Text("This host’s App Server supports workspace paths. Update Codex on the host to browse its projects.")
+                        .foregroundStyle(.secondary)
+                    if case .legacy(let profile) = connection {
+                        Button("Open \(profile.name)", systemImage: "folder") { open(profile.id) }
+                    }
+                }
+            }
+            if let failure {
+                Section {
+                    Text(failure).foregroundStyle(.secondary)
+                    Button("Reload projects", systemImage: "arrow.clockwise") { Task { await load() } }
+                }
+            }
+        }
+        .navigationTitle("Projects")
+        .navigationBarTitleDisplayMode(.inline)
+        .disabled(updating)
+        .task { await load() }
+        .refreshable { await load() }
+        .sheet(item: $editing) { edit in
+            if let catalog, let endpoint = try? workspace.remotes.projectEndpoint(
+                for: connection, verifiedFingerprint: catalog.accountFingerprint
+            ) {
+                CodexProjectEditor(edit: edit, endpoint: endpoint) { project in
+                    editing = nil
+                    workspace.remotes.refreshSavedCodexProjects([project], on: connection.id)
+                    Task { await load() }
+                }
+            }
+        }
+        .confirmationDialog("Remove project from Codex?", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }
+        ), titleVisibility: .visible, presenting: removing) { project in
+            Button("Remove project", role: .destructive) { Task { await remove(project) } }
+        } message: { project in
+            Text("Codex will remove “\(project.name)” from this host. Its chats become unassigned and its folders stay in place.")
+        }
+    }
+
+    private func openProject(_ project: CodexProject, fingerprint: String) {
+        do {
+            open(try workspace.remotes.openCodexProject(project, on: connection, accountFingerprint: fingerprint))
+        } catch { failure = error.localizedDescription }
+    }
+
+    private func load() async {
+        loading = catalog == nil
+        failure = nil
+        defer { loading = false }
+        do {
+            let catalog = try await workspace.remotes.projectEndpoint(for: connection).catalog()
+            try Task.checkCancellation()
+            self.catalog = catalog
+            unavailable = false
+            workspace.remotes.refreshSavedCodexProjects(catalog.projects, on: connection.id)
+        } catch CodexLiveError.projectCatalogUnavailable {
+            catalog = nil
+            unavailable = true
+        } catch is CancellationError {
+        } catch {
+            catalog = nil
+            unavailable = false
+            failure = error.localizedDescription
+        }
+    }
+
+    private func remove(_ project: CodexProject) async {
+        updating = true
+        defer { updating = false }
+        do {
+            guard let catalog else { return }
+            try await workspace.remotes.projectEndpoint(for: connection, verifiedFingerprint: catalog.accountFingerprint).remove(project)
+            for id in try workspace.remotes.removeCodexProjectShortcuts(project, on: connection.id) {
+                workspace.forgot(id.uuidString)
+            }
+            await load()
+        } catch { failure = error.localizedDescription }
+    }
+}
+
+struct CodexProjectRow: View {
+    let project: CodexProject
+
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(project.name)
+                if let root = project.roots.first {
+                    Text(root)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        } icon: {
+            Image(systemName: "folder")
+        }
+    }
+}
+
+private enum CodexProjectEdit: Identifiable {
+    case add
+    case rename(CodexProject)
+
+    var id: String { switch self {
+        case .add: "add"
+        case .rename(let project): project.id
+    } }
+
+    var title: String { switch self {
+        case .add: "Add project"
+        case .rename: "Rename project"
+    } }
+}
+
+private struct CodexProjectEditor: View {
+    let edit: CodexProjectEdit
+    let endpoint: CodexProjectEndpoint
+    let saved: (CodexProject) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var folder = ""
+    @State private var idempotencyKey = UUID()
+    @State private var failure: String?
+    @State private var saving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Project name", text: $name)
+                        .accessibilityIdentifier("codex-project-name")
+                    if case .add = edit {
+                        TextField("Absolute folder path", text: $folder)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("codex-project-folder")
+                        NavigationLink {
+                            CodexProjectFolderPicker(endpoint: endpoint, root: folder.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                folder = $0
+                            }
+                        } label: {
+                            Label("Browse this folder", systemImage: "folder")
+                        }
+                        .disabled(!folder.hasPrefix("/") || folder == "/")
+                    }
+                } footer: {
+                    if case .add = edit { Text("Enter an existing folder on the Codex host.") }
+                }
+                if let failure { Text(failure).foregroundStyle(.secondary) }
+            }
+            .disabled(saving)
+            .navigationTitle(edit.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "Saving…" : "Save") { Task { await save() } }
+                        .disabled(saving || CodexProject.validName(name) == nil)
+                        .accessibilityIdentifier("codex-save-project")
+                }
+            }
+            .onChange(of: name) { idempotencyKey = UUID() }
+            .onChange(of: folder) { idempotencyKey = UUID() }
+        }
+        .interactiveDismissDisabled(saving)
+        .onAppear { if case .rename(let project) = edit { name = project.name } }
+    }
+
+    private func save() async {
+        saving = true
+        failure = nil
+        defer { saving = false }
+        do {
+            switch edit {
+            case .add: saved(try await endpoint.add(name: name, folder: folder, idempotencyKey: idempotencyKey))
+            case .rename(let project): saved(try await endpoint.rename(project, to: name))
+            }
+        } catch { failure = error.localizedDescription }
+    }
+}
+
+private struct CodexProjectFolderPicker: View {
+    let endpoint: CodexProjectEndpoint
+    let root: String
+    let select: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var components: [String] = []
+    @State private var folders: [String]?
+    @State private var failure: String?
+
+    var body: some View {
+        List {
+            Section {
+                if !components.isEmpty {
+                    Button("Parent folder", systemImage: "arrow.up") { components.removeLast() }
+                }
+                if let folders {
+                    ForEach(folders, id: \.self) { folder in
+                        Button(folder, systemImage: "folder") { components.append(folder) }
+                    }
+                    if folders.isEmpty { Text("No subfolders").foregroundStyle(.secondary) }
+                } else if let failure {
+                    Text(failure).foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                }
+            } header: {
+                Text(([root] + components).joined(separator: "/")).textCase(nil)
+            }
+        }
+        .navigationTitle("Choose folder")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Use this folder") {
+                    select(([root] + components).joined(separator: "/"))
+                    dismiss()
+                }
+                .disabled(folders == nil)
+            }
+        }
+        .task(id: components) {
+            folders = nil
+            failure = nil
+            do {
+                let children = try await endpoint.subfolders(in: root, components: components)
+                try Task.checkCancellation()
+                folders = children
+            } catch is CancellationError {
+            } catch { failure = error.localizedDescription }
+        }
+    }
+}

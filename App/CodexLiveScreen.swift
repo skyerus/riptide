@@ -75,6 +75,8 @@ struct CodexLiveScreen: View {
                                 .accessibilityIdentifier("codex-assistant-reply")
                         case .contextCompaction(let compaction):
                             ContextCompactionLine(compaction: compaction)
+                        case .artifact(let artifact):
+                            CodexTranscriptArtifact(artifact: artifact)
                         }
                     }
                     if let turn, let session {
@@ -99,16 +101,16 @@ struct CodexLiveScreen: View {
                                     if followUp.id != turn.turnID {
                                         ContextCompactionLine(compaction: compaction)
                                     }
+                                case .artifact(let artifact):
+                                    CodexTranscriptArtifact(artifact: artifact)
                                 }
                             }
                         }
                     }
                     if let patch, !patch.isEmpty {
-                        DisclosureGroup("Changes") {
-                            DiffPreview(source: patch, title: "Turn diff")
-                                .padding(.top, 8)
+                        CodeReviewButton(source: .turn(patch)) { comments in
+                            draft = CodeReviewDiff.Comment.append(comments, to: draft)
                         }
-                        .font(.subheadline)
                     }
                     if let receipt {
                         Text(receipt).font(.footnote).foregroundStyle(ChatTheme.accent)

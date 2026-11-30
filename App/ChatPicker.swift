@@ -3,8 +3,20 @@ import SwiftUI
 
 struct ChatPicker: View {
     private static let compactDetent = PresentationDetent.height(310)
+    private static let codexDetent = PresentationDetent.height(390)
+
+    private enum Catalog: String, Hashable {
+        case current = "Current", archived = "Archived"
+    }
+
+    private struct SearchRequest: Hashable {
+        let query: String
+        let catalog: Catalog
+        let revision: Int
+    }
 
     let agent: WorkspaceAgent
+    var attachedTo: WorkspaceVisit? = nil
     let openRoute: (WorkspaceRoute) -> Void
     @Environment(WorkspaceState.self) private var workspace
     @Environment(\.dismiss) private var dismiss
@@ -15,8 +27,21 @@ struct ChatPicker: View {
     @State private var loading = true
     @State private var creating = false
     @State private var failure: String?
+    @State private var catalog = Catalog.current
+    @State private var searchResponse: (SearchRequest, [CodexChatSearchResult])?
+    @State private var searchFailure: String?
+    @State private var searchAttempt = 0
+    @State private var chatActions = CodexChatActions()
+    @State private var archivedPreview: WorkspaceVisit?
 
-    private var isCodex: Bool { agent.id == WorkspaceState.localID || workspace.profile(agent.id)?.kind.chatProtocol == .codexAppServer }
+    private var isCodex: Bool {
+        attachedTo != nil || agent.id == WorkspaceState.localID || workspace.profile(agent.id)?.kind.chatProtocol == .codexAppServer
+    }
+    private var compactDetent: PresentationDetent { isCodex ? Self.codexDetent : Self.compactDetent }
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var searchRequest: SearchRequest {
+        .init(query: query, catalog: catalog, revision: workspace.codexCatalogRevision(for: agent.id))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -37,18 +62,28 @@ struct ChatPicker: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(ChatTheme.ink)
         .presentationBackground(ChatTheme.background)
-        .presentationDetents([Self.compactDetent, .large], selection: $detent)
+        .presentationDetents([compactDetent, .large], selection: $detent)
         .presentationContentInteraction(.scrolls)
         .presentationDragIndicator(.visible)
         .onChange(of: dynamicTypeSize, initial: true) {
-            if dynamicTypeSize.isAccessibilitySize { detent = .large }
+            detent = dynamicTypeSize.isAccessibilitySize ? .large : compactDetent
         }
         .onChange(of: searching) {
             if searching { detent = .large }
         }
-        .task { await loadChats() }
+        .task(id: catalog) { await loadChats() }
+        .task(id: searchRequest) { await searchChats(searchRequest) }
+        .task(id: searchAttempt) {
+            if searchAttempt > 0 { await searchChats(searchRequest) }
+        }
         .task(id: creating) {
             if creating { await createChat() }
+        }
+        .modifier(CodexChatActionPrompts(actions: chatActions))
+        .sheet(item: $archivedPreview) { chat in
+            if let endpoint = workspace.codexEndpoint(for: agent.id) {
+                NavigationStack { CodexArchivedChatScreen(endpoint: endpoint, chat: chat) }
+            }
         }
     }
 
@@ -60,10 +95,10 @@ struct ChatPicker: View {
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Side chats")
+                    Text(attachedTo != nil ? "Linked chats" : isCodex ? "Chats" : "Side chats")
                         .font(.largeTitle.bold())
                         .accessibilityAddTraits(.isHeader)
-                    Text(workspace.agent(agent.id)?.name ?? agent.name)
+                    Text(attachedTo?.title ?? workspace.agent(agent.id)?.name ?? agent.name)
                         .font(.subheadline)
                         .foregroundStyle(ChatTheme.muted)
                         .lineLimit(2)
@@ -85,7 +120,15 @@ struct ChatPicker: View {
 
             controls {
                 searchField
-                newChatButton
+                if catalog == .current { newChatButton }
+            }
+            if isCodex {
+                Picker("Chat history", selection: $catalog) {
+                    Text("Current").tag(Catalog.current)
+                    Text("Archived").tag(Catalog.archived)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("codex-chat-catalog")
             }
         }
     }
@@ -131,7 +174,7 @@ struct ChatPicker: View {
 
     private var newChatButton: some View {
         Button {
-            if isCodex { openRoute(.init(workspace: agent.id, startsNewChat: true)) }
+            if isCodex && attachedTo == nil { openRoute(.init(workspace: agent.id, startsNewChat: true)) }
             else { creating = true }
         } label: {
             HStack(spacing: 7) {
@@ -141,7 +184,7 @@ struct ChatPicker: View {
                     Image(systemName: "square.and.pencil")
                         .accessibilityHidden(true)
                 }
-                Text(creating ? "Starting…" : "New chat")
+                Text(creating ? "Starting…" : attachedTo != nil ? "New linked chat" : "New chat")
             }
             .font(.subheadline.weight(.semibold))
             .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: false)
@@ -156,9 +199,15 @@ struct ChatPicker: View {
     }
 
     private var chatList: some View {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sideChats = workspace.sideChats(for: agent.id).filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+        let sideChats = displayedChats
+        let results = searchResponse.flatMap { $0.0 == searchRequest ? $0.1 : nil }
+        let matches = Dictionary(uniqueKeysWithValues: (results ?? []).map { ($0.id, $0) })
+        let matchingRows = sideChats.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || matches[$0.id.chat] != nil }
+        let pinnedIDs = workspace.pinnedCodexChatIDs(for: agent.id) ?? []
+        let pinned = catalog == .current && query.isEmpty ? pinnedIDs.compactMap { id in matchingRows.first { $0.id.chat == id } } : []
+        let unpinned = matchingRows.filter { !pinned.contains($0) }
         let status = Dictionary(uniqueKeysWithValues: workspace.inboxRows.map { ($0.chat, $0.reason) })
+        let searching = isCodex && !query.isEmpty && results == nil && searchFailure == nil
 
         return LazyVStack(alignment: .leading, spacing: 16) {
             if let failure {
@@ -170,21 +219,42 @@ struct ChatPicker: View {
                 .padding(.horizontal, 12)
             }
 
-            if !sideChats.isEmpty {
-                LazyVStack(spacing: 2) {
-                    ForEach(sideChats) { chat in
-                        chatRow(chat, status: status[chat.id])
+            if let searchFailure, !query.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(searchFailure, systemImage: "exclamationmark.circle").foregroundStyle(ChatTheme.warning)
+                    Button("Retry search") { searchAttempt += 1 }
+                }
+                .font(.footnote)
+                .padding(.horizontal, 12)
+            }
+
+            if !pinned.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    Text("Pinned")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .accessibilityAddTraits(.isHeader)
+                    ForEach(pinned) { chat in
+                        chatRow(chat, status: status[chat.id], pinned: true)
                     }
                 }
             }
 
-            if loading && sideChats.isEmpty {
-                ProgressView("Loading chats…")
+            if !unpinned.isEmpty {
+                LazyVStack(spacing: 2) {
+                    ForEach(unpinned) { chat in
+                        chatRow(chat, status: status[chat.id], snippet: matches[chat.id.chat]?.snippet)
+                    }
+                }
+            }
+
+            if searching || loading && matchingRows.isEmpty {
+                ProgressView(searching ? "Searching chats…" : "Loading chats…")
                     .font(.subheadline)
                     .padding(.horizontal, 12)
-            } else if failure == nil && sideChats.isEmpty {
+            } else if failure == nil && searchFailure == nil && matchingRows.isEmpty {
                 if query.isEmpty {
-                    Text("No side chats yet.")
+                    Text(catalog == .archived ? "No archived chats." : isCodex ? "No chats yet." : "No side chats yet.")
                         .font(.subheadline)
                         .foregroundStyle(ChatTheme.muted)
                         .padding(.horizontal, 12)
@@ -193,7 +263,7 @@ struct ChatPicker: View {
                         .accessibilityIdentifier("chat-picker-no-results")
                 }
             }
-            if agent.id == WorkspaceState.localID, query.isEmpty {
+            if agent.id == WorkspaceState.localID, attachedTo == nil, catalog == .current, query.isEmpty {
                 Button("Watch desktop turn", systemImage: "desktopcomputer") { openRoute(.init(workspace: agent.id)) }
                     .font(.subheadline)
                     .frame(minHeight: 44)
@@ -203,16 +273,86 @@ struct ChatPicker: View {
         }
     }
 
-    private func chatRow(_ chat: WorkspaceVisit, status: AttentionReason?) -> some View {
+    private var displayedChats: [WorkspaceVisit] {
+        guard isCodex else { return workspace.sideChats(for: agent.id) }
+        if let attachedTo { return workspace.linkedCodexChats(to: attachedTo.id, archived: catalog == .archived) }
+        if catalog == .archived {
+            return workspace.archivedCodexChats(for: agent.id).filter { $0.attachedToThreadID == nil }.map {
+                .init(id: .init(workspace: agent.id, chat: $0.id), title: $0.title)
+            }
+        }
+        return workspace.knownChats.filter { $0.id.workspace == agent.id && $0.attachedTo == nil }.map { chat in
+            .init(id: chat.id, title: workspace.codexChatTitle(for: chat.id) ?? chat.title)
+        }
+    }
+
+    @ViewBuilder
+    private func chatRow(_ chat: WorkspaceVisit, status: AttentionReason?, snippet: String? = nil, pinned: Bool = false) -> some View {
+        if isCodex {
+            HStack(spacing: 2) {
+                if catalog == .archived {
+                    Button { archivedPreview = chat } label: {
+                        WorkspaceRow(title: chat.title, subtitle: snippet ?? "", symbol: "archivebox")
+                            .padding(.horizontal, 8)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("archived-codex-chat-\(chat.id.chat)")
+                } else {
+                    chatLink(chat, status: status, snippet: snippet, symbol: pinned ? "pin" : "bubble.left")
+                        .contextMenu { managementButtons(chat) }
+                }
+                if workspace.managingCodexChats.contains(chat.id) {
+                    ProgressView().controlSize(.small)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel("Updating \(chat.title)")
+                } else if catalog == .archived {
+                    Button("Restore chat", systemImage: "arrow.uturn.backward") {
+                        chatActions.perform(.restore, chat: chat.id, workspace: workspace) { _ in }
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("Restore \(chat.title)")
+                    .accessibilityIdentifier("restore-codex-chat-\(chat.id.chat)")
+                } else {
+                    Menu { managementButtons(chat) } label: {
+                        Image(systemName: "ellipsis")
+                            .foregroundStyle(ChatTheme.muted)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Actions for \(chat.title)")
+                    .accessibilityIdentifier("codex-chat-row-actions-\(chat.id.chat)")
+                }
+            }
+        } else {
+            chatLink(chat, status: status, snippet: nil, symbol: "bubble.left")
+                .contextMenu { FollowUpButton(chat: chat.id, title: chat.title) }
+        }
+    }
+
+    private func chatLink(_ chat: WorkspaceVisit, status: AttentionReason?, snippet: String?, symbol: String) -> some View {
         Button {
-            openRoute(.init(workspace: agent.id, chat: chat.id.chat))
+            if workspace.isMainChat(chat.id) { openRoute(.init(workspace: agent.id, opensMainChat: true)) }
+            else { openRoute(.init(workspace: agent.id, chat: chat.id.chat)) }
         } label: {
-            WorkspaceRow(title: chat.title, subtitle: status == .followUp ? "" : status?.title ?? "", symbol: "bubble.left")
+            WorkspaceRow(title: chat.title, subtitle: snippet ?? rowDetail(for: chat, status: status), symbol: symbol)
                 .padding(.horizontal, 8)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("sidebar-chat-\(chat.id.chat)")
-        .contextMenu { FollowUpButton(chat: chat.id, title: chat.title) }
+    }
+
+    private func rowDetail(for chat: WorkspaceVisit, status: AttentionReason?) -> String {
+        if let status, status != .followUp { return status.title }
+        return isCodex && workspace.isMainChat(chat.id) ? "Main Chat" : ""
+    }
+
+    @ViewBuilder
+    private func managementButtons(_ chat: WorkspaceVisit) -> some View {
+        CodexChatActionButtons(chat: chat, actions: chatActions) { id in
+            openRoute(.init(workspace: agent.id, chat: id))
+        }
+        FollowUpButton(chat: chat.id, title: chat.title)
     }
 
     private func loadChats() async {
@@ -220,12 +360,25 @@ struct ChatPicker: View {
         failure = nil
         defer { loading = false }
         if isCodex, let endpoint = workspace.codexEndpoint(for: agent.id) {
+            let selected = catalog
+            let revision = workspace.codexCatalogRevision(for: agent.id)
             let client = endpoint.makeClient()
             do {
-                let chats = try await client.listSavedChats()
+                let chats: [CodexChatSummary]
+                if let attachedTo { chats = try await client.listAttachedChats(to: attachedTo.id.chat, archived: selected == .archived) }
+                else { chats = try await client.listSavedChats(archived: selected == .archived) }
                 try Task.checkCancellation()
-                if let first = chats.first { workspace.useCodexMainChat(first.id, workspaceID: agent.id) }
-                workspace.rememberCodexCatalog(chats, workspaceID: agent.id)
+                if selected == .archived {
+                    workspace.rememberCodexArchive(chats, workspaceID: agent.id, revision: revision)
+                } else {
+                    workspace.rememberCodexCatalog(chats, workspaceID: agent.id, revision: revision)
+                    if attachedTo == nil {
+                        if revision == workspace.codexCatalogRevision(for: agent.id), let first = chats.first {
+                            workspace.useCodexMainChat(first.id, workspaceID: agent.id)
+                        }
+                        await workspace.refreshCodexPins(for: agent.id, force: true)
+                    }
+                }
             } catch {
                 if !Task.isCancelled { failure = error.localizedDescription }
             }
@@ -238,8 +391,38 @@ struct ChatPicker: View {
         }
     }
 
+    private func searchChats(_ request: SearchRequest) async {
+        guard isCodex, !request.query.isEmpty, let endpoint = workspace.codexEndpoint(for: agent.id) else { return }
+        searchFailure = nil
+        let client = endpoint.makeClient()
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let archived = request.catalog == .archived
+            let result = try await client.searchSavedChats(request.query, archived: archived, attachedTo: attachedTo?.id.chat)
+            if !Task.isCancelled, request == searchRequest {
+                searchResponse = (request, result)
+                let chats = result.map(\.chat)
+                if archived { workspace.rememberCodexArchive(chats, workspaceID: agent.id, revision: request.revision) }
+                else { workspace.rememberCodexCatalog(chats, workspaceID: agent.id, revision: request.revision) }
+            }
+        } catch {
+            if !Task.isCancelled, request == searchRequest { searchFailure = error.localizedDescription }
+        }
+        await client.close()
+    }
+
     private func createChat() async {
         defer { creating = false }
+        if let attachedTo {
+            do {
+                if let chat = try await workspace.performCodexChatAction(.link, chat: attachedTo.id), !Task.isCancelled {
+                    openRoute(.init(workspace: agent.id, chat: chat.id))
+                }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+            return
+        }
         guard let model = workspace.agentChatModel(for: agent.id) else {
             failure = "Unlock this device or pair the remote again."
             return

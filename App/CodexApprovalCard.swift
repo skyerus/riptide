@@ -1,0 +1,133 @@
+import RiptideCore
+import SwiftUI
+
+struct CodexApprovalCard: View {
+    let approval: CodexChatApproval
+    let responding: Bool
+    let submit: (CodexChatApproval, CodexApprovalDecision) -> Void
+    @State private var confirmSession = false
+    @State private var sessionScope: CodexChatApproval?
+    @State private var reviewFiles = false
+
+    private var title: String {
+        switch approval.kind {
+        case .command: "Command approval"
+        case .network: "Network access approval"
+        case .files: "File change approval"
+        case .input: "Input requested"
+        case .host: "Approval requested"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(ChatTheme.attention)
+            if let command = approval.command { CodePreview(source: command, language: "shell") }
+            if let cwd = approval.cwd { Text(verbatim: cwd).font(.caption).foregroundStyle(.secondary) }
+            if let network = approval.network {
+                LabeledContent("Host") { Text(verbatim: network.host).textSelection(.enabled) }
+                    .font(.footnote.monospaced())
+                    .accessibilityLabel("Host")
+                    .accessibilityValue(network.host)
+                    .accessibilityIdentifier("codex-approval-network-host")
+                LabeledContent("Protocol", value: network.transport)
+                    .font(.footnote)
+                    .accessibilityLabel("Protocol")
+                    .accessibilityValue(network.transport)
+                    .accessibilityIdentifier("codex-approval-network-protocol")
+            }
+            if let root = approval.grantRoot {
+                LabeledContent("Requested write root") { Text(verbatim: root).textSelection(.enabled) }
+                    .font(.footnote.monospaced())
+            }
+            if let files = approval.fileChanges {
+                Button("Review changes (\(files.count))") { reviewFiles = true }.buttonStyle(.bordered)
+                    .accessibilityIdentifier("codex-approval-review-files")
+            }
+            if let reason = approval.reason { Text(verbatim: reason).font(.footnote) }
+            if !approval.canAllow && !approval.decisions.contains(.acceptForSession) {
+                Text(approval.isInput ? "Answer this request in Codex on the host." : "Review this action in Codex on the host.")
+                    .font(.footnote)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack { actions }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading) { actions }
+            }
+            .disabled(responding)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .contentPanel()
+        .alert("Allow for this chat?", isPresented: $confirmSession, presenting: sessionScope) { scope in
+            Button("Confirm chat access") { submit(scope, .acceptForSession) }
+            Button("Keep asking", role: .cancel) {}
+        } message: { scope in
+            switch scope.kind {
+            case .network: Text("Codex may access this host again during this chat.")
+            case .files: Text("Codex may edit these files again during this chat.")
+            default: Text("Codex may run this command again during this chat.")
+            }
+        }
+        .sheet(isPresented: $reviewFiles) {
+            if let files = approval.fileChanges {
+                CodexApprovalFileChanges(files: files)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        ForEach(approval.decisions, id: \.self) { decision in
+            Button(label(for: decision), role: decision == .cancel ? .destructive : nil) {
+                if decision == .acceptForSession {
+                    sessionScope = approval
+                    confirmSession = true
+                } else {
+                    submit(approval, decision)
+                }
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("codex-approval-\(decision.rawValue)")
+        }
+    }
+
+    private func label(for decision: CodexApprovalDecision) -> String {
+        switch decision {
+        case .accept: "Allow once"
+        case .acceptForSession: "Allow for this chat"
+        case .decline: "Decline"
+        case .cancel: "Cancel request"
+        }
+    }
+}
+
+private struct CodexApprovalFileChanges: View {
+    @Environment(\.dismiss) private var dismiss
+    let files: [CodexChatApproval.FileChange]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(file.operation.rawValue.capitalized).font(.caption.weight(.semibold))
+                            Text(verbatim: file.path).font(.footnote.monospaced()).textSelection(.enabled)
+                            if let destination = file.destination {
+                                LabeledContent("Move to") { Text(verbatim: destination).textSelection(.enabled) }
+                                    .font(.footnote.monospaced())
+                            }
+                            CodePreview(source: file.diff, language: file.operation == .update ? "diff" : "text")
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("Proposed file changes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+}

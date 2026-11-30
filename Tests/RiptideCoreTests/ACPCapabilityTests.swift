@@ -364,6 +364,143 @@ struct ACPCapabilityTests {
         await client.close()
     }
 
+    @Test func codexApprovalChoicesUseTheNativeScope() {
+        let command: JSON = ["turnId": "turn", "itemId": "exec", "cwd": "/project", "command": "echo fixture"]
+        let method = "item/commandExecution/requestApproval"
+        #expect(CodexChatApproval(method: method, params: command).decisions == [.accept, .decline])
+        let advertised: JSON = .array(["accept", "acceptForSession", "cancel",
+                                      ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": .array(["echo"])]]])
+        let native: JSON = ["turnId": "turn", "itemId": "exec", "cwd": "/project", "command": "echo fixture",
+                            "availableDecisions": advertised]
+        #expect(CodexChatApproval(method: method, params: native).decisions == [.accept, .acceptForSession, .cancel])
+        let malformed: JSON = ["command": "echo fixture", "availableDecisions": "accept"]
+        #expect(CodexChatApproval(method: method, params: malformed).decisions.isEmpty)
+
+        for kind: JSON in ["humanCommand", "writeStdin", "futureKind"] {
+            let protected: JSON = ["kind": kind, "command": "echo fixture", "availableDecisions": advertised]
+            #expect(CodexChatApproval(method: method, params: protected).decisions == [.cancel])
+        }
+        let extra: JSON = ["command": "echo fixture", "additionalPermissions": ["network": ["enabled": .boolean(true)]],
+                           "availableDecisions": advertised]
+        #expect(CodexChatApproval(method: method, params: extra).decisions == [.cancel])
+        let network: JSON = ["turnId": "turn", "itemId": "exec", "networkApprovalContext": ["host": "example.test", "protocol": "https"],
+                             "availableDecisions": .array(["acceptForSession", "decline",
+                                                          ["applyNetworkPolicyAmendment": ["network_policy_amendment": [:]]]])]
+        let host = CodexChatApproval(method: method, params: network)
+        #expect(host.kind == .network)
+        #expect(host.network?.host == "example.test")
+        #expect(host.network?.transport == "HTTPS")
+        #expect(host.decisions == [.acceptForSession, .decline])
+        let unadvertisedNetwork: JSON = ["turnId": "turn", "itemId": "exec",
+                                         "networkApprovalContext": ["host": "example.test", "protocol": "https"]]
+        #expect(CodexChatApproval(method: method, params: unadvertisedNetwork).decisions == [.decline])
+        let malformedNetwork: JSON = ["turnId": "turn", "itemId": "exec", "command": "echo fixture",
+                                        "networkApprovalContext": ["host": "example.test", "protocol": "unknown"],
+                                        "availableDecisions": advertised]
+        #expect(CodexChatApproval(method: method, params: malformedNetwork).decisions == [.cancel])
+
+        let fileMethod = "item/fileChange/requestApproval"
+        let file: JSON = ["turnId": "turn", "itemId": "edit"]
+        #expect(CodexChatApproval(method: fileMethod, params: file).decisions == [.decline, .cancel])
+        let grant: JSON = ["turnId": "turn", "itemId": "edit", "grantRoot": "/"]
+        var broader = CodexChatApproval(method: fileMethod, params: grant)
+        broader.fileChanges = CodexChatApproval.FileChange.changes(.array([
+            ["path": "example.txt", "kind": ["type": "add"], "diff": "fixture"]
+        ]))
+        #expect(broader.grantRoot == "/")
+        #expect(broader.decisions == [.decline, .cancel])
+
+        for hostMethod in ["mcpServer/elicitation/request", "item/permissions/requestApproval", "item/tool/call"] {
+            let request = CodexChatApproval(method: hostMethod, params: ["mode": "openai/userVerification", "availableDecisions": advertised])
+            #expect(request.kind == .host)
+            #expect(request.decisions.isEmpty)
+        }
+    }
+
+    @Test func codexApprovalRepliesStayBoundToCurrentDecisionAndReviewedPatch() async throws {
+        let chat: JSON = ["id": "selected", "cwd": "/disposable"]
+        let fileParams: JSON = ["threadId": "selected", "turnId": "current", "itemId": "file-item"]
+        let previousPatch: JSON = .array([["path": "/disposable/before.txt", "kind": ["type": "add"], "diff": "Before"]])
+        let finalPatch: JSON = .array([["path": "/disposable/after.txt", "kind": ["type": "update", "move_path": "/disposable/renamed.txt"],
+                                       "diff": "@@ -1 +1 @@\n-Before\n+After"]])
+        let command: JSON = ["threadId": "selected", "turnId": "current", "itemId": "network-item",
+                             "networkApprovalContext": ["host": "fixture.test", "protocol": "https"],
+                             "availableDecisions": .array(["acceptForSession", "decline"])]
+        let transport = ScriptedTransport { request in
+            let method = request["method"]?.string
+            if method == "initialized" { return [] }
+            let id = try #require(request["id"])
+            switch method {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read", "thread/resume": return [.reply(id, result: ["thread": chat])]
+            case "thread/turns/list":
+                return [
+                    .request("item/commandExecution/requestApproval", id: .integer(105), params: command),
+                    .request("item/fileChange/requestApproval", id: "file-wire", params: fileParams),
+                    .notification("item/started", params: [
+                        "threadId": "another", "turnId": "current", "item": [
+                            "id": "file-item", "type": "fileChange", "status": "inProgress", "changes": finalPatch
+                        ]
+                    ]),
+                    .reply(id, result: ["data": .array([[
+                        "id": "current", "status": "inProgress", "items": .array([
+                            ["id": "file-item", "type": "fileChange", "status": "inProgress", "changes": previousPatch]
+                        ])
+                    ]])])
+                ]
+            case nil where id == .integer(105):
+                #expect(request["result"]?["decision"] == "acceptForSession")
+                return [
+                    .notification("serverRequest/resolved", params: ["threadId": "selected", "requestId": id]),
+                    .notification("item/fileChange/patchUpdated", params: [
+                        "threadId": "selected", "turnId": "current", "itemId": "file-item", "changes": finalPatch
+                    ])
+                ]
+            case nil where id == "file-wire":
+                #expect(request["result"]?["decision"] == "cancel")
+                return [.notification("turn/completed", params: [
+                    "threadId": "selected", "turn": ["id": "current", "status": "interrupted"]
+                ])]
+            default:
+                Issue.record("Unexpected approval request")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        _ = try await client.openSavedChat("selected")
+        var events = client.chatEvents.makeAsyncIterator()
+        guard case .approval(let network) = try await events.next(),
+              case .approval(let missing) = try await events.next(),
+              case .approval(let before) = try await events.next() else {
+            Issue.record("Expected a network request and matching file approval context")
+            return
+        }
+        #expect(network.kind == .network)
+        #expect(missing.id == before.id)
+        #expect(missing.decisions == [.decline, .cancel])
+        #expect(before.fileChanges?.map(\.path) == ["/disposable/before.txt"])
+        #expect(before.decisions == [.accept, .acceptForSession, .decline, .cancel])
+        await #expect(throws: CodexLiveError.expiredApproval) { try await client.answer(network, decision: .accept) }
+        try await client.answer(network, decision: .acceptForSession)
+        guard case .approvalResolved(let resolved) = try await events.next(),
+              case .approval(let after) = try await events.next() else {
+            Issue.record("Expected confirmation and the updated patch")
+            return
+        }
+        #expect(resolved == network.id)
+        #expect(after.id == before.id)
+        #expect(after.fileChanges?.first?.destination == "/disposable/renamed.txt")
+        await #expect(throws: CodexLiveError.expiredApproval) { try await client.answer(before, decision: .accept) }
+        try await client.answer(after, decision: .cancel)
+        guard case .approvalResolved(let fileResolved) = try await events.next() else {
+            Issue.record("Expected the completed turn to expire the pending request")
+            return
+        }
+        #expect(fileResolved == after.id)
+        await #expect(throws: CodexLiveError.expiredApproval) { try await client.answer(after, decision: .decline) }
+        await client.close()
+    }
+
     @Test func aSavedCodexChatCannotReopenAfterAccountSwitch() async throws {
         let transport = ScriptedTransport { request in
             let method = request["method"]?.string
@@ -1034,7 +1171,261 @@ struct ACPCapabilityTests {
     }
 }
 
-private struct ScriptedTransport: ACPTransport {
+struct CodexWorkflowTests {
+    private static let thread: JSON = ["id": "workflow", "cwd": "/disposable"]
+
+    @Test func restoresAndPaginatesTranscriptWithIndependentArtifactIDs() async throws {
+        let transport = ScriptedTransport { packet in
+            let method = packet["method"]?.string
+            if method == "initialized" { return [] }
+            let id = try #require(packet["id"])
+            let params = packet["params"]
+            switch method {
+            case "initialize":
+                return [.reply(id, result: [:])]
+            case "thread/read", "thread/resume":
+                return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/turns/list":
+                #expect(params?["threadId"] == "workflow")
+                #expect(params?["limit"] == .integer(30))
+                #expect(params?["itemsView"] == "full")
+                #expect(params?["sortDirection"] == "desc")
+                switch params?["cursor"]?.string {
+                case nil:
+                    return [.reply(id, result: ["nextCursor": "older", "data": .array([
+                        ["id": "latest", "status": "inProgress"],
+                        ["id": "review", "status": "completed", "items": .array([
+                            ["type": "userMessage", "id": "shared", "content": .array([["type": "text", "text": "Review main"]])],
+                            ["type": "enteredReviewMode", "id": "shared", "review": "changes against main"],
+                            ["type": "exitedReviewMode", "id": "shared", "review": "No findings."]
+                        ])]
+                    ])])]
+                case "older":
+                    return [.reply(id, result: ["nextCursor": "oldest", "data": .array([
+                        ["id": "older-2", "status": "completed"],
+                        ["id": "older-1", "status": "completed", "items": .array([
+                            ["type": "plan", "id": "plan", "text": "Implement after agreement."]
+                        ])]
+                    ])])]
+                default:
+                    #expect(params?["cursor"] == "oldest")
+                    return [.reply(id, result: ["nextCursor": .null, "data": .array([
+                        ["id": "oldest", "status": "completed"]
+                    ])])]
+                }
+            default:
+                Issue.record("Unexpected workflow RPC: \(method ?? "missing")")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        let snapshot = try await client.openSavedChat("workflow")
+        #expect(snapshot.turns.map(\.id) == ["review", "latest"])
+        #expect(snapshot.activeTurnID == "latest")
+        #expect(snapshot.hasOlderTurns)
+        let review = try #require(snapshot.turns.first)
+        #expect(review.entries.map(\.id) == [
+            .message("shared"), .artifact(.reviewTarget, "shared"), .artifact(.reviewResult, "shared")
+        ])
+        #expect(review.replyText == "No findings.")
+        #expect(review.messages.first?.receipt == .seen)
+        let next = try await client.loadOlderSavedChatTurns()
+        #expect(next.hasOlderTurns)
+        #expect(next.turns.map(\.id) == ["older-1", "older-2"])
+        #expect(next.turns.first?.replyText == "Implement after agreement.")
+        let last = try await client.loadOlderSavedChatTurns()
+        #expect(!last.hasOlderTurns)
+        #expect(last.turns.map(\.id) == ["oldest"])
+        #expect(try await client.loadOlderSavedChatTurns().turns.isEmpty)
+        await client.close()
+    }
+
+    @Test(arguments: [true, false])
+    func negotiatesNativePlanModeAndPreservesOrdinaryPromptText(supportsSettingsUpdate: Bool) async throws {
+        let transport = ScriptedTransport { packet in
+            let method = packet["method"]?.string
+            if method == "initialized" { return [] }
+            let id = try #require(packet["id"])
+            let params = packet["params"]
+            switch method {
+            case "initialize":
+                return [.reply(id, result: [:])]
+            case "thread/read", "thread/resume":
+                return [.reply(id, result: ["thread": Self.thread, "model": "test-model", "reasoningEffort": "medium"])]
+            case "thread/turns/list":
+                return [.reply(id, result: ["data": .array([])])]
+            case "collaborationMode/list":
+                return [.reply(id, result: ["data": .array([
+                    ["mode": "default", "name": "Default", "model": .null],
+                    ["mode": "plan", "name": "Plan", "model": .null, "reasoning_effort": "high"]
+                ])])]
+            case "thread/goal/get":
+                return [.failure(id, code: -32601, message: "Method not found")]
+            case "thread/settings/update", "turn/start":
+                #expect(params?["threadId"] == "workflow")
+                #expect(params?["collaborationMode"] == [
+                    "mode": "plan", "settings": ["model": "test-model", "reasoning_effort": "high", "developer_instructions": .null]
+                ])
+                if method == "thread/settings/update" {
+                    return [supportsSettingsUpdate ? .reply(id, result: [:]) : .failure(id, code: -32601, message: "Method not found")]
+                }
+                #expect(params?["input"]?.array == [["type": "text", "text": "Explain /compact and /goal"]])
+                return [.reply(id, result: ["turn": ["id": "plan-turn"]])]
+            default:
+                Issue.record("Unexpected workflow RPC: \(method ?? "missing")")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        _ = try await client.openSavedChat("workflow")
+        await client.discoverSavedChatWorkflow()
+        try await client.setSavedChatMode(.plan)
+        #expect(try await client.sendToSavedChat("Explain /compact and /goal") == .started(turnID: "plan-turn"))
+        await #expect(throws: CodexLiveError.rejected("Goals are unavailable in this chat right now.")) {
+            try await client.changeSavedChatGoal(.create("Ship it."))
+        }
+        await client.close()
+    }
+
+    @Test func sendsExplicitGoalLifecycleMutationsAndReadsRateLimits() async throws {
+        let transport = ScriptedTransport { packet in
+            let method = packet["method"]?.string
+            if method == "initialized" { return [] }
+            let id = try #require(packet["id"])
+            let params = packet["params"]
+            switch method {
+            case "initialize":
+                return [.reply(id, result: [:])]
+            case "thread/read", "thread/resume":
+                return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/turns/list":
+                return [.reply(id, result: ["data": .array([])])]
+            case "collaborationMode/list":
+                return [.reply(id, result: ["data": .array([])])]
+            case "thread/goal/get":
+                return [.reply(id, result: ["goal": .null])]
+            case "thread/goal/set":
+                #expect(params?["threadId"] == "workflow")
+                #expect(params?["origin"] == "user")
+                #expect(params?["tokenBudget"] == nil)
+                let status = try #require(params?["status"])
+                if let objective = params?["objective"] {
+                    #expect(objective == "Finish the migration")
+                    #expect(status == "active")
+                }
+                return [.reply(id, result: ["goal": [
+                    "threadId": "workflow", "objective": "Finish the migration", "status": status,
+                    "tokensUsed": .integer(300), "timeUsedSeconds": .integer(45)
+                ]])]
+            case "thread/goal/clear":
+                #expect(params == ["threadId": "workflow", "origin": "user"])
+                return [.reply(id, result: ["cleared": .boolean(true)])]
+            case "account/rateLimits/read":
+                return [.reply(id, result: [
+                    "rateLimits": ["limitId": "codex"],
+                    "rateLimitsByLimitId": ["codex": [
+                        "limitName": "Codex", "primary": ["usedPercent": .number(28.5), "windowDurationMins": .integer(300)]
+                    ]]
+                ])]
+            default:
+                Issue.record("Unexpected workflow RPC: \(method ?? "missing")")
+                return []
+            }
+        }
+
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        _ = try await client.openSavedChat("workflow")
+        await client.discoverSavedChatWorkflow()
+        try await client.changeSavedChatGoal(.create(" Finish the migration "))
+        try await client.changeSavedChatGoal(.pause)
+        try await client.changeSavedChatGoal(.resume)
+        try await client.changeSavedChatGoal(.clear)
+        let rateLimits = try await client.savedChatRateLimits()
+        #expect(rateLimits.map(\.usedPercent) == [28.5])
+        #expect(rateLimits.first?.durationMinutes == 300)
+
+        await client.close()
+        var iterator = client.chatEvents.makeAsyncIterator()
+        var states: [CodexChatGoal.Status?] = []
+        while states.count < 5, let event = try? await iterator.next() {
+            if case .goal(let goal) = event { states.append(goal?.status) }
+        }
+        #expect(states == [nil, .active, .paused, .active, nil])
+    }
+
+    @Test(arguments: [true, false])
+    func compactionTracksItsTurnOnEitherSideOfAcknowledgment(notifyFirst: Bool) async throws {
+        let transport = ScriptedTransport { packet in
+            let method = packet["method"]?.string
+            if method == "initialized" { return [] }
+            let id = try #require(packet["id"])
+            switch method {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read", "thread/resume": return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/turns/list": return [.reply(id, result: ["data": .array([])])]
+            case "thread/compact/start":
+                #expect(packet["params"] == ["threadId": "workflow"])
+                let started = JSON.notification("turn/started", params: ["threadId": "workflow", "turn": ["id": "compact"]])
+                let reply = JSON.reply(id, result: [:])
+                return notifyFirst ? [started, reply] : [reply, started]
+            case "turn/interrupt":
+                #expect(packet["params"] == ["threadId": "workflow", "turnId": "compact"])
+                return [.reply(id, result: [:])]
+            default:
+                Issue.record("Unexpected workflow RPC: \(method ?? "missing")")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        _ = try await client.openSavedChat("workflow")
+        #expect(try await client.compactSavedChat() == "compact")
+        await #expect(throws: CodexLiveError.rejected("Codex is already working on this chat.")) {
+            try await client.sendToSavedChat("Hold until compaction completes.")
+        }
+        try await client.interruptSavedTurn()
+        await client.close()
+    }
+
+    @Test func startsInlineReviewAndFallsBackToLegacyHistory() async throws {
+        let transport = ScriptedTransport { packet in
+            let method = packet["method"]?.string
+            if method == "initialized" { return [] }
+            let id = try #require(packet["id"])
+            switch method {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read":
+                if packet["params"]?["includeTurns"] == .boolean(true) {
+                    return [.reply(id, result: ["thread": ["id": "workflow", "cwd": "/disposable", "turns": .array([
+                        ["id": "first", "status": "completed"], ["id": "second", "status": "completed"]
+                    ])]])]
+                }
+                return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/resume": return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/turns/list":
+                return [.failure(id, code: -32601, message: "Method not found")]
+            case "review/start":
+                #expect(packet["params"] == ["threadId": "workflow", "delivery": "inline", "target": [
+                    "type": "baseBranch", "branch": "origin/main"
+                ]])
+                return [.reply(id, result: ["reviewThreadId": "workflow", "turn": ["id": "review"]])]
+            default:
+                Issue.record("Unexpected workflow RPC: \(method ?? "missing")")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        let snapshot = try await client.openSavedChat("workflow")
+        #expect(snapshot.turns.map(\.id) == ["first", "second"])
+        #expect(!snapshot.hasOlderTurns)
+        #expect(try await client.startSavedChatReview(.baseBranch("origin/main")) == "review")
+        await #expect(throws: CodexLiveError.rejected("Codex is already working on this chat.")) {
+            try await client.sendToSavedChat("Hold until the review completes.")
+        }
+        await client.close()
+    }
+}
+
+struct ScriptedTransport: ACPTransport {
     let incoming: AsyncThrowingStream<Data, any Error>
     private let output: AsyncThrowingStream<Data, any Error>.Continuation
     private let script: @Sendable (JSON) throws -> [JSON]

@@ -28,6 +28,16 @@ struct PairRemoteScreen: View {
     @State private var copiedKey = false
     @State private var failure: String?
     @State private var pairing: Task<Void, Never>?
+    @State private var projectPairing: ProjectPairingChoice?
+    @State private var showLegacyPath = false
+    @State private var legacyNotice = false
+    @State private var codeInput: CodexPairingCodeInput?
+    @State private var importedCode = false
+
+    private struct ProjectPairingChoice {
+        let host: CodexRemoteHost
+        let projects: [CodexProject]
+    }
 
     init(store: RemoteStore, initialKind: RemoteKind? = nil) {
         self.store = store
@@ -41,50 +51,10 @@ struct PairRemoteScreen: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Agent") {
-                    Picker("Backend", selection: $kind) {
-                        ForEach(RemoteKind.allCases) { kind in
-                            Text(kind.name).tag(kind)
-                        }
-                    }
-                    .onChange(of: kind) { _, kind in transport = .preferred(for: kind) }
-                    TextField("Name", text: $name)
-                    if usesACP {
-                        Picker("Connection", selection: $transport) {
-                            ForEach(PairTransport.allCases) { option in Text(option.rawValue).tag(option) }
-                        }
-                        .accessibilityIdentifier("pair-transport")
-                    }
-                }
-                Section {
-                    TextField(usesSSH ? "ssh://user@host.example" : "wss://host.example/agent", text: $address)
-                        .keyboardType(.URL)
-                        .accessibilityIdentifier("pair-address")
-                    TextField("Absolute workspace path", text: $workspace)
-                    if usesACP {
-                        TextField("Existing main chat ID", text: $mainID)
-                            .accessibilityIdentifier("pair-main-id")
-                    }
-                    if usesSSH {
-                        TextField("SSH host fingerprint (SHA256:…)", text: $sshFingerprint)
-                            .accessibilityIdentifier("pair-ssh-fingerprint")
-                        Button(copiedKey ? "Public key copied" : "Copy SSH public key", systemImage: "doc.on.doc") {
-                            UIPasteboard.general.string = sshIdentity.publicKey
-                            copiedKey = true
-                        }
-                        .accessibilityIdentifier("pair-ssh-public-key")
-                    } else {
-                        SecureField("Host pairing token", text: $token)
-                            .accessibilityIdentifier("pair-token")
-                    }
-                } header: {
-                    Text(usesSSH ? "ACP over SSH" : usesACP ? "Private ACP endpoint" : "Private App Server endpoint")
-                } footer: {
-                    if usesSSH {
-                        Text("On the server, authorize this public key for a forced ACP command. Verify the server’s host fingerprint separately. Your device key stays in Keychain.")
-                    } else {
-                        Text("Use a TLS endpoint you control over your private network. The host token goes in this device’s Keychain; it isn’t a model API key.")
-                    }
+                if let projectPairing {
+                    projectChoices(projectPairing)
+                } else {
+                    credentials
                 }
                 if let failure {
                     Text(failure)
@@ -92,26 +62,166 @@ struct PairRemoteScreen: View {
                         .accessibilityIdentifier("pair-error")
                 }
             }
+            .disabled(pairing != nil)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
-            .navigationTitle("Pair remote")
+            .navigationTitle(projectPairing == nil ? "Pair remote" : "Choose a project")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { pairing?.cancel(); dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(pairing == nil ? "Pair" : "Pairing…") { pair() }
-                        .disabled(pairing != nil)
+                    if projectPairing == nil {
+                        Button(pairing == nil ? (usesACP || showLegacyPath ? "Pair" : "Continue") : "Connecting…") { pair() }
+                            .disabled(pairing != nil)
+                            .accessibilityIdentifier("pair-submit")
+                    }
                 }
+            }
+            .sheet(item: $codeInput) { input in
+                CodexPairingCodeSheet(input: input, onImport: importCode)
             }
             .onDisappear { pairing?.cancel() }
         }
     }
 
+    @ViewBuilder
+    private var credentials: some View {
+        Section("Agent") {
+            Picker("Backend", selection: $kind) {
+                ForEach(RemoteKind.allCases) { kind in
+                    Text(kind.name).tag(kind)
+                }
+            }
+            .onChange(of: kind) { _, kind in
+                transport = .preferred(for: kind)
+                if importedCode {
+                    address = ""
+                    name = ""
+                    token = ""
+                    importedCode = false
+                }
+                showLegacyPath = false
+                legacyNotice = false
+                failure = nil
+            }
+            TextField(usesACP || showLegacyPath ? "Name" : "Host name", text: $name)
+                .accessibilityIdentifier("pair-name")
+            if usesACP {
+                Picker("Connection", selection: $transport) {
+                    ForEach(PairTransport.allCases) { option in Text(option.rawValue).tag(option) }
+                }
+                .accessibilityIdentifier("pair-transport")
+            }
+        }
+        if kind == .codex {
+            Section {
+                if CodexPairingCodeInput.supportsCamera {
+                    Button("Scan pairing code", systemImage: "qrcode.viewfinder") { codeInput = .scan }
+                        .accessibilityIdentifier("pair-code-scan")
+                }
+                Button("Enter pairing code", systemImage: "keyboard") { codeInput = .enter }
+                    .accessibilityIdentifier("pair-code-enter")
+            } footer: {
+                if importedCode {
+                    Text("Pairing details imported. Review the host and continue.")
+                        .accessibilityIdentifier("pair-code-imported")
+                }
+            }
+        }
+        Section {
+            TextField(usesSSH ? "ssh://user@host.example" : "wss://host.example/agent", text: $address)
+                .keyboardType(.URL)
+                .accessibilityIdentifier("pair-address")
+            if usesACP || showLegacyPath {
+                TextField("Absolute workspace path", text: $workspace)
+                    .accessibilityIdentifier("pair-workspace")
+            }
+            if usesACP {
+                TextField("Existing main chat ID", text: $mainID)
+                    .accessibilityIdentifier("pair-main-id")
+            }
+            if usesSSH {
+                TextField("SSH host fingerprint (SHA256:…)", text: $sshFingerprint)
+                    .accessibilityIdentifier("pair-ssh-fingerprint")
+                Button(copiedKey ? "Public key copied" : "Copy SSH public key", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = sshIdentity.publicKey
+                    copiedKey = true
+                }
+                .accessibilityIdentifier("pair-ssh-public-key")
+            } else {
+                SecureField("Host pairing token", text: $token)
+                    .privacySensitive()
+                    .accessibilityIdentifier("pair-token")
+            }
+        } header: {
+            Text(usesSSH ? "ACP over SSH" : usesACP ? "Private ACP endpoint" : "Private App Server endpoint")
+        } footer: {
+            if usesSSH {
+                Text("On the server, authorize this public key for a forced ACP command. Verify the server’s host fingerprint separately. Your device key stays in Keychain.")
+            } else {
+                Text("Use a TLS endpoint you control over your private network. The host token goes in this device’s Keychain; it isn’t a model API key.")
+            }
+        }
+        if !usesACP {
+            Section {
+                Button(showLegacyPath ? "Choose a Codex project instead" : "Pair a workspace path instead") {
+                    showLegacyPath.toggle()
+                    legacyNotice = false
+                    failure = nil
+                }
+            } footer: {
+                if legacyNotice { Text("This App Server can pair by workspace path. Update Codex on the host to browse its projects.") }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func projectChoices(_ choice: ProjectPairingChoice) -> some View {
+        Section {
+            ForEach(choice.projects) { project in
+                Button { finishProjectPairing(choice, project: project) } label: { CodexProjectRow(project: project) }
+                    .accessibilityIdentifier("pair-project-\(project.id)")
+            }
+            if choice.projects.isEmpty {
+                Text("There are no projects on this host yet.").foregroundStyle(.secondary)
+            }
+        } header: { Text(choice.host.name) }
+        Section {
+            Button("Pair host", systemImage: "desktopcomputer") { finishProjectPairing(choice, project: nil) }
+                .accessibilityIdentifier("pair-project-host-only")
+            Button("Pair a workspace path instead", systemImage: "folder") {
+                projectPairing = nil
+                showLegacyPath = true
+                failure = nil
+            }
+        }
+    }
+
+    private func importCode(_ code: CodexPairingCode) {
+        address = code.address
+        name = code.name ?? ""
+        token = code.token
+        importedCode = true
+        failure = nil
+    }
+
+    private func finishProjectPairing(_ choice: ProjectPairingChoice, project: CodexProject?) {
+        do {
+            try store.pairCodexHost(choice.host, credential: token.trimmingCharacters(in: .whitespacesAndNewlines), project: project)
+            token = ""
+            dismiss()
+        } catch { failure = error.localizedDescription }
+    }
+
     private func pair() {
         failure = nil
         let secret = usesSSH ? sshIdentity.privateCredential : token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !usesACP && !showLegacyPath {
+            discoverProjects(credential: secret)
+            return
+        }
         guard let profile = RemoteProfile(kind: kind, name: name.isEmpty ? kind.name : name, address: address,
                                           workspace: workspace, mainSessionID: mainID,
                                           sshHostFingerprint: usesSSH ? sshFingerprint : nil),
@@ -122,6 +232,32 @@ struct PairRemoteScreen: View {
                 try await store.pair(profile, credential: secret)
                 token = ""
                 dismiss()
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
+
+    private func discoverProjects(credential: String) {
+        let hostName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Codex" : name
+        guard let name = CodexProject.validName(hostName),
+              let endpoint = store.projectEndpoint(address: address, bearer: credential) else {
+            failure = "Enter a secure Codex endpoint and its pairing token."
+            return
+        }
+        let address = address
+        pairing = Task {
+            defer { pairing = nil }
+            do {
+                let catalog = try await endpoint.catalog()
+                try Task.checkCancellation()
+                guard let host = CodexRemoteHost(name: name, address: address, accountFingerprint: catalog.accountFingerprint) else {
+                    throw PairingFailure.invalid
+                }
+                projectPairing = ProjectPairingChoice(host: host, projects: catalog.projects)
+            } catch CodexLiveError.projectCatalogUnavailable {
+                showLegacyPath = true
+                legacyNotice = true
             } catch {
                 if !Task.isCancelled { failure = error.localizedDescription }
             }
