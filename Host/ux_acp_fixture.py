@@ -7,6 +7,7 @@ that its saved session can be replayed by an ordinary ACP host.
 
 import argparse
 import asyncio
+import base64
 import json
 import ssl
 from http import HTTPStatus
@@ -22,8 +23,10 @@ TOKEN = "fixture-" + "x" * 40
 
 
 class Fixture:
-    def __init__(self, omit_list: bool, history_text: str):
+    def __init__(self, omit_list: bool, history_text: str, composer_controls: bool):
         self.omit_list = omit_list
+        self.composer_controls = composer_controls
+        self.fast = False
         self.history = [
             self.chunk("fixture-history", history_text),
         ]
@@ -49,7 +52,26 @@ class Fixture:
         return (params.get("sessionId") == MAIN_SESSION and
                 params.get("cwd") == WORKSPACE)
 
+    def config_options(self):
+        if not self.composer_controls:
+            return []
+        return [
+            {"id": "fixture_model", "type": "select", "category": "model", "name": "Model",
+             "currentValue": "atlas", "options": [
+                 {"value": "atlas", "name": "Atlas"}, {"value": "mini", "name": "Atlas Mini"},
+             ]},
+            {"id": "fixture_fast", "type": "boolean", "category": "speed",
+             "name": "Fast mode", "currentValue": self.fast},
+        ]
+
     async def connection(self, socket):
+        if socket.request.path == "/riptide-dictation":
+            request = json.loads(await socket.recv())
+            expected = base64.b64encode(b"fixture audio").decode()
+            reply = {"text": "Check the rollback steps."} if request == {"audio": expected} else {"error": "invalidAudio"}
+            await socket.send(json.dumps(reply))
+            return
+
         list_enabled = not self.omit_list
         async def send(packet):
             await socket.send(json.dumps(packet))
@@ -67,10 +89,14 @@ class Fixture:
                 if request_id is None or not isinstance(method, str) or not isinstance(params, dict):
                     continue
                 if method == "initialize":
-                    if params.get("protocolVersion") != 1 or params.get("clientCapabilities") != {}:
-                        await send(self.error(request_id, "Expected an ACP v1 initialize request with empty clientCapabilities."))
+                    standard = {"session": {"configOptions": {"boolean": {}}}}
+                    allowed = (standard,) if self.composer_controls else ({}, standard)
+                    if params.get("protocolVersion") != 1 or params.get("clientCapabilities") not in allowed:
+                        await send(self.error(request_id, "Expected ACP v1 and standard client capabilities."))
                         continue
                     capabilities = {"loadSession": True}
+                    if self.composer_controls:
+                        capabilities["_meta"] = {"riptide.app/dictation": 1}
                     if list_enabled:
                         capabilities["sessionCapabilities"] = {"list": {}}
                     await send(self.result(request_id, {"protocolVersion": 1,
@@ -88,7 +114,14 @@ class Fixture:
                         continue
                     for item in self.history:
                         await update(item)
-                    await send(self.result(request_id, {"configOptions": []}))
+                    await send(self.result(request_id, {"configOptions": self.config_options()}))
+                elif method == "session/set_config_option" and self.composer_controls:
+                    if (params.get("sessionId") != MAIN_SESSION or params.get("configId") != "fixture_fast"
+                            or params.get("type") != "boolean" or type(params.get("value")) is not bool):
+                        await send(self.error(request_id, "Expected the paired ACP boolean speed option."))
+                        continue
+                    self.fast = params["value"]
+                    await send(self.result(request_id, {"configOptions": self.config_options()}))
                 elif method == "session/prompt":
                     if params.get("sessionId") != MAIN_SESSION:
                         await send(self.error(request_id, "Expected the paired ACP session ID."))
@@ -116,12 +149,14 @@ class Fixture:
             pass
 
 
-async def run(port_file, tls, omit_list, history_text):
-    fixture = Fixture(omit_list, history_text)
+async def run(port_file, tls, omit_list, history_text, composer_controls):
+    fixture = Fixture(omit_list, history_text, composer_controls)
 
     def authenticate(connection, request):
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             return connection.respond(HTTPStatus.UNAUTHORIZED, "Fixture credential required.\n")
+        if request.path == "/riptide-dictation" and not composer_controls:
+            return connection.respond(HTTPStatus.NOT_FOUND, "Fixture dictation is disabled.\n")
 
     async with serve(fixture.connection, "127.0.0.1", 0, ssl=tls, process_request=authenticate) as server:
         port_file.write_text(str(server.sockets[0].getsockname()[1]), encoding="utf-8")
@@ -137,7 +172,8 @@ if __name__ == "__main__":
                         help="Advertise replay without the optional ACP session/list capability.")
     parser.add_argument("--history", default="Previously saved ACP history.",
                         help="Sanitized replay text used to distinguish independent fixture hosts.")
+    parser.add_argument("--composer-controls", action="store_true", help="Advertise boolean speed and the dictation relay.")
     args = parser.parse_args()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(args.tls_cert, args.tls_key)
-    asyncio.run(run(args.port_file, context, args.omit_session_list, args.history))
+    asyncio.run(run(args.port_file, context, args.omit_session_list, args.history, args.composer_controls))

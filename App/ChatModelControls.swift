@@ -49,9 +49,9 @@ struct FastModeButton: View {
 
     var body: some View {
         if let option = settings.options.first(where: { $0.fastMode != nil }),
-           let enabled = option.fastMode, let standard = option.standardSpeedID {
+           let enabled = option.fastMode, let standard = option.standardSpeedID, let fast = option.fastSpeedID {
             Button {
-                Task { await settings.select(option.id, enabled ? standard : "fast") }
+                Task { await settings.select(option.id, enabled ? standard : fast) }
             } label: {
                 Image(systemName: enabled ? "bolt.fill" : "bolt")
                     .font(.system(size: 17, weight: .semibold))
@@ -407,8 +407,8 @@ private extension SessionConfigOption {
     var pickerTitle: String {
         switch category {
         case .thoughtLevel: "Intelligence"
-        case .serviceTier: "Speed"
-        case .model: name
+        case .speed, .serviceTier: "Speed"
+        case .model, .modelConfig: name
         }
     }
 

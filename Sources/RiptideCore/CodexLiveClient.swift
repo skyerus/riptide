@@ -289,6 +289,8 @@ public actor CodexLiveClient {
             let tier = value == "fast" ? fast : "default"
             params["serviceTier"] = .string(tier)
             settings.serviceTier = tier
+        case .modelConfig, .speed:
+            throw CodexLiveError.invalidResponse
         }
         let revision = settingsRevision
         _ = try await call("thread/settings/update", .object(params))

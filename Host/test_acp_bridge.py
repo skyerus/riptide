@@ -42,12 +42,13 @@ print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVer
 for line in sys.stdin:
     raise AssertionError("The attachment request reached the agent subprocess.")
 """
-        async with bridge_server(0, token, (sys.executable, "-u", "-c", agent)) as server:
+        async with bridge_server(0, token, (sys.executable, "-u", "-c", agent), "/codex/auth.json") as server:
             address = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/acp"
             async with connect(address, additional_headers={"Authorization": f"Bearer {token}"}) as socket:
                 await socket.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
                 initialized = json.loads(await socket.recv())
                 self.assertEqual(initialized["result"]["agentCapabilities"]["_meta"]["riptide.app/attachments"], 1)
+                self.assertEqual(initialized["result"]["agentCapabilities"]["_meta"]["riptide.app/dictation"], 1)
                 data = b"%PDF-example"
                 await socket.send(json.dumps({
                     "jsonrpc": "2.0", "id": 2, "method": STAGE_ATTACHMENTS,

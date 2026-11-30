@@ -28,6 +28,7 @@ final class UniversalAgentUITests: XCTestCase {
         let acpHistory = app.staticTexts["The release draft is ready to review."]
         XCTAssertTrue(acpHistory.waitForExistence(timeout: 12))
         XCTAssertFalse(app.buttons["native-call-in-chat"].exists)
+        XCTAssertFalse(app.buttons["dictation-start"].exists)
 
         let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 8))
@@ -66,22 +67,44 @@ final class UniversalAgentUITests: XCTestCase {
     }
 
     @MainActor
-    func testPairsDevinCLIPresetThroughACP() throws {
+    func testDevinCLISharesNativeFastModeAndDictation() throws {
         guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UNIVERSAL_AGENT_DEVIN_PORT"] else {
             throw XCTSkip("Start the trusted loopback ACP fixture for the Devin CLI preset.")
         }
         continueAfterFailure = false
-        let app = freshApp()
+        let app = freshApp(relayAudio: true)
         pair(app, connect: "connect-devinCLI", name: "Devin CLI", port: port, first: true)
         open(app, agent: "Devin CLI")
         XCTAssertTrue(app.staticTexts["Devin CLI saved history."].waitForExistence(timeout: 12))
+        let fast = app.buttons["fast-mode"]
+        XCTAssertTrue(fast.waitForExistence(timeout: 8))
+        XCTAssertEqual(fast.value as? String, "Off")
+        fast.tap()
+        XCTAssertTrue(waitForValue("On", in: fast))
+
+        let dictate = app.buttons["dictation-start"]
+        XCTAssertTrue(dictate.waitForExistence(timeout: 8))
+        dictate.tap()
+        let stop = app.buttons["dictation-stop"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        stop.tap()
+        let composer = app.textViews["chat-composer"]
+        XCTAssertTrue(waitForValue("Check the rollback steps.", in: composer))
+        capture(app, named: "agent-composer-parity")
     }
 
     @MainActor
-    private func freshApp() -> XCUIApplication {
+    private func waitForValue(_ value: String, in element: XCUIElement) -> Bool {
+        let expected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: element)
+        return XCTWaiter.wait(for: [expected], timeout: 8) == .completed
+    }
+
+    @MainActor
+    private func freshApp(relayAudio: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launchEnvironment["RIPTIDE_DEMO"] = "0"
+        if relayAudio { app.launchEnvironment["RIPTIDE_DICTATION_RELAY_FIXTURE"] = "1" }
         app.launch()
         return app
     }

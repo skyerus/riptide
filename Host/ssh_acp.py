@@ -30,15 +30,17 @@ REQUESTS = {
     "session/prompt": {"sessionId", "prompt"},
     "_riptide/session/steer": {"sessionId", "text", "admissionId"},
     "session/cancel": {"sessionId"},
-    "session/set_config_option": {"sessionId", "configId", "value"},
+    "session/set_config_option": {"sessionId", "configId", "type", "value"},
 }
+BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
+CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
 
 
 def rpc_id(value):
     return type(value) in (int, str)
 
 
-def advertise_attachments(packet):
+def advertise_host_capabilities(packet, *, dictation_enabled=False):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -49,6 +51,10 @@ def advertise_attachments(packet):
     if not isinstance(metadata, dict):
         metadata = capabilities["_meta"] = {}
     metadata["riptide.app/attachments"] = 1
+    if dictation_enabled:
+        metadata["riptide.app/dictation"] = 1
+    else:
+        metadata.pop("riptide.app/dictation", None)
     return True
 
 
@@ -193,7 +199,32 @@ def prompt_block(block):
     return len(data) <= MAX_ATTACHMENT_BYTES and data.startswith(signature)
 
 
-def admitted(packet, workspace, pending):
+def advertised_settings(options):
+    settings = {}
+    for option in options[:64]:
+        if not isinstance(option, dict) or not isinstance(option.get("id"), str):
+            continue
+        option_id = option["id"]
+        category = option.get("category")
+        if not (isinstance(category, str) and (category in CHAT_SETTING_CATEGORIES
+                or (category, option_id) == ("other", "service_tier"))):
+            continue
+        if category == "speed" and option.get("type") == "boolean":
+            settings[option_id] = (bool, (False, True))
+        elif option.get("type") == "select" and isinstance(option.get("options"), list):
+            choices = set()
+            for entry in option["options"]:
+                if not isinstance(entry, dict):
+                    continue
+                group = entry.get("options", [entry])
+                if isinstance(group, list):
+                    choices.update(item["value"] for item in group
+                                   if isinstance(item, dict) and isinstance(item.get("value"), str))
+            settings[option_id] = (str, choices)
+    return settings
+
+
+def admitted(packet, workspace, pending, session_settings=None):
     if not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0":
         return False
     method = packet.get("method")
@@ -216,9 +247,15 @@ def admitted(packet, workspace, pending):
         if params.get("protocolVersion") != 1:
             return False
         capabilities = params.get("clientCapabilities")
+        if not isinstance(capabilities, dict):
+            return False
+        if "session" in capabilities:
+            if capabilities["session"] != BOOLEAN_CONFIG_CAPABILITY:
+                return False
+            capabilities = {key: value for key, value in capabilities.items() if key != "session"}
         if capabilities == {}:
             return True
-        if not isinstance(capabilities, dict) or capabilities.keys() != {"_meta"}:
+        if capabilities.keys() != {"_meta"}:
             return False
         metadata = capabilities["_meta"]
         return (isinstance(metadata, dict)
@@ -245,6 +282,19 @@ def admitted(packet, workspace, pending):
     if method != "session/new" and not isinstance(params.get("sessionId"), str):
         return False
     if method == "session/set_config_option":
+        config_id, value = params.get("configId"), params.get("value")
+        if not isinstance(config_id, str):
+            return False
+        kind = params.get("type", "select")
+        expected_type = bool if kind == "boolean" else str
+        if kind not in ("boolean", "select") or type(value) is not expected_type:
+            return False
+        settings = (session_settings or {}).get(params["sessionId"])
+        if settings is not None:
+            allowed = settings.get(config_id)
+            return allowed is not None and allowed[0] is expected_type and value in allowed[1]
+        if expected_type is bool:
+            return False
         if params.get("configId") == "service_tier":
             return (isinstance(params.get("value"), str) and
                     params["value"] in ("normal", "fast", "auto", "cold", "ultrafast"))
@@ -261,7 +311,7 @@ def admitted(packet, workspace, pending):
 
 
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
-                profile_state=None, attention_scope=None):
+                profile_state=None, attention_scope=None, *, dictation_enabled=False):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
@@ -286,6 +336,8 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
     pending = set()
     openings = {}
     opened = set()
+    config_requests = {}
+    session_settings = {}
     initialize_id = None
     initialized = asyncio.Event()
 
@@ -304,9 +356,11 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             if method == STAGE_ATTACHMENTS and initialized.is_set() and packet.get("jsonrpc") == "2.0":
                 reply = stage_attachments(packet)
                 write(json.dumps(reply).encode() + b"\n")
-            elif admitted(packet, workspace, pending):
+            elif admitted(packet, workspace, pending, session_settings):
                 if method == "initialize":
                     initialize_id = packet["id"]
+                if method in (*SESSION_OPENINGS, "session/set_config_option") and len(config_requests) < 128:
+                    config_requests[packet["id"]] = packet["params"].get("sessionId")
                 if attention_socket:
                     if method in SESSION_OPENINGS and len(openings) < 128:
                         openings[packet["id"]] = packet["params"].get("sessionId")
@@ -337,9 +391,29 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
                 continue
             request_id = packet.get("id")
             if rpc_id(request_id) and "method" not in packet and request_id == initialize_id:
-                if advertise_attachments(packet):
+                if advertise_host_capabilities(packet, dictation_enabled=dictation_enabled):
                     initialized.set()
                 line = json.dumps(packet).encode() + b"\n"
+            if rpc_id(request_id) and "method" not in packet and request_id in config_requests:
+                session_id = config_requests.pop(request_id)
+                result = packet.get("result")
+                if isinstance(result, dict):
+                    session_id = session_id or result.get("sessionId")
+                    if isinstance(session_id, str) and (session_id in session_settings or len(session_settings) < 128):
+                        options = result.get("configOptions")
+                        if isinstance(options, list):
+                            session_settings[session_id] = advertised_settings(options)
+                        else:
+                            session_settings.setdefault(session_id, None)
+            if packet.get("method") == "session/update":
+                params = packet.get("params")
+                if isinstance(params, dict) and isinstance(params.get("sessionId"), str):
+                    session_id = params["sessionId"]
+                    update = params.get("update")
+                    if session_id in session_settings and isinstance(update, dict) and update.get("sessionUpdate") == "config_option_update":
+                        options = update.get("configOptions")
+                        if isinstance(options, list):
+                            session_settings[session_id] = advertised_settings(options)
             if rpc_id(request_id) and "method" not in packet and request_id in openings:
                 held_id = openings.pop(request_id)
                 if isinstance(packet.get("result"), dict):
@@ -492,6 +566,7 @@ if __name__ == "__main__":
         browser_mcp = connector(python, source, home.resolve())
     try:
         asyncio.run(serve(args.workspace, command, browser_mcp, args.attention_socket,
-                          args.pairing_config, args.agent_profile_state, attention_scope))
+                          args.pairing_config, args.agent_profile_state, attention_scope,
+                          dictation_enabled=bool(args.codex_dictation_auth)))
     except (OSError, ValueError):
         parser.exit(1, "The ACP transport closed.\n")

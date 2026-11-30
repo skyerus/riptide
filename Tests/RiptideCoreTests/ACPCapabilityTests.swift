@@ -40,17 +40,18 @@ struct ACPCapabilityTests {
             let id = try #require(request["id"])
             #expect(request["method"] == "initialize")
             let capabilities = request["params"]?["clientCapabilities"]
-            if id == .integer(1) {
+            if id == .integer(1) || id == .integer(2) {
                 #expect(capabilities?["_meta"]?["app.riptide.assistantProgress"] == .boolean(true))
                 #expect(capabilities?["_meta"]?["app.riptide.fastResume"] == .boolean(true))
+                #expect(capabilities?["session"] == (id == .integer(1) ? ["configOptions": ["boolean": [:]]] : nil))
                 return [.failure(id, code: -32602, message: "Unsupported capability")]
             }
-            if id == .integer(2) {
+            if id == .integer(3) {
                 #expect(capabilities == ["_meta": ["app.riptide.assistantProgress": .boolean(true)]])
                 if !supportsProgress { return [.failure(id, code: -32602, message: "Use empty capabilities")] }
             } else {
                 #expect(!supportsProgress)
-                #expect(id == .integer(3))
+                #expect(id == .integer(4))
                 #expect(capabilities == [:])
             }
             return [.reply(id, result: ["protocolVersion": .integer(1), "agentCapabilities": [
@@ -912,7 +913,7 @@ struct ACPCapabilityTests {
             let id = try #require(request["id"])
             switch request["method"]?.string {
             case "initialize":
-                #expect(request["params"]?["clientCapabilities"] == [:])
+                #expect(request["params"]?["clientCapabilities"] == ["session": ["configOptions": ["boolean": [:]]]])
                 return [.reply(id, result: ["protocolVersion": .integer(1), "agentCapabilities": [
                     "loadSession": .boolean(true)
                 ]])]
@@ -930,7 +931,7 @@ struct ACPCapabilityTests {
                 return []
             }
         }
-        let client = ACPClient(transport: transport, requestsAssistantProgress: false)
+        let client = ACPClient(transport: transport, usesLegacyRiptideExtensions: false)
         try await client.validatePairing(sessionID: "pinned-main", cwd: "/paired-workspace")
         await client.close()
     }

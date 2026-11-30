@@ -12,7 +12,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from agent_profile import PROFILE_UPDATE, connector as profile_connector, publish_changes, validate_state
-from ssh_acp import STAGE_ATTACHMENTS, advertise_attachments, rpc_id, stage_attachments
+from ssh_acp import STAGE_ATTACHMENTS, advertise_host_capabilities, rpc_id, stage_attachments
 
 MAX_FRAME = 2 * 1024 * 1024
 DICTATION_PATH = "/riptide-dictation"
@@ -101,7 +101,7 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
                     if packet.get("method") == PROFILE_UPDATE:
                         continue
                     if rpc_id(packet.get("id")) and packet["id"] == initialize_id and "method" not in packet:
-                        if advertise_attachments(packet):
+                        if advertise_host_capabilities(packet, dictation_enabled=bool(dictation_auth)):
                             initialized.set()
                     await socket.send(json.dumps(packet, ensure_ascii=False, separators=(",", ":")))
 

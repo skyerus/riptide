@@ -3,7 +3,9 @@ import Foundation
 public struct SessionConfigOption: Identifiable, Equatable, Sendable {
     public enum Category: String, Sendable {
         case model
+        case modelConfig = "model_config"
         case thoughtLevel = "thought_level"
+        case speed
         case serviceTier = "service_tier"
     }
 
@@ -19,6 +21,7 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
     public let category: Category
     public let currentValue: String
     public let choices: [Choice]
+    var isBoolean = false
 
     public var currentName: String? {
         currentChoice?.name ?? Self.fallbackName(currentValue, category: category)
@@ -27,19 +30,36 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
     public var currentChoice: Choice? { choices.first { $0.id == currentValue } }
 
     public var fastMode: Bool? {
-        guard category == .serviceTier, standardSpeedID != nil, choices.contains(where: { $0.id == "fast" }) else { return nil }
-        return currentValue == "fast"
+        guard let standardSpeedID, let fastSpeedID,
+              [standardSpeedID, fastSpeedID].contains(currentValue) else { return nil }
+        return currentValue == fastSpeedID
     }
 
     public var standardSpeedID: String? {
-        choices.first { $0.id == "normal" || $0.id == "default" }?.id
+        if category == .speed, choices.count == 2 { return choices.first?.id }
+        guard category == .serviceTier else { return nil }
+        return choices.first { $0.id == "normal" || $0.id == "default" }?.id
+    }
+
+    public var fastSpeedID: String? {
+        if category == .speed, choices.count == 2 { return choices.last?.id }
+        guard category == .serviceTier else { return nil }
+        return choices.first { $0.id == "fast" }?.id
     }
 
     static func parse(_ options: [JSON]) -> [Self] {
         options.compactMap { option in
-            guard option["type"] == "select", let id = option["id"]?.string,
+            guard let id = option["id"]?.string,
                   let name = option["name"]?.string, let kind = option["category"]?.string,
-                  let category = Category(rawValue: id == "service_tier" && kind == "other" ? id : kind),
+                  let category = Category(rawValue: id == "service_tier" && kind == "other" ? id : kind) else { return nil }
+            if category == .speed, option["type"] == "boolean", case .boolean(let enabled)? = option["currentValue"] {
+                return Self(id: id, name: name, category: category, currentValue: enabled ? "true" : "false",
+                            choices: [
+                                Choice(id: "false", name: "Off", description: nil, group: nil),
+                                Choice(id: "true", name: "On", description: nil, group: nil),
+                            ], isBoolean: true)
+            }
+            guard option["type"] == "select",
                   let current = option["currentValue"]?.string,
                   let entries = option["options"]?.array else { return nil }
             var values = Set<String>()
@@ -93,7 +113,7 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
             case "none", "minimal", "low", "medium", "high", "max", "ultra": return (name.capitalized, nil)
             default: return (name, nil)
             }
-        case .serviceTier:
+        case .modelConfig, .speed, .serviceTier:
             return (name, nil)
         }
     }
@@ -135,5 +155,7 @@ public struct OpenedSession: Sendable {
     public var nativeSessionKey: String? = nil
     var reportedModelName: String? = nil
     var acceptsImages = false
+    var supportsDictation = false
+    var supportsSteering = false
     var historySnapshot: ChatHistorySnapshot? = nil
 }

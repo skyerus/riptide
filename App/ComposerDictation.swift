@@ -227,7 +227,7 @@ private final class ComposerDictation {
         phase = .preparing
         task = Task {
             #if DEBUG
-            if DictationFixture.transcribe != nil {
+            if DictationFixture.transcribe != nil || DictationFixture.relayAudio != nil {
                 beginRecording()
                 return
             }
@@ -299,7 +299,7 @@ private final class ComposerDictation {
                 let audio: Data
                 do {
                     defer { if let url { try? FileManager.default.removeItem(at: url) } }
-                    audio = try url.map { try Data(contentsOf: $0) } ?? Data()
+                    audio = try url.map { try Data(contentsOf: $0) } ?? DictationFixture.relayAudio ?? Data()
                 }
                 try Task.checkCancellation()
                 let transcript = try await transcribe(audio)
@@ -335,6 +335,15 @@ private final class ComposerDictation {
 }
 
 enum DictationFixture {
+    static let relayAudio: Data? = {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["RIPTIDE_DICTATION_RELAY_FIXTURE"] == "1" {
+            return Data("fixture audio".utf8)
+        }
+        #endif
+        return nil
+    }()
+
     static let recordingLimit: TimeInterval? = {
         #if DEBUG
         let environment = ProcessInfo.processInfo.environment

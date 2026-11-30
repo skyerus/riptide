@@ -385,6 +385,8 @@ public final class AgentChatModel {
         public fileprivate(set) var configOptions: [SessionConfigOption] = []
         fileprivate var reportedModelName: String?
         public fileprivate(set) var acceptsImages = false
+        public fileprivate(set) var supportsDictation = false
+        fileprivate var supportsSteering = false
         public fileprivate(set) var context: ContextUsage?
         public fileprivate(set) var configuring = false
         public fileprivate(set) var configError: String?
@@ -414,7 +416,7 @@ public final class AgentChatModel {
         public var displayTranscript: Transcript { availableHistory.displaying(notificationReply?.entry) }
         public var hasDisplayHistory: Bool { !availableHistory.entries.isEmpty || notificationReply != nil }
         public var canStop: Bool { submittingPrompt }
-        public var canSteer: Bool { submittingPrompt || steerAdmissionID != nil }
+        public var canSteer: Bool { (submittingPrompt && supportsSteering) || steerAdmissionID != nil }
 
         public var modelName: String? {
             configOptions.first { $0.category == .model }?.currentName ?? reportedModelName
@@ -824,13 +826,14 @@ public final class AgentChatModel {
     public func setConfigOption(_ configID: String, value: String, sessionID: String) async {
         guard let client, sessionID == selectedID, let chat = chats[sessionID],
               chat.loaded, !chat.loading, !chat.working, !chat.configuring,
-              chat.configOptions.contains(where: { $0.id == configID && $0.currentValue != value
+              let option = chat.configOptions.first(where: { $0.id == configID && $0.currentValue != value
                   && $0.choices.contains(where: { $0.id == value }) }) else { return }
         chats[sessionID]?.configError = nil
         chats[sessionID]?.configuring = true
         defer { chats[sessionID]?.configuring = false }
         do {
-            let options = try await client.setConfigOption(sessionID: sessionID, configID: configID, value: value)
+            let options = try await client.setConfigOption(sessionID: sessionID, configID: configID, value: value,
+                                                          isBoolean: option.isBoolean)
             chats[sessionID]?.configOptions = options
         } catch {
             chats[sessionID]?.configError = error.localizedDescription
@@ -1272,6 +1275,8 @@ public final class AgentChatModel {
         if let options = opened.configOptions { chat.configOptions = options }
         chat.reportedModelName = opened.reportedModelName
         chat.acceptsImages = opened.acceptsImages
+        chat.supportsDictation = opened.supportsDictation
+        chat.supportsSteering = opened.supportsSteering
         chat.loaded = true
         chat.connectionLost = false
         chats[opened.id] = chat

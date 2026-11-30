@@ -13,6 +13,24 @@ Each paired profile gets its own workspace in Riptide. Main Chat, side chats, an
 
 The Devin CLI and Grok Build presets connect to the installed runtimes. Devin Cloud has a separate REST session API. The hosted Grok Bot and Meta Muse interfaces documented by their providers do not expose a public session API for opening their existing chats. [Devin Cloud API](https://docs.devin.ai/api-reference/overview) · [Grok Bot](https://docs.x.ai/grok-bot/overview) · [Meta Muse](https://about.fb.com/news/2026/11/introducing-muse-in-the-uk-a-personal-ai-agent-you-control/)
 
+## Feature support
+
+| Workflow | Codex | ACP agents |
+| --- | --- | --- |
+| Main Chat, side chats, streaming, stop, approvals and local Inbox | App Server | ACP v1. Chat history and approval replay come from the agent. |
+| Model, intelligence, Fast mode and context usage | App Server settings and usage | Advertised session settings and usage. Fast mode accepts ACP `speed` and the existing `service_tier` options. |
+| Dictation | Codex relay | Any ACP host with an advertised Riptide dictation relay. Older Hermes relays keep their existing route. |
+| Photos, files and rich replies | App Server attachments and shared rendering | Images where the agent advertises support, host staging for binary files, and the shared renderer. Standalone private file transfer is available through the restricted SSH host. |
+| Active follow-ups | Native steering and queue | Steering with a compatible adapter. Otherwise the composer offers Queue during a reply. |
+| Voice calls | Native Codex voice | Hermes and OpenClaw have dedicated voice transports. Generic ACP defines text turns and content blocks. |
+| Background alerts | Private relay with Codex status publisher | Any host with a private relay publisher. Hermes SSH also has built-in host registration and private reply preload. |
+| Reconnect and active turn status | Native thread resume and status | Standard session replay. Hermes also supports the optional history checkpoint and active-turn resume extensions. |
+| Groups and shared browser takeover | Provider integration required | Hermes gateway integrations. ACP alone does not supply a shared browser or a gateway group. |
+
+Hosted ACP bridge operators can enable composer dictation using `--codex-dictation-auth /absolute/path/to/auth.json` on the WebSocket bridge or the restricted SSH launcher. Use the host’s existing Codex ChatGPT authentication file. The bridge advertises the relay as `agentCapabilities._meta["riptide.app/dictation"] = 1` and carries the audio on the paired endpoint. [Relay configuration](../README.md#composer-dictation)
+
+[iPhone simulator capture of Fast mode and a dictated draft](screenshots/agent-composer-parity.png)
+
 ## Pair an ACP runtime
 
 1. Install and sign in to the runtime on the account that will run its ACP process. Choose an absolute host workspace and an existing, reloadable session in that workspace.
@@ -37,6 +55,7 @@ The Devin CLI and Grok Build presets connect to the installed runtimes. Devin Cl
 - Advertise `loadSession: true`. For `session/load`, verify the requested session ID belongs to the supplied adapter workspace, replay its history through `session/update`, and then return. Reject unknown IDs and mismatched workspaces. Preserve stable, unique IDs across process restarts. Implement `session/new` for side chats.
 - Advertise `sessionCapabilities.list` only if you implement listing. Include each session’s `cwd` and a cursor when paginating. Riptide scopes listed chats to the paired workspace. Agents that omit listing can still reopen the paired Main Chat and recent side chats opened on this device.
 - Stream replies through `session/update` and complete `session/prompt` when the turn ends. Handle `session/cancel` against that active turn. Ask for consent through `session/request_permission` and reissue still-pending requests after reconnect. The composer reads supported configuration, attachment and usage data from protocol capabilities and session events. Only advertise behaviors your adapter implements.
+- Use `configOptions` for model, model configuration, intelligence and response speed. For live steering, advertise `agentCapabilities._meta["riptide.app/steering"] = 1` and implement Riptide’s `_riptide/session/steer` request. The existing Hermes and OpenClaw adapters retain their compatible steering route. [ACP config options](https://agentclientprotocol.com/protocol/v1/session-config-options) · [Steering contract](../Host/compat/acp-steering.md)
 - Pair under **ACP-compatible agent** to use the shared chat UI with no app code changes. For a named preset, add its label, icon and default transport while keeping the same ACP route. [Connector kinds](../Sources/RiptideCore/RemoteProfile.swift) · [Pairing form](../App/PairRemoteScreen.swift)
 
-The [loopback ACP fixture](../Host/ux_acp_fixture.py) exercises authenticated WebSocket pairing, history replay, and streaming without a provider account. `--omit-session-list` exercises ACP v1 without the optional catalog. [Simulator coverage](../UITests/UniversalAgentUITests.swift)
+The [loopback ACP fixture](../Host/ux_acp_fixture.py) exercises authenticated WebSocket pairing, history replay, and streaming without a provider account. `--omit-session-list` exercises ACP v1 without the optional catalog. Run the Devin fixture with `--composer-controls` to exercise the standard ACP speed toggle and the dictation relay. [Simulator coverage](../UITests/UniversalAgentUITests.swift)

@@ -172,6 +172,23 @@ struct ChatTests {
         #expect(await transport.promptSessions == [chat])
     }
 
+    @Test func aStandardACPTurnCanStopAndQueueWithoutAdvertisingSteering() async throws {
+        let client = ACPClient(transport: try FixtureTransport(target: target), usesLegacyRiptideExtensions: false)
+        let model = AgentChatModel(target: target, client: client)
+        await model.showMain()
+        #expect(model.submit("Show an approval"))
+        try await waitUntil { !model.selected.permissions.isEmpty }
+        #expect(model.selected.canStop)
+        #expect(!model.selected.canSteer)
+        #expect(model.enqueue("Send after the reply", in: model.selectedID))
+        #expect(model.selected.queuedMessages.map(\.text) == ["Send after the reply"])
+        let permission = try #require(model.selected.permissions.first)
+        await model.answer(permission, optionID: nil)
+        try await waitUntil { model.selected.queuedMessages.isEmpty && !model.selected.working }
+        #expect(model.selected.transcript.entries.contains { $0.content == .message(.user, "Send after the reply") })
+        await client.close()
+    }
+
     @Test func steeringAndQueuedFollowUpsStayWithTheirOriginalChat() async throws {
         let model = try makeModel()
         await model.showMain()

@@ -107,18 +107,18 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         if sshHostFingerprint != nil {
             return sshTransport(credential: credential, command: "riptide-acp").map {
                 ACPClient(transport: $0, restrictedSSH: true, requestsFastResume: kind == .hermes,
-                          requestsAssistantProgress: !kind.usesGenericACP,
+                          usesLegacyRiptideExtensions: !kind.usesGenericACP,
                           onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
             }
         }
         guard let url = Self.secureURL(address), Self.validBearer(credential) else { return nil }
         return ACPClient(transport: RemoteWebSocketTransport(url: url, bearer: credential),
-                         requestsAssistantProgress: !kind.usesGenericACP,
+                         usesLegacyRiptideExtensions: !kind.usesGenericACP,
                          onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
     }
 
-    public func makeHermesDictation(credential: String) -> CodexDictation? {
-        guard kind == .hermes else { return nil }
+    public func makeACPDictation(credential: String) -> CodexDictation? {
+        guard kind.chatProtocol == .acpV1 else { return nil }
         if sshHostFingerprint != nil {
             return CodexDictation {
                 guard let transport = sshTransport(credential: credential, command: "riptide-dictation") else {
