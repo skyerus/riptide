@@ -40,17 +40,18 @@ struct ACPCapabilityTests {
             let id = try #require(request["id"])
             #expect(request["method"] == "initialize")
             let capabilities = request["params"]?["clientCapabilities"]
-            if id == .integer(1) {
+            if id == .integer(1) || id == .integer(2) {
                 #expect(capabilities?["_meta"]?["app.riptide.assistantProgress"] == .boolean(true))
                 #expect(capabilities?["_meta"]?["app.riptide.fastResume"] == .boolean(true))
+                #expect(capabilities?["session"] == (id == .integer(1) ? ["configOptions": ["boolean": [:]]] : nil))
                 return [.failure(id, code: -32602, message: "Unsupported capability")]
             }
-            if id == .integer(2) {
+            if id == .integer(3) {
                 #expect(capabilities == ["_meta": ["app.riptide.assistantProgress": .boolean(true)]])
                 if !supportsProgress { return [.failure(id, code: -32602, message: "Use empty capabilities")] }
             } else {
                 #expect(!supportsProgress)
-                #expect(id == .integer(3))
+                #expect(id == .integer(4))
                 #expect(capabilities == [:])
             }
             return [.reply(id, result: ["protocolVersion": .integer(1), "agentCapabilities": [
@@ -905,6 +906,93 @@ struct ACPCapabilityTests {
         #expect(model.selectedID == "main")
         #expect(!model.selected.loaded)
         #expect(model.selected.error == ACPError.historyUnavailable.errorDescription)
+    }
+
+    @Test func ACPPairingValidatesPinnedSessionWithoutAnOptionalCatalog() async throws {
+        let transport = ScriptedTransport { request in
+            let id = try #require(request["id"])
+            switch request["method"]?.string {
+            case "initialize":
+                #expect(request["params"]?["clientCapabilities"] == ["session": ["configOptions": ["boolean": [:]]]])
+                return [.reply(id, result: ["protocolVersion": .integer(1), "agentCapabilities": [
+                    "loadSession": .boolean(true)
+                ]])]
+            case "session/list":
+                Issue.record("ACP v1 hosts that omit list must never receive session/list.")
+                return [.failure(id, code: -32601, message: "Not advertised")]
+            case "session/load":
+                #expect(request["params"]?["sessionId"] == "pinned-main")
+                #expect(request["params"]?["cwd"] == "/paired-workspace")
+                return [.notification("session/update", params: ["sessionId": "pinned-main", "update": [
+                    "sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "Replayed"]
+                ]]), .reply(id, result: [:])]
+            default:
+                Issue.record("Unexpected ACP request \(request)")
+                return []
+            }
+        }
+        let client = ACPClient(transport: transport, usesLegacyRiptideExtensions: false)
+        try await client.validatePairing(sessionID: "pinned-main", cwd: "/paired-workspace")
+        await client.close()
+    }
+
+    @Test func ACPPairingRejectsListedWorkspaceMismatchBeforeOpeningFallback() async throws {
+        let transport = ScriptedTransport { request in
+            let id = try #require(request["id"])
+            switch request["method"]?.string {
+            case "initialize":
+                return [.reply(id, result: ["protocolVersion": .integer(1), "agentCapabilities": [
+                    "loadSession": .boolean(true), "sessionCapabilities": ["list": [:]]
+                ]])]
+            case "session/list":
+                return [.reply(id, result: ["sessions": .array([
+                    ["sessionId": "pinned-main", "cwd": "/other-workspace"]
+                ])])]
+            case "session/load", "session/new":
+                Issue.record("A catalog mismatch must not open or create a replacement chat.")
+                return [.failure(id, code: -32601, message: "Unexpected")]
+            default:
+                Issue.record("Unexpected ACP request \(request)")
+                return []
+            }
+        }
+        let client = ACPClient(transport: transport)
+        await #expect(throws: ACPError.rejected("The agent did not list that main chat in the paired workspace.")) {
+            try await client.validatePairing(sessionID: "pinned-main", cwd: "/paired-workspace")
+        }
+        await client.close()
+    }
+
+    @Test @MainActor func optionalACPListingRestoresOnlyLocallyKnownSideChats() async throws {
+        let transport = ScriptedTransport { request in
+            let id = try #require(request["id"])
+            switch request["method"]?.string {
+            case "initialize":
+                return [.reply(id, result: ["protocolVersion": .integer(1), "agentCapabilities": [
+                    "loadSession": .boolean(true)
+                ]])]
+            case "session/list":
+                Issue.record("The model must not send an unadvertised session/list request.")
+                return [.failure(id, code: -32601, message: "Not advertised")]
+            case "session/load":
+                #expect(request["params"]?["sessionId"] == "previously-opened")
+                #expect(request["params"]?["cwd"] == "/paired-workspace")
+                return [.reply(id, result: [:])]
+            default:
+                Issue.record("Unexpected ACP request \(request)")
+                return []
+            }
+        }
+        let model = AgentChatModel(target: .init(id: "target", name: "Generic ACP", mainSessionID: "pinned-main",
+                                                  cwd: "/paired-workspace"), recentSideChats: {
+            [("previously-opened", "Release notes")]
+        }, connect: { ACPClient(transport: transport) })
+        #expect(await model.openSavedChat("previously-opened"))
+        #expect(model.selectedID == "previously-opened")
+        #expect(model.listError == nil)
+        #expect(model.sessions.map(\.id) == ["previously-opened"])
+        await model.open("unlisted")
+        #expect(model.selectedID == "previously-opened")
     }
 }
 

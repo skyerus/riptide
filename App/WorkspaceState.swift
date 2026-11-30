@@ -134,7 +134,7 @@ final class WorkspaceState {
 
     var agents: [WorkspaceAgent] {
         let paired = orderedProfiles.map {
-            WorkspaceAgent(id: $0.id.uuidString, name: $0.name, connector: $0.kind.name, symbol: Self.icon($0.kind))
+            WorkspaceAgent(id: $0.id.uuidString, name: $0.name, connector: $0.kind.name, symbol: $0.kind.connectorSymbol)
         }
         let desktop = localCodex == nil ? [] : [
             WorkspaceAgent(id: Self.localID, name: "Codex on this Mac", connector: "Codex", symbol: "desktopcomputer")
@@ -282,7 +282,7 @@ final class WorkspaceState {
 
     func agentChatModel(for workspaceID: String) -> AgentChatModel? {
         if let demo = roster.first(where: { $0.target.id == workspaceID }) { return demo }
-        guard let profile = profile(workspaceID), profile.kind != .codex,
+        guard let profile = profile(workspaceID), profile.kind.chatProtocol == .acpV1,
               let bearer = remotes.bearer(for: profile) else { return nil }
         return configuredModel(profile, bearer: bearer)
     }
@@ -338,7 +338,9 @@ final class WorkspaceState {
         guard let main = profile.mainSessionID else { return nil }
         let target = AgentTarget(id: id, name: profile.name, mainSessionID: main, cwd: profile.workspace)
         let cache = profile.kind == .hermes && profile.sshHostFingerprint != nil ? ChatHistoryCache(workspace: id) : nil
-        let model = AgentChatModel(target: target, historyCache: cache, connect: { [remotes, avatars] in
+        let model = AgentChatModel(target: target, historyCache: cache, recentSideChats: { [weak self] in
+            self?.recent.filter { $0.id.workspace == id && $0.id.chat != main }.map { ($0.id.chat, $0.title) } ?? []
+        }, connect: { [remotes, avatars] in
             profile.makeACPClient(credential: bearer, onDisplayName: { [weak remotes] name in
                 remotes?.updateDisplayName(name, for: profile.id)
             }, onProfilePhoto: { [weak remotes, weak avatars] revision, data in
@@ -680,7 +682,7 @@ final class WorkspaceState {
 
     func pollCodex() async -> [WorkspaceAttention] {
         let endpoints: [(String, CodexLocalEndpoint)] = remotes.profiles.compactMap { profile in
-            guard profile.kind == .codex, let bearer = remotes.bearer(for: profile),
+            guard profile.kind.chatProtocol == .codexAppServer, let bearer = remotes.bearer(for: profile),
                   let endpoint = CodexLocalEndpoint(remote: profile, bearer: bearer) else { return nil }
             return (profile.id.uuidString, endpoint)
         }
@@ -746,14 +748,6 @@ final class WorkspaceState {
         guard !new.isEmpty else { return }
         readRelayReplies = Array((new + readRelayReplies).prefix(250))
         defaults.set(readRelayReplies, forKey: "workspace.relay-read")
-    }
-
-    private static func icon(_ kind: RemoteKind) -> String {
-        switch kind {
-        case .codex: "chevron.left.forwardslash.chevron.right"
-        case .hermes: "waveform"
-        case .openClaw: "terminal"
-        }
     }
 }
 

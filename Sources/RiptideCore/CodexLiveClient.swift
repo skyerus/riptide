@@ -8,7 +8,7 @@ public struct CodexLocalEndpoint: Sendable {
     private let accountFingerprint: String?
 
     public init?(remote: RemoteProfile, bearer: String) {
-        guard remote.kind == .codex, let url = RemoteProfile.secureURL(remote.address),
+        guard remote.kind.chatProtocol == .codexAppServer, let url = RemoteProfile.secureURL(remote.address),
               remote.workspace.hasPrefix("/"), RemoteProfile.validBearer(bearer) else { return nil }
         self.url = url
         self.bearer = bearer
@@ -289,6 +289,8 @@ public actor CodexLiveClient {
             let tier = value == "fast" ? fast : "default"
             params["serviceTier"] = .string(tier)
             settings.serviceTier = tier
+        case .modelConfig, .speed:
+            throw CodexLiveError.invalidResponse
         }
         let revision = settingsRevision
         _ = try await call("thread/settings/update", .object(params))

@@ -43,8 +43,9 @@ struct ChatScreen: View {
     private var chatState: AgentChatModel.ChatState { model.state(for: chatKey.chat) }
     private var isSelected: Bool { model.selectedID == chatKey.chat }
     private var dictationTranscriber: DictationTranscriber? {
-        if let voiceRemote, let bearer = remoteStore?.bearer(for: voiceRemote),
-           let dictation = voiceRemote.makeHermesDictation(credential: bearer) {
+        if let voiceRemote, chatState.supportsDictation || voiceRemote.kind == .hermes,
+           let bearer = remoteStore?.bearer(for: voiceRemote),
+           let dictation = voiceRemote.makeACPDictation(credential: bearer) {
             return dictation.transcribe
         }
         return model.target.id == "hermes" ? DictationFixture.transcribe : nil
@@ -134,7 +135,7 @@ struct ChatScreen: View {
                 }
                 .disabled(!chatActionsAvailable && showSideChats == nil)
                 .accessibilityIdentifier("chat-actions")
-                if voiceRemote != nil {
+                if voiceRemote?.kind.supportsNativeVoicePairing == true {
                     Button("Call in this chat", systemImage: "phone") { startCall(in: chatKey) }
                         .labelStyle(.iconOnly)
                         .disabled(!isSelected || !chatState.loaded || !workspace.calls.canOpen(chat: chatKey))

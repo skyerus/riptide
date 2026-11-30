@@ -10,10 +10,72 @@ import sys
 import tempfile
 import unittest
 
-from ssh_acp import PRIVATE_FILE_CHUNK, PRIVATE_FILE_GREETING, PRIVATE_FILE_LIMIT, STAGE_ATTACHMENTS, admitted, stage_attachments
+from ssh_acp import (
+    PRIVATE_FILE_CHUNK, PRIVATE_FILE_GREETING, PRIVATE_FILE_LIMIT, STAGE_ATTACHMENTS,
+    admitted, advertised_settings, stage_attachments,
+)
 
 
 class SSHACPPolicyTests(unittest.TestCase):
+    def test_native_config_is_scoped_to_the_advertised_session_and_value(self):
+        settings = {"main": advertised_settings([
+            {"id": "vendor-model", "category": "model", "type": "select", "options": [
+                {"options": [{"value": "mini"}]},
+            ]},
+            {"id": "vendor-speed", "category": "speed", "type": "boolean"},
+            {"id": "vendor-mode", "category": "mode", "type": "select", "options": [{"value": "auto"}]},
+        ])}
+
+        def allows(config_id, value, session="main", **extra):
+            return admitted({"jsonrpc": "2.0", "id": 1, "method": "session/set_config_option", "params": {
+                "sessionId": session, "configId": config_id, "value": value, **extra,
+            }}, "/agent/workspace", set(), settings)
+
+        self.assertTrue(allows("vendor-model", "mini"))
+        self.assertTrue(allows("vendor-speed", True, type="boolean"))
+        self.assertFalse(allows("vendor-model", "unadvertised"))
+        self.assertFalse(allows("vendor-model", "mini", session="other"))
+        self.assertFalse(allows("vendor-speed", "true", type="boolean"))
+        self.assertFalse(allows("vendor-mode", "auto"))
+
+    def test_forced_command_advertises_dictation_and_routes_native_speed(self):
+        wrapper = Path(__file__).with_name("ssh_acp.py").resolve()
+        agent = """
+import json, sys
+for line in sys.stdin:
+    packet = json.loads(line)
+    method = packet["method"]
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+    else:
+        value = method == "session/set_config_option" and packet["params"]["value"]
+        result = {"configOptions": [{"id": "vendor-speed", "type": "boolean", "category": "speed", "currentValue": value}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}), flush=True)
+"""
+        with tempfile.TemporaryDirectory() as workspace:
+            with subprocess.Popen(
+                [sys.executable, str(wrapper), "--workspace", workspace,
+                 "--codex-dictation-auth", "/fixture/auth.json", "--", sys.executable, "-c", agent],
+                env={**os.environ, "SSH_ORIGINAL_COMMAND": "riptide-acp"},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as process:
+                def call(request_id, method, params):
+                    process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
+                    process.stdin.flush()
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0], "No ACP reply")
+                    return json.loads(process.stdout.readline())
+
+                try:
+                    initialized = call(1, "initialize", {"protocolVersion": 1,
+                        "clientCapabilities": {"session": {"configOptions": {"boolean": {}}}}})
+                    self.assertEqual(initialized["result"]["agentCapabilities"]["_meta"]["riptide.app/dictation"], 1)
+                    call(2, "session/load", {"sessionId": "main", "cwd": workspace, "mcpServers": []})
+                    change = {"sessionId": "main", "configId": "vendor-speed", "type": "boolean", "value": True}
+                    self.assertIs(call(3, "session/set_config_option", change)["result"]["configOptions"][0]["currentValue"], True)
+                    self.assertIn("error", call(4, "session/set_config_option", {**change, "sessionId": "other"}))
+                finally:
+                    process.terminate()
+
     def test_browser_handoff_uses_the_shared_owner_for_enabled_members(self):
         wrapper = Path(__file__).with_name("ssh_acp.py").resolve()
         with tempfile.TemporaryDirectory() as tmp:

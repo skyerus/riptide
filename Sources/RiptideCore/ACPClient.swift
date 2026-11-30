@@ -107,6 +107,7 @@ public actor ACPClient {
     private let transport: any ACPTransport
     private let restrictedSSH: Bool
     private let requestsFastResume: Bool
+    private let usesLegacyRiptideExtensions: Bool
     private let onDisplayName: (@MainActor @Sendable (String) -> Void)?
     private let onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)?
     private var reader: Task<Void, Never>?
@@ -124,11 +125,13 @@ public actor ACPClient {
     private var newVoiceSessionKeys: [String: String]?
 
     public init(transport: any ACPTransport, restrictedSSH: Bool = false, requestsFastResume: Bool = false,
+                usesLegacyRiptideExtensions: Bool = true,
                 onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
                 onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil) {
         self.transport = transport
         self.restrictedSSH = restrictedSSH
         self.requestsFastResume = requestsFastResume
+        self.usesLegacyRiptideExtensions = usesLegacyRiptideExtensions
         self.onDisplayName = onDisplayName
         self.onProfilePhoto = onProfilePhoto
         (events, emit) = AsyncStream.makeStream()
@@ -140,6 +143,33 @@ public actor ACPClient {
         try await initialize()["loadSession"] == .boolean(true)
     }
 
+    /// `session/list` is optional in ACP v1. Callers that render a catalog can
+    /// use this to avoid treating its absence as a connection failure.
+    public func supportsSessionListing() async throws -> Bool {
+        if case .object? = try await initialize()["sessionCapabilities"]?["list"] { return true }
+        return false
+    }
+
+    /// Validates that a pinned ACP conversation can be reopened without relying on a
+    /// catalog. `session/list` is optional in ACP v1, so a host that omits it is
+    /// verified by loading the exact pinned session in its configured workspace.
+    /// Hosts that do advertise a catalog must still prove the ID and workspace
+    /// match before Riptide opens it.
+    public func validatePairing(sessionID: String, cwd: String) async throws {
+        guard try await canLoadSessions() else { throw ACPError.historyUnavailable }
+
+        if try await supportsSessionListing() {
+            let listed = try await sessions()
+            guard listed.contains(where: { $0.id == sessionID && $0.cwd == cwd }) else {
+                throw ACPError.rejected("The agent did not list that main chat in the paired workspace.")
+            }
+        }
+
+        // Loading is the authority for a host without session/list, and also proves
+        // that a listed session can actually replay/open. Do not create a fallback.
+        _ = try await load(sessionID: sessionID, cwd: cwd)
+    }
+
     public func close() async {
         reader?.cancel()
         disconnect()
@@ -147,8 +177,7 @@ public actor ACPClient {
     }
 
     public func sessions(maximumPages: Int? = nil) async throws -> [SessionSummary] {
-        let capabilities = try await initialize()
-        guard case .object? = capabilities["sessionCapabilities"]?["list"] else {
+        guard try await supportsSessionListing() else {
             throw ACPError.sessionListUnavailable
         }
         var sessions: [SessionSummary] = []
@@ -193,10 +222,8 @@ public actor ACPClient {
             throw ACPError.rejected("The OpenClaw host didn’t confirm a separate chat.")
         }
         loadedSessions.insert(id)
-        return OpenedSession(id: id, configOptions: response["configOptions"]?.array.map(SessionConfigOption.parse),
-                             events: [], nativeSessionKey: nativeSessionKey,
-                             reportedModelName: SessionConfigOption.reportedModelName(in: response),
-                             acceptsImages: acceptsImages(capabilities))
+        return openedSession(id: id, response: response, capabilities: capabilities,
+                             nativeSessionKey: nativeSessionKey)
     }
 
     public func load(sessionID: String, cwd: String) async throws -> OpenedSession {
@@ -223,10 +250,8 @@ public actor ACPClient {
             "sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": .array([])
         ])
         loadedSessions.insert(sessionID)
-        return OpenedSession(id: sessionID, configOptions: response["configOptions"]?.array.map(SessionConfigOption.parse),
-                             events: replaying[sessionID] ?? [],
-                             reportedModelName: SessionConfigOption.reportedModelName(in: response),
-                             acceptsImages: acceptsImages(capabilities))
+        return openedSession(id: sessionID, response: response, capabilities: capabilities,
+                             events: replaying[sessionID] ?? [])
     }
 
     func recentHistory(sessionID: String, cwd: String) async throws -> [ACPEvent] {
@@ -248,22 +273,39 @@ public actor ACPClient {
         }
         let updates = (useCache ? cache?.updates ?? [] : []) + (resumingHistory[sessionID] ?? [])
         loadedSessions.insert(sessionID)
-        return OpenedSession(id: sessionID, configOptions: response["configOptions"]?.array.map(SessionConfigOption.parse),
+        return openedSession(id: sessionID, response: response, capabilities: capabilities,
                              events: Self.historyEvents(updates, sessionID: sessionID),
+                             historySnapshot: ChatHistorySnapshot(checkpoint: checkpoint, updates: updates))
+    }
+
+    private func openedSession(id: String, response: JSON, capabilities: JSON, events: [ACPEvent] = [],
+                               nativeSessionKey: String? = nil, historySnapshot: ChatHistorySnapshot? = nil) -> OpenedSession {
+        let metadata = capabilities["_meta"]
+        return OpenedSession(id: id, configOptions: response["configOptions"]?.array.map(SessionConfigOption.parse),
+                             events: events, nativeSessionKey: nativeSessionKey,
                              reportedModelName: SessionConfigOption.reportedModelName(in: response),
                              acceptsImages: acceptsImages(capabilities),
-                             historySnapshot: ChatHistorySnapshot(checkpoint: checkpoint, updates: updates))
+                             supportsDictation: metadata?["riptide.app/dictation"] == .integer(1),
+                             supportsSteering: usesLegacyRiptideExtensions || metadata?["riptide.app/steering"] == .integer(1),
+                             historySnapshot: historySnapshot)
     }
 
     static func historyEvents(_ updates: [JSON], sessionID: String) -> [ACPEvent] {
         updates.compactMap { event($0, sessionID: sessionID, replaying: true) }
     }
 
-    public func setConfigOption(sessionID: String, configID: String, value: String) async throws -> [SessionConfigOption] {
+    public func setConfigOption(sessionID: String, configID: String, value: String,
+                                isBoolean: Bool = false) async throws -> [SessionConfigOption] {
         _ = try await initialize()
-        let result = try await call("session/set_config_option", [
+        var params: [String: JSON] = [
             "sessionId": .string(sessionID), "configId": .string(configID), "value": .string(value)
-        ])
+        ]
+        if isBoolean {
+            guard value == "true" || value == "false" else { throw ACPError.malformedResponse }
+            params["type"] = "boolean"
+            params["value"] = .boolean(value == "true")
+        }
+        let result = try await call("session/set_config_option", .object(params))
         guard let options = result["configOptions"]?.array else { throw ACPError.malformedResponse }
         return SessionConfigOption.parse(options)
     }
@@ -440,20 +482,29 @@ public actor ACPClient {
                 guard reply["protocolVersion"] == .integer(1) else { throw ACPError.protocolVersion }
                 return reply["agentCapabilities"] ?? [:]
             }
-            let progress = ["app.riptide.assistantProgress": JSON.boolean(true)]
-            if restrictedSSH && requestsFastResume {
-                var metadata = progress
-                metadata["app.riptide.fastResume"] = .boolean(true)
-                do {
-                    return try await negotiate(capabilities: ["_meta": .object(metadata)])
-                } catch ACPError.invalidParameters {
-                    // Older wrappers may support assistant progress without the fast-resume opt-in.
-                }
+            let progress: [String: JSON] = ["_meta": ["app.riptide.assistantProgress": .boolean(true)]]
+            var preferred = usesLegacyRiptideExtensions ? progress : [:]
+            if usesLegacyRiptideExtensions && restrictedSSH && requestsFastResume {
+                preferred["_meta"] = ["app.riptide.assistantProgress": .boolean(true),
+                                      "app.riptide.fastResume": .boolean(true)]
+            }
+            var modern = preferred
+            modern["session"] = ["configOptions": ["boolean": [:]]]
+            do {
+                return try await negotiate(capabilities: .object(modern))
+            } catch ACPError.invalidParameters {
+                // Older ACP launchers can reject newer client capability fields.
+            }
+            guard usesLegacyRiptideExtensions && restrictedSSH else {
+                return try await negotiate(capabilities: .object(preferred))
+            }
+            if requestsFastResume {
+                do { return try await negotiate(capabilities: .object(preferred)) }
+                catch ACPError.invalidParameters {}
             }
             do {
-                return try await negotiate(capabilities: ["_meta": .object(progress)])
-            } catch ACPError.invalidParameters where restrictedSSH {
-                // Older forced commands only admit an empty capabilities object.
+                return try await negotiate(capabilities: .object(progress))
+            } catch ACPError.invalidParameters {
                 return try await negotiate(capabilities: [:])
             }
         }

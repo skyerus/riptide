@@ -7,6 +7,10 @@ private enum PairTransport: String, CaseIterable, Identifiable {
     case ssh = "SSH"
 
     var id: Self { self }
+
+    static func preferred(for kind: RemoteKind) -> Self {
+        kind == .hermes || kind == .openClaw ? .ssh : .webSocket
+    }
 }
 
 struct PairRemoteScreen: View {
@@ -28,22 +32,24 @@ struct PairRemoteScreen: View {
     init(store: RemoteStore, initialKind: RemoteKind? = nil) {
         self.store = store
         _kind = State(initialValue: initialKind ?? .codex)
-        _transport = State(initialValue: initialKind.map { $0 == .codex ? .webSocket : .ssh } ?? .webSocket)
+        _transport = State(initialValue: PairTransport.preferred(for: initialKind ?? .codex))
     }
 
-    private var usesSSH: Bool { kind != .codex && transport == .ssh }
+    private var usesACP: Bool { kind.chatProtocol == .acpV1 }
+    private var usesSSH: Bool { usesACP && transport == .ssh }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Agent") {
                     Picker("Backend", selection: $kind) {
-                        ForEach(RemoteKind.allCases, id: \.self) { kind in
+                        ForEach(RemoteKind.allCases) { kind in
                             Text(kind.name).tag(kind)
                         }
                     }
+                    .onChange(of: kind) { _, kind in transport = .preferred(for: kind) }
                     TextField("Name", text: $name)
-                    if kind != .codex {
+                    if usesACP {
                         Picker("Connection", selection: $transport) {
                             ForEach(PairTransport.allCases) { option in Text(option.rawValue).tag(option) }
                         }
@@ -55,8 +61,9 @@ struct PairRemoteScreen: View {
                         .keyboardType(.URL)
                         .accessibilityIdentifier("pair-address")
                     TextField("Absolute workspace path", text: $workspace)
-                    if kind != .codex {
+                    if usesACP {
                         TextField("Existing main chat ID", text: $mainID)
+                            .accessibilityIdentifier("pair-main-id")
                     }
                     if usesSSH {
                         TextField("SSH host fingerprint (SHA256:…)", text: $sshFingerprint)
@@ -71,7 +78,7 @@ struct PairRemoteScreen: View {
                             .accessibilityIdentifier("pair-token")
                     }
                 } header: {
-                    Text(usesSSH ? "ACP over SSH" : kind == .codex ? "Private App Server endpoint" : "Private ACP endpoint")
+                    Text(usesSSH ? "ACP over SSH" : usesACP ? "Private ACP endpoint" : "Private App Server endpoint")
                 } footer: {
                     if usesSSH {
                         Text("On the server, authorize this public key for a forced ACP command. Verify the server’s host fingerprint separately. Your device key stays in Keychain.")

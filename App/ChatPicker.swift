@@ -16,7 +16,7 @@ struct ChatPicker: View {
     @State private var creating = false
     @State private var failure: String?
 
-    private var isCodex: Bool { agent.id == WorkspaceState.localID || workspace.profile(agent.id)?.kind == .codex }
+    private var isCodex: Bool { agent.id == WorkspaceState.localID || workspace.profile(agent.id)?.kind.chatProtocol == .codexAppServer }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

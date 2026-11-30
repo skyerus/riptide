@@ -2,6 +2,28 @@ import Testing
 @testable import RiptideCore
 
 struct SessionControlsTests {
+    @Test func nativeSpeedUsesAdvertisedValuesAndKeepsLongerListsInAdvancedSettings() throws {
+        let options = SessionConfigOption.parse([
+            ["id": "latency", "type": "select", "name": "Response speed", "category": "speed",
+             "currentValue": "interactive", "options": .array([
+                ["value": "background", "name": "Background"],
+                ["value": "interactive", "name": "Interactive"],
+             ])],
+            ["id": "priority", "type": "select", "name": "Priority", "category": "speed",
+             "currentValue": "medium", "options": .array([
+                ["value": "low", "name": "Low"], ["value": "medium", "name": "Medium"],
+                ["value": "high", "name": "High"],
+             ])],
+        ])
+        let latency = try #require(options.first)
+        #expect(latency.fastMode == true)
+        #expect(latency.standardSpeedID == "background")
+        #expect(latency.fastSpeedID == "interactive")
+        let priority = try #require(options.last)
+        #expect(priority.fastMode == nil)
+        #expect(priority.choices.count == 3)
+    }
+
     @Test func modelSelectionShortensLabelsWithoutChangingProviderOrWireValues() throws {
         let options = SessionConfigOption.parse([
             ["id": "model", "type": "select", "name": "Model", "category": "model",

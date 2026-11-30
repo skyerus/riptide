@@ -25,7 +25,7 @@ final class AgentRenameUITests: XCTestCase {
             field.typeText(value)
         }
         fill(app.secureTextFields["pair-token"], String(repeating: "a", count: 50))
-        fill(app.textFields["Existing main chat ID"], "main")
+        fill(app.textFields["pair-main-id"], "main")
         fill(app.textFields["Absolute workspace path"], "/riptide-profile-fixture")
         fill(app.textFields["pair-address"], "wss://127.0.0.1:\(port)/acp")
         fill(app.textFields["Name"], "Hermes VPS")

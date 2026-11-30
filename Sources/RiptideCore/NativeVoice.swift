@@ -25,7 +25,7 @@ public struct NativeVoiceProfile: Codable, Equatable, Sendable {
                  hermesRoute: HermesVoiceRoute? = nil) {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let profile = hermesProfile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard kind != .codex, let parts = URLComponents(string: trimmed),
+        guard kind.supportsNativeVoicePairing, let parts = URLComponents(string: trimmed),
               parts.scheme == (kind == .openClaw ? "wss" : "https"),
               let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,

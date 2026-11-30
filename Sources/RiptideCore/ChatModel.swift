@@ -364,6 +364,7 @@ public final class AgentChatModel {
     @ObservationIgnored private var idleDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var idleTask: Task<Void, Never>?
     @ObservationIgnored private var historyCache: ChatHistoryCache?
+    @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
     @ObservationIgnored private var liveEventsDuringLoad: [String: [ACPEvent]] = [:]
     @ObservationIgnored private var openings: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogRefresh: (maximumPages: Int?, client: ACPClient, task: Task<Void, Never>)?
@@ -384,6 +385,8 @@ public final class AgentChatModel {
         public fileprivate(set) var configOptions: [SessionConfigOption] = []
         fileprivate var reportedModelName: String?
         public fileprivate(set) var acceptsImages = false
+        public fileprivate(set) var supportsDictation = false
+        fileprivate var supportsSteering = false
         public fileprivate(set) var context: ContextUsage?
         public fileprivate(set) var configuring = false
         public fileprivate(set) var configError: String?
@@ -413,7 +416,7 @@ public final class AgentChatModel {
         public var displayTranscript: Transcript { availableHistory.displaying(notificationReply?.entry) }
         public var hasDisplayHistory: Bool { !availableHistory.entries.isEmpty || notificationReply != nil }
         public var canStop: Bool { submittingPrompt }
-        public var canSteer: Bool { submittingPrompt || steerAdmissionID != nil }
+        public var canSteer: Bool { (submittingPrompt && supportsSteering) || steerAdmissionID != nil }
 
         public var modelName: String? {
             configOptions.first { $0.category == .model }?.currentName ?? reportedModelName
@@ -469,11 +472,13 @@ public final class AgentChatModel {
     }
 
     public init(target: AgentTarget, idleTimeout: Duration = .seconds(3_600), historyCache: ChatHistoryCache? = nil,
+                recentSideChats: @escaping @MainActor () -> [(id: String, title: String)] = { [] },
                 connect: @escaping @Sendable () -> ACPClient) {
         self.target = target
         selectedID = target.mainSessionID
         self.idleTimeout = idleTimeout
         self.historyCache = historyCache
+        self.recentSideChats = recentSideChats
         makeClient = connect
     }
 
@@ -726,6 +731,15 @@ public final class AgentChatModel {
     private func readSessions(using lookup: ACPClient, maximumPages: Int?) async -> Bool {
         listError = nil
         do {
+            guard try await lookup.supportsSessionListing() else {
+                let local = sessions.filter { unlistedNewChats.contains($0.id) }
+                let indexed = Set(local.map(\.id))
+                sessions = local + recentSideChats().compactMap { chat in
+                    guard chat.id != target.mainSessionID, !indexed.contains(chat.id) else { return nil }
+                    return SessionSummary(id: chat.id, title: chat.title, cwd: target.cwd)
+                }
+                return true
+            }
             let listed = try await lookup.sessions(maximumPages: maximumPages)
             let scoped = makeClient == nil ? listed : listed.filter { $0.cwd == target.cwd }
             let indexed = Set(scoped.map(\.id))
@@ -812,13 +826,14 @@ public final class AgentChatModel {
     public func setConfigOption(_ configID: String, value: String, sessionID: String) async {
         guard let client, sessionID == selectedID, let chat = chats[sessionID],
               chat.loaded, !chat.loading, !chat.working, !chat.configuring,
-              chat.configOptions.contains(where: { $0.id == configID && $0.currentValue != value
+              let option = chat.configOptions.first(where: { $0.id == configID && $0.currentValue != value
                   && $0.choices.contains(where: { $0.id == value }) }) else { return }
         chats[sessionID]?.configError = nil
         chats[sessionID]?.configuring = true
         defer { chats[sessionID]?.configuring = false }
         do {
-            let options = try await client.setConfigOption(sessionID: sessionID, configID: configID, value: value)
+            let options = try await client.setConfigOption(sessionID: sessionID, configID: configID, value: value,
+                                                          isBoolean: option.isBoolean)
             chats[sessionID]?.configOptions = options
         } catch {
             chats[sessionID]?.configError = error.localizedDescription
@@ -1260,6 +1275,8 @@ public final class AgentChatModel {
         if let options = opened.configOptions { chat.configOptions = options }
         chat.reportedModelName = opened.reportedModelName
         chat.acceptsImages = opened.acceptsImages
+        chat.supportsDictation = opened.supportsDictation
+        chat.supportsSteering = opened.supportsSteering
         chat.loaded = true
         chat.connectionLost = false
         chats[opened.id] = chat
