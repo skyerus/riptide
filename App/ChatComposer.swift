@@ -44,6 +44,7 @@ struct ChatComposer: View {
     var enqueue: (() -> Void)? = nil
     var mentions: [Mention] = []
     var onMention: ((String) -> Void)? = nil
+    var codexTools: CodexComposerTools?
     let submit: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -56,7 +57,7 @@ struct ChatComposer: View {
     }
 
     var body: some View {
-        let compact = submission != .send && draft.isEmpty && attachments.isEmpty
+        let compact = submission != .send && draft.isEmpty && attachments.isEmpty && (codexTools?.selected.isEmpty ?? true)
             && !editorFocus && !modelPickerVisible && !dynamicTypeSize.isAccessibilitySize
         VStack(spacing: 0) {
             if !modelPickerVisible, let error = settings.error {
@@ -67,7 +68,7 @@ struct ChatComposer: View {
                 focused: $editorFocus, prompt: prompt, editorIdentifier: fieldID, editorEnabled: ready,
                 chatID: chatID, canDictate: canDictate, draft: $draft, attachments: $attachments,
                 acceptsImages: acceptsImages, attachmentByteLimit: attachmentByteLimit, canAttach: ready && attachmentsAvailable,
-                privateFileTransfer: privateFileTransfer,
+                privateFileTransfer: privateFileTransfer, codexTools: codexTools,
                 transcribe: transcribe,
                 dismissKeyboard: {
                     editorFocus = false
@@ -180,14 +181,14 @@ struct ChatComposer: View {
     private func submitDraft() { perform(submit) }
 
     private func perform(_ action: () -> Void) {
-        guard canSubmit, retrying || ComposerDraft(text: $draft, files: $attachments).hasContent else { return }
+        guard canSubmit, retrying || ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent else { return }
         editorFocus = false
         modelPickerVisible = false
         action()
     }
 
     @ViewBuilder private func actions(canSend: Bool) -> some View {
-        let hasSubmission = retrying || ComposerDraft(text: $draft, files: $attachments).hasContent
+        let hasSubmission = retrying || ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
         if let stop, !hasSubmission {
             ComposerAction(stopTitle, symbol: "stop.fill", disabled: stopping, action: stop)
                 .accessibilityIdentifier(stopID)

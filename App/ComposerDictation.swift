@@ -17,6 +17,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
     let attachmentByteLimit: Int
     let canAttach: Bool
     let privateFileTransfer: PrivateFileTransfer?
+    let codexTools: CodexComposerTools?
     let transcribe: DictationTranscriber?
     let dismissKeyboard: () -> Void
     let canSubmit: Bool
@@ -40,6 +41,10 @@ struct MessageComposer<Options: View, Actions: View>: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ComposerAttachmentStrip(attachments: $attachments)
                         .disabled(!editorEnabled)
+                    if let codexTools {
+                        CodexComposerToolStrip(selection: codexTools.$selected)
+                            .disabled(!canSubmit)
+                    }
                     ComposerEditor(text: $draft, focused: $focused, prompt: prompt,
                                    identifier: editorIdentifier, enabled: editorEnabled) { providers in
                         if canAttach { clipboard.append(contentsOf: providers) }
@@ -58,7 +63,8 @@ struct MessageComposer<Options: View, Actions: View>: View {
         } attachment: {
             ComposerAttachmentPicker(attachments: $attachments, isImporting: $importingAttachments,
                                      clipboard: $clipboard, acceptsImages: acceptsImages, byteLimit: attachmentByteLimit,
-                                     canAttach: canAttach, privateFileTransfer: privateFileTransfer)
+                                     canAttach: canAttach, privateFileTransfer: privateFileTransfer,
+                                     codexTools: canSubmit ? codexTools : nil)
                 .id(chatID)
         } options: {
             options()
@@ -85,7 +91,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
                     }
                 }
                 actions(canSubmit && !importingAttachments &&
-                        (!attachments.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                        ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent)
             }
         }
         .task(id: dictation.recording) {
@@ -373,17 +379,22 @@ enum DictationFixture {
 struct ComposerDraft {
     let text: String
     let attachments: [ChatAttachment]
+    let tools: [CodexComposerTool]
     private let editor: Binding<String>
     private let files: Binding<[ChatAttachment]>
 
-    init(text: Binding<String>, files: Binding<[ChatAttachment]>) {
+    private let selection: Binding<[CodexComposerTool]>?
+
+    init(text: Binding<String>, files: Binding<[ChatAttachment]>, tools: Binding<[CodexComposerTool]>? = nil) {
         editor = text
         self.files = files
         self.text = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         attachments = files.wrappedValue
+        selection = tools
+        self.tools = tools?.wrappedValue ?? []
     }
 
-    var hasContent: Bool { !text.isEmpty || !attachments.isEmpty }
+    var hasContent: Bool { !text.isEmpty || !attachments.isEmpty || !tools.isEmpty }
 
     func restoreIfEmpty() {
         guard editor.wrappedValue.isEmpty, files.wrappedValue.isEmpty else { return }
@@ -395,5 +406,7 @@ struct ComposerDraft {
         if editor.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == text { editor.wrappedValue = "" }
         let sent = Set(attachments.map(\.id))
         files.wrappedValue.removeAll { sent.contains($0.id) }
+        let sentTools = Set(tools.map(\.id))
+        selection?.wrappedValue.removeAll { sentTools.contains($0.id) }
     }
 }

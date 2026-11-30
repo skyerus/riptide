@@ -37,6 +37,7 @@ enum CodexChatAction {
 final class WorkspaceDrafts {
     private var values: [WorkspaceChatID: String] = [:]
     private var files: [WorkspaceChatID: [ChatAttachment]] = [:]
+    private var tools: [WorkspaceChatID: [CodexComposerTool]] = [:]
 
     subscript(id: WorkspaceChatID) -> String {
         get { values[id] ?? "" }
@@ -48,7 +49,13 @@ final class WorkspaceDrafts {
         set { files[id] = newValue.isEmpty ? nil : newValue }
     }
 
+    subscript(codexTools id: WorkspaceChatID) -> [CodexComposerTool] {
+        get { tools[id] ?? [] }
+        set { tools[id] = newValue.isEmpty ? nil : newValue }
+    }
+
     func remove(workspace: String) {
+        tools = tools.filter { $0.key.workspace != workspace }
         values = values.filter { $0.key.workspace != workspace }
         files = files.filter { $0.key.workspace != workspace }
     }

@@ -10,6 +10,8 @@ struct CodeReviewButton: View {
     let source: Source
     var title = "Review changes"
     let attach: ([CodeReviewDiff.Comment]) -> Void
+    let readSource: (CodeReviewDiff.File) async throws -> CodeReviewSource
+    let attachSource: (CodeReviewSource) -> Void
 
     @State private var review: Presentation?
 
@@ -23,7 +25,8 @@ struct CodeReviewButton: View {
         .buttonStyle(.bordered)
         .accessibilityIdentifier("open-code-review")
         .sheet(item: $review) { review in
-            CodeReviewSheet(diff: review.diff, source: review.source, attach: attach)
+            CodeReviewSheet(diff: review.diff, source: review.source, attach: attach,
+                            readSource: readSource, attachSource: attachSource)
         }
     }
 
@@ -53,6 +56,8 @@ private struct CodeReviewSheet: View {
     let diff: CodeReviewDiff
     let source: String?
     let attach: ([CodeReviewDiff.Comment]) -> Void
+    let readSource: (CodeReviewDiff.File) async throws -> CodeReviewSource
+    let attachSource: (CodeReviewSource) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var wrapLines = true
@@ -121,9 +126,14 @@ private struct CodeReviewSheet: View {
             List {
                 ForEach(diff.files) { file in
                     NavigationLink {
-                        ReviewFileScreen(file: file, wrapLines: $wrapLines, drafts: $drafts) { line in
-                            editing = line
-                        }
+                        ReviewFileScreen(
+                            file: file, wrapLines: $wrapLines, drafts: $drafts, edit: { editing = $0 },
+                            readSource: { try await readSource(file) },
+                            attachSource: { fileSource in
+                                attachSource(fileSource)
+                                if drafts.isEmpty { dismiss() }
+                            }
+                        )
                     } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -173,6 +183,8 @@ private struct ReviewFileScreen: View {
     @Binding var wrapLines: Bool
     @Binding var drafts: [ReviewDraft]
     let edit: (ReviewLine) -> Void
+    let readSource: () async throws -> CodeReviewSource
+    let attachSource: (CodeReviewSource) -> Void
 
     @State private var expanded = true
     @ScaledMetric(relativeTo: .caption) private var gutter: CGFloat = 39
@@ -204,6 +216,15 @@ private struct ReviewFileScreen: View {
         .navigationTitle(file.path.split(separator: "/").last.map(String.init) ?? file.path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    ReviewSourceScreen(file: file, wrapLines: $wrapLines,
+                                       readSource: readSource, attachSource: attachSource)
+                } label: {
+                    Label("View full source", systemImage: "doc.text")
+                }
+                .accessibilityIdentifier("view-code-review-source")
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu("Diff options", systemImage: "ellipsis.circle") {
                     Toggle("Wrap lines", isOn: $wrapLines)
@@ -275,6 +296,86 @@ private struct ReviewFileScreen: View {
             .frame(minWidth: gutter, alignment: .trailing)
             .accessibilityHidden(true)
     }
+}
+
+private struct ReviewSourceScreen: View {
+    let file: CodeReviewDiff.File
+    @Binding var wrapLines: Bool
+    let readSource: () async throws -> CodeReviewSource
+    let attachSource: (CodeReviewSource) -> Void
+
+    @State private var source: CodeReviewSource?
+    @State private var failure: String?
+    @State private var attempt = 0
+    @State private var attached = false
+
+    var body: some View {
+        Group {
+            if let source {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(verbatim: source.path)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                        if source.text.isEmpty {
+                            Text("This file is empty.").foregroundStyle(.secondary)
+                        } else {
+                            CodePreview(source: source.text, language: CodePreview.language(for: filename),
+                                        wrapLines: wrapLines, highlightByteLimit: CodeReviewSource.byteLimit)
+                                .accessibilityIdentifier("code-review-source-text")
+                        }
+                    }
+                    .padding()
+                }
+                .accessibilityIdentifier("code-review-source")
+            } else if let failure {
+                ContentUnavailableView {
+                    Label("Source unavailable", systemImage: "doc.text.magnifyingglass")
+                } description: {
+                    Text(failure)
+                } actions: {
+                    if file.newPath != nil {
+                        Button("Retry") { attempt += 1 }.buttonStyle(.bordered)
+                    }
+                }
+            } else {
+                ProgressView("Opening source…")
+            }
+        }
+        .navigationTitle(filename)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let source {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu("Source options", systemImage: "ellipsis.circle") {
+                        Toggle("Wrap lines", isOn: $wrapLines)
+                        Button(attached ? "Added to chat draft" : "Add file to chat draft",
+                               systemImage: attached ? "checkmark" : "link") {
+                            attached = true
+                            attachSource(source)
+                        }
+                        .disabled(attached)
+                        .accessibilityIdentifier("attach-code-review-source")
+                    }
+                    .accessibilityIdentifier("code-review-source-options")
+                }
+            }
+        }
+        .task(id: attempt) {
+            failure = nil
+            do {
+                source = try await readSource()
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled {
+                    failure = (error as? CodexLiveError)?.errorDescription ?? "The paired host could not open this source file."
+                }
+            }
+        }
+    }
+
+    private var filename: String { file.path.split(separator: "/").last.map(String.init) ?? file.path }
 }
 
 private struct ReviewCommentEditor: View {

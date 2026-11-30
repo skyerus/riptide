@@ -108,9 +108,14 @@ struct CodexLiveScreen: View {
                         }
                     }
                     if let patch, !patch.isEmpty {
-                        CodeReviewButton(source: .turn(patch)) { comments in
-                            draft = CodeReviewDiff.Comment.append(comments, to: draft)
-                        }
+                        CodeReviewButton(
+                            source: .turn(patch), attach: { draft = CodeReviewDiff.Comment.append($0, to: draft) },
+                            readSource: { file in
+                                guard let client = session?.client, let turn else { throw CodexLiveError.connectionClosed }
+                                return try await client.readChangedFile(file, in: turn.threadID)
+                            },
+                            attachSource: { draft = $0.appendingReference(to: draft) }
+                        )
                     }
                     if let receipt {
                         Text(receipt).font(.footnote).foregroundStyle(ChatTheme.accent)
@@ -163,17 +168,26 @@ struct CodexLiveScreen: View {
         .task(id: attempt) { await watch() }
     }
 
+    private func composerTools(_ session: CodexWorkspaceSession) -> CodexComposerTools? {
+        guard let chatKey = session.locator, let cwd = session.workingDirectory, !cwd.isEmpty else { return nil }
+        return CodexComposerTools(selected: Binding(
+            get: { workspace.drafts[codexTools: chatKey] },
+            set: { workspace.drafts[codexTools: chatKey] = $0 }
+        ), load: session.composerTools)
+    }
+
     private func composer(_ session: CodexWorkspaceSession) -> some View {
-        let canSubmit = !session.sending && !session.stopping && !session.configuring
+        let canSubmit = session.canManageWorkflow
         return ChatComposer(
-            prompt: session.working ? "Follow up" : "Message Codex",
+            prompt: session.queuesDuringTurn ? "Queue a follow-up" : session.working ? "Follow up" : "Message Codex",
             chatID: turn?.threadID, fieldID: "codex-steer-input", sendID: "codex-steer-send", draft: $draft, attachments: $attachments,
             modelPickerVisible: .constant(false), editorFocus: $editorFocused, context: session.context ?? context,
             canDictate: canSubmit, canSubmit: canSubmit,
             transcribe: DictationFixture.transcribe ?? endpoint.dictation.transcribe,
-            submission: session.working ? .steer : .send,
-            enqueue: session.working ? { submitDraft(queue: true) } : nil,
-            submit: { submitDraft(queue: false) }
+            submission: session.queuesDuringTurn ? .queue : session.working ? .steer : .send,
+            enqueue: session.working && !session.queuesDuringTurn ? { submitDraft(queue: true) } : nil,
+            codexTools: composerTools(session),
+            submit: { submitDraft(queue: session.queuesDuringTurn) }
         )
     }
 
@@ -240,15 +254,16 @@ struct CodexLiveScreen: View {
     }
 
     private func submitDraft(queue: Bool) {
-        let message = ComposerDraft(text: $draft, files: $attachments)
-        guard let session, session.ready, !session.sending, !session.stopping, !session.configuring, message.hasContent else { return }
+        guard let session, session.canManageWorkflow else { return }
+        let message = ComposerDraft(text: $draft, files: $attachments, tools: composerTools(session)?.$selected)
+        guard message.hasContent else { return }
         editorFocused = false
         if queue {
-            session.enqueue(message.text, attachments: message.attachments)
+            session.enqueue(message.text, attachments: message.attachments, tools: message.tools)
             message.clear()
         } else {
             Task {
-                guard let delivery = await session.send(message.text, attachments: message.attachments) else { return }
+                guard let delivery = await session.send(message.text, attachments: message.attachments, tools: message.tools) else { return }
                 if case .steered(let id) = delivery { receipt = "Steering accepted · Turn \(id.suffix(8))" }
                 message.clear()
             }

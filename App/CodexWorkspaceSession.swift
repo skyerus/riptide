@@ -132,9 +132,16 @@ final class CodexWorkspaceSession {
         if let old { Task { await old.close() } }
     }
 
-    func enqueue(_ text: String, attachments: [ChatAttachment] = []) {
+    func composerTools() async throws -> CodexComposerToolCatalog {
+        guard let client, ready else { throw CodexLiveError.connectionClosed }
+        let catalog = try await client.savedChatComposerTools()
+        guard self.client === client else { throw CodexLiveError.connectionClosed }
+        return catalog
+    }
+
+    func enqueue(_ text: String, attachments: [ChatAttachment] = [], tools: [CodexComposerTool] = []) {
         sendIssue = nil
-        queuedMessages.append(QueuedChatMessage(text: text, attachments: attachments))
+        queuedMessages.append(QueuedChatMessage(text: text, attachments: attachments, codexTools: tools))
         drainQueue()
     }
 
@@ -153,14 +160,15 @@ final class CodexWorkspaceSession {
         guard canStartWorkflow, !queuePaused, !queuedMessages.isEmpty else { return }
         Task {
             guard canStartWorkflow, !queuePaused, let message = queuedMessages.first else { return }
-            await send(message.text, attachments: message.attachments, queuedID: message.id)
+            await send(message.text, attachments: message.attachments, tools: message.codexTools, queuedID: message.id)
         }
     }
 
     @discardableResult
-    func send(_ text: String, attachments: [ChatAttachment] = [], queuedID: UUID? = nil) async -> CodexMessageDelivery? {
+    func send(_ text: String, attachments: [ChatAttachment] = [], tools: [CodexComposerTool] = [],
+              queuedID: UUID? = nil) async -> CodexMessageDelivery? {
         guard let client, canManageWorkflow, !queuesDuringTurn, queuedID == nil || !working,
-              !text.isEmpty || !attachments.isEmpty else { return nil }
+              !text.isEmpty || !attachments.isEmpty || !tools.isEmpty else { return nil }
         sending = true
         sendingQueuedID = queuedID
         sendIssue = nil
@@ -173,7 +181,8 @@ final class CodexWorkspaceSession {
         }
         do {
             let previousTurnID = activeTurnID
-            let delivery = try await client.sendToSavedChat(text, attachments: attachments, startOnly: queuedID != nil)
+            let delivery = try await client.sendToSavedChat(text, attachments: attachments, tools: tools,
+                                                           startOnly: queuedID != nil)
             guard self.client === client else { return nil }
             if case .started(let id) = delivery, activeTurnID == nil || activeTurnID == previousTurnID,
                lastCompletedTurnID != id {
@@ -187,6 +196,42 @@ final class CodexWorkspaceSession {
             sendIssue = error.localizedDescription
             return nil
         }
+    }
+
+    var editableLatestPrompt: CodexPromptEditTarget? {
+        guard canStartWorkflow, queuedMessages.isEmpty, approvals.isEmpty,
+              let locator, chat?.hasPaginatedHistory == true, let workspace,
+              !workspace.isCodexArchived(locator), !workspace.managingCodexChats.contains(locator),
+              workspace.calls.active?.chat != locator, let latest = turns.last else { return nil }
+        let prompts = latest.messages.filter { $0.role == .user }
+        guard prompts.count == 1, let prompt = prompts.first, prompt.isPlainTextPrompt else { return nil }
+        return CodexPromptEditTarget(turnID: latest.id, messageID: prompt.id, text: prompt.text)
+    }
+
+    func openChatForEditedPrompt(_ prompt: CodexPromptEditTarget, text: String) async throws -> WorkspaceChatID {
+        guard let source = locator, let workspace, let client, prompt == editableLatestPrompt,
+              workspace.visibleChat == source else {
+            throw CodexLiveError.rejected("The chat has changed. Open its latest prompt to try again.")
+        }
+        workflowBusy = true
+        defer {
+            if self.client === client {
+                workflowBusy = false
+                drainQueue()
+            }
+        }
+        let fork = try await client.forkToEditSavedPrompt(in: source.chat, turnID: prompt.turnID,
+                                                        messageID: prompt.messageID, originalText: prompt.text)
+        let destination = WorkspaceChatID(workspace: source.workspace, chat: fork.id)
+        guard workspace.agent(source.workspace) != nil, workspace.drafts[destination].isEmpty,
+              workspace.drafts[attachments: destination].isEmpty,
+              workspace.drafts[codexTools: destination].isEmpty else {
+            throw CodexLiveError.promptEditForkUnconfirmed
+        }
+        workspace.drafts[destination] = text
+        workspace.rememberCodexCatalog([fork], workspaceID: source.workspace,
+                                       revision: workspace.codexCatalogRevision(for: source.workspace))
+        return destination
     }
 
     func setConfigOption(_ id: String, value: String) async -> Bool {

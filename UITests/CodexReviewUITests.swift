@@ -4,16 +4,7 @@ final class CodexReviewUITests: XCTestCase {
     @MainActor
     func testReviewChangesAttachesLineCommentsToTheCurrentChat() throws {
         continueAfterFailure = false
-        guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UX_REVIEW_FIXTURE_PORT"] else {
-            throw XCTSkip("Start the Codex UX fixture with --review and pass RIPTIDE_UX_REVIEW_FIXTURE_PORT.")
-        }
-        let app = XCUIApplication()
-        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
-        app.launchEnvironment["RIPTIDE_CODEX_URL"] = "ws://127.0.0.1:\(port)"
-        app.launchEnvironment["RIPTIDE_CODEX_BEARER"] = "fixture-" + String(repeating: "x", count: 40)
-        app.launchEnvironment["RIPTIDE_CODEX_WORKSPACE"] = "/riptide-ux-fixture"
-        app.launch()
-        app.openAgentMainChat("local-codex")
+        let app = try launchReviewChat()
 
         let editor = app.descendants(matching: .any).matching(identifier: "codex-composer").firstMatch
         XCTAssertTrue(editor.waitForExistence(timeout: 8))
@@ -74,6 +65,73 @@ final class CodexReviewUITests: XCTestCase {
         capture(app, as: "Review comments in the original chat draft")
         app.buttons["send-message"].tap()
         XCTAssertTrue(received.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    func testOpensFullChangedSourceAndAddsFileReferenceToTheCurrentDraft() throws {
+        continueAfterFailure = false
+        let app = try launchReviewChat()
+        let editor = app.descendants(matching: .any).matching(identifier: "codex-composer").firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        editor.typeText("Could you check the full greeting?")
+        let review = app.buttons["open-code-review"]
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        if !review.isHittable { app.scrollViews["codex-saved-transcript"].swipeDown() }
+        review.tap()
+
+        let deleted = app.buttons["code-review-file-2"]
+        XCTAssertTrue(deleted.waitForExistence(timeout: 5))
+        deleted.tap()
+        let openSource = app.descendants(matching: .any).matching(identifier: "view-code-review-source").firstMatch
+        XCTAssertTrue(openSource.waitForExistence(timeout: 5))
+        openSource.tap()
+        XCTAssertTrue(app.staticTexts["This file was deleted. Its previous contents are available in the diff."].waitForExistence(timeout: 5))
+        capture(app, as: "Deleted source unavailable")
+        back(in: app, to: "Legacy.swift").tap()
+        back(in: app, to: "Changed files").tap()
+
+        let greeting = app.buttons["code-review-file-0"]
+        XCTAssertTrue(greeting.waitForExistence(timeout: 5))
+        greeting.tap()
+        XCTAssertTrue(openSource.waitForExistence(timeout: 5))
+        openSource.tap()
+        let surroundingSource = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "personalizedGreeting"))
+        XCTAssertTrue(surroundingSource.firstMatch.waitForExistence(timeout: 5))
+        capture(app, as: "Full source with surrounding context")
+
+        app.buttons["code-review-source-options"].tap()
+        app.buttons["attach-code-review-source"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        let draft = editor.value as? String ?? ""
+        XCTAssertTrue(draft.contains("Could you check the full greeting?"))
+        XCTAssertTrue(draft.contains("File reference: \"Sources/Greeting.swift\""))
+        XCTAssertFalse(draft.contains("personalizedGreeting"))
+        let received = app.staticTexts["Source reference received in this chat."]
+        XCTAssertFalse(received.exists)
+        capture(app, as: "File reference in the original chat draft")
+        app.buttons["send-message"].tap()
+        XCTAssertTrue(received.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    private func launchReviewChat() throws -> XCUIApplication {
+        guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UX_REVIEW_FIXTURE_PORT"] else {
+            throw XCTSkip("Start the Codex UX fixture with --review and pass RIPTIDE_UX_REVIEW_FIXTURE_PORT.")
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_CODEX_URL"] = "ws://127.0.0.1:\(port)"
+        app.launchEnvironment["RIPTIDE_CODEX_BEARER"] = "fixture-" + String(repeating: "x", count: 40)
+        app.launchEnvironment["RIPTIDE_CODEX_WORKSPACE"] = "/riptide-ux-fixture"
+        app.launch()
+        app.openAgentMainChat("local-codex")
+        return app
+    }
+
+    @MainActor
+    private func back(in app: XCUIApplication, to previousTitle: String) -> XCUIElement {
+        app.navigationBars.buttons.matching(NSPredicate(format: "label == %@ OR label == 'Back'", previousTitle)).firstMatch
     }
 
     @MainActor

@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import base64
 from functools import partial
 import json
 import ssl
@@ -27,6 +28,16 @@ MODELS = [
 ]
 
 
+REVIEW_SOURCE = """// Greeting used by the workspace onboarding flow.
+
+import Foundation
+let greeting = "Hello, and welcome to the release preview of our workspace tools."
+
+func personalizedGreeting(for name: String) -> String {
+    return greeting + " " + name
+}
+"""
+
 REVIEW_HISTORY = {
     "id": "fixture-review-turn", "status": "completed", "items": [
         {"id": "fixture-review-request", "type": "userMessage",
@@ -37,6 +48,7 @@ REVIEW_HISTORY = {
                      '+let greeting = "Hello, and welcome to the release preview of our workspace tools."\n'},
             {"path": "README.md", "kind": {"type": "update"},
              "diff": "@@ -1 +1 @@\n-Release draft\n+Release preview\n"},
+            {"path": "Sources/Legacy.swift", "kind": {"type": "delete"}, "diff": "let legacyGreeting = true\n"},
         ]},
         {"id": "fixture-review-result", "type": "agentMessage", "phase": "final_answer",
          "text": "Updated the welcome message and release notes."},
@@ -259,6 +271,15 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
                 result = {}
             elif method == "fs/readFile" and params.get("path") in files:
                 result = {"dataBase64": files[params["path"]]}
+            elif review and method == "command/exec":
+                command = params.get("command", [])
+                if (len(command) != 9 or command[:5] != ["/usr/bin/env", "python3", "-I", "-S", "-c"]
+                        or command[6:] != [WORKSPACE, "Sources/Greeting.swift", "98304"]
+                        or params.get("cwd") != WORKSPACE or params.get("timeoutMs") != 5000
+                        or params.get("outputBytesCap") != 131328 or "sandboxPolicy" in params):
+                    await send({"id": request, "error": {"code": -32602, "message": "Unexpected source read."}})
+                    continue
+                result = {"exitCode": 0, "stdout": base64.b64encode(REVIEW_SOURCE.encode()).decode(), "stderr": ""}
             elif method == "account/read":
                 result = {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "fixture-identity"}}
             elif voice and method == "thread/realtime/listVoices":
@@ -295,7 +316,10 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
             elif method == "thread/start":
                 result = {"thread": {**thread, "id": "new-fixture-thread", "name": "New Codex fixture"}, **thread_settings}
             elif method == "thread/read":
-                result = {"thread": side_thread if side_chats and params.get("threadId") == side_thread["id"] else thread}
+                current = side_thread if side_chats and params.get("threadId") == side_thread["id"] else thread
+                if review:
+                    current = {**current, "environments": [{"environmentId": "local", "cwd": WORKSPACE}]}
+                result = {"thread": current}
             elif method == "thread/resume":
                 result = {"thread": side_thread if side_chats and params.get("threadId") == side_thread["id"] else thread,
                           **thread_settings}
@@ -345,10 +369,13 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
                 needs_approval = not any("finish without approval" in item.get("text", "") for item in inputs)
                 if review:
                     draft = " ".join(item.get("text", "") for item in inputs)
-                    expected = ('"Sources/Greeting.swift" (new line 4)', "Restore the shorter greeting.",
-                                "Please keep the heading.")
+                    reference = "Could you check the full greeting?" in draft
+                    expected = (('File reference: "Sources/Greeting.swift"', "Could you check the full greeting?")
+                                if reference else ('"Sources/Greeting.swift" (new line 4)', "Restore the shorter greeting.",
+                                                   "Please keep the heading."))
                     confirmed = params.get("threadId") == CHAT and all(text in draft for text in expected)
-                    await conclude("Review received in this chat." if confirmed else "Unexpected review message.")
+                    reply = "Source reference received in this chat." if reference else "Review received in this chat."
+                    await conclude(reply if confirmed else "Unexpected review message.")
                 elif compaction:
                     approval = asyncio.create_task(compact_context())
                 elif not voice:

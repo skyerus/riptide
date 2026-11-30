@@ -47,6 +47,33 @@ final class CodexProjectsUITests: XCTestCase {
         added.tap()
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "codex-composer").firstMatch.waitForExistence(timeout: 6))
         capture(app, "Newly registered Codex project ready for a chat")
+
+        openProjectPicker(app)
+        XCTAssertTrue(added.waitForExistence(timeout: 6))
+        added.press(forDuration: 1)
+        app.buttons["Rename"].tap()
+        let rename = app.navigationBars["Rename project"]
+        XCTAssertTrue(rename.waitForExistence(timeout: 5))
+        XCTAssertEqual(name.value as? String, "Fieldwork")
+        name.tap()
+        name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Fieldwork".count) + "Field notes")
+        capture(app, "Rename a Codex project")
+        app.buttons["codex-save-project"].tap()
+        let renamed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Field notes"),
+                                                object: added)
+        XCTAssertEqual(XCTWaiter.wait(for: [renamed], timeout: 8), .completed)
+
+        selectedStudio.tap()
+        XCTAssertTrue(app.staticTexts["Reply from Studio."].waitForExistence(timeout: 8))
+        openProjectPicker(app)
+        XCTAssertTrue(added.waitForExistence(timeout: 6))
+        added.press(forDuration: 1)
+        app.buttons["Remove from Codex"].tap()
+        let remove = app.buttons["Remove project"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        capture(app, "Remove a Codex project registration")
+        remove.tap()
+        XCTAssertTrue(added.waitForNonExistence(timeout: 8))
     }
 
     @MainActor

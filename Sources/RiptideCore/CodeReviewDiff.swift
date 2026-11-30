@@ -96,6 +96,8 @@ public struct CodeReviewDiff: Equatable, Sendable {
                     continue
                 }
             } else if line.kind == .metadata {
+                if line.text.hasPrefix("deleted file mode ") { newPath = nil }
+                if line.text.hasPrefix("new file mode ") { oldPath = nil }
                 if line.text.hasPrefix("Binary files ") || line.text == "GIT binary patch" { sawBinaryPatch = true }
                 if line.text.hasPrefix("rename from ") || line.text.hasPrefix("copy from ") {
                     oldPath = Self.path(line.text.dropFirst(10))

@@ -108,6 +108,7 @@ public enum CodexLiveError: LocalizedError, Equatable {
     case requiresChatGPTSignIn
     case wrongWorkspace, expiredApproval, notSignedIn, accountChanged, accountUnidentified
     case rejected(String), methodUnavailable(String), projectCatalogUnavailable
+    case promptEditForkUnconfirmed
 
     public var errorDescription: String? {
         switch self {
@@ -126,6 +127,7 @@ public enum CodexLiveError: LocalizedError, Equatable {
         case .methodUnavailable(let reason): reason
         case .rejected(let reason): reason
         case .projectCatalogUnavailable: "This Codex host doesn’t support projects in App Server."
+        case .promptEditForkUnconfirmed: "Codex couldn’t confirm the new chat. Check Chats before trying again."
         }
     }
 }
@@ -160,6 +162,7 @@ public actor CodexLiveClient {
     private var joiningEvents: [CodexLiveEvent] = []
     private var savedChat = false
     private var verifiedChat = false
+    private var composerCWD: String?
     private var turnChanged = false
     private var submitting = false
     private var latestCompletedTurn: String?
@@ -300,6 +303,61 @@ public actor CodexLiveClient {
         return chat
     }
 
+    /// Forks immediately before the verified prompt. Sending a replacement is a separate action.
+    public func forkToEditSavedPrompt(in chatID: String, turnID: String, messageID: String,
+                                      originalText: String) async throws -> CodexChatSummary {
+        try await connectForChatManagement()
+        let source = try await readManagedChat(chatID)
+        guard source.hasPaginatedHistory else {
+            throw CodexLiveError.methodUnavailable("Editing in a new chat requires paginated Codex history.")
+        }
+        guard source.status == .idle else {
+            throw CodexLiveError.rejected("Wait for this chat to finish working before editing its latest prompt.")
+        }
+        let turns = try await recentTurnsForPromptEdit(chatID, limit: 2)
+        guard let latest = turns.first, latest["id"]?.string == turnID,
+              ["completed", "interrupted", "failed"].contains(latest["status"]?.string ?? ""),
+              let items = latest["items"]?.array else {
+            throw CodexLiveError.rejected("The chat has changed. Open its latest prompt to try again.")
+        }
+        let userItems = items.filter { $0["type"] == "userMessage" }
+        guard userItems.count == 1, let item = userItems.first, let prompt = CodexChatMessage(item),
+              prompt.id == messageID, prompt.text.utf8.elementsEqual(originalText.utf8), prompt.isPlainTextPrompt else {
+            throw CodexLiveError.rejected("This turn can’t be edited as a single text prompt.")
+        }
+        let retainedTurnID = turns.dropFirst().first?["id"]?.string
+        if turns.count > 1, retainedTurnID == nil { throw CodexLiveError.invalidResponse }
+        let result: JSON
+        do {
+            result = try await call("thread/fork", [
+                "threadId": .string(chatID), "beforeTurnId": .string(turnID),
+                "ephemeral": .boolean(false), "excludeTurns": .boolean(true), "deferGoalContinuation": .boolean(true)
+            ])
+        } catch CodexLiveError.methodUnavailable(let reason) {
+            throw CodexLiveError.methodUnavailable(reason)
+        } catch {
+            throw CodexLiveError.promptEditForkUnconfirmed
+        }
+        // Older servers may ignore a boundary they do not understand. Verify the retained tail
+        // before giving the app a destination for the replacement draft.
+        guard let thread = result["thread"], let fork = scopedChat(thread), fork.id != chatID,
+              thread["forkedFromId"]?.string == chatID, !fork.status.hasActiveTurn,
+              let history = try? await recentTurnsForPromptEdit(fork.id, limit: 1),
+              history.isEmpty && retainedTurnID == nil
+                || retainedTurnID != nil && history.first?["id"]?.string == retainedTurnID else {
+            throw CodexLiveError.promptEditForkUnconfirmed
+        }
+        return fork
+    }
+
+    private func recentTurnsForPromptEdit(_ chatID: String, limit: Int) async throws -> [JSON] {
+        let result = try await call("thread/turns/list", [
+            "threadId": .string(chatID), "limit": .integer(limit), "itemsView": "full", "sortDirection": "desc"
+        ])
+        guard let turns = result["data"]?.array, turns.count <= limit else { throw CodexLiveError.invalidResponse }
+        return turns
+    }
+
     public func listAttachedChats(to chatID: String, archived: Bool = false) async throws -> [CodexChatSummary] {
         try await connectForChatManagement()
         try await checkAttachedChatSupport(chatID)
@@ -430,6 +488,7 @@ public actor CodexLiveClient {
               params["cwd"] == nil || thread["cwd"] == params["cwd"],
               let chat = CodexChatSummary(thread) else { throw CodexLiveError.invalidResponse }
         threadID = chat.id
+        composerCWD = chat.workingDirectory
         threadSettings = CodexThreadSettings(result)
         savedChat = true
         verifiedChat = true
@@ -456,6 +515,7 @@ public actor CodexLiveClient {
         threadID = id
         let resume = try await resumeSavedThread(id, restoreContext: true)
         guard let thread = resume["thread"], let chat = scopedChat(thread) else { throw CodexLiveError.invalidResponse }
+        composerCWD = chat.workingDirectory
         threadSettings = CodexThreadSettings(resume)
         collaborationMode = resume["collaborationMode"]?["mode"]?.string
             .flatMap(CodexCollaborationMode.init(rawValue:)) ?? collaborationMode
@@ -573,8 +633,19 @@ public actor CodexLiveClient {
         return configOptions
     }
 
+    public func savedChatComposerTools() async throws -> CodexComposerToolCatalog {
+        guard verifiedChat, let cwd = composerCWD, !cwd.isEmpty, !closed else {
+            throw CodexLiveError.connectionClosed
+        }
+        let scope: JSON = ["cwds": .array([.string(cwd)])]
+        async let skills = try? call("skills/list", scope)
+        async let plugins = try? call("plugin/installed", scope)
+        return await CodexComposerToolCatalog(skills: skills, plugins: plugins, cwd: cwd)
+    }
+
     @discardableResult
-    public func sendToSavedChat(_ text: String, attachments: [ChatAttachment] = [], startOnly: Bool = false) async throws -> CodexMessageDelivery {
+    public func sendToSavedChat(_ text: String, attachments: [ChatAttachment] = [],
+                                tools: [CodexComposerTool] = [], startOnly: Bool = false) async throws -> CodexMessageDelivery {
         guard verifiedChat, let threadID, !submitting else { throw CodexLiveError.connectionClosed }
         let turnID = activeTurnID
         if let turnID, startOnly || workflowTurnID == turnID {
@@ -582,7 +653,7 @@ public actor CodexLiveClient {
         }
         submitting = true
         defer { submitting = false }
-        let (input, directory) = try await savedChatInput(text, attachments: attachments)
+        let (input, directory) = try await savedChatInput(text, attachments: attachments, tools: tools)
         if closed {
             await removeUnsentAttachments(directory)
             throw CodexLiveError.connectionClosed
@@ -614,8 +685,11 @@ public actor CodexLiveClient {
     }
 
     // Like Codex's TUI, stage files on the app-server host before referencing them in a turn.
-    private func savedChatInput(_ text: String, attachments: [ChatAttachment]) async throws -> (JSON, String?) {
-        var input: [JSON] = text.isEmpty && !attachments.isEmpty ? [] : [["type": "text", "text": .string(text)]]
+    private func savedChatInput(_ text: String, attachments: [ChatAttachment],
+                                tools: [CodexComposerTool] = []) async throws -> (JSON, String?) {
+        var input: [JSON] = text.isEmpty && (!attachments.isEmpty || !tools.isEmpty)
+            ? [] : [["type": "text", "text": .string(text)]]
+        input.append(contentsOf: tools.map(\.input))
         guard !attachments.isEmpty else { return (.array(input), nil) }
         guard attachments.count <= ChatAttachment.maxCount,
               attachments.reduce(0, { $0 + $1.data.count }) <= ChatAttachment.codexByteLimit else {
@@ -657,6 +731,44 @@ public actor CodexLiveClient {
             throw CodexLiveError.invalidResponse
         }
         return data
+    }
+
+    public func readChangedFile(_ file: CodeReviewDiff.File, in chatID: String) async throws -> CodeReviewSource {
+        guard let changedPath = file.newPath else {
+            throw CodexLiveError.rejected("This file was deleted. Its previous contents are available in the diff.")
+        }
+        guard verifiedChat, threadID == chatID else { throw CodexLiveError.wrongWorkspace }
+        let response = try await call("thread/read", ["threadId": .string(chatID), "includeTurns": .boolean(false)])
+        guard let thread = response["thread"], thread["id"]?.string == chatID,
+              matchesWorkspace(thread), threadID == chatID, let cwd = thread["cwd"]?.string,
+              let path = CodeReviewSource.relativePath(for: changedPath, in: cwd) else {
+            throw CodexLiveError.rejected("This file is outside the current chat workspace or its path is unavailable.")
+        }
+        guard CodeReviewSource.supportsLocalEnvironment(thread["environments"], cwd: cwd) else {
+            throw CodexLiveError.rejected("This chat uses an execution environment that source preview can’t open.")
+        }
+        let result = try await call("command/exec", [
+            "command": .array(CodeReviewSource.readCommand(cwd: cwd, path: path).map(JSON.string)),
+            "cwd": .string(cwd), "env": ["PATH": .string(CodeReviewSource.interpreterPath)],
+            "outputBytesCap": .integer(CodeReviewSource.base64Limit + 256),
+            "timeoutMs": .integer(5_000)
+        ])
+        guard threadID == chatID else { throw CodexLiveError.wrongWorkspace }
+        switch result["exitCode"]?.integer {
+        case 0: break
+        case 2: throw CodexLiveError.rejected("This file is missing from the current workspace.")
+        case 3: throw CodexLiveError.rejected("This file could not be opened as a regular file in the workspace.")
+        case 4: throw CodexLiveError.rejected("This file exceeds the 96 KB source preview limit.")
+        case 5: throw CodexLiveError.rejected("Only UTF-8 text files can be opened.")
+        default: throw CodexLiveError.rejected("The paired host could not open this source file.")
+        }
+        guard let output = result["stdout"]?.string, output.utf8.count <= CodeReviewSource.base64Limit,
+              let bytes = Data(base64Encoded: output), bytes.count <= CodeReviewSource.byteLimit,
+              let text = String(data: bytes, encoding: .utf8),
+              text.unicodeScalars.allSatisfy(CodeReviewSource.isTextScalar) else {
+            throw CodexLiveError.invalidResponse
+        }
+        return CodeReviewSource(path: path, text: text)
     }
 
     private func removeUnsentAttachments(_ directory: String?) async {

@@ -95,7 +95,11 @@ On a Mac with a private Codex endpoint, [generate a Riptide pairing QR code](Hos
 
 In a Codex project, choose **Chats → New chat** to select a registered folder or create a detached worktree from a branch on the host. Worktree creation uses the host’s existing Git permissions and reports a denial from its sandbox.
 
-Open **Chats** to rename, pin, fork, archive, or restore a chat. A linked chat keeps its connection to the parent conversation on supported servers. **Switch** can find text inside Codex conversations across your opened projects. **Chat tools** includes status, Plan Mode, goals, compaction, and review. A turn with file changes can add line comments to that chat’s draft for you to send. Approval cards show the scope of each supported command, network, or file request.
+Open **Chats** to rename, pin, fork, archive, or restore a chat. A linked chat keeps its connection to the parent conversation on supported servers. **Switch** can find text inside Codex conversations across your opened projects. **Chat tools** includes status, Plan Mode, goals, compaction, and review. Approval cards show the scope of each supported command, network, or file request.
+
+From a changed file, open its current source on the host, add a file reference to the draft, or comment on a changed line. Source preview uses Python 3 in the paired App Server’s local environment. It opens UTF-8 text files up to 96 KiB inside the chat’s working directory under the host’s existing sandbox policy.
+
+In the composer, **+ → Skills and plugins** lists tools available in the chat’s working directory. **Edit in new chat** on the latest eligible text prompt opens a fork with the replacement in its draft. Send it from that chat when ready.
 
 ### Chat attachments
 

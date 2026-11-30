@@ -12,6 +12,11 @@ from ux_codex_fixture import MODELS, TOKEN, WORKSPACE
 
 THREAD_ID = "workflow-fixture-chat"
 THREAD = {"id": THREAD_ID, "cwd": WORKSPACE, "name": "Codex workflow fixture", "status": {"type": "idle"}}
+SKILL_PATH = f"{WORKSPACE}/.agents/skills/release-check/SKILL.md"
+NATIVE_TOOLS = [
+    {"type": "skill", "name": "release-check", "path": SKILL_PATH},
+    {"type": "mention", "name": "Issue Board", "path": "plugin://issue-board@team"},
+]
 
 
 def reply_item(identifier, text):
@@ -87,7 +92,9 @@ class Fixture:
                     await item("item/completed", {"type": "plan", "id": plan_id, "text":
                                                   "1. Inspect the draft.\n2. Check the tests.\n3. Confirm the scope."})
                 else:
-                    await item("item/completed", reply_item(f"{turn['id']}-reply", "The fixture completed your follow-up."))
+                    reply = ("The fixture received the skill and plugin selections." if inputs == NATIVE_TOOLS
+                             else "The fixture completed your follow-up.")
+                    await item("item/completed", reply_item(f"{turn['id']}-reply", reply))
                 await finish()
             except ConnectionClosed:
                 return
@@ -134,6 +141,19 @@ class Fixture:
                     else:
                         result = {"data": list(reversed(self.history)), "nextCursor": "earlier"}
                         await usage(self.history[-1]["id"])
+                elif method == "skills/list" and params.get("cwds") == [WORKSPACE]:
+                    result = {"data": [{"cwd": WORKSPACE, "errors": [], "skills": [
+                        {"name": "release-check", "path": SKILL_PATH, "enabled": True,
+                         "description": "Verify a release before sending.",
+                         "interface": {"displayName": "Release Check"}},
+                        {"name": "disabled-skill", "path": f"{WORKSPACE}/disabled/SKILL.md", "enabled": False},
+                    ]}]}
+                elif method == "plugin/installed" and params.get("cwds") == [WORKSPACE]:
+                    result = {"marketplaces": [{"name": "team", "plugins": [
+                        {"id": "issue-board@team", "name": "issue-board", "installed": True, "enabled": True,
+                         "availability": "AVAILABLE", "interface": {"displayName": "Issue Board"}},
+                        {"id": "catalog-only@team", "name": "Catalog Only", "installed": False, "enabled": True},
+                    ]}]}
                 elif method == "model/list":
                     result = {"data": MODELS}
                 elif method == "collaborationMode/list":

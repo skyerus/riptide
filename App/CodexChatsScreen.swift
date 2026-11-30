@@ -227,6 +227,8 @@ struct CodexSavedChatScreen: View {
     @State private var chatActions = CodexChatActions()
     @State private var linkedParent: WorkspaceVisit?
     @State private var linkedSelection: WorkspaceRoute?
+    @State private var promptEdit: CodexPromptEditTarget?
+    @State private var editedPromptChat: WorkspaceChatID?
     @Environment(WorkspaceState.self) private var workspace
 
     private var chat: CodexChatSummary? { session?.chat }
@@ -275,6 +277,14 @@ struct CodexSavedChatScreen: View {
             get: { workspace.drafts[attachments: chatKey] },
             set: { workspace.drafts[attachments: chatKey] = $0 }
         )
+    }
+
+    private var composerTools: CodexComposerTools? {
+        guard let session, let chatKey, let cwd = session.workingDirectory, !cwd.isEmpty else { return nil }
+        return CodexComposerTools(selected: Binding(
+            get: { workspace.drafts[codexTools: chatKey] },
+            set: { workspace.drafts[codexTools: chatKey] = $0 }
+        ), load: session.composerTools)
     }
 
     var body: some View {
@@ -372,6 +382,18 @@ struct CodexSavedChatScreen: View {
         }
         .modifier(CodexChatActionPrompts(actions: chatActions))
         .task { await workspace.refreshCodexPins(for: workspaceID) }
+        .sheet(item: $promptEdit, onDismiss: {
+            if let destination = editedPromptChat, workspace.visibleChat == chatKey {
+                workspace.open(destination.workspace, chat: destination.chat)
+            }
+            editedPromptChat = nil
+        }) { target in
+            CodexPromptEditSheet(text: target.text) { text in
+                guard let session else { throw CodexLiveError.connectionClosed }
+                editedPromptChat = try await session.openChatForEditedPrompt(target, text: text)
+                promptEdit = nil
+            }
+        }
         .sheet(item: $workflowSheet) { sheet in
             if let session {
                 switch sheet {
@@ -523,6 +545,13 @@ struct CodexSavedChatScreen: View {
                             message.id == latestUserMessage?.messageID
                         CodexTranscriptMessage(message: message, receipt: showsReceipt ? message.receipt : nil,
                                                photoClient: session?.client)
+                        if showsReceipt, let target = session?.editableLatestPrompt,
+                           target.turnID == turn.id, target.messageID == message.id {
+                            Button("Edit in new chat", systemImage: "pencil") { promptEdit = target }
+                                .font(.caption)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                                .accessibilityIdentifier("codex-edit-latest-prompt")
+                        }
                         ForEach(turnCalls.filter { $0.anchor == .codexMessage(turn: turn.id, after: message.id) }) {
                             ChatCallReceipt(record: $0)
                         }
@@ -552,13 +581,24 @@ struct CodexSavedChatScreen: View {
         let attach: ([CodeReviewDiff.Comment]) -> Void = { comments in
             workspace.drafts[chat] = CodeReviewDiff.Comment.append(comments, to: workspace.drafts[chat])
         }
+        let readSource: (CodeReviewDiff.File) async throws -> CodeReviewSource = { file in
+            guard let session, session.locator == chat, let client = session.client else {
+                throw CodexLiveError.connectionClosed
+            }
+            return try await client.readChangedFile(file, in: chat.chat)
+        }
+        let attachSource: (CodeReviewSource) -> Void = { source in
+            workspace.drafts[chat] = source.appendingReference(to: workspace.drafts[chat])
+        }
         if let diff = turn.turnDiff {
-            if !diff.isEmpty { CodeReviewButton(source: .turn(diff), attach: attach) }
+            if !diff.isEmpty {
+                CodeReviewButton(source: .turn(diff), attach: attach, readSource: readSource, attachSource: attachSource)
+            }
         } else {
             ForEach(Array(turn.fileChanges.enumerated()), id: \.element.id) { index, change in
                 CodeReviewButton(source: .fileChange(change),
                                  title: turn.fileChanges.count == 1 ? "Review changes" : "Review patch \(index + 1)",
-                                 attach: attach)
+                                 attach: attach, readSource: readSource, attachSource: attachSource)
             }
         }
     }
@@ -603,6 +643,7 @@ struct CodexSavedChatScreen: View {
             submission: queueOnly ? .queue : working ? .steer : .send, stopping: stopping,
             stop: working ? { Task { await session?.interrupt() } } : nil,
             enqueue: working && !queueOnly ? { submitDraft(queue: true) } : nil,
+            codexTools: composerTools,
             submit: { submitDraft(queue: queueOnly) }
         )
     }
@@ -615,16 +656,16 @@ struct CodexSavedChatScreen: View {
 
     private func submitDraft(queue: Bool) {
         guard let session, canSubmit else { return }
-        let message = ComposerDraft(text: editor, files: attachments)
+        let message = ComposerDraft(text: editor, files: attachments, tools: composerTools?.$selected)
         guard message.hasContent else { return }
         composerFocused = false
         viewport.jumpToLatest()
         if queue {
-            session.enqueue(message.text, attachments: message.attachments)
+            session.enqueue(message.text, attachments: message.attachments, tools: message.tools)
             message.clear()
         } else {
             Task {
-                if await session.send(message.text, attachments: message.attachments) != nil { message.clear() }
+                if await session.send(message.text, attachments: message.attachments, tools: message.tools) != nil { message.clear() }
             }
         }
     }

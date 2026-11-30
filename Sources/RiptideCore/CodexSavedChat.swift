@@ -8,14 +8,16 @@ public struct CodexChatSummary: Hashable, Identifiable, Sendable {
     public let workingDirectory: String?
     public let attachedToThreadID: String?
     public let canHaveAttachedChats: Bool
+    public let hasPaginatedHistory: Bool
 
     public init(id: String, title: String) {
         self.init(id: id, title: title, status: .unknown, updatedAt: nil, workingDirectory: nil,
-                  attachedToThreadID: nil, canHaveAttachedChats: false)
+                  attachedToThreadID: nil, canHaveAttachedChats: false, hasPaginatedHistory: false)
     }
 
     private init(id: String, title: String, status: CodexChatStatus, updatedAt: Date?,
-                 workingDirectory: String?, attachedToThreadID: String?, canHaveAttachedChats: Bool) {
+                 workingDirectory: String?, attachedToThreadID: String?, canHaveAttachedChats: Bool,
+                 hasPaginatedHistory: Bool) {
         self.id = id
         self.title = title
         self.status = status
@@ -23,12 +25,13 @@ public struct CodexChatSummary: Hashable, Identifiable, Sendable {
         self.workingDirectory = workingDirectory
         self.attachedToThreadID = attachedToThreadID
         self.canHaveAttachedChats = canHaveAttachedChats
+        self.hasPaginatedHistory = hasPaginatedHistory
     }
 
     func renamed(to title: String) -> Self {
         .init(id: id, title: String(title.prefix(100)), status: status, updatedAt: updatedAt,
               workingDirectory: workingDirectory, attachedToThreadID: attachedToThreadID,
-              canHaveAttachedChats: canHaveAttachedChats)
+              canHaveAttachedChats: canHaveAttachedChats, hasPaginatedHistory: hasPaginatedHistory)
     }
 
     init?(_ thread: JSON) {
@@ -40,7 +43,8 @@ public struct CodexChatSummary: Hashable, Identifiable, Sendable {
         updatedAt = thread["updatedAt"]?.integer.map { Date(timeIntervalSince1970: TimeInterval($0)) }
         workingDirectory = thread["cwd"]?.string
         attachedToThreadID = thread["attachedToThreadId"]?.string
-        canHaveAttachedChats = thread["attachedToThreadId"] != nil && thread["historyMode"] == "paginated"
+        hasPaginatedHistory = thread["historyMode"] == "paginated"
+        canHaveAttachedChats = thread["attachedToThreadId"] != nil && hasPaginatedHistory
     }
 }
 
@@ -79,6 +83,7 @@ public struct CodexChatMessage: Equatable, Identifiable, Sendable {
     public let role: ChatRole
     public var text: String
     public private(set) var photos: [TranscriptPhoto] = []
+    public private(set) var isPlainTextPrompt = false
     public var streaming: Bool
     public var phase: Phase?
     public fileprivate(set) var receipt: MessageReceipt?
@@ -89,7 +94,13 @@ public struct CodexChatMessage: Equatable, Identifiable, Sendable {
         case "userMessage":
             role = .user
             var paragraphs: [String] = []
-            for block in item["content"]?.array ?? [] {
+            let content = item["content"]?.array ?? []
+            if content.count == 1, let block = content.first, block["type"] == "text",
+               let prompt = block["text"]?.string, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isPlainTextPrompt = (block["text_elements"] == nil || block["text_elements"] == .array([]))
+                    && (block["textElements"] == nil || block["textElements"] == .array([]))
+            }
+            for block in content {
                 switch block["type"]?.string {
                 case "localImage":
                     guard let path = block["path"]?.string, path.hasPrefix("/") else {
@@ -112,6 +123,10 @@ public struct CodexChatMessage: Equatable, Identifiable, Sendable {
                         && pieces[0].hasSuffix(";base64") && pieces[1].utf8.count <= ChatAttachment.codexByteLimit * 2
                         ? Data(base64Encoded: String(pieces[1])) : nil
                     photos.append(.init(name: "Photo", source: bytes.map(TranscriptPhoto.Source.data) ?? .unavailable))
+                case "skill":
+                    if let name = block["name"]?.string, !name.isEmpty { paragraphs.append("$" + name) }
+                case "mention" where block["path"]?.string?.hasPrefix("plugin://") == true:
+                    if let name = block["name"]?.string, !name.isEmpty { paragraphs.append("@" + name) }
                 default:
                     if let text = block["text"]?.string { paragraphs.append(text) }
                 }
