@@ -316,8 +316,9 @@ struct CodexSavedChatScreen: View {
         if message.role == .user {
             TranscriptUserMessage(text: message.text, photos: message.photos,
                                   receipt: showsReceipt ? message.receipt : nil, photoClient: session?.client)
-        } else if !message.text.isEmpty {
-            ChatMarkdown(source: message.text, streaming: message.streaming)
+        } else {
+            TranscriptAssistantMessage(text: message.text, photos: message.photos,
+                                       streaming: message.streaming, photoClient: session?.client)
         }
     }
 

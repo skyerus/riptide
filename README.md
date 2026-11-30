@@ -181,6 +181,8 @@ Apply [the progress resume patch](Host/compat/hermes-acp-progress-resume.patch) 
 
 Apply [the generated image transcript patch](Host/compat/hermes-codex-image-generation-transcript.patch) after the screenshot transcript and progress resume patches. Hermes reports the result of an image-only turn as a short status and keeps the image file on the agent host. Reopening a chat replaces older raw image records with the same status and refreshes any affected local transcript cache. Use the same apply, restart, and rollback procedure.
 
+Apply [the inline generated images patch](Host/compat/hermes-codex-generated-images.patch) after the generated image transcript patch and stage the matching SSH wrapper with the [release updater](Host/update_ssh_release.py). Updated Riptide clients show new Codex-generated images inline in Hermes chats, including when reopening them. The app downloads image bytes through the paired connection when needed. Existing text receipts stay visible if they were saved without an image reference.
+
 ### Hermes browser handoff over SSH
 
 Configure [Hermes Bot Screen](https://hermes-agent.nousresearch.com/docs/user-guide/features/bot-screen) on the Linux gateway. Install its desktop packages, set `bot_desktop.auto_start: true` and `model.openai_runtime: codex_app_server` in the paired profile, and apply [the Hermes gateway patches](Host/compat/hermes-gateway-pairing.md). The SSH wrapper needs `websockets` and `--hermes-screen /absolute/hermes/profile/home /absolute/path/to/hermes` in the key’s forced command. Give this option only to devices trusted to control the profile’s desktop.

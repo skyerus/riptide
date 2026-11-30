@@ -46,11 +46,22 @@ public struct TranscriptPhoto: Codable, Equatable, Sendable {
     public enum Source: Codable, Hashable, Sendable {
         case data(Data)
         case codexPath(String)
+        case codexGeneratedPath(String)
+        case agentImage(UUID)
         case unavailable
     }
 
+    public static let generatedImageByteLimit = 16 * 1024 * 1024
+
     public let name: String
     public let source: Source
+
+    static func imageData(_ encoded: String?) -> Data? {
+        guard let encoded, encoded.utf8.count <= ((generatedImageByteLimit + 2) / 3) * 4,
+              let data = Data(base64Encoded: encoded), !data.isEmpty,
+              data.count <= generatedImageByteLimit else { return nil }
+        return data
+    }
 
     public init(name: String, source: Source) {
         self.name = name

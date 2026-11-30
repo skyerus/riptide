@@ -46,13 +46,22 @@ private struct TranscriptPhotoPreview: View {
     let photos: [TranscriptPhoto]
     let client: CodexLiveClient?
     @State var selection: Int
+    var loadedImage: UIImage? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             TabView(selection: $selection) {
                 ForEach(photos.indices, id: \.self) { index in
-                    TranscriptPhotoImage(photo: photos[index], client: client, thumbnail: false)
+                    Group {
+                        if let loadedImage {
+                            Image(uiImage: loadedImage).resizable().scaledToFit()
+                                .accessibilityLabel(photos[index].name)
+                                .accessibilityIdentifier("generated-image-preview")
+                        } else {
+                            TranscriptPhotoImage(photo: photos[index], client: client, thumbnail: false)
+                        }
+                    }
                         .padding(.horizontal, 12)
                         .padding(.bottom, photos.count > 1 ? 40 : 0)
                         .tag(index)
@@ -106,7 +115,8 @@ private struct TranscriptPhotoImage: View {
             let data: Data? = switch photo.source {
             case .data(let bytes): bytes
             case .codexPath(let path): try? await client?.readTranscriptPhoto(at: path)
-            case .unavailable: nil
+            case .codexGeneratedPath(let path): try? await client?.readGeneratedImage(at: path)
+            case .agentImage, .unavailable: nil
             }
             if let data, !Task.isCancelled {
                 if thumbnail {
@@ -124,6 +134,108 @@ private struct TranscriptPhotoImage: View {
                 }
             }
             if !Task.isCancelled { loading = false }
+        }
+    }
+}
+
+struct TranscriptAssistantMessage: View {
+    let text: String
+    let photos: [TranscriptPhoto]
+    let streaming: Bool
+    var photoClient: CodexLiveClient?
+    var imageLoader: ((UUID) async throws -> Data)?
+    var openLink: ((URL) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !text.isEmpty {
+                ChatMarkdown(source: text, streaming: streaming, openLink: openLink)
+            }
+            ForEach(photos.indices, id: \.self) { index in
+                AssistantPhoto(photo: photos[index], client: photoClient, imageLoader: imageLoader)
+                    .id(photos[index].source)
+            }
+        }
+    }
+}
+
+private struct AssistantPhoto: View {
+    let photo: TranscriptPhoto
+    let client: CodexLiveClient?
+    let imageLoader: ((UUID) async throws -> Data)?
+    @State private var image: UIImage?
+    @State private var loading = true
+    @State private var showingPreview = false
+    @State private var retry = 0
+
+    private struct Load: Equatable {
+        let available: Bool
+        let retry: Int
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Button {
+                    showingPreview = true
+                } label: {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 340)
+                        .clipShape(.rect(cornerRadius: 14))
+                        .accessibilityHidden(true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Enlarge \(photo.name.lowercased())")
+                .accessibilityIdentifier("generated-image")
+                .sheet(isPresented: $showingPreview) {
+                    TranscriptPhotoPreview(photos: [photo], client: client, selection: 0, loadedImage: image)
+                        .presentationDetents([.large])
+                }
+            } else if loading {
+                ProgressView("Loading image…")
+            } else if case .unavailable = photo.source {
+                Label("Image unavailable", systemImage: "photo")
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("Retry loading image", systemImage: "arrow.clockwise") { retry += 1 }
+                    .font(.footnote)
+            }
+        }
+        .task(id: Load(available: canLoad, retry: retry)) {
+            guard image == nil, canLoad else { return }
+            loading = true
+            let data: Data? = switch photo.source {
+            case .data(let bytes): bytes
+            case .codexPath(let path): try? await client?.readTranscriptPhoto(at: path)
+            case .codexGeneratedPath(let path): try? await client?.readGeneratedImage(at: path)
+            case .agentImage(let id): try? await imageLoader?(id)
+            case .unavailable: nil
+            }
+            guard !Task.isCancelled else { return }
+            if let data {
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil as CGImage? }
+                    let options = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 4096
+                    ] as CFDictionary
+                    return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+                }.value
+                guard !Task.isCancelled else { return }
+                image = decoded.map { UIImage(cgImage: $0) }
+            }
+            loading = false
+        }
+    }
+
+    private var canLoad: Bool {
+        switch photo.source {
+        case .agentImage: imageLoader != nil
+        case .codexPath, .codexGeneratedPath: client != nil
+        case .data, .unavailable: true
         }
     }
 }

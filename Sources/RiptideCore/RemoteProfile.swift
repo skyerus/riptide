@@ -112,7 +112,8 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             }
         }
         guard let url = Self.secureURL(address), Self.validBearer(credential) else { return nil }
-        return ACPClient(transport: RemoteWebSocketTransport(url: url, bearer: credential),
+        let transport = RemoteWebSocketTransport(url: url, bearer: credential, maximumMessageSize: 2 * 1024 * 1024)
+        return ACPClient(transport: transport,
                          usesLegacyRiptideExtensions: !kind.usesGenericACP,
                          onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
     }

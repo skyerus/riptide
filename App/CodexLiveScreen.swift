@@ -71,7 +71,8 @@ struct CodexLiveScreen: View {
                     ForEach(replies.visibleEntries(isActive: active)) { entry in
                         switch entry {
                         case .message(let reply):
-                            ChatMarkdown(source: reply.text, streaming: active && reply.streaming)
+                            TranscriptAssistantMessage(text: reply.text, photos: reply.photos,
+                                                       streaming: active && reply.streaming, photoClient: session?.client)
                                 .accessibilityIdentifier("codex-assistant-reply")
                         case .contextCompaction(let compaction):
                             ContextCompactionLine(compaction: compaction)
@@ -93,7 +94,8 @@ struct CodexLiveScreen: View {
                                                                   receipt: showsReceipt ? message.receipt : nil, photoClient: session.client)
                                         }
                                     } else if followUp.id != turn.turnID {
-                                        ChatMarkdown(source: message.text, streaming: message.streaming)
+                                        TranscriptAssistantMessage(text: message.text, photos: message.photos,
+                                                                   streaming: message.streaming, photoClient: session.client)
                                     }
                                 case .contextCompaction(let compaction):
                                     if followUp.id != turn.turnID {
