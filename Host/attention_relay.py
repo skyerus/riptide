@@ -83,6 +83,10 @@ class AttentionEvent:
     def target(self):
         return (self.workspace, self.chat, self.reason)
 
+    @property
+    def delivery_target(self):
+        return (*self.target, self.event_id) if self.reason == "reply" else self.target
+
     @classmethod
     def parse(cls, body):
         workspace, chat, reason, event_id = (body.get(key) for key in ("workspace", "chat", "reason", "eventID"))
@@ -107,6 +111,7 @@ class AttentionState:
         self.pending = {}
         self.seen = {}
         self.inbox = {}
+        self.reply_receipts = {}
         if device_file and device_file.exists():
             for row in json.loads(read_secret(device_file)).values():
                 self.register(row, save=False)
@@ -189,9 +194,10 @@ class AttentionState:
         now = self.clock()
         if disposition == "resolved":
             self.remember(key, now)
+            self.reply_receipts.pop(key, None)
             self.pending = {
                 key: item for key, item in self.pending.items()
-                if key[1] != event.target or item[0].event_id != event.event_id
+                if key[1] != event.delivery_target or item[0].event_id != event.event_id
             }
             current = self.inbox.get(event.target)
             if current and current[0].event_id == event.event_id:
@@ -203,11 +209,15 @@ class AttentionState:
             return
         self.remember(key, now)
         self.inbox[event.target] = (event, now)
+        if event.reply_row is not None:
+            self.reply_receipts[key] = (event, now)
+            if len(self.reply_receipts) > MAX_EVENTS:
+                self.reply_receipts.pop(next(iter(self.reply_receipts)))
         if len(self.inbox) > 100:
             self.inbox.pop(next(iter(self.inbox)))
         for device, registration in self.devices.items():
             if registration["workspace"] in (None, event.workspace):
-                self.pending[(device, event.target)] = (event, now, now, 0)
+                self.pending[(device, event.delivery_target)] = (event, now, now, 0)
         while len(self.pending) > MAX_EVENTS:
             self.pending.pop(next(iter(self.pending)))
 
@@ -296,7 +306,7 @@ class APNs:
 
     def send(self, device, event):
         host = "api.sandbox.push.apple.com" if device["environment"] == "development" else "api.push.apple.com"
-        key = hashlib.sha256("\n".join(event.target).encode()).hexdigest()
+        key = hashlib.sha256("\n".join(event.delivery_target).encode()).hexdigest()
         headers = {
             "authorization": self.bearer(),
             "apns-topic": self.topic,

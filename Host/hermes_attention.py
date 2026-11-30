@@ -21,9 +21,10 @@ if __name__ == "__main__":
     sys.path.insert(0, str(host))
     sys.path.insert(0, str(host.parent / "dependencies"))
 
-from attention_relay import APNs, AttentionState, WORKSPACE_ID, reply_preview, valid
+from attention_relay import APNs, AttentionState, MAX_EVENTS, WORKSPACE_ID, reply_preview, valid
+from hermes_reply_feed import HermesReplyFeed
 from hermes_chrome_profile import owned_directory
-from ssh_pairing_files import Edit, PROFILE, key_identity, lock_keys, read_owned
+from ssh_pairing_files import Edit, PROFILE, ed25519_keys, key_command, key_identity, lock_keys, read_owned
 
 
 MAX_FRAME = 8192
@@ -33,6 +34,7 @@ EVENT_ID = r"[A-Za-z0-9._:-]{1,160}"
 REPLY_LIFETIME = 15 * 60
 LEASE = 8 * 60 * 60
 MAX_WATCHES = 32
+REPLY_POLL_INTERVAL = 3
 LOG = logging.getLogger(__name__)
 
 
@@ -128,11 +130,12 @@ def attention(event):
 
 
 class HermesAttention:
-    def __init__(self, state, connect, logical_id, workspace_path):
+    def __init__(self, state, connect, logical_id, workspace_path, reply_feed=None):
         self.state = state
         self.connect = connect
         self.logical_id = logical_id
         self.workspace_path = workspace_path
+        self.reply_feed = reply_feed
         self.state_lock = asyncio.Lock()
         self.watches = {}
 
@@ -145,6 +148,8 @@ class HermesAttention:
                 return False
             async with self.state_lock:
                 self.state.register(body)
+                if self.reply_feed and not self.reply_alerts_enabled():
+                    self.reply_feed.checkpoint.unlink(missing_ok=True)
             return True
         if request.get("operation") == "reply":
             return await self.read_reply(request)
@@ -169,7 +174,8 @@ class HermesAttention:
         try:
             async with asyncio.timeout(LEASE):
                 async with self.connect() as gateway:
-                    session = await asyncio.to_thread(self.logical_id, chat)
+                    logical = await asyncio.to_thread(self.logical_id, chat)
+                    session = logical
                     info = await gateway.rpc("session.info", session_id=session)
                     if info.get("cwd") != self.workspace_path:
                         return
@@ -192,7 +198,7 @@ class HermesAttention:
                             if event_epoch == epoch and event_sequence <= sequence:
                                 continue
                             epoch, sequence = event_epoch, event_sequence
-                        await self.publish(chat, event, gateway)
+                        await self.publish(chat, event, gateway, reply_chat=logical if self.reply_feed else chat)
         except TimeoutError:
             pass
         except Exception as error:
@@ -203,7 +209,7 @@ class HermesAttention:
                 ready.set_result(False)
             self.watches.pop(chat, None)
 
-    async def publish(self, chat, event, gateway):
+    async def publish(self, chat, event, gateway, *, reply_chat=None):
         notification = attention(event)
         if not notification:
             return
@@ -216,10 +222,38 @@ class HermesAttention:
             if preview is None:
                 return
         async with self.state_lock:
-            workspaces = {row["workspace"] for row in self.state.devices.values()}
-            for workspace in workspaces:
-                self.state.publish({"workspace": workspace, "chat": chat, "reason": reason,
-                                    "eventID": event_id, "state": disposition, "preview": preview, "replyRow": row})
+            target = (reply_chat or chat) if reason == "reply" else chat
+            self.publish_to_devices(target, event_id, reason, disposition, preview, row)
+
+    def publish_to_devices(self, chat, event_id, reason, disposition, preview, row):
+        workspaces = {device["workspace"] for device in self.state.devices.values()}
+        for workspace in workspaces:
+            self.state.publish({"workspace": workspace, "chat": chat, "reason": reason,
+                                "eventID": event_id, "state": disposition, "preview": preview, "replyRow": row})
+
+    def reply_alerts_enabled(self):
+        return any(device["policy"]["replies"] for device in self.state.devices.values())
+
+    async def poll_replies(self):
+        async with self.state_lock:
+            if not self.reply_alerts_enabled():
+                self.reply_feed.checkpoint.unlink(missing_ok=True)
+                return
+            checkpoint, replies = await asyncio.to_thread(self.reply_feed.read)
+            if checkpoint is None:
+                return
+            ids = set()
+            for chat, event_id, preview, row in replies:
+                if not valid(chat, CHAT_ID) or not valid(event_id, EVENT_ID):
+                    continue
+                if len(self.state.pending) + len(self.state.devices) > MAX_EVENTS:
+                    return
+                self.publish_to_devices(chat, event_id, "reply", "active", preview, row)
+                ids.add(event_id)
+            # Keep the old checkpoint while this batch is awaiting delivery or retry.
+            # A restarted relay can then re-read the durable completions.
+            if not any(item[0].reason == "reply" and item[0].event_id in ids for item in self.state.pending.values()):
+                await asyncio.to_thread(self.reply_feed.save, checkpoint)
 
     async def read_reply(self, request):
         device, chat, event_id = (request.get(key) for key in ("device", "chat", "eventID"))
@@ -229,8 +263,8 @@ class HermesAttention:
             registration = self.state.devices.get(device)
             if not registration or not registration["replyPreload"] or not registration["policy"]["replies"]:
                 return False
-            item = self.state.inbox.get((registration["workspace"], chat, "reply"))
-            if not item or item[0].event_id != event_id or not 0 <= self.state.clock() - item[1] <= REPLY_LIFETIME:
+            item = self.state.reply_receipts.get((registration["workspace"], chat, "reply", event_id))
+            if not item or not 0 <= self.state.clock() - item[1] <= REPLY_LIFETIME:
                 return False
             row = item[0].reply_row
         if row is None:
@@ -270,20 +304,50 @@ class HermesAttention:
                 await asyncio.to_thread(self.state.flush)
 
 
+def paired_scopes(keys, socket):
+    """Only retain background delivery for scopes with an existing host-authorized ACP key."""
+    source, _ = read_owned(keys)
+    source = source.decode() if source else ""
+    scopes = set()
+    for key in ed25519_keys(source):
+        try:
+            _, _, prefix, _, _ = key_command(source, key)
+            if prefix.count("--attention-socket") != 1 or prefix.count("--workspace") != 1:
+                continue
+            if prefix[prefix.index("--attention-socket") + 1] != str(socket):
+                continue
+            workspace = prefix[prefix.index("--workspace") + 1]
+            profile = prefix[prefix.index("--attention-profile") + 1] if "--attention-profile" in prefix else "default"
+            scopes.add((profile, workspace))
+        except (ValueError, IndexError):
+            continue
+    return sorted(scopes)
+
+
 class HermesAttentionRouter:
-    def __init__(self, state_dir, default_home, default_workspace, connect, logical_id, send):
+    def __init__(self, state_dir, default_home, default_workspace, connect, logical_id, send, *, reply_feed=None):
         self.state_dir = state_dir
         self.default_home = default_home
         self.connect = connect
         self.logical_id = logical_id
         self.send = send
+        self.reply_feed = reply_feed
         self.default_scope = ("default", default_workspace)
         self.relays = {self.default_scope: self.make_relay(default_home, default_workspace, state_dir)}
 
     def make_relay(self, home, workspace, state_dir):
         state = AttentionState(send=self.send, device_file=state_dir / "devices.json")
-        return HermesAttention(state, lambda: self.connect(home),
-                               lambda chat: self.logical_id(home, chat), workspace)
+
+        def logical_id(chat):
+            return self.logical_id(home, chat)
+
+        feed = self.reply_feed(home, workspace, state_dir, logical_id) if self.reply_feed else None
+        return HermesAttention(state, lambda: self.connect(home), logical_id, workspace, feed)
+
+    def scope_directory(self, scope):
+        if scope == self.default_scope:
+            return self.state_dir
+        return self.state_dir / hashlib.sha256(json.dumps(scope).encode()).hexdigest()
 
     def scope(self, value):
         if value is None:
@@ -303,6 +367,14 @@ class HermesAttentionRouter:
             owned_directory(home)
         return (profile, workspace), home
 
+    def relay(self, scope, home):
+        if scope not in self.relays:
+            state_dir = self.scope_directory(scope)
+            state_dir.mkdir(exist_ok=True, mode=0o700)
+            owned_directory(state_dir)
+            self.relays[scope] = self.make_relay(home, scope[1], state_dir)
+        return self.relays[scope]
+
     async def request(self, request):
         operation = request.get("operation")
         if operation not in ("health", "register", "watch", "reply"):
@@ -310,14 +382,7 @@ class HermesAttentionRouter:
         scope, home = self.scope(request.get("scope"))
         if operation == "health":
             return True
-        relay = self.relays.get(scope)
-        if relay is None:
-            name = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
-            state_dir = self.state_dir / name
-            state_dir.mkdir(exist_ok=True, mode=0o700)
-            owned_directory(state_dir)
-            relay = self.relays[scope] = self.make_relay(home, scope[1], state_dir)
-        return await relay.request({key: value for key, value in request.items() if key != "scope"})
+        return await self.relay(scope, home).request({key: value for key, value in request.items() if key != "scope"})
 
     async def handle(self, reader, writer):
         ok = False
@@ -338,6 +403,23 @@ class HermesAttentionRouter:
         finally:
             writer.close()
             await writer.wait_closed()
+
+    async def scan_replies(self, keys, socket):
+        scopes = await asyncio.to_thread(paired_scopes, keys, socket)
+        for profile, workspace in scopes:
+            try:
+                scope, home = self.scope({"profile": profile, "workspace": workspace})
+                await self.relay(scope, home).poll_replies()
+            except Exception as error:
+                LOG.warning("Hermes reply scan deferred (%s)", type(error).__name__)
+
+    async def poll_replies(self, keys, socket):
+        while True:
+            try:
+                await self.scan_replies(keys, socket)
+            except (OSError, ValueError) as error:
+                LOG.warning("Hermes notification pairings unavailable (%s)", type(error).__name__)
+            await asyncio.sleep(REPLY_POLL_INTERVAL)
 
     async def flush(self):
         while True:
@@ -367,12 +449,14 @@ async def run(args):
             yield gateway
 
     sender = APNs(team=args.team, key_id=args.key_id, topic="app.riptide.client", key_file=args.key)
-    relay = HermesAttentionRouter(args.state, args.profile, args.workspace, connect, logical_session_id, sender.send)
+    relay = HermesAttentionRouter(args.state, args.profile, args.workspace, connect, logical_session_id, sender.send,
+                                  reply_feed=HermesReplyFeed)
     socket = args.state / "attention.sock"
     socket.unlink(missing_ok=True)
     server = await asyncio.start_unix_server(relay.handle, path=socket, limit=MAX_FRAME)
     async with server, asyncio.TaskGroup() as tasks:
         tasks.create_task(relay.flush())
+        tasks.create_task(relay.poll_replies(Path.home() / ".ssh" / "authorized_keys", socket))
         tasks.create_task(server.serve_forever())
 
 

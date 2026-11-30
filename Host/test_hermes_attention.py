@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import unittest
 
 from attention_relay import AttentionState
 from hermes_attention import HermesAttention, HermesAttentionRouter, REPLY_LIFETIME, attention, configure_reply_key
+from hermes_reply_feed import HermesReplyFeed, RESULT_PREFIX
 
 
 class Gateway:
@@ -232,6 +234,111 @@ class HermesAttentionTests(unittest.IsolatedAsyncioTestCase):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_saved_replies_alert_without_an_app_watch_and_survive_restarting_the_relay(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        state_path = root / "relay"
+        state_path.mkdir()
+        home = root / "profiles" / "accountant"
+        home.mkdir(parents=True)
+        other = root / "other"
+        other.mkdir()
+        scope = {"profile": "accountant", "workspace": str(root)}
+        socket = state_path / "attention.sock"
+        keys = root / "authorized_keys"
+        command = shlex.join(["/usr/bin/python3", "/release/ssh_acp.py", "--workspace", str(root),
+                             "--attention-socket", str(socket), "--attention-profile", "accountant", "--",
+                             "/opt/hermes", "-p", "accountant", "acp"])
+        pairing = f'restrict,command="{command}" ssh-ed25519 AAAfixture phone\n'
+        keys.write_text(pairing)
+        sent = []
+
+        def send(device, event):
+            sent.append((device["workspace"], event.chat, event.event_id, event.preview))
+            return "sent"
+
+        def make_router():
+            return HermesAttentionRouter(state_path, root, str(root), None,
+                                         lambda _, session: "main" if session == "bot" else session,
+                                         send, reply_feed=HermesReplyFeed)
+
+        db = sqlite3.connect(home / "state.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, source TEXT, model_config TEXT);
+            CREATE TABLE session_admissions (seq INTEGER PRIMARY KEY AUTOINCREMENT, admission_id TEXT UNIQUE,
+                target_session_id TEXT, status TEXT, outcome TEXT, payload_json TEXT);
+            CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
+        """)
+        db.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?)", [
+            ("bot", str(root), "local", None),
+            ("side", None, "acp", json.dumps({"cwd": str(root)})),
+            ("other-workspace", str(other), "local", None),
+            ("external-chat", str(root), "discord", None),
+        ])
+
+        def admit(event_id, chat="bot", payload=None):
+            db.execute("INSERT INTO session_admissions VALUES (NULL, ?, ?, 'started', NULL, ?)",
+                       (event_id, chat, json.dumps(payload or {})))
+            db.commit()
+
+        def settle(event_id, text, outcome="completed"):
+            db.execute("UPDATE session_admissions SET status='terminal', outcome=? WHERE admission_id=?",
+                       (outcome, event_id))
+            db.execute("INSERT INTO state_meta VALUES (?, ?)",
+                       (RESULT_PREFIX + event_id, json.dumps({"result": {"final_response": text}})))
+            db.commit()
+
+        admit("historical")
+        settle("historical", "Already in the transcript.")
+        admit("slow")
+        router = make_router()
+        device = "00000000-0000-0000-0000-000000000005"
+        registration = {"id": device, "workspace": device, "environment": "production", "token": "a" * 64,
+                        "policy": {"delivery": "always", "approvals": True, "replies": True}}
+        self.assertTrue(await router.request({"operation": "register", "scope": scope, "body": registration}))
+        await router.scan_replies(keys, socket)
+
+        admit("cron")
+        settle("cron", "The scheduled check finished.\nFull private response.")
+        admit("another")
+        settle("another", "Another result in the same chat.")
+        admit("failed")
+        settle("failed", "An error", "failed")
+        admit("empty")
+        settle("empty", "  ")
+        admit("diagnostic", payload={"local_automation_v1": {"notification_category": "diagnostic"}})
+        settle("diagnostic", "Muted background diagnostics")
+        admit("wrong-directory", chat="other-workspace")
+        settle("wrong-directory", "Private to the other workspace.")
+        admit("wrong-channel", chat="external-chat")
+        settle("wrong-channel", "Private to another channel.")
+
+        async def deliver(router):
+            await router.scan_replies(keys, socket)
+            for relay in router.relays.values():
+                await relay.flush()
+            await router.scan_replies(keys, socket)
+
+        await router.scan_replies(keys, socket)
+        router = make_router()  # A restart after queuing but before delivery must catch up.
+        await deliver(router)
+        self.assertEqual(sent, [(device, "main", "cron", "The scheduled check finished."),
+                                (device, "main", "another", "Another result in the same chat.")])
+
+        router = make_router()  # Device and cursor reload without any registration or watch request.
+        settle("slow", "The earlier admission finally settled.")
+        admit("side-reply", chat="side")
+        settle("side-reply", "Side chat reply.")
+        await deliver(router)
+        self.assertEqual(sent[2:], [(device, "main", "slow", "The earlier admission finally settled."),
+                                    (device, "side", "side-reply", "Side chat reply.")])
+
+        keys.write_text("")
+        admit("revoked")
+        settle("revoked", "This pairing no longer has access.")
+        await deliver(router)
+        self.assertEqual(len(sent), 4)
 
     async def test_ssh_registration_and_new_turn_use_the_same_host_selected_scope(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
