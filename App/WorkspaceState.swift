@@ -59,6 +59,13 @@ final class WorkspaceState {
     let calls: WorkspaceVoiceCalls
     let avatars: AgentAvatarStore
     private let defaults: UserDefaults
+    private struct ReportedContext: Codable {
+        let chat: WorkspaceChatID
+        let model: String?
+        let used: Int
+        let capacity: Int
+    }
+    private var reportedContexts: [ReportedContext]
     @ObservationIgnored private var hermesGroupsClients: [String: HermesGroupsClient] = [:]
     @ObservationIgnored private var hermesGroupSessions: [WorkspaceChatID: HermesGroupSession] = [:]
     #if DEBUG
@@ -114,6 +121,8 @@ final class WorkspaceState {
         self.localCodex = localCodex
         self.remotes = remotes
         self.defaults = defaults
+        reportedContexts = (try? JSONDecoder().decode([ReportedContext].self,
+                                                      from: defaults.data(forKey: "workspace.context-usage") ?? Data())) ?? []
         calls = WorkspaceVoiceCalls(defaults: defaults, namespace: avatarNamespace)
         avatars = AgentAvatarStore(namespace: avatarNamespace)
         recent = (try? JSONDecoder().decode([WorkspaceVisit].self,
@@ -131,6 +140,25 @@ final class WorkspaceState {
     }
 
     var needsFirstAgent: Bool { remotes.profiles.isEmpty && localCodex == nil && roster.isEmpty }
+
+    func lastReportedContext(for chat: WorkspaceChatID, model: String?) -> ContextUsage? {
+        guard let report = reportedContexts.first(where: { $0.chat == chat }),
+              model == nil || report.model == model else { return nil }
+        return ContextUsage(used: report.used, capacity: report.capacity)
+    }
+
+    func recordContext(_ context: ContextUsage, for chat: WorkspaceChatID, model: String?) {
+        if let report = reportedContexts.first(where: { $0.chat == chat }),
+           report.model == model, report.used == context.used, report.capacity == context.capacity { return }
+        reportedContexts.removeAll { $0.chat == chat }
+        reportedContexts.insert(ReportedContext(chat: chat, model: model, used: context.used, capacity: context.capacity), at: 0)
+        reportedContexts = Array(reportedContexts.prefix(48))
+        persistReportedContexts()
+    }
+
+    private func persistReportedContexts() {
+        defaults.set(try? JSONEncoder().encode(reportedContexts), forKey: "workspace.context-usage")
+    }
 
     var agents: [WorkspaceAgent] {
         let paired = orderedProfiles.map {
@@ -485,6 +513,8 @@ final class WorkspaceState {
 
     func forgot(_ workspaceID: String) {
         calls.forget(workspaceID)
+        reportedContexts.removeAll { $0.chat.workspace == workspaceID }
+        persistReportedContexts()
         hermesGroupsClients[workspaceID] = nil
         hermesGroupSessions = hermesGroupSessions.filter { $0.key.workspace != workspaceID }
         HermesGroupSession.removeDrafts(workspaceID: workspaceID)

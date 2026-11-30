@@ -662,6 +662,59 @@ final class AgentChatsUITests: XCTestCase {
     }
 
     @MainActor
+    func testFirstSendAfterRejoiningKeepsTheTranscriptVisible() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launch()
+        openMainChat(app, agent: "hermes")
+        send("streaming demo", in: app)
+        XCTAssertTrue(app.staticTexts["Long stream complete."].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
+        let context = app.buttons["context-usage"]
+        context.tap()
+        let usage = app.staticTexts["context-values"]
+        XCTAssertTrue(usage.waitForExistence(timeout: 5))
+        let previousUsage = usage.label
+        app.terminate()
+
+        app.launchEnvironment["RIPTIDE_FIXTURE_OMIT_CONTEXT_ON_LOAD"] = "1"
+        app.launch()
+        let savedChat = app.buttons["inbox-last-opened-chat"]
+        XCTAssertTrue(savedChat.waitForExistence(timeout: 8))
+        savedChat.tap()
+        let transcript = app.scrollViews["chat-transcript"]
+        XCTAssertTrue(transcript.staticTexts["Long stream complete."].waitForExistence(timeout: 8))
+
+        context.tap()
+        XCTAssertTrue(usage.waitForExistence(timeout: 5))
+        XCTAssertEqual(usage.label, previousUsage)
+        let lastReported = app.staticTexts["context-last-reported"]
+        XCTAssertTrue(lastReported.exists)
+        capture(app, as: "Restored context usage")
+        app.chatHeading.tap()
+        XCTAssertTrue(usage.waitForNonExistence(timeout: 5))
+        let prompt = "Check the saved release notes.\nConfirm the open items.\nKeep the next steps brief."
+        send(prompt, in: app)
+        let sent = transcript.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Check the saved release notes.")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 5))
+        let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        let visibleTranscript = transcript.frame.intersection(
+            CGRect(x: 0, y: 0, width: app.frame.maxX, height: editor.frame.minY)
+        )
+        XCTAssertGreaterThan(visibleTranscript.intersection(sent.frame).height, 0,
+                             "The first sent message should be visible without scrolling.")
+        XCTAssertFalse(app.buttons["jump-to-latest"].exists)
+        capture(app, as: "Transcript after the first send on reconnect")
+
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
+        context.tap()
+        XCTAssertTrue(usage.waitForExistence(timeout: 5))
+        XCTAssertFalse(lastReported.exists, "Fresh usage should replace the restored reading.")
+        XCTAssertNotEqual(usage.label, previousUsage)
+    }
+
+    @MainActor
     private func title(_ app: XCUIApplication) -> XCUIElement {
         app.chatHeading
     }

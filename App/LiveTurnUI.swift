@@ -120,6 +120,16 @@ struct TranscriptViewport {
 }
 
 private struct TranscriptViewportModifier: ViewModifier {
+    private struct Layout: Equatable {
+        let latestOffset: CGFloat
+        let atLatest: Bool
+
+        init(_ geometry: ScrollGeometry) {
+            latestOffset = TranscriptViewportModifier.liveOffset(geometry)
+            atLatest = TranscriptViewportModifier.isAtLatest(geometry)
+        }
+    }
+
     @Binding var viewport: TranscriptViewport
     let chat: WorkspaceChatID?
     let composerFocused: Bool
@@ -147,11 +157,9 @@ private struct TranscriptViewportModifier: ViewModifier {
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
             }
-            .onScrollGeometryChange(for: Bool.self, of: Self.isAtLatest) { _, atBottom in
-                viewport.follow.geometryChanged(nearBottom: atBottom)
-            }
-            .onScrollGeometryChange(for: CGFloat.self, of: Self.liveOffset) { _, _ in
-                if viewport.follow.canScrollAutomatically { scrollToLatest() }
+            .onScrollGeometryChange(for: Layout.self, of: Layout.init) { _, layout in
+                viewport.follow.geometryChanged(nearBottom: layout.atLatest)
+                if !layout.atLatest && viewport.follow.canScrollAutomatically { scrollToLatest() }
             }
             .onScrollPhaseChange { _, phase, context in
                 let scrolling = phase == .interacting || phase == .decelerating

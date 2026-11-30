@@ -321,6 +321,7 @@ struct ChatScreen: View {
                     privateFileTransfer: workspace.privateFileTransfer(for: chatKey.workspace),
                     settings: settings,
                     context: selected.context,
+                    contextChat: chatKey,
                     ready: selected.loaded || selected.hasDisplayHistory || model.canQueueWhileConnecting(in: chatKey.chat),
                     canDictate: isSelected && selected.loaded,
                     canSubmit: canSubmit(in: chatKey.chat),
@@ -478,7 +479,6 @@ struct ChatScreen: View {
             .transcriptColumn()
         }
         .scrollDismissesKeyboard(.interactively)
-        .defaultScrollAnchor(viewport.follow.canScrollAutomatically ? .bottom : nil, for: .sizeChanges)
         .accessibilityIdentifier("chat-transcript")
         .transcriptViewport($viewport, chat: chatKey, composerFocused: composerFocused, showsJumpToLatest: !pickerIsOpen)
     }

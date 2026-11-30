@@ -199,6 +199,44 @@ struct ACPCapabilityTests {
         await client.close()
     }
 
+    @Test func savedCodexChatRequestsRestoredUsageWithBoundedResumeHistory() async throws {
+        let thread: JSON = ["id": "selected", "cwd": "/disposable", "status": ["type": "idle"]]
+        let transport = ScriptedTransport { request in
+            if request["method"] == "initialized" { return [] }
+            let id = try #require(request["id"])
+            switch request["method"]?.string {
+            case "initialize":
+                return [.reply(id, result: [:])]
+            case "thread/read":
+                return [.reply(id, result: ["thread": thread])]
+            case "thread/resume":
+                #expect(request["params"]?["excludeTurns"] == .boolean(true))
+                #expect(request["params"]?["initialTurnsPage"] == ["limit": .integer(1), "sortDirection": "desc", "itemsView": "summary"])
+                return [.reply(id, result: ["thread": thread]), .notification("thread/tokenUsage/updated", params: [
+                    "threadId": "selected", "turnId": "completed", "tokenUsage": [
+                        "last": ["totalTokens": .integer(8_000)], "modelContextWindow": .integer(32_000)
+                    ]
+                ])]
+            case "thread/turns/list":
+                return [.reply(id, result: ["data": .array([["id": "completed", "status": "completed"]])])]
+            default:
+                return [.failure(id, code: -32601, message: "Unexpected request")]
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/disposable")
+        let snapshot = try await client.openSavedChat("selected")
+        #expect(snapshot.activeTurnID == nil)
+        var events = client.chatEvents.makeAsyncIterator()
+        let event = try #require(await events.next())
+        guard case .live(.context(let turnID, let usage)) = event else {
+            Issue.record("Expected restored usage from the completed turn")
+            return
+        }
+        #expect(turnID == "completed")
+        #expect(usage == ContextUsage(used: 8_000, capacity: 32_000))
+        await client.close()
+    }
+
     @Test func codexComposerUsesNativeThreadSettingsAndModelCapabilities() async throws {
         let thread: JSON = ["id": "selected", "cwd": "/disposable"]
         let transport = ScriptedTransport { request in
