@@ -33,6 +33,12 @@ struct PairRemoteScreen: View {
     @State private var legacyNotice = false
     @State private var codeInput: CodexPairingCodeInput?
     @State private var importedCode = false
+    @State private var invitation: PendingInvitation?
+
+    private struct PendingInvitation {
+        let redemption: CodexPairingRedemption
+        var isRedeemed = false
+    }
 
     private struct ProjectPairingChoice {
         let host: CodexRemoteHost
@@ -101,6 +107,7 @@ struct PairRemoteScreen: View {
                     name = ""
                     token = ""
                     importedCode = false
+                    invitation = nil
                 }
                 showLegacyPath = false
                 legacyNotice = false
@@ -125,15 +132,25 @@ struct PairRemoteScreen: View {
                     .accessibilityIdentifier("pair-code-enter")
             } footer: {
                 if importedCode {
-                    Text("Pairing details imported. Review the host and continue.")
+                    Text(invitation == nil
+                         ? "Pairing details imported. Review the host and continue."
+                         : "Use this one-time code to pair this iPhone with the host below.")
                         .accessibilityIdentifier("pair-code-imported")
                 }
             }
         }
         Section {
-            TextField(usesSSH ? "ssh://user@host.example" : "wss://host.example/agent", text: $address)
-                .keyboardType(.URL)
-                .accessibilityIdentifier("pair-address")
+            if invitation != nil {
+                LabeledContent("Host address", value: address)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Host address")
+                    .accessibilityValue(address)
+                    .accessibilityIdentifier("pair-invitation-address")
+            } else {
+                TextField(usesSSH ? "ssh://user@host.example" : "wss://host.example/agent", text: $address)
+                    .keyboardType(.URL)
+                    .accessibilityIdentifier("pair-address")
+            }
             if usesACP || showLegacyPath {
                 TextField("Absolute workspace path", text: $workspace)
                     .accessibilityIdentifier("pair-workspace")
@@ -150,7 +167,7 @@ struct PairRemoteScreen: View {
                     copiedKey = true
                 }
                 .accessibilityIdentifier("pair-ssh-public-key")
-            } else {
+            } else if invitation == nil {
                 SecureField("Host pairing token", text: $token)
                     .privacySensitive()
                     .accessibilityIdentifier("pair-token")
@@ -160,7 +177,7 @@ struct PairRemoteScreen: View {
         } footer: {
             if usesSSH {
                 Text("On the server, authorize this public key for a forced ACP command. Verify the server’s host fingerprint separately. Your device key stays in Keychain.")
-            } else {
+            } else if invitation == nil {
                 Text("Use a TLS endpoint you control over your private network. The host token goes in this device’s Keychain; it isn’t a model API key.")
             }
         }
@@ -200,24 +217,56 @@ struct PairRemoteScreen: View {
     }
 
     private func importCode(_ code: CodexPairingCode) {
+        switch code.credential {
+        case .legacyBearer(let bearer):
+            invitation = nil
+            token = bearer
+        case .invitation:
+            if invitation?.redemption.matches(code) != true {
+                guard let redemption = CodexPairingRedemption(code: code) else {
+                    failure = "Couldn’t prepare a credential for this iPhone. Enter the pairing code again."
+                    return
+                }
+                invitation = PendingInvitation(redemption: redemption)
+            }
+            token = ""
+        }
         address = code.address
         name = code.name ?? ""
-        token = code.token
         importedCode = true
         failure = nil
     }
 
+    private var credential: String {
+        if usesSSH { return sshIdentity.privateCredential }
+        return invitation?.redemption.deviceCredential ?? token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func finishProjectPairing(_ choice: ProjectPairingChoice, project: CodexProject?) {
         do {
-            try store.pairCodexHost(choice.host, credential: token.trimmingCharacters(in: .whitespacesAndNewlines), project: project)
-            token = ""
-            dismiss()
+            try store.pairCodexHost(choice.host, credential: credential, project: project)
+            finishPairing()
         } catch { failure = error.localizedDescription }
     }
 
+    private func finishPairing() {
+        token = ""
+        invitation = nil
+        dismiss()
+    }
+
+    private func redeemInvitation() async throws {
+        if let invitation, !invitation.isRedeemed {
+            try await invitation.redemption.redeem(deviceName: UIDevice.current.model)
+            try Task.checkCancellation()
+            self.invitation?.isRedeemed = true
+        }
+    }
+
     private func pair() {
+        guard pairing == nil else { return }
         failure = nil
-        let secret = usesSSH ? sshIdentity.privateCredential : token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = credential
         if !usesACP && !showLegacyPath {
             discoverProjects(credential: secret)
             return
@@ -229,9 +278,9 @@ struct PairRemoteScreen: View {
         pairing = Task {
             defer { pairing = nil }
             do {
+                try await redeemInvitation()
                 try await store.pair(profile, credential: secret)
-                token = ""
-                dismiss()
+                finishPairing()
             } catch {
                 if !Task.isCancelled { failure = error.localizedDescription }
             }
@@ -249,6 +298,7 @@ struct PairRemoteScreen: View {
         pairing = Task {
             defer { pairing = nil }
             do {
+                try await redeemInvitation()
                 let catalog = try await endpoint.catalog()
                 try Task.checkCancellation()
                 guard let host = CodexRemoteHost(name: name, address: address, accountFingerprint: catalog.accountFingerprint) else {
@@ -256,6 +306,7 @@ struct PairRemoteScreen: View {
                 }
                 projectPairing = ProjectPairingChoice(host: host, projects: catalog.projects)
             } catch CodexLiveError.projectCatalogUnavailable {
+                guard !Task.isCancelled else { return }
                 showLegacyPath = true
                 legacyNotice = true
             } catch {

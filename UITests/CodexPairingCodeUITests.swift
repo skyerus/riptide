@@ -51,6 +51,73 @@ final class CodexPairingCodeUITests: XCTestCase {
     }
 
     @MainActor
+    func testOneTimeCodeWaitsForConsentAndRetriesWithTheSameCredential() throws {
+        guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UX_PAIRING_FIXTURE_PORT"] else {
+            throw XCTSkip("Requires Host/ux_codex_pairing_fixture.py with a trusted simulator certificate.")
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_DEMO"] = "0"
+        app.launch()
+
+        let codex = app.buttons["connect-codex"]
+        XCTAssertTrue(codex.waitForExistence(timeout: 8))
+        codex.tap()
+        app.buttons["pair-code-enter"].tap()
+
+        let address = "wss://localhost:\(port)/codex"
+        let bridgeInvitation = ProcessInfo.processInfo.environment["RIPTIDE_UX_DEVICE_PAIRING_INVITATION"]
+        let invitation = bridgeInvitation ?? String(repeating: "A", count: 43)
+        let code = #"riptide-codex-pairing/2:{"endpoint":"\#(address)","name":"Fixture Mac","invitation":"\#(invitation)"}"#
+        let entry = app.secureTextFields["pair-code-text"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        entry.typeText(code)
+        app.buttons["pair-code-submit"].tap()
+
+        XCTAssertTrue(app.staticTexts["pair-code-imported"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textFields["pair-name"].value as? String, "Fixture Mac")
+        let hostAddress = app.descendants(matching: .any).matching(identifier: "pair-invitation-address").firstMatch
+        XCTAssertEqual(hostAddress.value as? String, address)
+        XCTAssertFalse(app.textFields["pair-address"].exists)
+        XCTAssertFalse(app.secureTextFields["pair-token"].exists)
+        XCTAssertFalse(app.navigationBars["Choose a project"].exists)
+        capture("Review one-time Codex pairing", app)
+
+        let submit = app.buttons["pair-submit"]
+        submit.tap()
+        if bridgeInvitation == nil {
+            let failure = app.staticTexts["pair-error"]
+            XCTAssertTrue(failure.waitForExistence(timeout: 16))
+            XCTAssertTrue(failure.label.contains("pairing service"))
+            submit.tap()
+            XCTAssertTrue(failure.waitForExistence(timeout: 18))
+            XCTAssertFalse(failure.label.contains("pairing service"))
+            submit.tap()
+        }
+
+        let studio = app.buttons["pair-project-studio"]
+        XCTAssertTrue(studio.waitForExistence(timeout: 12))
+        capture("Choose a project after verifying the Codex account", app)
+        studio.tap()
+        let pairError = app.staticTexts["pair-error"]
+        if pairError.exists {
+            XCTFail(pairError.label)
+            return
+        }
+        XCTAssertTrue(app.buttons["sidebar-agents"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.navigationBars["Choose a project"].exists)
+
+        app.terminate()
+        app.launch()
+        let agents = app.buttons["sidebar-agents"]
+        XCTAssertTrue(agents.waitForExistence(timeout: 8))
+        agents.tap()
+        app.buttons["open-codex-projects"].tap()
+        XCTAssertTrue(app.buttons["codex-project-studio"].waitForExistence(timeout: 8))
+    }
+
+    @MainActor
     private func capture(_ name: String, _ app: XCUIApplication) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name

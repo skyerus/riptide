@@ -3,7 +3,7 @@ import Foundation
 public enum CodexApprovalDecision: String, CaseIterable, Sendable {
     case accept, acceptForSession, decline, cancel
 
-    var grantsAccess: Bool { self == .accept || self == .acceptForSession }
+    public var grantsAccess: Bool { self == .accept || self == .acceptForSession }
 }
 
 public struct CodexChatApproval: Equatable, Identifiable, Sendable {

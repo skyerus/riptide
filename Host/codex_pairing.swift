@@ -5,7 +5,10 @@ import Foundation
 @main
 @MainActor
 struct CodexPairingTool {
-    private static let usage = "Usage: riptide-codex-pairing <private-wss-endpoint> <capability-token-file> [host-name]"
+    private static let usage = """
+        Usage: riptide-codex-pairing --invitation-file <one-time-pairing-code-file>
+               riptide-codex-pairing <private-wss-endpoint> <capability-token-file> [host-name]
+        """
 
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
@@ -13,21 +16,45 @@ struct CodexPairingTool {
             print(usage)
             return
         }
-        guard (2...3).contains(arguments.count) else { fail(usage) }
-        guard let token = readToken(at: arguments[1]) else {
-            fail("Could not read the capability token file.")
+        let code: CodexPairingCode
+        if arguments.first == "--invitation-file" {
+            guard arguments.count == 2 else { fail(usage) }
+            guard let text = readInvitation(at: arguments[1]), let invitation = CodexPairingCode(text),
+                  case .invitation = invitation.credential else {
+                fail("Use a valid one-time pairing code file readable only by its owner.")
+            }
+            code = invitation
+        } else {
+            guard (2...3).contains(arguments.count) else { fail(usage) }
+            guard let token = readToken(at: arguments[1]) else {
+                fail("Could not read the capability token file.")
+            }
+            let name = arguments.count == 3 ? arguments[2] : nil
+            guard let legacy = CodexPairingCode(address: arguments[0], name: name, token: token) else {
+                fail("Enter a valid private wss endpoint, capability token file, and optional host name.")
+            }
+            code = legacy
         }
-        let name = arguments.count == 3 ? arguments[2] : nil
-        guard let code = CodexPairingCode(address: arguments[0], name: name, token: token),
-              let encoded = try? code.encoded() else {
-            fail("Enter a valid private wss endpoint, capability token file, and optional host name.")
-        }
+        guard let encoded = try? code.encoded() else { fail("Could not encode the pairing code.") }
 
         let app = NSApplication.shared
         let pairing = PairingWindow(code: encoded)
         app.setActivationPolicy(.regular)
         app.delegate = pairing
         withExtendedLifetime(pairing) { app.run() }
+    }
+
+    private static func readInvitation(at path: String) -> String? {
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, (metadata.st_mode & S_IFMT) == S_IFREG,
+              metadata.st_uid == getuid(), metadata.st_mode & (S_IRWXG | S_IRWXO) == 0,
+              (1...8_192).contains(metadata.st_size),
+              let data = try? file.read(upToCount: 8_193), data.count <= 8_192 else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private static func readToken(at path: String) -> String? {

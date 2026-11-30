@@ -230,7 +230,12 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
             if method == "initialized":
                 continue
             if approval_parity and method is None and request == "fixture-network" and started:
-                if packet.get("result", {}).get("decision") != "acceptForSession":
+                decision = packet.get("result", {}).get("decision")
+                if decision in ("decline", "cancel", "accept"):
+                    await notify("serverRequest/resolved", {"requestId": request})
+                    await conclude(f"Fixture received network decision: {decision}.")
+                    continue
+                if decision != "acceptForSession":
                     continue
                 await notify("serverRequest/resolved", {"requestId": request})
                 await send_approval("fixture-files", "item/fileChange/requestApproval", {

@@ -18,6 +18,7 @@ final class CodexWorkspaceSession {
     private(set) var activeTurnStartedAt: Date?
     private(set) var approvals: [CodexChatApproval] = []
     private(set) var responding = Set<UUID>()
+    private(set) var approvalAuthenticationIssues: [UUID: String] = [:]
     private(set) var ready = false
     private(set) var stopping = false
     private(set) var sending = false
@@ -133,8 +134,7 @@ final class CodexWorkspaceSession {
         clearWorkflow()
         sendingQueuedID = nil
         queuePaused = !queuedMessages.isEmpty
-        approvals = []
-        responding = []
+        clearApprovals()
         publishAttention()
         if let old { Task { await old.close() } }
     }
@@ -210,39 +210,23 @@ final class CodexWorkspaceSession {
     }
 
     var editableLatestPrompt: CodexPromptEditTarget? {
-        guard canStartWorkflow, queuedMessages.isEmpty, approvals.isEmpty,
-              let locator, chat?.hasPaginatedHistory == true, let workspace,
+        guard canStartWorkflow, let locator, let workspace,
               !workspace.isCodexArchived(locator), !workspace.managingCodexChats.contains(locator),
-              workspace.calls.active?.chat != locator, let latest = turns.last else { return nil }
+              let latest = turns.last else { return nil }
         let prompts = latest.messages.filter { $0.role == .user }
         guard prompts.count == 1, let prompt = prompts.first, prompt.isPlainTextPrompt else { return nil }
         return CodexPromptEditTarget(turnID: latest.id, messageID: prompt.id, text: prompt.text)
     }
 
-    func openChatForEditedPrompt(_ prompt: CodexPromptEditTarget, text: String) async throws -> WorkspaceChatID {
-        guard let source = locator, let workspace, let client, prompt == editableLatestPrompt,
+    func addPromptRevision(_ prompt: CodexPromptEditTarget, text: String) throws {
+        guard let source = locator, let workspace, prompt == editableLatestPrompt,
               workspace.visibleChat == source else {
             throw CodexLiveError.rejected("The chat has changed. Open its latest prompt to try again.")
         }
-        workflowBusy = true
-        defer {
-            if self.client === client {
-                workflowBusy = false
-                drainQueue()
-            }
-        }
-        let fork = try await client.forkToEditSavedPrompt(in: source.chat, turnID: prompt.turnID,
-                                                        messageID: prompt.messageID, originalText: prompt.text)
-        let destination = WorkspaceChatID(workspace: source.workspace, chat: fork.id)
-        guard workspace.agent(source.workspace) != nil, workspace.drafts[destination].isEmpty,
-              workspace.drafts[attachments: destination].isEmpty,
-              workspace.drafts[codexTools: destination].isEmpty else {
-            throw CodexLiveError.promptEditForkUnconfirmed
-        }
-        workspace.drafts[destination] = text
-        workspace.rememberCodexCatalog([fork], workspaceID: source.workspace,
-                                       revision: workspace.codexCatalogRevision(for: source.workspace))
-        return destination
+        let revision = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !revision.isEmpty else { return }
+        let draft = workspace.drafts[source]
+        workspace.drafts[source] = draft.isEmpty ? revision : draft + "\n\n" + revision
     }
 
     func setConfigOption(_ id: String, value: String) async -> Bool {
@@ -361,6 +345,36 @@ final class CodexWorkspaceSession {
     }
 
     func answer(_ approval: CodexChatApproval, decision: CodexApprovalDecision) {
+        guard let client, ready, !responding.contains(approval.id),
+              let pending = approvals.first(where: { $0.id == approval.id }),
+              pending.decisions.contains(decision) else { return }
+        let authentication = CodexApprovalAuthentication.shared
+        approvalAuthenticationIssues[approval.id] = nil
+        if !decision.grantsAccess {
+            authentication.cancel(approval.id)
+            sendApproval(pending, decision: decision)
+            return
+        }
+        guard let workspace, pending == approval, authentication.requestID == nil else { return }
+        guard workspace.requiresCodexApprovalAuthentication else {
+            sendApproval(approval, decision: decision)
+            return
+        }
+        guard authentication.begin(approval.id) else { return }
+        Task {
+            do {
+                try await authentication.authenticate(approval.id, decision: decision, endpoint: endpoint)
+                guard self.client === client, ready, approvals.contains(approval) else { return }
+                sendApproval(approval, decision: decision)
+            } catch {
+                guard self.client === client, ready, approvals.contains(approval),
+                      !responding.contains(approval.id) else { return }
+                approvalAuthenticationIssues[approval.id] = error.localizedDescription
+            }
+        }
+    }
+
+    private func sendApproval(_ approval: CodexChatApproval, decision: CodexApprovalDecision) {
         respond(to: approval) { try await $0.answer(approval, decision: decision) }
     }
 
@@ -430,8 +444,7 @@ final class CodexWorkspaceSession {
         sending = false
         sendingQueuedID = nil
         queuePaused = !queuedMessages.isEmpty
-        approvals = []
-        responding = []
+        clearApprovals()
         issue = message
         publishAttention()
     }
@@ -446,6 +459,13 @@ final class CodexWorkspaceSession {
                 responding.remove(request.id)
             }
         }
+    }
+
+    private func clearApprovals() {
+        for approval in approvals { CodexApprovalAuthentication.shared.cancel(approval.id) }
+        approvals = []
+        responding = []
+        approvalAuthenticationIssues = [:]
     }
 
     private func publishAttention() {
@@ -478,14 +498,20 @@ final class CodexWorkspaceSession {
             publishAttention()
         case .approval(let approval):
             if let index = approvals.firstIndex(where: { $0.id == approval.id }) {
+                if approvals[index] != approval {
+                    CodexApprovalAuthentication.shared.cancel(approval.id)
+                    approvalAuthenticationIssues[approval.id] = nil
+                }
                 approvals[index] = approval
             } else {
                 approvals.append(approval)
             }
             publishAttention()
         case .approvalResolved(let id):
+            CodexApprovalAuthentication.shared.cancel(id)
             approvals.removeAll { $0.id == id }
             responding.remove(id)
+            approvalAuthenticationIssues[id] = nil
             publishAttention()
         case .progress(let update):
             if let activeTurnID { turns[turnIndex(for: activeTurnID)].apply(update) }

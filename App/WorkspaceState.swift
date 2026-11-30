@@ -139,6 +139,10 @@ final class WorkspaceState {
     private(set) var sceneIsActive = true
     private(set) var observedApprovals = Set<WorkspaceAttention.ID>()
 
+    var requiresCodexApprovalAuthentication: Bool {
+        defaults.bool(forKey: CodexApprovalAuthentication.preferenceKey)
+    }
+
     init(roster: [AgentChatModel], localCodex: CodexLocalEndpoint?, remotes: RemoteStore,
          defaults: UserDefaults, avatarNamespace: UUID?) {
         self.roster = roster

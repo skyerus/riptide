@@ -4,7 +4,9 @@ import SwiftUI
 struct CodexApprovalCard: View {
     let approval: CodexChatApproval
     let responding: Bool
+    let authenticationIssue: String?
     let submit: (CodexChatApproval, CodexApprovalDecision) -> Void
+    @AppStorage(CodexApprovalAuthentication.preferenceKey) private var requireDeviceAuthentication = false
     @State private var confirmSession = false
     @State private var sessionScope: CodexChatApproval?
     @State private var reviewFiles = false
@@ -78,6 +80,18 @@ struct CodexApprovalCard: View {
                 Text(approval.isInput ? "Answer this request in Codex on the host." : "Review this action in Codex on the host.")
                     .font(.footnote)
             }
+            if requireDeviceAuthentication, approval.decisions.contains(where: \.grantsAccess) {
+                Label("Authenticate to grant access", systemImage: "lock.shield")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("codex-approval-authentication-required")
+            }
+            if requireDeviceAuthentication, let authenticationIssue {
+                Text(authenticationIssue)
+                    .font(.footnote)
+                    .foregroundStyle(ChatTheme.attention)
+                    .accessibilityIdentifier("codex-approval-authentication-issue")
+            }
             ViewThatFits(in: .horizontal) {
                 HStack { actions }.fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading) { actions }
@@ -87,6 +101,7 @@ struct CodexApprovalCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .contentPanel()
+        .onDisappear { CodexApprovalAuthentication.shared.cancel(approval.id) }
         .alert("Allow for this chat?", isPresented: $confirmSession, presenting: sessionScope) { scope in
             Button("Confirm chat access") { submit(scope, .acceptForSession) }
             Button("Keep asking", role: .cancel) {}
@@ -123,6 +138,7 @@ struct CodexApprovalCard: View {
                 }
             }
             .buttonStyle(.bordered)
+            .disabled(decision.grantsAccess && CodexApprovalAuthentication.shared.requestID != nil)
             .accessibilityIdentifier("codex-approval-\(decision.rawValue)")
         }
     }

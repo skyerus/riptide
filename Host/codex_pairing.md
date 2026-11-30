@@ -1,73 +1,131 @@
-# Pair a Codex host with a QR code
+# Pair Riptide with a Codex host
 
-Start with an authenticated Codex App Server already reachable from the phone
-through a certificate-validated private `wss://` endpoint. On that Mac, build
-and run the Riptide setup window from the repository root.
+Run the Riptide bridge as the OS user who owns the Unix socket of the Codex
+App Server that has your live chats. The managed Codex daemon publishes
+`$CODEX_HOME/app-server-control/app-server-control.sock`. To use that daemon from
+the Codex terminal UI, run `codex --remote unix://`. For an App Server with a
+custom Unix socket, pass that socket path to both clients.
+
+Install `Host/requirements.txt` in a Python 3.11+ environment. Create a private
+directory for Riptide's device database and start the bridge. Substitute your
+actual socket path.
+
+```sh
+mkdir -p -m 700 "$HOME/.config/riptide/codex-bridge"
+riptide_device_store="$HOME/.config/riptide/codex-bridge/devices.sqlite3"
+
+python Host/codex_unix_bridge.py --port 8768 \
+  --socket /absolute/path/to/app-server-control.sock \
+  --device-store "$riptide_device_store"
+```
+
+The bridge listens on `127.0.0.1`. On your private, certificate-validated TLS
+ingress, proxy these two exact WebSocket paths to the bridge and preserve each
+path, the WebSocket upgrade, and the Authorization header.
+
+| Client-facing path | Bridge upstream |
+| --- | --- |
+| `/codex` | `http://127.0.0.1:8768/codex` |
+| `/codex/pair` | `http://127.0.0.1:8768/codex/pair` |
+
+Exclude Authorization, WebSocket frames, and request bodies from proxy
+logging. Pair only devices you trust to read and operate the App Server.
+The pairing route exchanges the invitation for device access on the bridge.
+The `/codex` route connects authenticated devices to the existing App Server.
+
+## Issue a single-use invitation
+
+In a second shell on the Mac, run the local pairing command. Use the
+client-facing `wss://` endpoint and the same absolute database path.
+
+```sh
+riptide_device_store="$HOME/.config/riptide/codex-bridge/devices.sqlite3"
+
+python Host/codex_device_pairing.py --device-store "$riptide_device_store" \
+  issue 'wss://mac.example.internal/codex' --name 'My Mac'
+```
+
+The command prints an invitation for **Codex → Enter pairing code** in Riptide.
+To show it as a QR code in the Mac setup window, build the helper from the
+repository root and send a fresh invitation to an owner-only temporary file.
 
 ```sh
 swiftc -parse-as-library Host/codex_pairing.swift \
   Sources/RiptideCore/{CodexPairingCode,RemotePairingFields}.swift \
   -o /tmp/riptide-codex-pairing
 
-/tmp/riptide-codex-pairing 'wss://mac.example.internal/codex' \
-  /path/to/existing/capability-token 'My Mac'
+riptide_invitation_file="$(mktemp -t riptide-codex-invitation)"
+python Host/codex_device_pairing.py --device-store "$riptide_device_store" \
+  issue 'wss://mac.example.internal/codex' --name 'My Mac' > "$riptide_invitation_file" &&
+  /tmp/riptide-codex-pairing --invitation-file "$riptide_invitation_file"
+rm -f -- "$riptide_invitation_file"
 ```
 
-The host name is optional. Use the existing capability-token file for your
-private endpoint. The setup window keeps the QR code in memory.
-Keep it private because the QR code contains that token.
+In Riptide, choose **Codex → Scan pairing code**. Keep the payload private until
+redeemed. The optional host label appears in Riptide.
+Invitations last five minutes by default and accept `--ttl` of 1–900 seconds.
+Issue a fresh invitation for each device.
 
-In Riptide choose **Codex → Scan pairing code**. On Simulator, choose
-**Copy pairing code** on the Mac, then **Enter pairing code** in Riptide
-and paste it into the secure field. Keep the setup window open while you
-paste. The Mac clears its copy after two minutes or when the window closes.
-Review the imported host address, tap **Continue**, and choose a project or
-**Pair host** after Riptide checks the signed-in account.
+When you confirm the invitation in Riptide, the phone creates its own
+credential. An interrupted redemption can be retried with that same credential
+until the invitation expires, while the device remains active.
 
-## Share an existing App Server over its Unix socket
-
-Use the control socket of the process that owns the chats you want to steer.
-The managed Codex daemon listens at
-`$CODEX_HOME/app-server-control/app-server-control.sock`. The Codex terminal UI
-can use that same daemon with `codex --remote unix://`. For an App Server
-configured with a custom Unix socket, pass its path to both clients.
-
-With the existing App Server already running, install `Host/requirements.txt`
-in a Python 3.11+ environment and run the bridge as the OS user who owns the
-socket. Substitute the existing daemon socket and mode-0600 capability token
-file for your host.
+## List or revoke devices on the host
 
 ```sh
-python Host/codex_unix_bridge.py --port 8768 \
-  --socket /absolute/path/to/app-server-control.sock \
-  --token-file /absolute/path/to/capability-token
+python Host/codex_device_pairing.py --device-store "$riptide_device_store" list
+
+python Host/codex_device_pairing.py --device-store "$riptide_device_store" \
+  revoke DEVICE_ID
 ```
 
-Route only `/codex` on your private TLS ingress to
-`http://127.0.0.1:8768/codex`, preserving the WebSocket upgrade and Authorization
-header. Pair Riptide to `wss://mac.example.internal/codex` with the same token.
-Only give that token to devices you trust with the existing App Server. Keep
-the bridge listener on loopback and exclude Authorization from proxy logs.
+Use the ID from `list`. The list includes display names and Unix timestamps
+for pairing and revocation. The bridge checks connected devices every half
+second and closes revoked sessions. To re-enrol a revoked device, issue a new
+invitation.
 
-The bridge connects to the existing process, so a terminal UI connected to
-that socket and Riptide can work with the same live turns. The local ChatGPT
-desktop app may instead own its App Server through stdio. If that process
-has no supported socket, this bridge cannot attach to its active turns. A
-separate App Server using the same Codex home can reopen saved chats. OpenAI's
-ChatGPT mobile Remote pairing uses its own enrollment flow.
+The mode-0600 SQLite database stores SHA-256 digests and device metadata.
+Keep it and any backup in an owner-only directory. Use SQLite's online backup
+facility or stop the bridge and pairing commands before taking a snapshot.
+Restoring an older snapshot can restore revoked access or reopen a consumed
+invitation. If you lose the current database, start with an empty device
+store and issue fresh invitations.
 
-### Reach the Mac through an existing VPS
+## Existing shared-token connections
+
+The bridge still accepts `--token-file /absolute/path/to/capability-token`.
+The file must be mode 0600 and owned by the bridge user. Use `--token-file`
+with `--device-store` if existing shared-token clients need to connect while
+you migrate them. With only `--token-file`, proxy just `/codex`. Device
+revocation applies to the issued device credential. Remove `--token-file`
+and restart the bridge once clients have migrated to device credentials.
+
+For an existing shared-token setup, use the Mac QR helper built above with
+the endpoint and token file.
+
+```sh
+/tmp/riptide-codex-pairing 'wss://mac.example.internal/codex' \
+  /absolute/path/to/capability-token 'My Mac'
+```
+
+Keep this legacy QR private because it contains the shared token.
+
+## Reach the Mac through an existing VPS
 
 The Mac can initiate an SSH reverse forward to a VPS with private TLS
 ingress. Give the tunnel account a dedicated key and restrict it to a remote
-forward on the chosen VPS loopback address and port. From the Mac, run:
+forward on the chosen VPS loopback address and port.
 
 ```sh
 ssh -NT -o ExitOnForwardFailure=yes \
   -R 127.0.0.1:18768:127.0.0.1:8768 codex-tunnel@your-vps
 ```
 
-On the VPS, route the private TLS endpoint's `/codex` WebSocket path to
-`http://127.0.0.1:18768/codex`. Preserve the Authorization header on the
-forward and keep the upstream loopback-only. The iPhone connects to the
-VPS's private TLS endpoint, so the Mac needs no inbound connection.
+On the VPS, route the same WebSocket paths to its loopback port 18768. The
+iPhone connects to the VPS's private TLS endpoint, so the Mac needs no
+inbound connection.
+
+Sharing live turns requires the socket of the App Server that owns them. A
+desktop app's stdio-owned App Server may have no supported socket. A separate
+App Server using the same Codex home can reopen saved chats. OpenAI's
+ChatGPT mobile Remote uses its own enrollment flow.

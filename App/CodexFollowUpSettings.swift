@@ -35,6 +35,7 @@ enum CodexPromptDelivery {
 
 struct CodexFollowUpSettings: View {
     @AppStorage(CodexFollowUpPreference.key) private var preference = CodexFollowUpPreference.steer
+    @AppStorage(CodexApprovalAuthentication.preferenceKey) private var requireDeviceAuthentication = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -52,6 +53,14 @@ struct CodexFollowUpSettings: View {
                     Text("Default follow-up")
                 } footer: {
                     Text("Steer sends guidance to the current turn. Queue waits for it to finish. This setting applies to all Codex chats on this device.")
+                }
+                Section {
+                    Toggle("Require device authentication", isOn: $requireDeviceAuthentication)
+                        .accessibilityIdentifier("codex-approval-authentication-setting")
+                } header: {
+                    Text("Approvals")
+                } footer: {
+                    Text("Use Face ID, Touch ID, or your device passcode when granting Codex access from this device.")
                 }
             }
             .navigationTitle("Codex settings")

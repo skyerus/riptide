@@ -1,4 +1,3 @@
-import RiptideCore
 import SwiftUI
 
 struct CodexPromptEditTarget: Equatable, Identifiable {
@@ -11,16 +10,14 @@ struct CodexPromptEditTarget: Equatable, Identifiable {
 
 struct CodexPromptEditSheet: View {
     @State private var text: String
-    @State private var opening = false
     @State private var issue: String?
-    @State private var creationUnconfirmed = false
     @Environment(\.dismiss) private var dismiss
 
-    let openDraft: (String) async throws -> Void
+    let addToDraft: (String) throws -> Void
 
-    init(text: String, openDraft: @escaping (String) async throws -> Void) {
+    init(text: String, addToDraft: @escaping (String) throws -> Void) {
         _text = State(initialValue: text)
-        self.openDraft = openDraft
+        self.addToDraft = addToDraft
     }
 
     var body: some View {
@@ -32,38 +29,27 @@ struct CodexPromptEditSheet: View {
                         .accessibilityLabel("Prompt")
                         .accessibilityIdentifier("codex-prompt-edit-text")
                 } footer: {
-                    Text("The new chat starts before this prompt. Review the draft there, then tap Send.")
+                    Text("The original prompt stays in this chat. Review the revision in the composer before sending it as a follow-up.")
                 }
                 if let issue {
                     Text(issue).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Edit in new chat")
+            .navigationTitle("Revise as follow-up")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.disabled(opening)
+                    Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(opening ? "Opening…" : "Open new chat") {
-                        let draft = text
-                        opening = true
-                        issue = nil
-                        Task {
-                            defer { opening = false }
-                            do {
-                                try await openDraft(draft)
-                            } catch {
-                                issue = error.localizedDescription
-                                creationUnconfirmed = (error as? CodexLiveError) == .promptEditForkUnconfirmed
-                            }
-                        }
+                    Button("Add to draft") {
+                        do { try addToDraft(text) }
+                        catch { issue = error.localizedDescription }
                     }
-                    .disabled(opening || creationUnconfirmed || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("codex-prompt-edit-open")
                 }
             }
         }
-        .interactiveDismissDisabled(opening)
     }
 }

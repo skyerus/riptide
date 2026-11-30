@@ -45,6 +45,13 @@ public struct CodexLocalEndpoint: Sendable {
 
     public var supportsRunLocation: Bool { projectID != nil }
 
+    #if DEBUG && targetEnvironment(simulator)
+    public var isApprovalAuthenticationFixture: Bool {
+        url.scheme == "ws" && url.host == "127.0.0.1" && workspace == "/riptide-ux-fixture"
+            && bearer == "fixture-" + String(repeating: "x", count: 40)
+    }
+    #endif
+
     public var dictation: CodexDictation {
         .webSocket(at: url, bearer: bearer, accountFingerprint: accountFingerprint)
     }
@@ -108,7 +115,6 @@ public enum CodexLiveError: LocalizedError, Equatable {
     case requiresChatGPTSignIn
     case wrongWorkspace, expiredApproval, notSignedIn, accountChanged, accountUnidentified
     case rejected(String), methodUnavailable(String), projectCatalogUnavailable
-    case promptEditForkUnconfirmed
     case initialApprovalPolicyMismatch
 
     public var errorDescription: String? {
@@ -128,7 +134,6 @@ public enum CodexLiveError: LocalizedError, Equatable {
         case .methodUnavailable(let reason): reason
         case .rejected(let reason): reason
         case .projectCatalogUnavailable: "This Codex host doesn’t support projects in App Server."
-        case .promptEditForkUnconfirmed: "Codex couldn’t confirm the new chat. Check Chats before trying again."
         case .initialApprovalPolicyMismatch: "Codex created this chat with the host’s required approval policy. Open it from Chats."
         }
     }
@@ -303,61 +308,6 @@ public actor CodexLiveClient {
             throw CodexLiveError.invalidResponse
         }
         return chat
-    }
-
-    /// Forks immediately before the verified prompt. Sending a replacement is a separate action.
-    public func forkToEditSavedPrompt(in chatID: String, turnID: String, messageID: String,
-                                      originalText: String) async throws -> CodexChatSummary {
-        try await connectForChatManagement()
-        let source = try await readManagedChat(chatID)
-        guard source.hasPaginatedHistory else {
-            throw CodexLiveError.methodUnavailable("Editing in a new chat requires paginated Codex history.")
-        }
-        guard source.status == .idle else {
-            throw CodexLiveError.rejected("Wait for this chat to finish working before editing its latest prompt.")
-        }
-        let turns = try await recentTurnsForPromptEdit(chatID, limit: 2)
-        guard let latest = turns.first, latest["id"]?.string == turnID,
-              ["completed", "interrupted", "failed"].contains(latest["status"]?.string ?? ""),
-              let items = latest["items"]?.array else {
-            throw CodexLiveError.rejected("The chat has changed. Open its latest prompt to try again.")
-        }
-        let userItems = items.filter { $0["type"] == "userMessage" }
-        guard userItems.count == 1, let item = userItems.first, let prompt = CodexChatMessage(item),
-              prompt.id == messageID, prompt.text.utf8.elementsEqual(originalText.utf8), prompt.isPlainTextPrompt else {
-            throw CodexLiveError.rejected("This turn can’t be edited as a single text prompt.")
-        }
-        let retainedTurnID = turns.dropFirst().first?["id"]?.string
-        if turns.count > 1, retainedTurnID == nil { throw CodexLiveError.invalidResponse }
-        let result: JSON
-        do {
-            result = try await call("thread/fork", [
-                "threadId": .string(chatID), "beforeTurnId": .string(turnID),
-                "ephemeral": .boolean(false), "excludeTurns": .boolean(true), "deferGoalContinuation": .boolean(true)
-            ])
-        } catch CodexLiveError.methodUnavailable(let reason) {
-            throw CodexLiveError.methodUnavailable(reason)
-        } catch {
-            throw CodexLiveError.promptEditForkUnconfirmed
-        }
-        // Older servers may ignore a boundary they do not understand. Verify the retained tail
-        // before giving the app a destination for the replacement draft.
-        guard let thread = result["thread"], let fork = scopedChat(thread), fork.id != chatID,
-              thread["forkedFromId"]?.string == chatID, !fork.status.hasActiveTurn,
-              let history = try? await recentTurnsForPromptEdit(fork.id, limit: 1),
-              history.isEmpty && retainedTurnID == nil
-                || retainedTurnID != nil && history.first?["id"]?.string == retainedTurnID else {
-            throw CodexLiveError.promptEditForkUnconfirmed
-        }
-        return fork
-    }
-
-    private func recentTurnsForPromptEdit(_ chatID: String, limit: Int) async throws -> [JSON] {
-        let result = try await call("thread/turns/list", [
-            "threadId": .string(chatID), "limit": .integer(limit), "itemsView": "full", "sortDirection": "desc"
-        ])
-        guard let turns = result["data"]?.array, turns.count <= limit else { throw CodexLiveError.invalidResponse }
-        return turns
     }
 
     public func listAttachedChats(to chatID: String, archived: Bool = false) async throws -> [CodexChatSummary] {

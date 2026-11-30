@@ -82,16 +82,16 @@ Agent targets explicitly map to an existing main session. Hermes and OpenClaw pa
 
 On first launch, choose your agent type and connect it to open Inbox. To add another agent later, use **pencil → Pair remote**. For WebSocket connections, provide a private `wss://` endpoint and its capability token. ACP backends also require the absolute workspace on the host and an existing main session ID. Riptide stores the capability token in this device’s Keychain. Codex pairing binds the endpoint to the signed-in ChatGPT account and workspace. Pair again after changing that identity.
 
-- **Codex** uses an authenticated App Server WebSocket on the host loopback interface behind private TLS. Configure capability-token authentication. Riptide rejoins saved chats by ID, loads recent turns first, and shows earlier turns on demand.
+- **Codex** uses an authenticated App Server WebSocket behind private TLS. The Riptide bridge supports revocable device credentials and existing shared-token pairings. Riptide rejoins saved chats by ID, loads recent turns first, and shows earlier turns on demand.
 - **ACP:** Run the runtime’s ACP stdio command on your own host, then use pinned SSH or the private WebSocket bridge. The [connector guide](docs/agent-connectors.md) lists launcher commands, session requirements, and the steps for adding a new runtime.
 
 On a Codex App Server that supports the native project API, pair the host once and select a project. Open **Codex projects** from Agents or the workspace switcher to open another project, register an existing folder, rename a project, or remove its registration. Riptide reads the host’s native project catalog. To see projects registered on a desktop, point the paired App Server at the same Codex home and account. Browse subfolders by entering a starting folder explicitly.
 
-To steer a running turn, pair with the App Server process that owns it. The [Unix-socket bridge](Host/codex_pairing.md#share-an-existing-app-server-over-its-unix-socket) can connect Riptide and the Codex terminal UI to the same daemon. A separate server using the same Codex home can reopen saved chats from disk.
+To steer a running turn, pair with the App Server process that owns it. The [Unix-socket bridge](Host/codex_pairing.md) can connect Riptide and the Codex terminal UI to the same daemon. A separate server using the same Codex home can reopen saved chats from disk.
 
 Older App Servers support **Pair a workspace path instead**. Existing path pairings keep their workspace and chat history. When that host gains the project API, open **Codex projects** to select projects with the existing credential.
 
-On a Mac with a private Codex endpoint, [generate a Riptide pairing QR code](Host/codex_pairing.md) to fill the phone’s connection form. Confirm the host in Riptide before selecting a project.
+On a Mac with a private Codex endpoint, [generate a one-time pairing QR code](Host/codex_pairing.md#issue-a-single-use-invitation). After you confirm the host, the iPhone receives its own credential and lets you select a project. The Mac can revoke that credential individually.
 
 In a Codex project, choose **Chats → New chat** to select a registered folder or create a detached worktree from a branch on the host. Worktree creation uses the host’s existing Git permissions and reports a denial from its sandbox.
 
@@ -103,11 +103,13 @@ Choose **Ask in linked chat** below a completed reply to select an excerpt and o
 
 Ordinary Codex tool approvals show the tool name and its arguments when provided. Permission requests show the network or concrete paths they grant and let you choose the supported turn or chat scope.
 
+Under **Approvals** in **Codex settings**, enable **Require device authentication** to confirm Riptide-supported grants with Face ID, Touch ID, or your passcode.
+
 The **Open Codex** App Shortcut opens your recent Codex chat or starts pairing. With a hardware keyboard in a Codex chat, use Command-N for a new chat. Command-Shift-K, R, P, A, and G open the chat list, rename, toggle pinning, ask to archive, and open review, respectively.
 
 From a changed file, open its current source on the host, add a file reference to the draft, or comment on a changed line. Source preview uses Python 3 in the paired App Server’s local environment. It opens UTF-8 text files up to 96 KiB inside the chat’s working directory under the host’s existing sandbox policy.
 
-In the composer, **+ → Skills and plugins** lists tools available in the chat’s working directory. **Edit in new chat** on the latest eligible text prompt opens a fork with the replacement in its draft. Send it from that chat when ready.
+In the composer, **+ → Skills and plugins** lists tools available in the chat’s working directory. **Revise as follow-up** on the latest eligible text prompt adds the revision to the current chat’s draft. The original prompt stays in the transcript and the follow-up waits for you to send it.
 
 ### Chat attachments
 

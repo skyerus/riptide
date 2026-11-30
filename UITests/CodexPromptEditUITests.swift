@@ -2,7 +2,7 @@ import XCTest
 
 final class CodexPromptEditUITests: XCTestCase {
     @MainActor
-    func testEditedPromptIsDraftedInAForkAndSentOnlyOnRequest() throws {
+    func testPromptRevisionStaysInTheSameChatAndRequiresExplicitSend() throws {
         continueAfterFailure = false
         guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UX_PROMPT_EDIT_FIXTURE_PORT"] else {
             throw XCTSkip("Requires the loopback Codex prompt edit fixture.")
@@ -27,27 +27,27 @@ final class CodexPromptEditUITests: XCTestCase {
         let prompt = app.textViews["codex-prompt-edit-text"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 5))
         XCTAssertEqual(prompt.value as? String, "Draft a short release note.")
-        capture(app, as: "Codex edit a sent prompt")
         prompt.tap()
-        prompt.typeText(" revised")
-        let revised = try XCTUnwrap(prompt.value as? String)
-        XCTAssertNotEqual(revised, "Draft a short release note.")
+        app.typeKey("a", modifierFlags: .command)
+        let revised = "Draft two concise release bullets."
+        prompt.typeText(revised)
+        XCTAssertEqual(prompt.value as? String, revised)
+        capture(app, as: "Revise a sent Codex prompt as a follow-up")
         app.buttons["codex-prompt-edit-open"].tap()
 
         XCTAssertTrue(app.staticTexts["The release improves draft review."].waitForExistence(timeout: 8))
-        XCTAssertFalse(original.exists)
-        let forkEditor = app.descendants(matching: .any)["codex-composer"].firstMatch
-        XCTAssertTrue(forkEditor.waitForExistence(timeout: 8))
-        XCTAssertEqual(forkEditor.value as? String, revised)
-        let sentReply = app.staticTexts["The fixture received the edited prompt."]
+        XCTAssertTrue(original.exists)
+        XCTAssertFalse(app.buttons["return-to-main-chat"].exists)
+        let expected = "Keep this separate draft\n\n" + revised
+        XCTAssertTrue(sourceEditor.waitForExistence(timeout: 8))
+        XCTAssertEqual(sourceEditor.value as? String, expected)
+        let sentReply = app.staticTexts["The fixture received the revised follow-up in this chat."]
         XCTAssertFalse(sentReply.exists)
-        capture(app, as: "Codex edited prompt draft in new chat")
+        capture(app, as: "Unsent revised follow-up in the same Codex chat")
         app.buttons["send-message"].tap()
         XCTAssertTrue(sentReply.waitForExistence(timeout: 8))
-
-        app.returnToMainChat()
-        XCTAssertTrue(original.waitForExistence(timeout: 8))
-        XCTAssertEqual(sourceEditor.value as? String, "Keep this separate draft")
+        XCTAssertTrue(original.exists)
+        XCTAssertFalse(app.buttons["return-to-main-chat"].exists)
     }
 
     @MainActor

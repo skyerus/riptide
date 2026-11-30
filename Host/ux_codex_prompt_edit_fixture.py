@@ -11,9 +11,9 @@ from ux_codex_fixture import MODELS, TOKEN, WORKSPACE
 
 
 SOURCE_ID = "prompt-edit-source"
-FORK_ID = "prompt-edit-fork"
 LATEST_ID = "original-prompt-turn"
 ORIGINAL_PROMPT = "Draft a short release note."
+FOLLOW_UP = "Keep this separate draft\n\nDraft two concise release bullets."
 SETTINGS = {"model": "gpt-6.2-sol", "effort": "xhigh", "serviceTier": "default"}
 
 
@@ -74,19 +74,16 @@ async def run(port_file):
                     result = {"thread": threads[identifier], **SETTINGS}
                 elif method == "thread/turns/list" and identifier in history:
                     result = {"data": list(reversed(history[identifier]))[:params["limit"]], "nextCursor": None}
-                elif (method == "thread/fork" and identifier == SOURCE_ID and FORK_ID not in threads
-                      and params.get("beforeTurnId") == LATEST_ID and params.get("deferGoalContinuation")
-                      and params.get("excludeTurns") and not params.get("ephemeral")):
-                    threads[FORK_ID] = thread(FORK_ID, "Release note revision", forkedFromId=SOURCE_ID)
-                    history[FORK_ID] = history[SOURCE_ID][:-1]
-                    result = {"thread": threads[FORK_ID], **SETTINGS}
-                elif method == "turn/start" and identifier == FORK_ID and len(history[FORK_ID]) == 1:
+                elif method == "turn/start" and identifier == SOURCE_ID and len(history[SOURCE_ID]) == 2:
                     inputs = params["input"]
-                    prompt = {"id": "replacement-prompt", "type": "userMessage", "content": inputs}
-                    finished = {"id": "replacement-turn", "status": "completed", "items": [
-                        prompt, reply("replacement-reply", "The fixture received the edited prompt.")
+                    if [item.get("text") for item in inputs] != [FOLLOW_UP]:
+                        await send({"id": request, "error": {"code": -32602, "message": "Unexpected follow-up text"}})
+                        continue
+                    prompt = {"id": "follow-up-prompt", "type": "userMessage", "content": inputs}
+                    finished = {"id": "follow-up-turn", "status": "completed", "items": [
+                        prompt, reply("follow-up-reply", "The fixture received the revised follow-up in this chat.")
                     ]}
-                    history[FORK_ID].append(finished)
+                    history[SOURCE_ID].append(finished)
                     result = {"turn": {"id": finished["id"], "status": "inProgress", "items": []}}
                 else:
                     await send({"id": request, "error": {"code": -32601, "message": "Unsupported fixture request"}})
@@ -95,9 +92,9 @@ async def run(port_file):
                 if finished:
                     for item in finished["items"]:
                         await send({"method": "item/completed", "params": {
-                            "threadId": FORK_ID, "turnId": finished["id"], "item": item
+                            "threadId": SOURCE_ID, "turnId": finished["id"], "item": item
                         }})
-                    await send({"method": "turn/completed", "params": {"threadId": FORK_ID, "turn": finished}})
+                    await send({"method": "turn/completed", "params": {"threadId": SOURCE_ID, "turn": finished}})
         except ConnectionClosed:
             pass
 

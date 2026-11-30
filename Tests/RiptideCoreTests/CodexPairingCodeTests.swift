@@ -12,7 +12,11 @@ struct CodexPairingCodeTests {
         let imported = try #require(CodexPairingCode("\n\(encoded)\n"))
         #expect(imported.address == address)
         #expect(imported.name == "Fictional Mac 🧪")
-        #expect(imported.token == token)
+        guard case .legacyBearer(let bearer) = imported.credential else {
+            Issue.record("Expected a legacy bearer.")
+            return
+        }
+        #expect(bearer == token)
         let unnamed = try #require(CodexPairingCode(address: address, name: nil, token: token))
         #expect(CodexPairingCode(try unnamed.encoded())?.name == nil)
     }
@@ -38,6 +42,39 @@ struct CodexPairingCodeTests {
         #expect(CodexPairingCode(code(token: "too-short")) == nil)
         #expect(CodexPairingCode(code(token: token + " ")) == nil)
         #expect(CodexPairingCode(code(name: "line\nbreak")) == nil)
+    }
+
+    @Test func versionTwoIsBoundToTheCodexRouteAndCanonicalSecret() throws {
+        let secret = CodexPairingCode.encodeDeviceSecret(Data(repeating: 255, count: 32))
+        let fixture = "wss://codex-pairing.example.invalid:8443/codex"
+        let code = try #require(CodexPairingCode(invitationCode(endpoint: fixture, invitation: secret)))
+        guard case .invitation(let invite) = code.credential else {
+            Issue.record("Expected an invitation.")
+            return
+        }
+        #expect(invite == secret)
+        #expect(code.address == fixture)
+        let encoded = try code.encoded()
+        #expect(!encoded.contains("token"))
+        let attempt = try #require(CodexPairingRedemption(code: code))
+        #expect(attempt.matches(code))
+        #expect(CodexPairingCode.validDeviceSecret(attempt.deviceCredential))
+        #expect(attempt.deviceCredential != secret)
+        #expect(CodexPairingCode(invitationCode(endpoint: fixture.replacingOccurrences(of: "wss:", with: "ws:"), invitation: secret)) == nil)
+        #expect(CodexPairingCode(invitationCode(endpoint: fixture + "?next=example.invalid", invitation: secret)) == nil)
+        #expect(CodexPairingCode(invitationCode(endpoint: fixture + "/pair", invitation: secret)) == nil)
+        #expect(CodexPairingCode(invitationCode(endpoint: fixture.replacingOccurrences(of: "/codex", with: "/co%64ex"), invitation: secret)) == nil)
+        #expect(CodexPairingCode(invitationCode(endpoint: fixture, invitation: secret + "=")) == nil)
+        #expect(CodexPairingCode(invitationCode(endpoint: fixture, invitation: String(secret.dropLast()) + "9")) == nil)
+        #expect(CodexPairingCode(invitationCode(endpoint: fixture, invitation: secret).replacingOccurrences(of: "\"invitation\"", with: "\"token\"")) == nil)
+        let otherHost = try #require(CodexPairingCode(invitationCode(endpoint: fixture.replacingOccurrences(of: ":8443", with: ":8444"), invitation: secret)))
+        #expect(!attempt.matches(otherHost))
+    }
+
+    private func invitationCode(endpoint: String, invitation: String) -> String {
+        let fields = ["endpoint": endpoint, "name": "Fixture Mac", "invitation": invitation]
+        let encoded = (try? JSONSerialization.data(withJSONObject: fields)) ?? Data()
+        return "riptide-codex-pairing/2:" + String(decoding: encoded, as: UTF8.self)
     }
 
     private func code(version: String = "1", address: String? = nil, name: String = "Fixture Mac", token: String? = nil) -> String {

@@ -233,7 +233,6 @@ struct CodexSavedChatScreen: View {
     @State private var linkedReply: LinkedReplySource?
     @State private var linkedReplyDestination: WorkspaceChatID?
     @State private var promptEdit: CodexPromptEditTarget?
-    @State private var editedPromptChat: WorkspaceChatID?
     @Environment(WorkspaceState.self) private var workspace
 
     private var chat: CodexChatSummary? { session?.chat }
@@ -434,15 +433,10 @@ struct CodexSavedChatScreen: View {
         }
         .modifier(CodexChatActionPrompts(actions: chatActions))
         .task { await workspace.refreshCodexPins(for: workspaceID) }
-        .sheet(item: $promptEdit, onDismiss: {
-            if let destination = editedPromptChat, workspace.visibleChat == chatKey {
-                workspace.open(destination.workspace, chat: destination.chat)
-            }
-            editedPromptChat = nil
-        }) { target in
+        .sheet(item: $promptEdit) { target in
             CodexPromptEditSheet(text: target.text) { text in
                 guard let session else { throw CodexLiveError.connectionClosed }
-                editedPromptChat = try await session.openChatForEditedPrompt(target, text: text)
+                try session.addPromptRevision(target, text: text)
                 promptEdit = nil
             }
         }
@@ -626,7 +620,7 @@ struct CodexSavedChatScreen: View {
                         }
                         if showsReceipt, let target = session?.editableLatestPrompt,
                            target.turnID == turn.id, target.messageID == message.id {
-                            Button("Edit in new chat", systemImage: "pencil") { promptEdit = target }
+                            Button("Revise as follow-up", systemImage: "pencil") { promptEdit = target }
                                 .font(.caption)
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                                 .accessibilityIdentifier("codex-edit-latest-prompt")
@@ -733,8 +727,10 @@ struct CodexSavedChatScreen: View {
     }
 
     private func approvalCard(_ approval: CodexChatApproval) -> some View {
-        CodexApprovalCard(approval: approval, responding: responding.contains(approval.id)) {
-            session?.answer($0, decision: $1)
+        let owningSession = session
+        return CodexApprovalCard(approval: approval, responding: responding.contains(approval.id),
+                                 authenticationIssue: owningSession?.approvalAuthenticationIssues[approval.id]) {
+            owningSession?.answer($0, decision: $1)
         }
     }
 
