@@ -2,6 +2,8 @@
 """Manage Riptide device invitations and credentials on the bridge host."""
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -19,6 +21,7 @@ from urllib.parse import urlsplit
 ROUTE = "/codex"
 PAIR_ROUTE = "/codex/pair"
 QR_PREFIX = "riptide-codex-pairing/2:"
+SSH_QR_PREFIX = "riptide-codex-pairing/3:"
 MAX_INVITATION_TTL = 900
 DB_TIMEOUT = 0.25
 
@@ -72,6 +75,25 @@ def checked_endpoint(endpoint):
     return endpoint
 
 
+def checked_ssh_endpoint(endpoint, fingerprint):
+    if (len(endpoint.encode("utf-8")) > 2048 or not endpoint.startswith("ssh://")
+            or any(char.isspace() or char in "\\?#" or ord(char) < 32 or ord(char) == 127
+                   for char in endpoint)):
+        raise ValueError("Use an SSH address in the form ssh://user@host.")
+    parts = urlsplit(endpoint)
+    if (not parts.hostname or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", parts.username or "") is None
+            or parts.password is not None or "%" in parts.netloc or parts.netloc.endswith(":")
+            or parts.port == 0 or parts.path):
+        raise ValueError("Use an SSH address in the form ssh://user@host.")
+    try:
+        pin = base64.b64decode(fingerprint.removeprefix("SHA256:") + "=", validate=True)
+    except (ValueError, binascii.Error):
+        pin = b""
+    if len(pin) != 32 or fingerprint != "SHA256:" + base64.b64encode(pin).decode("ascii").rstrip("="):
+        raise ValueError("Use the SSH server’s OpenSSH SHA256 host fingerprint.")
+    return endpoint
+
+
 class DeviceStore:
     def __init__(self, path):
         if not path.is_absolute() or not path.name:
@@ -98,8 +120,14 @@ class DeviceStore:
         # URI mode=rw prevents silently replacing a store removed while the bridge runs.
         return sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=DB_TIMEOUT)
 
-    def issue(self, endpoint, name=None, ttl=300):
-        fields = {"endpoint": checked_endpoint(endpoint)}
+    def issue(self, endpoint, name=None, ttl=300, ssh_host_fingerprint=None):
+        if ssh_host_fingerprint is None:
+            prefix = QR_PREFIX
+            fields = {"endpoint": checked_endpoint(endpoint)}
+        else:
+            prefix = SSH_QR_PREFIX
+            fields = {"endpoint": checked_ssh_endpoint(endpoint, ssh_host_fingerprint),
+                      "sshHostFingerprint": ssh_host_fingerprint}
         if name is not None:
             fields["name"] = display_name(name)
         if not 1 <= ttl <= MAX_INVITATION_TTL:
@@ -112,7 +140,7 @@ class DeviceStore:
             db.execute("DELETE FROM invitations WHERE expires_at <= ?", (now,))
             db.execute("INSERT INTO invitations VALUES (?, ?, NULL)", (digest, now + ttl))
         fields["invitation"] = invitation
-        return QR_PREFIX + json.dumps(fields, separators=(",", ":"))
+        return prefix + json.dumps(fields, separators=(",", ":"))
 
     def accepts_invitation(self, invitation_hash):
         with closing(self._connect()) as db:
@@ -178,7 +206,8 @@ def main():
     parser.add_argument("--device-store", required=True, type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     issue = commands.add_parser("issue", help="Print a single-use invitation payload for Riptide.")
-    issue.add_argument("endpoint", help="The client-facing wss:// endpoint ending in /codex.")
+    issue.add_argument("endpoint", help="The client-facing wss:// or ssh:// endpoint.")
+    issue.add_argument("--ssh-host-fingerprint", help="The verified OpenSSH SHA256 host fingerprint for an SSH endpoint.")
     issue.add_argument("--name", help="The optional host label in Riptide.")
     issue.add_argument("--ttl", type=int, default=300, help="Invitation lifetime in seconds (default: 300).")
     commands.add_parser("list", help="List paired devices and revocation status.")
@@ -188,7 +217,7 @@ def main():
     try:
         store = DeviceStore(args.device_store)
         if args.command == "issue":
-            print(store.issue(args.endpoint, args.name, args.ttl))
+            print(store.issue(args.endpoint, args.name, args.ttl, args.ssh_host_fingerprint))
         elif args.command == "list":
             print(json.dumps(store.list_devices(), indent=2))
         elif not store.revoke(args.device_id):

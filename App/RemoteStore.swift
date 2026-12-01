@@ -96,18 +96,21 @@ final class RemoteStore {
               verifiedFingerprint == nil || current.accountFingerprint == nil || current.accountFingerprint == verifiedFingerprint,
               let bearer = KeychainToken.read(current.id),
               let endpoint = projectEndpoint(address: current.address, bearer: bearer,
-                                             accountFingerprint: verifiedFingerprint ?? current.accountFingerprint) else {
+                                             accountFingerprint: verifiedFingerprint ?? current.accountFingerprint,
+                                             sshHostFingerprint: current.sshHostFingerprint) else {
             throw PairingFailure.keychain
         }
         return endpoint
     }
 
-    func projectEndpoint(address: String, bearer: String, accountFingerprint: String? = nil) -> CodexProjectEndpoint? {
+    func projectEndpoint(address: String, bearer: String, accountFingerprint: String? = nil,
+                         sshHostFingerprint: String? = nil) -> CodexProjectEndpoint? {
         #if DEBUG
         if let fixture = CodexProjectEndpoint(fixtureAddress: address, bearer: bearer, environment: ProcessInfo.processInfo.environment,
                                               accountFingerprint: accountFingerprint) { return fixture }
         #endif
-        return CodexProjectEndpoint(address: address, bearer: bearer, accountFingerprint: accountFingerprint)
+        return CodexProjectEndpoint(address: address, bearer: bearer, accountFingerprint: accountFingerprint,
+                                    sshHostFingerprint: sshHostFingerprint)
     }
 
     func codexEndpoint(for profile: RemoteProfile, credential: String) -> CodexLocalEndpoint? {
@@ -134,7 +137,7 @@ final class RemoteStore {
         guard let current = codexConnections.first(where: { $0.id == connection.id }),
               current.accountFingerprint == nil || current.accountFingerprint == accountFingerprint,
               let host = CodexRemoteHost(id: current.id, name: current.name, address: current.address,
-                                         accountFingerprint: accountFingerprint) else {
+                                         accountFingerprint: accountFingerprint, sshHostFingerprint: current.sshHostFingerprint) else {
             throw CodexLiveError.accountChanged
         }
         let index = profiles.firstIndex { $0.codexHostID == host.id && $0.codexProjectID == project.id }
@@ -321,6 +324,10 @@ enum CodexProjectConnection: Identifiable {
     var accountFingerprint: String? { switch self {
         case .paired(let host): host.accountFingerprint
         case .legacy(let profile): profile.accountFingerprint
+    } }
+    var sshHostFingerprint: String? { switch self {
+        case .paired(let host): host.sshHostFingerprint
+        case .legacy(let profile): profile.sshHostFingerprint
     } }
 }
 

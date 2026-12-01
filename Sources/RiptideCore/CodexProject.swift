@@ -45,13 +45,23 @@ public struct CodexRemoteHost: Codable, Equatable, Identifiable, Sendable {
     public let name: String
     public let address: String
     public let accountFingerprint: String
+    public let sshHostFingerprint: String?
 
-    public init?(id: UUID = UUID(), name: String, address: String, accountFingerprint: String) {
-        guard let name = RemoteProfile.validDisplayName(name), let url = RemoteProfile.secureURL(address),
-              !accountFingerprint.isEmpty else { return nil }
+    public init?(id: UUID = UUID(), name: String, address: String, accountFingerprint: String,
+                 sshHostFingerprint: String? = nil) {
+        guard let name = RemoteProfile.validDisplayName(name), !accountFingerprint.isEmpty else { return nil }
+        if let sshHostFingerprint {
+            guard let endpoint = RemotePairingFields.sshEndpoint(address),
+                  let pin = RemotePairingFields.sshFingerprint(sshHostFingerprint) else { return nil }
+            self.address = endpoint.url.absoluteString
+            self.sshHostFingerprint = pin
+        } else {
+            guard let url = RemoteProfile.secureURL(address) else { return nil }
+            self.address = url.absoluteString
+            self.sshHostFingerprint = nil
+        }
         self.id = id
         self.name = name
-        self.address = url.absoluteString
         self.accountFingerprint = accountFingerprint
     }
 }
@@ -66,9 +76,10 @@ public struct CodexProjectEndpoint: Sendable {
     private let accountFingerprint: String?
     private let transport: @Sendable () -> any JSONMessageTransport
 
-    public init?(address: String, bearer: String, accountFingerprint: String? = nil) {
-        guard let url = RemoteProfile.secureURL(address), RemoteProfile.validBearer(bearer) else { return nil }
-        self.init(accountFingerprint: accountFingerprint) { RemoteWebSocketTransport(url: url, bearer: bearer) }
+    public init?(address: String, bearer: String, accountFingerprint: String? = nil, sshHostFingerprint: String? = nil) {
+        guard let connection = CodexConnectionTransport(address: address, sshHostFingerprint: sshHostFingerprint,
+                                                         credential: bearer) else { return nil }
+        self.init(accountFingerprint: accountFingerprint) { connection.makeChatTransport(maximumMessageSize: 1_024 * 1_024) }
     }
 
     #if DEBUG

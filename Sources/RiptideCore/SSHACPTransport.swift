@@ -32,21 +32,18 @@ enum SSHACPError: LocalizedError {
         switch self {
         case .hostKeyMismatch: "The SSH host key doesn’t match the pinned fingerprint."
         case .credentialsRejected: "The SSH server didn’t accept this device key."
-        case .channelRejected: "The SSH server didn’t start the ACP command."
-        case .invalidFrame: "The SSH server returned an invalid or oversized ACP frame."
+        case .channelRejected: "The SSH server didn’t start the requested command."
+        case .invalidFrame: "The SSH server returned an invalid or oversized message."
         }
     }
 }
 
-struct SSHHostPin: Sendable {
+struct SSHHostPin: Equatable, Sendable {
     let fingerprint: String
 
     init?(_ input: String) {
-        let input = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard input.hasPrefix("SHA256:"),
-              let bytes = Data(base64Encoded: String(input.dropFirst(7)) + "="), bytes.count == 32,
-              Self.format(bytes) == input else { return nil }
-        fingerprint = input
+        guard let fingerprint = RemotePairingFields.sshFingerprint(input) else { return nil }
+        self.fingerprint = fingerprint
     }
 
     func matches(_ key: NIOSSHPublicKey) -> Bool {
@@ -63,9 +60,11 @@ struct SSHHostPin: Sendable {
 final class SSHACPTransport: ACPTransport {
     let incoming: AsyncThrowingStream<Data, any Error>
     private let startup: Task<(parent: any Channel, session: any Channel, frames: SSHFrameReader), any Error>
+    private let maximumFrameBytes: Int
 
     init(host: String, port: Int, username: String, identity: SSHDeviceIdentity, pin: SSHHostPin,
-         command: String = "riptide-acp") {
+         command: String = "riptide-acp", initialFrame: Data? = nil, maximumFrameBytes: Int = 2 * 1024 * 1024) {
+        self.maximumFrameBytes = maximumFrameBytes
         let startup = Task<(parent: any Channel, session: any Channel, frames: SSHFrameReader), any Error> {
             let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
                 .connectTimeout(.seconds(10))
@@ -82,7 +81,7 @@ final class SSHACPTransport: ACPTransport {
                         try channel.pipeline.syncOperations.addHandler(SSHConnectionErrors())
                     }
                 }
-            if command == "riptide-acp" {
+            if command == "riptide-acp" || command == "riptide-codex" {
                 // Kernel keepalives can preserve the SSH socket while app code is suspended.
                 _ = bootstrap
                     .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
@@ -110,7 +109,7 @@ final class SSHACPTransport: ACPTransport {
                         }
                         return channel.eventLoop.makeCompletedFuture {
                             try channel.pipeline.syncOperations.addHandler(ACPExecChannel(
-                                accepted: accepted, command: command
+                                accepted: accepted, command: command, maximumFrameBytes: maximumFrameBytes
                             ))
                             let framed = try NIOAsyncChannel<Data, Never>(wrappingChannelSynchronously: channel)
                             framedChannel.succeed(framed)
@@ -128,6 +127,9 @@ final class SSHACPTransport: ACPTransport {
                             try await session.closeFuture.get()
                         }
                     }
+                }
+                if let initialFrame {
+                    try await Self.writeFrame(initialFrame, to: session, maximumFrameBytes: maximumFrameBytes)
                 }
                 return (parent, session, frames)
             } catch {
@@ -158,10 +160,14 @@ final class SSHACPTransport: ACPTransport {
     }
 
     func send(_ message: Data) async throws {
-        guard !message.contains(10), message.count <= ACPExecChannel.maximumFrameBytes else {
+        let session = try await startup.value.session
+        try await Self.writeFrame(message, to: session, maximumFrameBytes: maximumFrameBytes)
+    }
+
+    private static func writeFrame(_ message: Data, to session: any Channel, maximumFrameBytes: Int) async throws {
+        guard !message.contains(10), message.count <= maximumFrameBytes else {
             throw SSHACPError.invalidFrame
         }
-        let session = try await startup.value.session
         var buffer = session.allocator.buffer(capacity: message.count + 1)
         buffer.writeBytes(message)
         buffer.writeInteger(UInt8(10))
@@ -226,14 +232,15 @@ private final class SSHConnectionErrors: ChannelInboundHandler {
 private final class ACPExecChannel: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
     typealias InboundOut = Data
-    static let maximumFrameBytes = 2 * 1024 * 1024
     private var accepted: EventLoopPromise<Void>?
     private let command: String
+    private let maximumFrameBytes: Int
     private var partialFrame = ByteBuffer()
 
-    init(accepted: EventLoopPromise<Void>, command: String) {
+    init(accepted: EventLoopPromise<Void>, command: String, maximumFrameBytes: Int) {
         self.accepted = accepted
         self.command = command
+        self.maximumFrameBytes = maximumFrameBytes
     }
 
     func channelActive(context: ChannelHandlerContext) {
@@ -259,7 +266,7 @@ private final class ACPExecChannel: ChannelInboundHandler {
         guard packet.type == .channel, case .byteBuffer(let bytes) = packet.data else { return }
         let chunks = bytes.readableBytesView.split(separator: 10, omittingEmptySubsequences: false)
         for (index, chunk) in chunks.enumerated() {
-            guard partialFrame.readableBytes + chunk.count <= Self.maximumFrameBytes else {
+            guard partialFrame.readableBytes + chunk.count <= maximumFrameBytes else {
                 errorCaught(context: context, error: SSHACPError.invalidFrame)
                 return
             }

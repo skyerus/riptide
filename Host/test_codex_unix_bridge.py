@@ -242,6 +242,24 @@ class DeviceBridgeTests(BridgeFixture):
                 self.assertEqual(await phone.recv(), '{"id":1,"method":"initialize"}')
         self.assertEqual(self.paths, [("/", None), ("/", None)])
 
+    async def test_optional_dictation_checks_the_same_device_credential(self):
+        path = "/riptide-dictation"
+        invitation = self.invitation()
+        credential = secrets.token_urlsafe(32)
+        await self.rejects(404, path, bearer(credential))
+        self.assertEqual(await self.redeem(invitation, credential), '{"ok":true}')
+        bridge = await self.enterAsyncContext(bridge_server(
+            0, None, self.socket_path, self.device_store, self.socket_path.with_name("fixture-auth.json")
+        ))
+        self.port = bridge.sockets[0].getsockname()[1]
+        await self.rejects(401, path, bearer(invitation))
+        async with self.phone(path, bearer(credential)) as phone:
+            await phone.send("{}")
+            self.assertEqual(json.loads(await phone.recv()), {"error": "invalidAudio"})
+        self.device_store.revoke(self.device_store.list_devices()[0]["id"])
+        await self.rejects(401, path, bearer(credential))
+        self.assertEqual(self.paths, [])
+
     async def test_local_revoke_disconnects_active_sessions_and_keeps_legacy_live(self):
         invitation = self.invitation()
         credential = secrets.token_urlsafe(32)

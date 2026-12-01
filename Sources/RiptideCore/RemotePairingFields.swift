@@ -24,4 +24,25 @@ enum RemotePairingFields {
         (32...maximumBearerBytes).contains(value.utf8.count) &&
             value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.~+/=".contains($0)) }
     }
+
+    static func sshEndpoint(_ address: String) -> (url: URL, host: String, port: Int, username: String)? {
+        guard let parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              parts.scheme == "ssh", let host = parts.host, !host.isEmpty,
+              host.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              !host.contains("\\"),
+              let username = parts.user,
+              username.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"#, options: .regularExpression) != nil,
+              parts.password == nil, parts.query == nil, parts.fragment == nil, parts.path.isEmpty,
+              parts.rangeOfPort == nil || parts.port != nil,
+              let url = parts.url, (1...65_535).contains(parts.port ?? 22) else { return nil }
+        return (url, host, parts.port ?? 22, username)
+    }
+
+    static func sshFingerprint(_ input: String) -> String? {
+        let input = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard input.hasPrefix("SHA256:"),
+              let bytes = Data(base64Encoded: String(input.dropFirst(7)) + "="), bytes.count == 32,
+              input == "SHA256:" + bytes.base64EncodedString().dropLast() else { return nil }
+        return input
+    }
 }
