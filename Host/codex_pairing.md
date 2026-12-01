@@ -125,6 +125,32 @@ On the VPS, route the same WebSocket paths to its loopback port 18768. The
 iPhone connects to the VPS's private TLS endpoint, so the Mac needs no
 inbound connection.
 
+### VPS with Tailscale Serve
+
+Stage `Host/` from the chosen Riptide Git revision under
+`/usr/local/libexec/riptide/codex-relay/releases/<full-git-sha>/Host`.
+Use a dedicated Ed25519 key on the Mac. Copy only its public key to the VPS,
+then run `bash Host/deploy/codex-vps-relay.sh stage /path/to/mac-key.pub`
+as root from the release directory. This prepares `riptide-codex-tunnel`,
+which accepts the key only for the VPS loopback reverse forward shown below.
+The installer validates the SSH configuration and reloads the SSH service.
+
+On the Mac, start the existing bridge on loopback port 8768 and connect with
+the dedicated key and a verified VPS host key.
+
+```sh
+ssh -NT -i /path/to/mac-key -o IdentitiesOnly=yes -o BatchMode=yes \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/path/to/pinned-known-hosts \
+  -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:18768:127.0.0.1:8768 riptide-codex-tunnel@your-vps
+```
+
+Sign the VPS and iPhone into the same private tailnet and enable tailnet
+HTTPS. On the VPS, run `bash Host/deploy/codex-vps-relay.sh publish` from
+the release directory. This adds Tailscale Serve TLS on port 8443 for the
+loopback reverse forward. Issue the pairing QR code for
+`wss://<vps-tailnet-hostname>:8443/codex`.
+
 Sharing live turns requires the socket of the App Server that owns them. A
 desktop app's stdio-owned App Server may have no supported socket. A separate
 App Server using the same Codex home can reopen saved chats. OpenAI's
