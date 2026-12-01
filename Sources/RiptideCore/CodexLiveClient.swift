@@ -141,6 +141,7 @@ public enum CodexLiveError: LocalizedError, Equatable {
 
 public actor CodexLiveClient {
     private static let pinnedSectionID = "01984de2-8f74-7c91-a3b2-5c5e937cf318"
+    private static let initialTurnsLimit = 12
     public nonisolated let events: AsyncThrowingStream<CodexLiveEvent, any Error>
     public nonisolated let chatEvents: AsyncThrowingStream<CodexChatEvent, any Error>
     private let emit: AsyncThrowingStream<CodexLiveEvent, any Error>.Continuation
@@ -151,6 +152,7 @@ public actor CodexLiveClient {
     private let projectID: String?
     private var projectRoots: Set<String>?
     private var catalogFingerprint: String?
+    private var projectCatalogRevision = 0
     private var verifiedAccount = false
     private var codexHome: String?
     private let accountFingerprint: String?
@@ -171,6 +173,7 @@ public actor CodexLiveClient {
     private var joiningEvents: [CodexLiveEvent] = []
     private var savedChat = false
     private var verifiedChat = false
+    private var readOnlyHistory = false
     private var composerCWD: String?
     private var turnChanged = false
     private var submitting = false
@@ -402,7 +405,7 @@ public actor CodexLiveClient {
         let page = try await savedChatTurnPage(chatID, cursor: cursor)
         let turns = page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: true) }
         return CodexChatSnapshot(chat: chat, turns: turns, activeTurnID: nil, activeTurnStartedAt: nil,
-                                 olderTurnsCursor: page.cursor)
+                                 olderTurnsCursor: page.cursor, isReadOnly: true)
     }
 
     private func supportsPinnedSection() async throws -> Bool {
@@ -522,30 +525,53 @@ public actor CodexLiveClient {
         return CodexTranscriptTurn(history: turn)?.replyText
     }
 
-    public func openSavedChat(_ id: String) async throws -> CodexChatSnapshot {
+    public func openSavedChat(_ id: String, showHistory: (@Sendable ([CodexTranscriptTurn]) async -> Void)? = nil)
+        async throws -> CodexChatSnapshot {
         try await connect(experimental: true)
         if accountFingerprint != nil { _ = try await checkedAccount() }
+        let summary = try await checkedSavedThread(id)
         savedChat = true
         threadID = id
-        let resume = try await resumeSavedThread(id, restoreContext: true)
+        // A normal resume returns its first page. If the writer is slow to attach, show scoped history separately.
+        let preview = showHistory.map { showHistory in
+            Task {
+                try await Task.sleep(for: .milliseconds(350))
+                let page = try await firstSavedChatPage(id)
+                try Task.checkCancellation()
+                await showHistory(page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: true) })
+                return page
+            }
+        }
+        defer { preview?.cancel() }
+        let resume: JSON
+        do {
+            resume = try await resumeSavedThreadWithFirstPage(id)
+        } catch CodexLiveError.rejected(let message) where message == "thread \(id) already has an active writer" {
+            savedChat = false
+            let page = if let preview { try await preview.value } else { try await firstSavedChatPage(id) }
+            try Task.checkCancellation()
+            guard !closed else { throw CodexLiveError.connectionClosed }
+            readOnlyHistory = true
+            setInitialHistoryCursor(page.cursor)
+            let turns = page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: true) }
+            return CodexChatSnapshot(chat: summary, turns: turns, activeTurnID: nil, activeTurnStartedAt: nil,
+                                     olderTurnsCursor: page.cursor, isReadOnly: true)
+        }
         guard let thread = resume["thread"], let chat = scopedChat(thread) else { throw CodexLiveError.invalidResponse }
         composerCWD = chat.workingDirectory
         threadSettings = CodexThreadSettings(resume)
         collaborationMode = resume["collaborationMode"]?["mode"]?.string
             .flatMap(CodexCollaborationMode.init(rawValue:)) ?? collaborationMode
-        let turns: [JSON]
-        do {
-            let page = try await savedChatTurnPage(id, cursor: nil)
-            turns = page.turns
-            olderTurnsCursor = page.cursor
-            if let cursor = page.cursor { seenHistoryCursors.insert(cursor) }
-        } catch CodexLiveError.methodUnavailable {
-            let history = try await call("thread/read", ["threadId": .string(id), "includeTurns": .boolean(true)])
-            guard let thread = history["thread"], thread["id"]?.string == id,
-                  matchesWorkspace(thread),
-                  let savedTurns = thread["turns"]?.array else { throw CodexLiveError.invalidResponse }
-            turns = Array(savedTurns.reversed())
+        let page = if let initial = resume["initialTurnsPage"], let data = initial["data"]?.array {
+            (turns: data, cursor: initial["nextCursor"]?.string)
+        } else {
+            try await firstSavedChatPage(id)
         }
+        preview?.cancel()
+        try Task.checkCancellation()
+        guard !closed else { throw CodexLiveError.connectionClosed }
+        let turns = page.turns
+        setInitialHistoryCursor(page.cursor)
         verifiedChat = true
         if !turnChanged {
             activeTurnID = turns.first(where: { $0["status"] == "inProgress" })?["id"]?.string
@@ -569,8 +595,24 @@ public actor CodexLiveClient {
                                  olderTurnsCursor: olderTurnsCursor)
     }
 
+    private func setInitialHistoryCursor(_ cursor: String?) {
+        olderTurnsCursor = cursor
+        if let cursor { seenHistoryCursors.insert(cursor) }
+    }
+
+    private func firstSavedChatPage(_ id: String) async throws -> (turns: [JSON], cursor: String?) {
+        do {
+            return try await savedChatTurnPage(id, cursor: nil, limit: Self.initialTurnsLimit)
+        } catch CodexLiveError.methodUnavailable {
+            let history = try await call("thread/read", ["threadId": .string(id), "includeTurns": .boolean(true)])
+            guard let thread = history["thread"], thread["id"]?.string == id, matchesWorkspace(thread),
+                  let turns = thread["turns"]?.array else { throw CodexLiveError.invalidResponse }
+            return (Array(turns.reversed()), nil)
+        }
+    }
+
     public func loadOlderSavedChatTurns() async throws -> (turns: [CodexTranscriptTurn], hasOlderTurns: Bool) {
-        guard verifiedChat, let threadID, !fetchingHistory else { throw CodexLiveError.connectionClosed }
+        guard (verifiedChat || readOnlyHistory), let threadID, !fetchingHistory else { throw CodexLiveError.connectionClosed }
         guard let cursor = olderTurnsCursor else { return ([], false) }
         fetchingHistory = true
         defer { fetchingHistory = false }
@@ -580,12 +622,14 @@ public actor CodexLiveClient {
             throw CodexLiveError.invalidResponse
         }
         olderTurnsCursor = page.cursor
-        return (page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0) }, page.cursor != nil)
+        return (page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: readOnlyHistory) },
+                page.cursor != nil)
     }
 
-    private func savedChatTurnPage(_ threadID: String, cursor: String?) async throws -> (turns: [JSON], cursor: String?) {
+    private func savedChatTurnPage(_ threadID: String, cursor: String?, limit: Int = 30)
+        async throws -> (turns: [JSON], cursor: String?) {
         var params: [String: JSON] = [
-            "threadId": .string(threadID), "limit": .integer(30), "itemsView": "full", "sortDirection": "desc"
+            "threadId": .string(threadID), "limit": .integer(limit), "itemsView": "full", "sortDirection": "desc"
         ]
         if let cursor { params["cursor"] = .string(cursor) }
         let history = try await call("thread/turns/list", .object(params))
@@ -870,14 +914,27 @@ public actor CodexLiveClient {
 
     func projectCatalog() async throws -> CodexProjectCatalog {
         let fingerprint = try await bindProjectCatalog()
+        for _ in 0..<2 {
+            let revision = projectCatalogRevision
+            guard let projects = try await readProjectCatalog(at: revision) else { continue }
+            _ = try await checkedAccount()
+            if projectCatalogRevision == revision {
+                return CodexProjectCatalog(accountFingerprint: fingerprint, projects: projects)
+            }
+        }
+        throw CodexLiveError.rejected("Codex projects changed while loading. Refresh to try again.")
+    }
+
+    private func readProjectCatalog(at revision: Int) async throws -> [CodexProject]? {
         var projects: [CodexProject] = []
         var cursor: String?
         var cursors = Set<String>()
         var ids = Set<String>()
         repeat {
-            var params: [String: JSON] = ["limit": .integer(50), "sortKey": "position"]
+            var params: [String: JSON] = ["limit": .integer(50), "sortKey": "position", "sortDirection": "asc"]
             if let cursor { params["cursor"] = .string(cursor) }
             let result = try await call("project/list", .object(params))
+            guard projectCatalogRevision == revision else { return nil }
             guard let rows = result["data"]?.array else { throw CodexLiveError.invalidResponse }
             for row in rows {
                 guard let project = CodexProject(row), ids.insert(project.id).inserted else {
@@ -890,8 +947,7 @@ public actor CodexLiveClient {
                 throw CodexLiveError.invalidResponse
             }
         } while cursor != nil
-        _ = try await checkedAccount()
-        return CodexProjectCatalog(accountFingerprint: fingerprint, projects: projects)
+        return projects
     }
 
     private func bindProjectCatalog() async throws -> String {
@@ -1150,16 +1206,34 @@ public actor CodexLiveClient {
         return lines
     }
 
-    private func resumeSavedThread(_ id: String, restoreContext: Bool = false) async throws -> JSON {
+    private func checkedSavedThread(_ id: String) async throws -> CodexChatSummary {
         let params: JSON = ["threadId": .string(id), "includeTurns": .boolean(false)]
         let read = try await call("thread/read", params)
         if Self.isUnassigned(read["thread"]) { try await loadProjectRoots() }
-        guard read["thread"]?["id"]?.string == id,
-              matchesWorkspace(read["thread"]) else { throw CodexLiveError.wrongWorkspace }
+        guard let thread = read["thread"], let chat = scopedChat(thread), chat.id == id else {
+            throw CodexLiveError.wrongWorkspace
+        }
+        return chat
+    }
+
+    private func resumeSavedThread(_ id: String) async throws -> JSON {
+        _ = try await checkedSavedThread(id)
+        return try await resumeCheckedSavedThread(id)
+    }
+
+    private func resumeSavedThreadWithFirstPage(_ id: String) async throws -> JSON {
+        do {
+            return try await resumeCheckedSavedThread(id, includeFirstPage: true)
+        } catch CodexLiveError.methodUnavailable(let reason) where reason == "list_turns is not supported yet" {
+            // Some server backends support live resume before they support the optional history page.
+            return try await resumeCheckedSavedThread(id)
+        }
+    }
+
+    private func resumeCheckedSavedThread(_ id: String, includeFirstPage: Bool = false) async throws -> JSON {
         var resumeParams: [String: JSON] = ["threadId": .string(id), "excludeTurns": .boolean(true)]
-        if restoreContext {
-            // Give paginated servers a turn to associate with restored usage while keeping history bounded.
-            resumeParams["initialTurnsPage"] = ["limit": .integer(1), "sortDirection": "desc", "itemsView": "summary"]
+        if includeFirstPage {
+            resumeParams["initialTurnsPage"] = ["limit": .integer(Self.initialTurnsLimit), "sortDirection": "desc", "itemsView": "full"]
         }
         let resume = try await call("thread/resume", .object(resumeParams))
         guard resume["thread"]?["id"]?.string == id,
@@ -1222,6 +1296,10 @@ public actor CodexLiveClient {
     private func receive(_ data: Data) {
         guard let packet = try? JSONDecoder().decode(JSON.self, from: data) else { return }
         if let method = packet["method"]?.string {
+            if catalogFingerprint != nil, method == "project/changed", packet["id"] == nil {
+                projectCatalogRevision += 1
+                return
+            }
             if (accountFingerprint != nil || catalogFingerprint != nil) && method == "account/updated" && packet["id"] == nil {
                 // App Server can publish the initial account state before replying to the first account/read.
                 // That reply must match the pairing before any project or chat request proceeds.

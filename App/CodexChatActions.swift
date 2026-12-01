@@ -71,6 +71,7 @@ struct CodexChatActionButtons: View {
 
 struct CodexChatActionPrompts: ViewModifier {
     @Bindable var actions: CodexChatActions
+    var restoresOnDesktop = false
     @Environment(WorkspaceState.self) private var workspace
 
     func body(content: Content) -> some View {
@@ -100,7 +101,11 @@ struct CodexChatActionPrompts: ViewModifier {
                 Button("Archive", role: .destructive) { apply(.archive, to: chat) }
                 Button("Cancel", role: .cancel) {}
             } message: { chat in
-                Text("You can restore “\(chat.title)” from Archived chats.")
+                if restoresOnDesktop {
+                    Text("You can restore “\(chat.title)” in Codex on your computer.")
+                } else {
+                    Text("You can restore “\(chat.title)” from Archived chats.")
+                }
             }
             .alert("Couldn’t update chat", isPresented: Binding(
                 get: { actions.failure != nil }, set: { if !$0 { actions.failure = nil } }

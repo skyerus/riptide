@@ -17,20 +17,23 @@ MODELS = [{
 
 
 class ProjectsFixture:
-    def __init__(self):
+    def __init__(self, writer_lock=False):
         self.projects = {
             "studio": self.project("studio", "Studio", "/fixtures/studio"),
             "research": self.project("research", "Research", "/fixtures/research"),
         }
         self.projects["studio"]["roots"].append({"path": "/fixtures/studio/docs"})
         self.worktrees = set()
+        self.archived = set()
         self.chats = {
             "studio-main": self.chat("studio-main", "Studio briefing", "studio", "/fixtures/studio"),
             "studio-legacy": self.chat("studio-legacy", "Earlier studio notes", None, "/fixtures/studio/docs"),
             "research-main": self.chat("research-main", "Research briefing", "research", "/fixtures/research"),
             "research-shared-folder": self.chat("research-shared-folder", "Assigned research notes", "research", "/fixtures/studio"),
             "unassigned-other": self.chat("unassigned-other", "Unassigned notes", None, "/fixtures/other"),
+            "studio-checklist": self.chat("studio-checklist", "Retired checklist", "studio", "/fixtures/studio"),
         }
+        self.writer_lock = writer_lock
 
     @staticmethod
     def project(identifier, name, folder):
@@ -41,6 +44,24 @@ class ProjectsFixture:
     def chat(identifier, name, project_id, cwd):
         return {"id": identifier, "name": name, "projectId": project_id,
                 "cwd": cwd, "status": {"type": "idle"}}
+
+    def turn_page(self, params):
+        chat = self.chats[params["threadId"]]
+        if chat["id"] == "studio-legacy":
+            reply = "Reply from the earlier studio chat."
+        else:
+            reply = f"Reply from {self.projects[chat['projectId']]['name']}."
+        cursor = None
+        turn_id = "briefing"
+        if chat["id"] == "studio-main":
+            if params.get("cursor") == "earlier":
+                reply, turn_id = "The earlier Studio reply.", "earlier-briefing"
+            else:
+                cursor = "earlier"
+        return {"data": [] if chat["id"].endswith("-new") else [{
+            "id": turn_id, "status": "completed",
+            "items": [{"id": turn_id + "-reply", "type": "agentMessage", "phase": "final_answer", "text": reply}],
+        }], "nextCursor": cursor}
 
     def dispatch(self, method, params):
         if method == "initialize":
@@ -117,9 +138,24 @@ class ProjectsFixture:
                 chat for chat in self.chats.values()
                 if ("projectId" not in params or chat["projectId"] == params["projectId"])
                 and (directories is None or chat["cwd"] in directories)
+                and ((chat["id"] in self.archived) == params.get("archived", False))
             ], "nextCursor": None}
+        if method == "thread/search":
+            assert params["currentAccountOnly"]
+            query = params["searchTerm"].lower()
+            return {"data": [
+                {"thread": chat} for chat in self.chats.values()
+                if query in chat["name"].lower()
+                and ((chat["id"] in self.archived) == params.get("archived", False))
+            ], "nextCursor": None}
+        if method == "thread/archive":
+            self.archived.add(self.chats[params["threadId"]]["id"])
+            return {}
         if method in ("thread/read", "thread/resume"):
-            return {"thread": self.chats[params["threadId"]], "model": "gpt-6.2-sol", "effort": "medium"}
+            result = {"thread": self.chats[params["threadId"]], "model": "gpt-6.2-sol", "effort": "medium"}
+            if method == "thread/resume" and params.get("initialTurnsPage"):
+                result["initialTurnsPage"] = self.turn_page(params)
+            return result
         if method == "thread/start":
             project = self.projects[params["projectId"]]
             assert params["cwd"] in [root["path"] for root in project["roots"]] or params["cwd"] in self.worktrees
@@ -130,19 +166,21 @@ class ProjectsFixture:
             return {"thread": chat, "model": "gpt-6.2-sol", "effort": "medium",
                     "approvalPolicy": params.get("approvalPolicy", "on-request")}
         if method == "thread/turns/list":
-            chat = self.chats[params["threadId"]]
-            reply = ("Reply from the earlier studio chat." if chat["id"] == "studio-legacy"
-                     else f"Reply from {self.projects[chat['projectId']]['name']}.")
-            return {"data": [] if chat["id"].endswith("-new") else [{
-                "id": "briefing", "status": "completed",
-                "items": [{"id": "reply", "type": "agentMessage", "phase": "final_answer",
-                           "text": reply}],
-            }], "nextCursor": None}
+            return self.turn_page(params)
         if method == "model/list":
             return {"data": MODELS, "nextCursor": None}
         raise LookupError(method)
 
     async def connection(self, socket):
+        delayed_resume = None
+
+        async def reject_resume(request_id):
+            await asyncio.sleep(4)
+            self.writer_lock = False
+            await socket.send(json.dumps({"id": request_id, "error": {
+                "code": -32600, "message": "thread studio-main already has an active writer",
+            }}))
+
         try:
             async for raw in socket:
                 packet = json.loads(raw)
@@ -153,6 +191,10 @@ class ProjectsFixture:
                     }))
                 if "id" not in packet:
                     continue
+                if (self.writer_lock and packet["method"] == "thread/resume"
+                        and packet.get("params", {}).get("threadId") == "studio-main"):
+                    delayed_resume = asyncio.create_task(reject_resume(packet["id"]))
+                    continue
                 try:
                     reply = {"result": self.dispatch(packet["method"], packet.get("params", {}))}
                 except (AssertionError, KeyError, LookupError) as error:
@@ -160,6 +202,10 @@ class ProjectsFixture:
                 await socket.send(json.dumps({"id": packet["id"], **reply}))
         except ConnectionClosed:
             pass
+        finally:
+            if delayed_resume:
+                delayed_resume.cancel()
+                await asyncio.gather(delayed_resume, return_exceptions=True)
 
 
 def authenticate(connection, request):
@@ -168,8 +214,8 @@ def authenticate(connection, request):
     return None
 
 
-async def run(port_file):
-    fixture = ProjectsFixture()
+async def run(port_file, writer_lock):
+    fixture = ProjectsFixture(writer_lock)
     async with serve(fixture.connection, "127.0.0.1", 0, process_request=authenticate) as server:
         port_file.write_text(str(server.sockets[0].getsockname()[1]))
         await server.serve_forever()
@@ -178,4 +224,6 @@ async def run(port_file):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port-file", required=True, type=Path)
-    asyncio.run(run(parser.parse_args().port_file))
+    parser.add_argument("--writer-lock", action="store_true")
+    args = parser.parse_args()
+    asyncio.run(run(args.port_file, args.writer_lock))

@@ -20,6 +20,7 @@ final class CodexWorkspaceSession {
     private(set) var responding = Set<UUID>()
     private(set) var approvalAuthenticationIssues: [UUID: String] = [:]
     private(set) var ready = false
+    private(set) var isReadOnly = false
     private(set) var stopping = false
     private(set) var sending = false
     private(set) var configOptions: [SessionConfigOption] = []
@@ -56,7 +57,7 @@ final class CodexWorkspaceSession {
     }
     var needsConnection: Bool {
         working || sending || workflowBusy || loadingOlderTurns || !queuedMessages.isEmpty || !approvals.isEmpty
-            || !ready && listener != nil
+            || !ready && !isReadOnly && listener != nil
     }
 
     init(endpoint: CodexLocalEndpoint, chat: CodexChatSummary?, workspaceID: String, workspace: WorkspaceState,
@@ -88,27 +89,32 @@ final class CodexWorkspaceSession {
         let initialApprovalPolicy = initialApprovalPolicy
         client = peer
         issue = nil
+        isReadOnly = false
         listener = Task { [weak self] in
             do {
+                var canWrite = true
                 if let existing {
-                    let snapshot = try await peer.openSavedChat(existing.id)
+                    let snapshot = try await peer.openSavedChat(existing.id) { [weak self] history in
+                        await self?.showHistory(history, peer: peer)
+                    }
                     try Task.checkCancellation()
                     self?.setSnapshot(snapshot, peer: peer, revision: revision)
+                    canWrite = !snapshot.isReadOnly
                 } else {
                     let created = try await peer.createSavedChat(at: startLocation, approvalPolicy: initialApprovalPolicy)
                     try Task.checkCancellation()
                     self?.setChat(created, peer: peer, revision: revision)
                 }
-                self?.connected(peer)
-                let discovery = Task { await peer.discoverSavedChatConfiguration() }
-                let workflowDiscovery = Task { await peer.discoverSavedChatWorkflow() }
+                if canWrite { self?.connected(peer) }
+                let discovery = canWrite ? Task { await peer.discoverSavedChatConfiguration() } : nil
+                let workflowDiscovery = canWrite ? Task { await peer.discoverSavedChatWorkflow() } : nil
                 defer {
-                    discovery.cancel()
-                    workflowDiscovery.cancel()
+                    discovery?.cancel()
+                    workflowDiscovery?.cancel()
                 }
                 for try await event in peer.chatEvents {
                     guard let self, !Task.isCancelled, self.client === peer else { break }
-                    self.apply(event)
+                    if canWrite { self.apply(event) }
                 }
                 self?.finished(peer, message: Task.isCancelled ? nil : "Connection closed.")
             } catch {
@@ -121,12 +127,18 @@ final class CodexWorkspaceSession {
         }
     }
 
+    func reconnect() {
+        if isReadOnly { detach() }
+        start()
+    }
+
     func detach() {
         let old = client
         listener?.cancel()
         listener = nil
         client = nil
         ready = false
+        loadingOlderTurns = false
         setActiveTurn(nil)
         stopping = false
         sending = false
@@ -251,7 +263,7 @@ final class CodexWorkspaceSession {
     }
 
     func loadOlderTurns() async {
-        guard let client, ready, hasOlderTurns, !loadingOlderTurns else { return }
+        guard let client, ready || isReadOnly, hasOlderTurns, !loadingOlderTurns else { return }
         loadingOlderTurns = true
         historyIssue = nil
         defer { if self.client === client { loadingOlderTurns = false } }
@@ -392,8 +404,14 @@ final class CodexWorkspaceSession {
         }
     }
 
+    private func showHistory(_ history: [CodexTranscriptTurn], peer: CodexLiveClient) {
+        guard client === peer, !ready, turns.isEmpty else { return }
+        turns = history
+    }
+
     private func setSnapshot(_ snapshot: CodexChatSnapshot, peer: CodexLiveClient, revision: Int?) {
         guard client === peer else { return }
+        isReadOnly = snapshot.isReadOnly
         workingDirectory = snapshot.chat.workingDirectory ?? workingDirectory
         if let revision, workspace?.codexCatalogRevision(for: workspaceID) == revision,
            let locator, workspace?.isCodexArchived(locator) == false {
@@ -437,6 +455,7 @@ final class CodexWorkspaceSession {
         listener = nil
         client = nil
         ready = false
+        loadingOlderTurns = false
         setActiveTurn(nil)
         stopping = false
         clearConfiguration()

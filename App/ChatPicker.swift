@@ -41,6 +41,7 @@ struct ChatPicker: View {
     private var compactDetent: PresentationDetent { isCodex ? Self.codexDetent : Self.compactDetent }
     private var usesMainChat: Bool { workspace.profile(agent.id)?.kind != .codex }
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var showsArchive: Bool { isCodex && !isProjectPage }
     private var searchRequest: SearchRequest {
         .init(query: query, catalog: catalog, revision: workspace.codexCatalogRevision(for: agent.id))
     }
@@ -68,16 +69,12 @@ struct ChatPicker: View {
             header
                 .padding(.horizontal, ChatTheme.gutter)
                 .padding(.top, 14)
-                .padding(.bottom, 16)
+                .padding(.bottom, isProjectPage ? 12 : 16)
 
-            ScrollView {
-                chatList
-                    .padding(.horizontal, ChatTheme.gutter)
-                    .padding(.bottom, 12)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .refreshable { await loadChats() }
-            .accessibilityIdentifier("chat-picker-list")
+            chatList
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable { await loadChats() }
+                .accessibilityIdentifier("chat-picker-list")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(ChatTheme.ink)
@@ -89,7 +86,7 @@ struct ChatPicker: View {
         .task(id: creating) {
             if creating { await createChat() }
         }
-        .modifier(CodexChatActionPrompts(actions: chatActions))
+        .modifier(CodexChatActionPrompts(actions: chatActions, restoresOnDesktop: isProjectPage))
         .sheet(item: $archivedPreview) { chat in
             if let endpoint = workspace.codexEndpoint(for: agent.id) {
                 NavigationStack { CodexArchivedChatScreen(endpoint: endpoint, chat: chat) }
@@ -110,7 +107,7 @@ struct ChatPicker: View {
                 searchField
                 if catalog == .current { newChatButton }
             }
-            if isCodex {
+            if showsArchive {
                 Picker("Chat history", selection: $catalog) {
                     Text("Current").tag(Catalog.current)
                     Text("Archived").tag(Catalog.archived)
@@ -196,7 +193,7 @@ struct ChatPicker: View {
                 if creating {
                     ProgressView().controlSize(.small).tint(ChatTheme.background)
                 } else {
-                    Image(systemName: "square.and.pencil")
+                    Image(systemName: isProjectPage ? "plus" : "square.and.pencil")
                         .accessibilityHidden(true)
                 }
                 Text(creating ? "Starting…" : attachedTo != nil ? "New linked chat" : "New chat")
@@ -206,7 +203,8 @@ struct ChatPicker: View {
             .padding(.horizontal, 14)
             .frame(minHeight: 48)
             .foregroundStyle(ChatTheme.background)
-            .background(ChatTheme.ink, in: RoundedRectangle(cornerRadius: 14))
+            .background(isProjectPage ? ChatTheme.sidebarAccent : ChatTheme.ink,
+                        in: RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain)
         .disabled(creating)
@@ -214,78 +212,126 @@ struct ChatPicker: View {
     }
 
     private var chatList: some View {
-        let sideChats = displayedChats
         let results = searchResponse.flatMap { $0.0 == searchRequest ? $0.1 : nil }
         let matches = Dictionary(uniqueKeysWithValues: (results ?? []).map { ($0.id, $0) })
-        let matchingRows = sideChats.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || matches[$0.id.chat] != nil }
+        let matchingRows = displayedChats.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || matches[$0.id.chat] != nil }
         let pinnedIDs = workspace.pinnedCodexChatIDs(for: agent.id) ?? []
-        let pinned = catalog == .current && query.isEmpty ? pinnedIDs.compactMap { id in matchingRows.first { $0.id.chat == id } } : []
-        let unpinned = matchingRows.filter { !pinned.contains($0) }
+        let byID = Dictionary(uniqueKeysWithValues: matchingRows.map { ($0.id.chat, $0) })
+        let pinned = catalog == .current && query.isEmpty ? pinnedIDs.compactMap { byID[$0] } : []
+        let visiblePins = Set(pinned.map(\.id))
+        let unpinned = matchingRows.filter { !visiblePins.contains($0.id) }
         let status = Dictionary(uniqueKeysWithValues: workspace.inboxRows.map { ($0.chat, $0.reason) })
         let searching = isCodex && !query.isEmpty && results == nil && searchFailure == nil
 
-        return LazyVStack(alignment: .leading, spacing: 16) {
-            if let failure {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(ChatTheme.warning)
-                    Button("Retry") { Task { await loadChats() } }
-                }
-                .font(.footnote)
-                .padding(.horizontal, 12)
-            }
-
-            if let searchFailure, !query.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(searchFailure, systemImage: "exclamationmark.circle").foregroundStyle(ChatTheme.warning)
-                    Button("Retry search") { searchAttempt += 1 }
-                }
-                .font(.footnote)
-                .padding(.horizontal, 12)
-            }
-
-            if !pinned.isEmpty {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    Text("Pinned")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .accessibilityAddTraits(.isHeader)
-                    ForEach(pinned) { chat in
-                        chatRow(chat, status: status[chat.id], pinned: true)
+        return Group {
+            if isProjectPage {
+                List {
+                    catalogIssues
+                        .listRowBackground(ChatTheme.background)
+                        .listRowSeparator(.hidden)
+                    if !pinned.isEmpty {
+                        Section {
+                            ForEach(pinned) { chat in
+                                projectRow(chat, status: status[chat.id], pinned: true)
+                            }
+                        } header: {
+                            Text("Pinned")
+                                .textCase(nil)
+                                .foregroundStyle(ChatTheme.muted)
+                        }
                     }
-                }
-            }
-
-            if !unpinned.isEmpty {
-                LazyVStack(spacing: 2) {
                     ForEach(unpinned) { chat in
-                        chatRow(chat, status: status[chat.id], snippet: matches[chat.id.chat]?.snippet)
+                        projectRow(chat, status: status[chat.id], snippet: matches[chat.id.chat]?.snippet)
                     }
+                    catalogPlaceholder(searching: searching, isEmpty: matchingRows.isEmpty)
+                        .listRowBackground(ChatTheme.background)
+                        .listRowSeparator(.hidden)
                 }
-            }
-
-            if searching || loading && matchingRows.isEmpty {
-                ProgressView(searching ? "Searching chats…" : "Loading chats…")
-                    .font(.subheadline)
-                    .padding(.horizontal, 12)
-            } else if failure == nil && searchFailure == nil && matchingRows.isEmpty {
-                if query.isEmpty {
-                    Text(catalog == .archived ? "No archived chats." : isCodex ? "No chats yet." : "No side chats yet.")
-                        .font(.subheadline)
-                        .foregroundStyle(ChatTheme.muted)
-                        .padding(.horizontal, 12)
-                } else {
-                    ContentUnavailableView.search(text: query)
-                        .accessibilityIdentifier("chat-picker-no-results")
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        catalogIssues.padding(.horizontal, 12)
+                        if !pinned.isEmpty {
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                Text("Pinned")
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .accessibilityAddTraits(.isHeader)
+                                ForEach(pinned) { chat in
+                                    chatRow(chat, status: status[chat.id], pinned: true)
+                                }
+                            }
+                        }
+                        if !unpinned.isEmpty {
+                            LazyVStack(spacing: 2) {
+                                ForEach(unpinned) { chat in
+                                    chatRow(chat, status: status[chat.id], snippet: matches[chat.id.chat]?.snippet)
+                                }
+                            }
+                        }
+                        catalogPlaceholder(searching: searching, isEmpty: matchingRows.isEmpty)
+                            .padding(.horizontal, 12)
+                        if agent.id == WorkspaceState.localID, attachedTo == nil, catalog == .current, query.isEmpty {
+                            Button("Watch desktop turn", systemImage: "desktopcomputer") { openRoute(.init(workspace: agent.id)) }
+                                .font(.subheadline)
+                                .frame(minHeight: 44)
+                                .padding(.horizontal, 12)
+                                .accessibilityIdentifier("watch-desktop-codex")
+                        }
+                    }
+                    .padding(.horizontal, ChatTheme.gutter)
+                    .padding(.bottom, 12)
                 }
-            }
-            if agent.id == WorkspaceState.localID, attachedTo == nil, catalog == .current, query.isEmpty {
-                Button("Watch desktop turn", systemImage: "desktopcomputer") { openRoute(.init(workspace: agent.id)) }
-                    .font(.subheadline)
-                    .frame(minHeight: 44)
-                    .padding(.horizontal, 12)
-                    .accessibilityIdentifier("watch-desktop-codex")
             }
         }
+    }
+
+    @ViewBuilder
+    private var catalogIssues: some View {
+        if let failure {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(ChatTheme.warning)
+                Button("Retry") { Task { await loadChats() } }
+            }
+            .font(.footnote)
+        }
+
+        if let searchFailure, !query.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(searchFailure, systemImage: "exclamationmark.circle").foregroundStyle(ChatTheme.warning)
+                Button("Retry search") { searchAttempt += 1 }
+            }
+            .font(.footnote)
+        }
+    }
+
+    @ViewBuilder
+    private func catalogPlaceholder(searching: Bool, isEmpty: Bool) -> some View {
+        if searching || loading && isEmpty {
+            ProgressView(searching ? "Searching chats…" : "Loading chats…")
+                .font(.subheadline)
+        } else if failure == nil && searchFailure == nil && isEmpty {
+            if !query.isEmpty {
+                ContentUnavailableView.search(text: query)
+                    .accessibilityIdentifier("chat-picker-no-results")
+            } else if isProjectPage {
+                ContentUnavailableView("No chats yet", systemImage: "bubble.left.and.bubble.right")
+            } else {
+                Text(catalog == .archived ? "No archived chats." : isCodex ? "No chats yet." : "No side chats yet.")
+                    .font(.subheadline)
+                    .foregroundStyle(ChatTheme.muted)
+            }
+        }
+    }
+
+    private func projectRow(_ chat: WorkspaceVisit, status: AttentionReason?, snippet: String? = nil,
+                            pinned: Bool = false) -> some View {
+        chatRow(chat, status: status, snippet: snippet, pinned: pinned)
+            .listRowInsets(EdgeInsets(top: 0, leading: ChatTheme.gutter, bottom: 0, trailing: 10))
+            .listRowBackground(ChatTheme.background)
+            .listRowSeparatorTint(ChatTheme.sidebarDivider)
     }
 
     private var displayedChats: [WorkspaceVisit] {
@@ -335,6 +381,7 @@ struct ChatPicker: View {
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("Actions for \(chat.title)")
                     .accessibilityIdentifier("codex-chat-row-actions-\(chat.id.chat)")
                 }
@@ -350,8 +397,15 @@ struct ChatPicker: View {
             if usesMainChat && workspace.isMainChat(chat.id) { openRoute(.init(workspace: agent.id, opensMainChat: true)) }
             else { openRoute(.init(workspace: agent.id, chat: chat.id.chat)) }
         } label: {
-            WorkspaceRow(title: chat.title, subtitle: snippet ?? rowDetail(for: chat, status: status), symbol: symbol)
-                .padding(.horizontal, 8)
+            if isProjectPage {
+                WorkspaceRow(title: chat.title, subtitle: snippet ?? rowDetail(for: chat, status: status),
+                             symbol: symbol, color: symbol == "pin" ? ChatTheme.sidebarAccent : ChatTheme.muted)
+                    .frame(minHeight: 58)
+                    .contentShape(Rectangle())
+            } else {
+                WorkspaceRow(title: chat.title, subtitle: snippet ?? rowDetail(for: chat, status: status), symbol: symbol)
+                    .padding(.horizontal, 8)
+            }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("sidebar-chat-\(chat.id.chat)")

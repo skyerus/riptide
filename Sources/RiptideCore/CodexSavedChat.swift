@@ -363,6 +363,17 @@ public struct CodexChatSnapshot: Sendable {
     public let activeTurnID: String?
     public let activeTurnStartedAt: Date?
     public let olderTurnsCursor: String?
+    public let isReadOnly: Bool
+
+    init(chat: CodexChatSummary, turns: [CodexTranscriptTurn], activeTurnID: String?, activeTurnStartedAt: Date?,
+         olderTurnsCursor: String?, isReadOnly: Bool = false) {
+        self.chat = chat
+        self.turns = turns
+        self.activeTurnID = activeTurnID
+        self.activeTurnStartedAt = activeTurnStartedAt
+        self.olderTurnsCursor = olderTurnsCursor
+        self.isReadOnly = isReadOnly
+    }
 
     public var hasOlderTurns: Bool { olderTurnsCursor != nil }
     public var messages: [CodexChatMessage] { turns.flatMap(\.messages) }
