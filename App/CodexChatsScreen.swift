@@ -50,15 +50,17 @@ struct CodexMainChatScreen: View {
         if let id = workspace.mainChatID(for: workspaceID) {
             initialChat = CodexChatSummary(id: id, title: workspace.displayName(for: .init(workspace: workspaceID, chat: id)))
             resolved = true
+            await refreshMainArchiveStatus(id)
             return
         }
         failure = nil
         let client = endpoint.makeClient()
+        let revision = workspace.codexCatalogRevision(for: workspaceID)
         do {
             let chats = try await client.listSavedChats(maximumPages: 1)
             try Task.checkCancellation()
-            workspace.rememberCodexCatalog(chats, workspaceID: workspaceID)
-            if let first = chats.first {
+            workspace.rememberCodexCatalog(chats, workspaceID: workspaceID, revision: revision)
+            if revision == workspace.codexCatalogRevision(for: workspaceID), let first = chats.first {
                 workspace.useCodexMainChat(first.id, workspaceID: workspaceID)
             }
             if let id = workspace.mainChatID(for: workspaceID) {
@@ -71,6 +73,137 @@ struct CodexMainChatScreen: View {
         }
         await client.close()
     }
+
+    private func refreshMainArchiveStatus(_ mainID: String) async {
+        let client = endpoint.makeClient()
+        let revision = workspace.codexCatalogRevision(for: workspaceID)
+        do {
+            let current = try await client.listSavedChats(maximumPages: 1)
+            try Task.checkCancellation()
+            workspace.rememberCodexCatalog(current, workspaceID: workspaceID, revision: revision)
+            if !current.contains(where: { $0.id == mainID }) {
+                let archive = try await client.listSavedChats(archived: true)
+                try Task.checkCancellation()
+                workspace.rememberCodexArchive(archive, workspaceID: workspaceID, revision: revision)
+            }
+        } catch {
+            // The saved chat can still open while its catalog is temporarily unavailable.
+        }
+        await client.close()
+    }
+}
+
+struct CodexArchivedChatScreen: View {
+    let endpoint: CodexLocalEndpoint
+    let chat: WorkspaceVisit
+    @Environment(\.dismiss) private var dismiss
+    @State private var turns: [CodexTranscriptTurn]?
+    @State private var olderCursor: String?
+    @State private var seenCursors = Set<String>()
+    @State private var loadingEarlierTurns = false
+    @State private var historyIssue: String?
+    @State private var failure: String?
+    @State private var attempt = 0
+    @State private var viewport = TranscriptViewport()
+
+    var body: some View {
+        Group {
+            if let turns {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        Label("Archived", systemImage: "archivebox")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(ChatTheme.muted)
+                        if olderCursor != nil {
+                            Button {
+                                viewport.follow = TranscriptFollow(following: false)
+                                Task { await loadEarlierTurns() }
+                            } label: {
+                                if loadingEarlierTurns { ProgressView("Loading earlier turns…") }
+                                else { Label("Load Earlier Turns", systemImage: "arrow.up.clockwise") }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(loadingEarlierTurns)
+                            .accessibilityIdentifier("codex-archive-load-older")
+                        }
+                        if let historyIssue {
+                            Text(historyIssue).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        ForEach(turns) { turn in
+                            ForEach(turn.visibleEntries(isActive: false)) { entry in
+                                switch entry {
+                                case .message(let message): CodexTranscriptMessage(message: message)
+                                case .contextCompaction(let compaction): ContextCompactionLine(compaction: compaction)
+                                case .artifact(let artifact): CodexTranscriptArtifact(artifact: artifact)
+                                }
+                            }
+                        }
+                        if turns.allSatisfy({ $0.visibleEntries(isActive: false).isEmpty }) {
+                            Text("This chat has no messages.").foregroundStyle(.secondary)
+                        }
+                    }
+                    .transcriptColumn()
+                }
+                .transcriptViewport($viewport, chat: chat.id, composerFocused: false)
+                .accessibilityIdentifier("codex-archived-transcript")
+            } else if let failure {
+                ContentUnavailableView {
+                    Label("Chat unavailable", systemImage: "archivebox")
+                } description: {
+                    Text(failure)
+                } actions: {
+                    Button("Retry") { attempt += 1 }.buttonStyle(.borderedProminent)
+                }
+            } else {
+                ChatHistorySkeleton()
+            }
+        }
+        .background(ChatTheme.background)
+        .navigationTitle(chat.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { dismiss() }.accessibilityIdentifier("close-archived-codex-chat")
+            }
+        }
+        .task(id: attempt) {
+            failure = nil
+            let client = endpoint.makeClient()
+            do {
+                let value = try await client.readArchivedChat(chat.id.chat)
+                if !Task.isCancelled {
+                    turns = value.turns
+                    olderCursor = value.olderTurnsCursor
+                    if let olderCursor { seenCursors.insert(olderCursor) }
+                }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+            await client.close()
+        }
+    }
+
+    private func loadEarlierTurns() async {
+        guard let cursor = olderCursor, !loadingEarlierTurns else { return }
+        loadingEarlierTurns = true
+        historyIssue = nil
+        let client = endpoint.makeClient()
+        defer { loadingEarlierTurns = false }
+        do {
+            let page = try await client.readArchivedChat(chat.id.chat, before: cursor)
+            try Task.checkCancellation()
+            if let next = page.olderTurnsCursor, !seenCursors.insert(next).inserted {
+                olderCursor = nil
+                throw CodexLiveError.invalidResponse
+            }
+            var existing = Set((turns ?? []).map(\.id))
+            turns = page.turns.filter { existing.insert($0.id).inserted } + (turns ?? [])
+            olderCursor = page.olderTurnsCursor
+        } catch {
+            if !Task.isCancelled { historyIssue = error.localizedDescription }
+        }
+        await client.close()
+    }
 }
 
 struct CodexSavedChatScreen: View {
@@ -78,20 +211,35 @@ struct CodexSavedChatScreen: View {
     let initialChat: CodexChatSummary?
     let workspaceID: String
     var isMainChat = false
+    var startLocation: CodexChatStartLocation?
+    var initialApprovalPolicy: CodexInitialApprovalPolicy?
     var showSideChats: (() -> Void)? = nil
     @State private var session: CodexWorkspaceSession?
     @State private var draft = ""
     @State private var draftAttachments: [ChatAttachment] = []
     @State private var showVoiceSettings = false
+    @State private var showFollowUpSettings = false
+    @AppStorage(CodexFollowUpPreference.key) private var followUpPreference = CodexFollowUpPreference.steer
+    @State private var workflowSheet: CodexWorkflowSheet?
+    @State private var historyAnchor: String?
     @State private var showModelPicker = false
     @State private var composerHeight: CGFloat = 0
     @State private var viewport = TranscriptViewport()
     @State private var showsCompletedToolCalls = false
     @State private var composerFocused = false
+    @State private var chatActions = CodexChatActions()
+    @State private var linkedParent: WorkspaceVisit?
+    @State private var linkedSelection: WorkspaceRoute?
+    @State private var linkedReply: LinkedReplySource?
+    @State private var linkedReplyDestination: WorkspaceChatID?
+    @State private var promptEdit: CodexPromptEditTarget?
     @Environment(WorkspaceState.self) private var workspace
 
     private var chat: CodexChatSummary? { session?.chat }
-    private var title: String { isMainChat ? "Main Chat" : chat?.title ?? initialChat?.title ?? "New chat" }
+    private var savedTitle: String {
+        chatKey.flatMap { workspace.codexChatTitle(for: $0) } ?? chat?.title ?? initialChat?.title ?? "New chat"
+    }
+    private var title: String { isMainChat ? "Main Chat" : savedTitle }
     private var turns: [CodexTranscriptTurn] { session?.turns ?? [] }
     private var activeTurnID: String? { session?.activeTurnID }
     private var hasCompletedToolCalls: Bool {
@@ -103,10 +251,15 @@ struct CodexSavedChatScreen: View {
     private var working: Bool { session?.working == true }
     private var stopping: Bool { session?.stopping == true }
     private var sending: Bool { session?.sending == true }
-    private var canSubmit: Bool { ready && !sending && !stopping && session?.configuring != true }
+    private var canSubmit: Bool { session?.canManageWorkflow == true && !managingChat }
+    private var lastReportedUsage: ContextUsage? {
+        let model = session?.configOptions.first { $0.category == .model }?.currentValue
+        return chatKey.flatMap { workspace.lastReportedContext(for: $0, model: model) }
+    }
+    private var managingChat: Bool { chatKey.map { workspace.managingCodexChats.contains($0) } ?? false }
     private var composerSettings: ChatComposerSettings {
         .init(options: session?.configOptions ?? [], configuring: session?.configuring == true,
-              working: working || sending, error: session?.configError) { [session] id, value in
+              working: working || sending || session?.workflowBusy == true, error: session?.configError) { [session] id, value in
             await session?.setConfigOption(id, value: value) ?? false
         }
     }
@@ -114,6 +267,38 @@ struct CodexSavedChatScreen: View {
 
     private var chatKey: WorkspaceChatID? {
         (chat ?? initialChat).map { .init(workspace: workspaceID, chat: $0.id) }
+    }
+
+    private var savedChatVisit: WorkspaceVisit? {
+        guard let chatKey else { return nil }
+        let summary = workspace.codexChatSummary(for: chatKey) ?? chat
+        return WorkspaceVisit(id: chatKey, title: savedTitle, attachedTo: summary?.attachedToThreadID)
+    }
+
+    private var keyboardActions: CodexKeyboardActions {
+        guard workflowSheet == nil, linkedParent == nil, linkedReply == nil, promptEdit == nil,
+              !showVoiceSettings, !showFollowUpSettings, chatActions.renameChat == nil, !chatActions.archivePresented,
+              !workspace.showingSwitcher, !workspace.showingCodexProjects, !workspace.showingAlerts,
+              workspace.calls.presentation == nil else { return .init() }
+        var keys = CodexKeyboardActions(switchChat: showSideChats)
+        guard let visit = savedChatVisit else { return keys }
+        keys.newChat = newChat
+        guard ready, !workspace.isCodexArchived(visit.id) else { return keys }
+        if session?.canStartWorkflow == true { keys.review = { showWorkflow(.review) } }
+        if !managingChat {
+            keys.rename = { chatActions.rename(visit) }
+            if visit.attachedTo == nil, let pinned = workspace.pinnedCodexChatIDs(for: workspaceID) {
+                keys.togglePin = {
+                    chatActions.perform(.pin(!pinned.contains(visit.id.chat)), chat: visit.id, workspace: workspace) { _ in }
+                }
+            }
+            if workspace.canArchiveCodexChat(visit.id) { keys.archive = { chatActions.archive(visit) } }
+        }
+        return keys
+    }
+
+    private func newChat() {
+        workspace.open(.newCodexChat(in: workspaceID))
     }
 
     private var editor: Binding<String> {
@@ -129,12 +314,21 @@ struct CodexSavedChatScreen: View {
         )
     }
 
+    private var composerTools: CodexComposerTools? {
+        guard let session, let chatKey, let cwd = session.workingDirectory, !cwd.isEmpty else { return nil }
+        return CodexComposerTools(selected: Binding(
+            get: { workspace.drafts[codexTools: chatKey] },
+            set: { workspace.drafts[codexTools: chatKey] = $0 }
+        ), load: session.composerTools)
+    }
+
     var body: some View {
         transcript
         .accessibilityHidden(showModelPicker && composerSettings.hasChoices)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if ready, let session {
                 VStack(alignment: .leading, spacing: 0) {
+                    CodexWorkflowIndicators(session: session) { showWorkflow(.goal) }
                     ComposerQueue(messages: session.queuedMessages, sendingID: session.sendingQueuedID,
                                   paused: session.queuePaused, canResume: !stopping,
                                   remove: session.removeQueuedMessage, resume: session.resumeQueue)
@@ -146,6 +340,7 @@ struct CodexSavedChatScreen: View {
         .modifier(ChatModelPicker(settings: composerSettings, composerHeight: composerHeight,
                                   chatID: chatKey?.chat, isExpanded: $showModelPicker))
         .background(ChatTheme.background)
+        .focusedSceneValue(\.codexKeyboardActions, keyboardActions)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -155,14 +350,32 @@ struct CodexSavedChatScreen: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
+                    Button("New chat", systemImage: "square.and.pencil", action: newChat)
+                        .disabled(chatKey == nil)
                     if let showSideChats {
                         SideChatsButton(action: showSideChats)
                     }
                     if let chatKey {
+                        if ready, let visit = savedChatVisit {
+                            let summary = workspace.codexChatSummary(for: chatKey) ?? chat
+                            if summary?.canHaveAttachedChats == true {
+                                Button("Linked chats", systemImage: "link") { linkedParent = visit }
+                                    .accessibilityIdentifier("open-linked-codex-chats")
+                            }
+                            CodexChatActionButtons(chat: visit, actions: chatActions) {
+                                if workspace.visibleChat == chatKey { workspace.open(workspaceID, chat: $0) }
+                            }
+                        }
                         if hasCompletedToolCalls {
                             ToolCallsMenuButton(showsCompletedCalls: $showsCompletedToolCalls)
                         }
                         FollowUpButton(chat: chatKey, title: title)
+                    }
+                    if let session, ready {
+                        CodexWorkflowMenu(session: session, open: showWorkflow) {
+                            viewport.jumpToLatest()
+                            Task { await session.compactContext() }
+                        }
                     }
                     Button("Call Codex directly", systemImage: "phone") {
                         workspace.calls.present(.codex(CodexVoiceCallModel(endpoint: endpoint, workspace: workspace,
@@ -170,6 +383,8 @@ struct CodexSavedChatScreen: View {
                     }
                     .disabled(!workspace.calls.canOpen())
                     .accessibilityIdentifier("call-codex-direct")
+                    Button("Codex settings", systemImage: "gearshape") { showFollowUpSettings = true }
+                        .accessibilityIdentifier("codex-follow-up-settings")
                     Button("Voice settings", systemImage: "waveform") { showVoiceSettings = true }
                         .accessibilityIdentifier("codex-voice-settings")
                     WorkspaceSearchButton()
@@ -188,12 +403,60 @@ struct CodexSavedChatScreen: View {
                     .accessibilityIdentifier("call-codex-in-chat")
             }
         }
+        .sheet(isPresented: $showFollowUpSettings) { CodexFollowUpSettings() }
         .sheet(isPresented: $showVoiceSettings) {
             AgentVoiceSettings(workspaceID: workspaceID, availableVoices: { try await endpoint.subscriptionVoices() })
         }
+        .sheet(item: $linkedParent, onDismiss: {
+            if let selection = linkedSelection, workspace.path.last?.workspace == selection.workspace {
+                workspace.open(selection)
+            }
+            linkedSelection = nil
+        }) { parent in
+            if let agent = workspace.agent(workspaceID) {
+                ChatPicker(agent: agent, attachedTo: parent) { route in
+                    linkedSelection = route
+                    linkedParent = nil
+                }
+            }
+        }
+        .sheet(item: $linkedReply, onDismiss: {
+            if let destination = linkedReplyDestination, workspace.visibleChat == chatKey {
+                workspace.open(destination.workspace, chat: destination.chat)
+            }
+            linkedReplyDestination = nil
+        }) { source in
+            LinkedReplySheet(source: source) { quote in
+                linkedReplyDestination = try await openLinkedReply(to: source.parent, quote: quote)
+                linkedReply = nil
+            }
+        }
+        .modifier(CodexChatActionPrompts(actions: chatActions))
+        .task { await workspace.refreshCodexPins(for: workspaceID) }
+        .sheet(item: $promptEdit) { target in
+            CodexPromptEditSheet(text: target.text) { text in
+                guard let session else { throw CodexLiveError.connectionClosed }
+                try session.addPromptRevision(target, text: text)
+                promptEdit = nil
+            }
+        }
+        .sheet(item: $workflowSheet) { sheet in
+            if let session {
+                switch sheet {
+                case .status:
+                    CodexChatStatusSheet(session: session, workspacePath: session.workingDirectory ?? endpoint.workspace,
+                                         lastReportedUsage: lastReportedUsage)
+                case .goal:
+                    CodexChatGoalSheet(session: session)
+                case .review:
+                    CodexChatReviewSheet(session: session) { viewport.jumpToLatest() }
+                }
+            }
+        }
         .task {
             let active = session ?? workspace.codexSession(endpoint: endpoint, initialChat: initialChat, workspaceID: workspaceID,
-                                                           isMainChat: isMainChat)
+                                                           isMainChat: isMainChat, startLocation: startLocation,
+                                                           initialApprovalPolicy: initialApprovalPolicy)
             session = active
             workspace.retain(active)
             active.start()
@@ -212,6 +475,26 @@ struct CodexSavedChatScreen: View {
         workspace.visit(chatKey, title: title)
     }
 
+    private func showWorkflow(_ sheet: CodexWorkflowSheet) {
+        composerFocused = false
+        showModelPicker = false
+        session?.dismissWorkflowIssue()
+        workflowSheet = sheet
+    }
+
+    private func openLinkedReply(to parent: WorkspaceChatID, quote: String) async throws -> WorkspaceChatID {
+        guard workspace.visibleChat == parent,
+              let linked = try await workspace.performCodexChatAction(.link, chat: parent) else {
+            throw CodexLiveError.rejected("Open the original chat and try again.")
+        }
+        let destination = WorkspaceChatID(workspace: parent.workspace, chat: linked.id)
+        let quotedText = quote.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }.joined(separator: "\n")
+        let existing = workspace.drafts[destination]
+        workspace.drafts[destination] = existing.isEmpty ? quotedText + "\n\n" : existing + "\n\n" + quotedText
+        return destination
+    }
+
     private var transcript: some View {
         let latestUserMessage = turns.latestUserMessageLocation(activeTurnID: activeTurnID)
         let activeTurn = turns.last { $0.id == activeTurnID }
@@ -222,56 +505,41 @@ struct CodexSavedChatScreen: View {
         let startedAt = session?.activeTurnStartedAt
         let calls = workspace.calls.records(in: chatKey)
         let turnIDs = Set(turns.map(\.id))
-        return ScrollView {
+        return ScrollViewReader { proxy in
+            transcriptScroll(latestUserMessage: latestUserMessage, activeTurn: activeTurn,
+                             firstActiveOutput: firstActiveOutput, startedAt: startedAt, calls: calls, turnIDs: turnIDs)
+                .onChange(of: turns.first?.id) {
+                    if let historyAnchor {
+                        proxy.scrollTo(HistoryAnchor(turn: historyAnchor), anchor: .top)
+                        self.historyAnchor = nil
+                    }
+                }
+        }
+    }
+
+    private struct HistoryAnchor: Hashable { let turn: String }
+
+    private func transcriptScroll(latestUserMessage: (turnID: String, messageID: String)?,
+                                  activeTurn: CodexTranscriptTurn?, firstActiveOutput: CodexTranscriptEntry?,
+                                  startedAt: Date?, calls: [ChatCallRecord], turnIDs: Set<String>) -> some View {
+        ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
-                if session?.hasOlderTurns == true {
-                    Text("Showing the latest 30 turns.").font(.caption).foregroundStyle(.secondary)
+                if let session, session.hasOlderTurns {
+                    olderTurnsButton(session)
                 }
                 ForEach(calls.filter {
                     if case .codexMessage(let id, _) = $0.anchor { return id.map { !turnIDs.contains($0) } ?? true }
                     return false
                 }) { ChatCallReceipt(record: $0) }
                 ForEach(turns) { turn in
-                    let visibleEntries = turn.visibleEntries(isActive: turn.id == activeTurnID)
-                    let visibleIDs = Set(visibleEntries.map(\.id))
-                    let turnCalls = calls.filter {
-                        if case .codexMessage(let id, _) = $0.anchor { return id == turn.id }
-                        return false
-                    }
-                    ForEach(visibleEntries) { entry in
-                        if turn.id == activeTurnID, entry.id == firstActiveOutput?.id, let startedAt {
-                            WorkingTurnHeader(startedAt: startedAt)
-                        }
-                        switch entry {
-                        case .message(let message):
-                            let showsReceipt = turn.id == latestUserMessage?.turnID &&
-                                message.id == latestUserMessage?.messageID
-                            transcriptMessage(message, showsReceipt: showsReceipt)
-                            ForEach(turnCalls.filter { $0.anchor == .codexMessage(turn: turn.id, after: message.id) }) {
-                                ChatCallReceipt(record: $0)
-                            }
-                        case .contextCompaction(let compaction):
-                            ContextCompactionLine(compaction: compaction)
-                        }
-                    }
-                    if showsCompletedToolCalls && turn.id != activeTurnID && !turn.progress.items.isEmpty {
-                        CodexActivityList(items: turn.progress.items)
-                            .padding(12)
-                            .contentPanel()
-                    }
-                    ForEach(turnCalls.filter {
-                        if case .codexMessage(_, let id) = $0.anchor { return id.map { !visibleIDs.contains(.message($0)) } ?? true }
-                        return false
-                    }) { ChatCallReceipt(record: $0) }
+                    turnRows(turn, latestUserMessage: latestUserMessage, firstActiveOutput: firstActiveOutput?.id,
+                             startedAt: startedAt, calls: calls)
                 }
                 if workspace.calls.saveFailure == chatKey, chatKey != nil {
                     Text("This call couldn’t be saved on this device.").font(.footnote).foregroundStyle(.secondary)
                 }
                 if firstActiveOutput == nil, let startedAt {
                     WorkingTurnHeader(startedAt: startedAt)
-                }
-                if let diff = session?.diff {
-                    DisclosureGroup("Changes") { DiffPreview(source: diff, title: "Turn diff") }
                 }
                 ForEach(approvals) { approval in
                     if let questions = approval.questions {
@@ -284,7 +552,7 @@ struct CodexSavedChatScreen: View {
                 }
                 if let issue = session?.issue {
                     Text(issue).font(.footnote).foregroundStyle(.secondary)
-                    if !ready { Button("Reconnect") { session?.start() } }
+                    if !ready, session?.requiresOpeningCreatedChat != true { Button("Reconnect") { session?.start() } }
                 } else if !ready {
                     ProgressView("Opening chat…")
                 } else if calls.isEmpty && turns.allSatisfy({ $0.visibleEntries(isActive: false).isEmpty }) && !working {
@@ -292,6 +560,9 @@ struct CodexSavedChatScreen: View {
                 }
                 if let sendIssue = session?.sendIssue {
                     Text(sendIssue).font(.footnote).foregroundStyle(.secondary)
+                }
+                if let workflowIssue = session?.workflowIssue, workflowSheet == nil {
+                    Text(workflowIssue).font(.footnote).foregroundStyle(.secondary)
                 }
                 if !progress.plan.isEmpty { TurnPlanCard(steps: progress.plan) }
                 if let activeTurnID, activeTurn?.isCompactingContext != true {
@@ -312,73 +583,188 @@ struct CodexSavedChatScreen: View {
     }
 
     @ViewBuilder
-    private func transcriptMessage(_ message: CodexChatMessage, showsReceipt: Bool) -> some View {
-        if message.role == .user {
-            TranscriptUserMessage(text: message.text, photos: message.photos,
-                                  receipt: showsReceipt ? message.receipt : nil, photoClient: session?.client)
-        } else if !message.text.isEmpty {
-            ChatMarkdown(source: message.text, streaming: message.streaming)
+    private func turnRows(_ turn: CodexTranscriptTurn, latestUserMessage: (turnID: String, messageID: String)?,
+                          firstActiveOutput: CodexTranscriptEntry.ID?, startedAt: Date?, calls: [ChatCallRecord]) -> some View {
+        let visibleEntries = turn.visibleEntries(isActive: turn.id == activeTurnID)
+        let visibleIDs = Set(visibleEntries.map(\.id))
+        let turnCalls = calls.filter {
+            if case .codexMessage(let id, _) = $0.anchor { return id == turn.id }
+            return false
+        }
+        let showsToolCalls = showsCompletedToolCalls && turn.id != activeTurnID && !turn.progress.items.isEmpty
+        let hasChanges = turn.turnDiff.map { !$0.isEmpty } ?? !turn.fileChanges.isEmpty
+        if !visibleEntries.isEmpty || showsToolCalls || !turnCalls.isEmpty || hasChanges {
+            VStack(alignment: .leading, spacing: 18) {
+                ForEach(visibleEntries) { entry in
+                    if turn.id == activeTurnID, entry.id == firstActiveOutput, let startedAt {
+                        WorkingTurnHeader(startedAt: startedAt)
+                    }
+                    switch entry {
+                    case .message(let message):
+                        let showsReceipt = turn.id == latestUserMessage?.turnID &&
+                            message.id == latestUserMessage?.messageID
+                        CodexTranscriptMessage(message: message, receipt: showsReceipt ? message.receipt : nil,
+                                               photoClient: session?.client)
+                        if ready, let chatKey, chat?.canHaveAttachedChats == true,
+                           message.role != .user, !message.streaming, !message.text.isEmpty {
+                            Button {
+                                linkedReply = LinkedReplySource(parent: chatKey, id: message.id, text: message.text)
+                            } label: {
+                                Image(systemName: "bubble.left.and.text.bubble.right")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                                    .frame(minWidth: 44, minHeight: 36, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Ask in linked chat")
+                            .accessibilityIdentifier("codex-ask-in-linked-chat-\(message.id)")
+                        }
+                        if showsReceipt, let target = session?.editableLatestPrompt,
+                           target.turnID == turn.id, target.messageID == message.id {
+                            Button("Revise as follow-up", systemImage: "pencil") { promptEdit = target }
+                                .font(.caption)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                                .accessibilityIdentifier("codex-edit-latest-prompt")
+                        }
+                        ForEach(turnCalls.filter { $0.anchor == .codexMessage(turn: turn.id, after: message.id) }) {
+                            ChatCallReceipt(record: $0)
+                        }
+                    case .contextCompaction(let compaction):
+                        ContextCompactionLine(compaction: compaction)
+                    case .artifact(let artifact):
+                        CodexTranscriptArtifact(artifact: artifact)
+                    }
+                }
+                if showsToolCalls {
+                    CodexActivityList(items: turn.progress.items)
+                        .padding(12)
+                        .contentPanel()
+                }
+                if let chatKey, hasChanges { reviewChanges(in: turn, chat: chatKey) }
+                ForEach(turnCalls.filter {
+                    if case .codexMessage(_, let id) = $0.anchor { return id.map { !visibleIDs.contains(.message($0)) } ?? true }
+                    return false
+                }) { ChatCallReceipt(record: $0) }
+            }
+            .id(HistoryAnchor(turn: turn.id))
         }
     }
 
+    @ViewBuilder
+    private func reviewChanges(in turn: CodexTranscriptTurn, chat: WorkspaceChatID) -> some View {
+        let attach: ([CodeReviewDiff.Comment]) -> Void = { comments in
+            workspace.drafts[chat] = CodeReviewDiff.Comment.append(comments, to: workspace.drafts[chat])
+        }
+        let readSource: (CodeReviewDiff.File) async throws -> CodeReviewSource = { file in
+            guard let session, session.locator == chat, let client = session.client else {
+                throw CodexLiveError.connectionClosed
+            }
+            return try await client.readChangedFile(file, in: chat.chat)
+        }
+        let attachSource: (CodeReviewSource) -> Void = { source in
+            workspace.drafts[chat] = source.appendingReference(to: workspace.drafts[chat])
+        }
+        if let diff = turn.turnDiff {
+            if !diff.isEmpty {
+                CodeReviewButton(source: .turn(diff), attach: attach, readSource: readSource, attachSource: attachSource)
+            }
+        } else {
+            ForEach(Array(turn.fileChanges.enumerated()), id: \.element.id) { index, change in
+                CodeReviewButton(source: .fileChange(change),
+                                 title: turn.fileChanges.count == 1 ? "Review changes" : "Review patch \(index + 1)",
+                                 attach: attach, readSource: readSource, attachSource: attachSource)
+            }
+        }
+    }
+
+    private func olderTurnsButton(_ session: CodexWorkspaceSession) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                let previous = turns.first?.id
+                historyAnchor = turns.first {
+                    !$0.visibleEntries(isActive: $0.id == activeTurnID).isEmpty
+                        || (showsCompletedToolCalls && !$0.progress.items.isEmpty)
+                }?.id
+                viewport.follow = TranscriptFollow(following: false)
+                Task {
+                    await session.loadOlderTurns()
+                    if turns.first?.id == previous { historyAnchor = nil }
+                }
+            } label: {
+                if session.loadingOlderTurns {
+                    ProgressView("Loading earlier turns…")
+                } else {
+                    Label("Load Earlier Turns", systemImage: "arrow.up.clockwise")
+                }
+            }
+            .buttonStyle(.bordered)
+            .disabled(session.loadingOlderTurns)
+            .accessibilityIdentifier("codex-load-older-turns")
+            if let issue = session.historyIssue { Text(issue).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private var composer: some View {
-        ChatComposer(
-            prompt: working ? "Follow up" : "Message Codex",
+        let delivery = followUpPreference.delivery(activeTurnID: activeTurnID, queueOnly: session?.queuesDuringTurn == true)
+        let submission = delivery.primary.submission
+        return ChatComposer(
+            prompt: submission == .queue ? "Queue a follow-up" : working ? "Follow up" : "Message Codex",
             chatID: chatKey?.chat, fieldID: "codex-composer",
-            sendID: working ? "codex-steer-send" : "send-message", stopID: "stop-codex-turn", stopTitle: "Stop turn", draft: editor, attachments: attachments,
+            sendID: submission == .queue ? "codex-queue-send" : working ? "codex-steer-send" : "send-message",
+            stopID: "stop-codex-turn", stopTitle: "Stop turn", draft: editor, attachments: attachments,
             modelPickerVisible: $showModelPicker, editorFocus: $composerFocused,
             settings: composerSettings, context: session?.context, contextChat: chatKey,
             canDictate: canSubmit, canSubmit: canSubmit,
             transcribe: DictationFixture.transcribe ?? endpoint.dictation.transcribe,
-            submission: working ? .steer : .send, stopping: stopping,
+            submission: submission, stopping: stopping,
             stop: working ? { Task { await session?.interrupt() } } : nil,
-            enqueue: working ? { submitDraft(queue: true) } : nil,
-            submit: { submitDraft(queue: false) }
+            followUpAlternative: delivery.alternate.map { alternate in
+                .init(submission: alternate.submission, action: { submitDraft(alternate) })
+            },
+            identifiesDictationSubmission: true, codexTools: composerTools,
+            submit: { submitDraft(delivery.primary) }
         )
     }
 
     private func approvalCard(_ approval: CodexChatApproval) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(approval.isInput ? "Input requested" : "Approval requested")
-                .font(.subheadline.weight(.semibold)).foregroundStyle(ChatTheme.attention)
-            if let reason = approval.reason { Text(reason).font(.footnote) }
-            if let command = approval.command { CodePreview(source: command, language: "shell") }
-            if let cwd = approval.cwd { Text(cwd).font(.caption).foregroundStyle(.secondary) }
-            if !approval.canAllow {
-                Text(approval.isInput ? "Answer this request in Codex on the host." : "Review this action in Codex on the host.")
-                    .font(.footnote)
-            }
-            HStack {
-                if approval.canAllow {
-                    Button("Allow once") { session?.answer(approval, allow: true) }.buttonStyle(.bordered)
-                }
-                if approval.canDecline {
-                    Button("Decline") { session?.answer(approval, allow: false) }.buttonStyle(.bordered)
-                }
-            }
-            .disabled(responding.contains(approval.id))
+        let owningSession = session
+        return CodexApprovalCard(approval: approval, responding: responding.contains(approval.id),
+                                 authenticationIssue: owningSession?.approvalAuthenticationIssues[approval.id]) {
+            owningSession?.answer($0, decision: $1)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .contentPanel()
     }
 
-    private func submitDraft(queue: Bool) {
+    private func submitDraft(_ delivery: CodexPromptDelivery) {
         guard let session, canSubmit else { return }
-        let message = ComposerDraft(text: editor, files: attachments)
+        let message = ComposerDraft(text: editor, files: attachments, tools: composerTools?.$selected)
         guard message.hasContent else { return }
         composerFocused = false
         viewport.jumpToLatest()
-        if queue {
-            session.enqueue(message.text, attachments: message.attachments)
+        if case .queue = delivery {
+            session.enqueue(message.text, attachments: message.attachments, tools: message.tools)
             message.clear()
         } else {
             Task {
-                if await session.send(message.text, attachments: message.attachments) != nil { message.clear() }
+                if await session.send(message.text, attachments: message.attachments, tools: message.tools,
+                                      expectedSteeringTurnID: delivery.steeringTurnID) != nil { message.clear() }
             }
         }
     }
 
+}
+
+private struct CodexTranscriptMessage: View {
+    let message: CodexChatMessage
+    var receipt: MessageReceipt?
+    var photoClient: CodexLiveClient?
+
+    var body: some View {
+        if message.role == .user {
+            TranscriptUserMessage(text: message.text, photos: message.photos, receipt: receipt, photoClient: photoClient)
+        } else if !message.text.isEmpty {
+            ChatMarkdown(source: message.text, streaming: message.streaming)
+        }
+    }
 }
 
 private struct CodexInputCard: View {

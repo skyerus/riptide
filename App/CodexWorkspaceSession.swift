@@ -5,16 +5,20 @@ import SwiftUI
 @MainActor @Observable
 final class CodexWorkspaceSession {
     private let endpoint: CodexLocalEndpoint
+    private let startLocation: CodexChatStartLocation?
+    private let initialApprovalPolicy: CodexInitialApprovalPolicy?
     let workspaceID: String
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private weak var workspace: WorkspaceState?
     private(set) var chat: CodexChatSummary?
+    private(set) var workingDirectory: String?
     private(set) var client: CodexLiveClient?
     private(set) var turns: [CodexTranscriptTurn] = []
     private(set) var activeTurnID: String?
     private(set) var activeTurnStartedAt: Date?
     private(set) var approvals: [CodexChatApproval] = []
     private(set) var responding = Set<UUID>()
+    private(set) var approvalAuthenticationIssues: [UUID: String] = [:]
     private(set) var ready = false
     private(set) var stopping = false
     private(set) var sending = false
@@ -28,33 +32,60 @@ final class CodexWorkspaceSession {
     private(set) var issue: String?
     private(set) var sendIssue: String?
     private(set) var hasOlderTurns = false
-    private(set) var diff: String?
+    private(set) var loadingOlderTurns = false
+    private(set) var historyIssue: String?
+    private(set) var collaborationMode: CodexCollaborationMode = .standard
+    private(set) var planAvailable = false
+    private(set) var goal: CodexChatGoal?
+    private(set) var goalsAvailable = false
+    private(set) var workflowBusy = false
+    private(set) var workflowIssue: String?
+    private var workflowTurnID: String?
     private var lastCompletedTurnID: String?
     private var unscopedTurnID: String?
+    private(set) var requiresOpeningCreatedChat = false
 
     var locator: WorkspaceChatID? { chat.map { .init(workspace: workspaceID, chat: $0.id) } }
     var working: Bool { activeTurnID != nil }
+    var queuesDuringTurn: Bool { working && activeTurnID == workflowTurnID }
+    var canManageWorkflow: Bool { ready && !sending && !stopping && !configuring && !workflowBusy }
+    var canStartWorkflow: Bool { canManageWorkflow && !working }
     var progress: CodexTurnProgress {
         if let activeTurnID { return turns.last { $0.id == activeTurnID }?.progress ?? .init() }
         return turns.last?.progress ?? .init()
     }
     var needsConnection: Bool {
-        working || sending || !queuedMessages.isEmpty || !approvals.isEmpty || !ready && listener != nil
+        working || sending || workflowBusy || loadingOlderTurns || !queuedMessages.isEmpty || !approvals.isEmpty
+            || !ready && listener != nil
     }
 
-    init(endpoint: CodexLocalEndpoint, chat: CodexChatSummary?, workspaceID: String, workspace: WorkspaceState) {
+    init(endpoint: CodexLocalEndpoint, chat: CodexChatSummary?, workspaceID: String, workspace: WorkspaceState,
+         startLocation: CodexChatStartLocation? = nil, initialApprovalPolicy: CodexInitialApprovalPolicy? = nil) {
         self.endpoint = endpoint
+        self.startLocation = startLocation
+        self.initialApprovalPolicy = initialApprovalPolicy
         self.chat = chat
+        workingDirectory = chat?.workingDirectory
         self.workspaceID = workspaceID
         self.workspace = workspace
     }
 
     deinit { listener?.cancel() }
 
+    func updateChatSummary(_ summary: CodexChatSummary) {
+        if chat?.id == summary.id {
+            chat = summary
+            workingDirectory = summary.workingDirectory ?? workingDirectory
+        }
+    }
+
     func start() {
-        guard listener == nil else { return }
+        guard listener == nil, !requiresOpeningCreatedChat else { return }
         let peer = endpoint.makeClient()
         let existing = chat
+        let revision = workspace?.codexCatalogRevision(for: workspaceID)
+        let startLocation = startLocation
+        let initialApprovalPolicy = initialApprovalPolicy
         client = peer
         issue = nil
         listener = Task { [weak self] in
@@ -62,21 +93,28 @@ final class CodexWorkspaceSession {
                 if let existing {
                     let snapshot = try await peer.openSavedChat(existing.id)
                     try Task.checkCancellation()
-                    self?.setSnapshot(snapshot, peer: peer)
+                    self?.setSnapshot(snapshot, peer: peer, revision: revision)
                 } else {
-                    let created = try await peer.createSavedChat()
+                    let created = try await peer.createSavedChat(at: startLocation, approvalPolicy: initialApprovalPolicy)
                     try Task.checkCancellation()
-                    self?.setChat(created, peer: peer)
+                    self?.setChat(created, peer: peer, revision: revision)
                 }
                 self?.connected(peer)
                 let discovery = Task { await peer.discoverSavedChatConfiguration() }
-                defer { discovery.cancel() }
+                let workflowDiscovery = Task { await peer.discoverSavedChatWorkflow() }
+                defer {
+                    discovery.cancel()
+                    workflowDiscovery.cancel()
+                }
                 for try await event in peer.chatEvents {
                     guard let self, !Task.isCancelled, self.client === peer else { break }
                     self.apply(event)
                 }
                 self?.finished(peer, message: Task.isCancelled ? nil : "Connection closed.")
             } catch {
+                if (error as? CodexLiveError) == .initialApprovalPolicyMismatch {
+                    self?.requiresOpeningCreatedChat = true
+                }
                 self?.finished(peer, message: Task.isCancelled ? nil : error.localizedDescription)
             }
             await peer.close()
@@ -93,17 +131,24 @@ final class CodexWorkspaceSession {
         stopping = false
         sending = false
         clearConfiguration()
+        clearWorkflow()
         sendingQueuedID = nil
         queuePaused = !queuedMessages.isEmpty
-        approvals = []
-        responding = []
+        clearApprovals()
         publishAttention()
         if let old { Task { await old.close() } }
     }
 
-    func enqueue(_ text: String, attachments: [ChatAttachment] = []) {
+    func composerTools() async throws -> CodexComposerToolCatalog {
+        guard let client, ready else { throw CodexLiveError.connectionClosed }
+        let catalog = try await client.savedChatComposerTools()
+        guard self.client === client else { throw CodexLiveError.connectionClosed }
+        return catalog
+    }
+
+    func enqueue(_ text: String, attachments: [ChatAttachment] = [], tools: [CodexComposerTool] = []) {
         sendIssue = nil
-        queuedMessages.append(QueuedChatMessage(text: text, attachments: attachments))
+        queuedMessages.append(QueuedChatMessage(text: text, attachments: attachments, codexTools: tools))
         drainQueue()
     }
 
@@ -119,16 +164,22 @@ final class CodexWorkspaceSession {
     }
 
     private func drainQueue() {
-        guard ready, !working, !sending, !stopping, !configuring, !queuePaused, !queuedMessages.isEmpty else { return }
+        guard canStartWorkflow, !queuePaused, !queuedMessages.isEmpty else { return }
         Task {
-            guard !working, !queuePaused, let message = queuedMessages.first else { return }
-            await send(message.text, attachments: message.attachments, queuedID: message.id)
+            guard canStartWorkflow, !queuePaused, let message = queuedMessages.first else { return }
+            await send(message.text, attachments: message.attachments, tools: message.codexTools, queuedID: message.id)
         }
     }
 
     @discardableResult
-    func send(_ text: String, attachments: [ChatAttachment] = [], queuedID: UUID? = nil) async -> CodexMessageDelivery? {
-        guard let client, ready, !sending, !stopping, !configuring, !text.isEmpty || !attachments.isEmpty else { return nil }
+    func send(_ text: String, attachments: [ChatAttachment] = [], tools: [CodexComposerTool] = [],
+              queuedID: UUID? = nil, expectedSteeringTurnID: String? = nil) async -> CodexMessageDelivery? {
+        guard let client, canManageWorkflow, !queuesDuringTurn, queuedID == nil || !working,
+              !text.isEmpty || !attachments.isEmpty || !tools.isEmpty else { return nil }
+        if let expectedSteeringTurnID, activeTurnID != expectedSteeringTurnID {
+            sendIssue = "The Codex turn changed. Your follow-up is still in the composer."
+            return nil
+        }
         sending = true
         sendingQueuedID = queuedID
         sendIssue = nil
@@ -141,7 +192,8 @@ final class CodexWorkspaceSession {
         }
         do {
             let previousTurnID = activeTurnID
-            let delivery = try await client.sendToSavedChat(text, attachments: attachments, startOnly: queuedID != nil)
+            let delivery = try await client.sendToSavedChat(text, attachments: attachments, tools: tools,
+                                                           startOnly: queuedID != nil, expectedSteeringTurnID: expectedSteeringTurnID)
             guard self.client === client else { return nil }
             if case .started(let id) = delivery, activeTurnID == nil || activeTurnID == previousTurnID,
                lastCompletedTurnID != id {
@@ -157,8 +209,28 @@ final class CodexWorkspaceSession {
         }
     }
 
+    var editableLatestPrompt: CodexPromptEditTarget? {
+        guard canStartWorkflow, let locator, let workspace,
+              !workspace.isCodexArchived(locator), !workspace.managingCodexChats.contains(locator),
+              let latest = turns.last else { return nil }
+        let prompts = latest.messages.filter { $0.role == .user }
+        guard prompts.count == 1, let prompt = prompts.first, prompt.isPlainTextPrompt else { return nil }
+        return CodexPromptEditTarget(turnID: latest.id, messageID: prompt.id, text: prompt.text)
+    }
+
+    func addPromptRevision(_ prompt: CodexPromptEditTarget, text: String) throws {
+        guard let source = locator, let workspace, prompt == editableLatestPrompt,
+              workspace.visibleChat == source else {
+            throw CodexLiveError.rejected("The chat has changed. Open its latest prompt to try again.")
+        }
+        let revision = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !revision.isEmpty else { return }
+        let draft = workspace.drafts[source]
+        workspace.drafts[source] = draft.isEmpty ? revision : draft + "\n\n" + revision
+    }
+
     func setConfigOption(_ id: String, value: String) async -> Bool {
-        guard let client, ready, !working, !sending, !configuring else { return false }
+        guard let client, canStartWorkflow else { return false }
         configuring = true
         configError = nil
         defer {
@@ -178,6 +250,93 @@ final class CodexWorkspaceSession {
         }
     }
 
+    func loadOlderTurns() async {
+        guard let client, ready, hasOlderTurns, !loadingOlderTurns else { return }
+        loadingOlderTurns = true
+        historyIssue = nil
+        defer { if self.client === client { loadingOlderTurns = false } }
+        do {
+            let page = try await client.loadOlderSavedChatTurns()
+            guard self.client === client else { return }
+            var existing = Set(turns.map(\.id))
+            turns.insert(contentsOf: page.turns.filter { existing.insert($0.id).inserted }, at: 0)
+            hasOlderTurns = page.hasOlderTurns
+        } catch {
+            if self.client === client, !Task.isCancelled { historyIssue = error.localizedDescription }
+        }
+    }
+
+    func setPlanMode(_ enabled: Bool) async {
+        guard canStartWorkflow, planAvailable else { return }
+        _ = await runWorkflow { client in
+            try await client.setSavedChatMode(enabled ? .plan : .standard)
+            return nil
+        }
+    }
+
+    func changeGoal(_ action: CodexGoalAction) async -> Bool {
+        guard goalsAvailable else { return false }
+        return await runWorkflow { client in
+            try await client.changeSavedChatGoal(action)
+            return nil
+        }
+    }
+
+    func compactContext() async {
+        guard canStartWorkflow else { return }
+        _ = await runWorkflow { try await $0.compactSavedChat() }
+    }
+
+    func startReview(_ target: CodexInlineReviewTarget) async -> Bool {
+        guard canStartWorkflow else { return false }
+        return await runWorkflow { try await $0.startSavedChatReview(target) }
+    }
+
+    func rateLimits() async throws -> [CodexRateLimit] {
+        guard ready, let client else { throw CodexLiveError.connectionClosed }
+        let limits = try await client.savedChatRateLimits()
+        guard self.client === client else { throw CodexLiveError.connectionClosed }
+        return limits
+    }
+
+    func dismissWorkflowIssue() { workflowIssue = nil }
+
+    private func runWorkflow(_ operation: (CodexLiveClient) async throws -> String?) async -> Bool {
+        guard let client, canManageWorkflow else { return false }
+        workflowBusy = true
+        workflowIssue = nil
+        defer {
+            if self.client === client {
+                workflowBusy = false
+                drainQueue()
+            }
+        }
+        do {
+            let turnID = try await operation(client)
+            guard self.client === client else { return false }
+            if let turnID, lastCompletedTurnID != turnID, activeTurnID == nil || activeTurnID == turnID {
+                apply(.turnStarted(turnID, startedAt: nil))
+                workflowTurnID = turnID
+            }
+            return true
+        } catch {
+            if self.client === client, !Task.isCancelled { workflowIssue = error.localizedDescription }
+            return false
+        }
+    }
+
+    private func clearWorkflow() {
+        loadingOlderTurns = false
+        historyIssue = nil
+        collaborationMode = .standard
+        planAvailable = false
+        goal = nil
+        goalsAvailable = false
+        workflowBusy = false
+        workflowIssue = nil
+        workflowTurnID = nil
+    }
+
     private func clearConfiguration() {
         configOptions = []
         context = nil
@@ -185,8 +344,38 @@ final class CodexWorkspaceSession {
         configError = nil
     }
 
-    func answer(_ approval: CodexChatApproval, allow: Bool) {
-        respond(to: approval) { try await $0.answer(approval, allow: allow) }
+    func answer(_ approval: CodexChatApproval, decision: CodexApprovalDecision) {
+        guard let client, ready, !responding.contains(approval.id),
+              let pending = approvals.first(where: { $0.id == approval.id }),
+              pending.decisions.contains(decision) else { return }
+        let authentication = CodexApprovalAuthentication.shared
+        approvalAuthenticationIssues[approval.id] = nil
+        if !decision.grantsAccess {
+            authentication.cancel(approval.id)
+            sendApproval(pending, decision: decision)
+            return
+        }
+        guard let workspace, pending == approval, authentication.requestID == nil else { return }
+        guard workspace.requiresCodexApprovalAuthentication else {
+            sendApproval(approval, decision: decision)
+            return
+        }
+        guard authentication.begin(approval.id) else { return }
+        Task {
+            do {
+                try await authentication.authenticate(approval.id, decision: decision, endpoint: endpoint)
+                guard self.client === client, ready, approvals.contains(approval) else { return }
+                sendApproval(approval, decision: decision)
+            } catch {
+                guard self.client === client, ready, approvals.contains(approval),
+                      !responding.contains(approval.id) else { return }
+                approvalAuthenticationIssues[approval.id] = error.localizedDescription
+            }
+        }
+    }
+
+    private func sendApproval(_ approval: CodexChatApproval, decision: CodexApprovalDecision) {
+        respond(to: approval) { try await $0.answer(approval, decision: decision) }
     }
 
     func answerInput(_ input: CodexChatApproval, values: [String: String]) {
@@ -203,18 +392,38 @@ final class CodexWorkspaceSession {
         }
     }
 
-    private func setSnapshot(_ snapshot: CodexChatSnapshot, peer: CodexLiveClient) {
+    private func setSnapshot(_ snapshot: CodexChatSnapshot, peer: CodexLiveClient, revision: Int?) {
         guard client === peer else { return }
-        turns = snapshot.turns
+        workingDirectory = snapshot.chat.workingDirectory ?? workingDirectory
+        if let revision, workspace?.codexCatalogRevision(for: workspaceID) == revision,
+           let locator, workspace?.isCodexArchived(locator) == false {
+            let summary = snapshot.chat
+            if summary.title != "Untitled chat" || summary.canHaveAttachedChats {
+                workspace?.rememberCodexCatalog([summary], workspaceID: workspaceID, revision: revision)
+            }
+        }
+        let previousDiffs = Dictionary(turns.compactMap { turn in turn.turnDiff.map { (turn.id, $0) } },
+                                       uniquingKeysWith: { _, latest in latest })
+        turns = snapshot.turns.map { turn in
+            var turn = turn
+            if let diff = previousDiffs[turn.id] { turn.updateDiff(diff) }
+            return turn
+        }
         setActiveTurn(snapshot.activeTurnID, startedAt: snapshot.activeTurnStartedAt)
         unscopedTurnID = nil
         hasOlderTurns = snapshot.hasOlderTurns
+        if let active = snapshot.turns.last(where: { $0.id == snapshot.activeTurnID }),
+           active.isCompactingContext || active.isReviewing {
+            workflowTurnID = active.id
+        }
     }
 
-    private func setChat(_ summary: CodexChatSummary, peer: CodexLiveClient) {
+    private func setChat(_ summary: CodexChatSummary, peer: CodexLiveClient, revision: Int?) {
         guard client === peer else { return }
         chat = summary
+        workingDirectory = summary.workingDirectory
         workspace?.retain(self)
+        if let revision { workspace?.rememberCodexCatalog([summary], workspaceID: workspaceID, revision: revision) }
     }
 
     private func connected(_ peer: CodexLiveClient) {
@@ -231,11 +440,11 @@ final class CodexWorkspaceSession {
         setActiveTurn(nil)
         stopping = false
         clearConfiguration()
+        clearWorkflow()
         sending = false
         sendingQueuedID = nil
         queuePaused = !queuedMessages.isEmpty
-        approvals = []
-        responding = []
+        clearApprovals()
         issue = message
         publishAttention()
     }
@@ -250,6 +459,13 @@ final class CodexWorkspaceSession {
                 responding.remove(request.id)
             }
         }
+    }
+
+    private func clearApprovals() {
+        for approval in approvals { CodexApprovalAuthentication.shared.cancel(approval.id) }
+        approvals = []
+        responding = []
+        approvalAuthenticationIssues = [:]
     }
 
     private func publishAttention() {
@@ -270,20 +486,32 @@ final class CodexWorkspaceSession {
         switch event {
         case .message(let message, let turnID):
             turns[turnIndex(for: turnID)].upsert(message)
+        case .fileChange(let change, let turnID):
+            turns[turnIndex(for: turnID)].upsert(change)
         case .turnStarted(let id, let startedAt):
             let alreadyActive = activeTurnID == id
             setActiveTurn(id, startedAt: startedAt)
             guard !alreadyActive else { return }
+            workflowTurnID = nil
             stopping = false
-            diff = nil
             issue = nil
             publishAttention()
         case .approval(let approval):
-            approvals.append(approval)
+            if let index = approvals.firstIndex(where: { $0.id == approval.id }) {
+                if approvals[index] != approval {
+                    CodexApprovalAuthentication.shared.cancel(approval.id)
+                    approvalAuthenticationIssues[approval.id] = nil
+                }
+                approvals[index] = approval
+            } else {
+                approvals.append(approval)
+            }
             publishAttention()
         case .approvalResolved(let id):
+            CodexApprovalAuthentication.shared.cancel(id)
             approvals.removeAll { $0.id == id }
             responding.remove(id)
+            approvalAuthenticationIssues[id] = nil
             publishAttention()
         case .progress(let update):
             if let activeTurnID { turns[turnIndex(for: activeTurnID)].apply(update) }
@@ -291,6 +519,18 @@ final class CodexWorkspaceSession {
             configOptions = options
         case .context(let usage):
             context = usage
+        case .collaborationMode(let mode, let available):
+            collaborationMode = mode
+            planAvailable = available
+        case .goal(let goal):
+            self.goal = goal
+            goalsAvailable = true
+        case .artifact(let artifact, let turn):
+            turns[turnIndex(for: turn)].upsert(artifact)
+        case .planDelta(let turn, let item, let text):
+            turns[turnIndex(for: turn)].appendPlan(text, id: item)
+        case .workflowTurn(let id):
+            if id == activeTurnID { workflowTurnID = id }
         case .issue(let message):
             issue = message
         case .live(let update):
@@ -304,6 +544,7 @@ final class CodexWorkspaceSession {
             case .completed(let turn, let status):
                 lastCompletedTurnID = turn
                 setActiveTurn(nil)
+                workflowTurnID = nil
                 publishAttention()
                 stopping = false
                 if status == "completed" { issue = nil }
@@ -317,8 +558,8 @@ final class CodexWorkspaceSession {
                 }
                 workspace?.pruneCodexSessions()
                 drainQueue()
-            case .diff(_, let patch):
-                diff = patch.isEmpty ? nil : patch
+            case .diff(let turn, let patch):
+                turns[turnIndex(for: turn)].updateDiff(patch)
             case .context(_, let usage):
                 context = usage
             case .output:

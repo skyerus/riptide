@@ -17,11 +17,14 @@ struct MessageComposer<Options: View, Actions: View>: View {
     let attachmentByteLimit: Int
     let canAttach: Bool
     let privateFileTransfer: PrivateFileTransfer?
+    let codexTools: CodexComposerTools?
     let transcribe: DictationTranscriber?
     let dismissKeyboard: () -> Void
     let canSubmit: Bool
     let submitDraft: () -> Void
-    let queueDraft: (() -> Void)?
+    let dictationSubmission: ChatComposer.Submission
+    let alternative: ComposerAction.Alternative?
+    let showsAlternativeMenu: Bool
     let compact: Bool
     @ViewBuilder let options: () -> Options
     @ViewBuilder let actions: (_ canSend: Bool) -> Actions
@@ -32,6 +35,8 @@ struct MessageComposer<Options: View, Actions: View>: View {
     @State private var clipboard: [NSItemProvider] = []
 
     var body: some View {
+        let hasDraft = ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
+        let canSend = canSubmit && !importingAttachments && hasDraft
         ComposerSurface(focused: focused && !dictation.active, showsOptions: !dictation.active,
                         compact: compact && !dictation.active) {
             if dictation.active {
@@ -40,17 +45,26 @@ struct MessageComposer<Options: View, Actions: View>: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ComposerAttachmentStrip(attachments: $attachments)
                         .disabled(!editorEnabled)
-                    ComposerEditor(text: $draft, focused: $focused, prompt: prompt,
-                                   identifier: editorIdentifier, enabled: editorEnabled) { providers in
-                        if canAttach { clipboard.append(contentsOf: providers) }
+                    if let codexTools {
+                        CodexComposerToolStrip(selection: codexTools.$selected)
+                            .disabled(!canSubmit)
                     }
-                    .overlay(alignment: .topLeading) {
-                        if draft.isEmpty {
-                            Text(prompt)
-                                .font(.body)
-                                .foregroundStyle(ChatTheme.muted)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+                    HStack(spacing: 0) {
+                        ComposerEditor(text: $draft, focused: $focused, prompt: prompt,
+                                       identifier: editorIdentifier, enabled: editorEnabled) { providers in
+                            if canAttach { clipboard.append(contentsOf: providers) }
+                        }
+                        .overlay(alignment: .topLeading) {
+                            if draft.isEmpty {
+                                Text(prompt)
+                                    .font(.body)
+                                    .foregroundStyle(ChatTheme.muted)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        if showsAlternativeMenu, hasDraft, let alternative {
+                            alternative.menu(disabled: !canSend)
                         }
                     }
                 }
@@ -58,7 +72,8 @@ struct MessageComposer<Options: View, Actions: View>: View {
         } attachment: {
             ComposerAttachmentPicker(attachments: $attachments, isImporting: $importingAttachments,
                                      clipboard: $clipboard, acceptsImages: acceptsImages, byteLimit: attachmentByteLimit,
-                                     canAttach: canAttach, privateFileTransfer: privateFileTransfer)
+                                     canAttach: canAttach, privateFileTransfer: privateFileTransfer,
+                                     codexTools: canSubmit ? codexTools : nil)
                 .id(chatID)
         } options: {
             options()
@@ -69,10 +84,17 @@ struct MessageComposer<Options: View, Actions: View>: View {
                     control("Stop dictation", symbol: "stop.fill", identifier: "dictation-stop") {
                         dictation.finish(transcribe: transcribe, insert: insert)
                     }
-                    let queue = queueDraft.map { enqueue in
-                        { finish(transcribe, then: enqueue) }
+                    let dictatedAlternative = alternative.map { option in
+                        ComposerAction.Alternative(submission: option.submission) {
+                            finish(transcribe, then: option.action)
+                        }
                     }
-                    ComposerAction("Send", symbol: "arrow.up", disabled: !canSubmit || importingAttachments, queue: queue) {
+                    let disabled = !canSubmit || importingAttachments
+                    if showsAlternativeMenu, let dictatedAlternative {
+                        dictatedAlternative.menu(disabled: disabled)
+                    }
+                    ComposerAction(dictationSubmission.rawValue, symbol: dictationSubmission.symbol,
+                                   disabled: disabled, alternative: dictatedAlternative) {
                         finish(transcribe, then: submitDraft)
                     }
                     .accessibilityIdentifier("dictation-send")
@@ -84,8 +106,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
                         dictation.start()
                     }
                 }
-                actions(canSubmit && !importingAttachments &&
-                        (!attachments.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                actions(canSend)
             }
         }
         .task(id: dictation.recording) {
@@ -373,17 +394,22 @@ enum DictationFixture {
 struct ComposerDraft {
     let text: String
     let attachments: [ChatAttachment]
+    let tools: [CodexComposerTool]
     private let editor: Binding<String>
     private let files: Binding<[ChatAttachment]>
 
-    init(text: Binding<String>, files: Binding<[ChatAttachment]>) {
+    private let selection: Binding<[CodexComposerTool]>?
+
+    init(text: Binding<String>, files: Binding<[ChatAttachment]>, tools: Binding<[CodexComposerTool]>? = nil) {
         editor = text
         self.files = files
         self.text = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         attachments = files.wrappedValue
+        selection = tools
+        self.tools = tools?.wrappedValue ?? []
     }
 
-    var hasContent: Bool { !text.isEmpty || !attachments.isEmpty }
+    var hasContent: Bool { !text.isEmpty || !attachments.isEmpty || !tools.isEmpty }
 
     func restoreIfEmpty() {
         guard editor.wrappedValue.isEmpty, files.wrappedValue.isEmpty else { return }
@@ -395,5 +421,7 @@ struct ComposerDraft {
         if editor.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == text { editor.wrappedValue = "" }
         let sent = Set(attachments.map(\.id))
         files.wrappedValue.removeAll { sent.contains($0.id) }
+        let sentTools = Set(tools.map(\.id))
+        selection?.wrappedValue.removeAll { sentTools.contains($0.id) }
     }
 }

@@ -43,17 +43,18 @@ class AppServer:
         })
         await self.socket.send(json.dumps({"method": "initialized"}))
 
-    async def list_status(self, workspace, account_id):
+    async def list_status(self, account_id, *, scope):
         account = await self.call("account/read", {"refreshToken": False})
         if ((account.get("account") or {}).get("type") != "chatgpt"
                 or (account.get("workspaceRouting") or {}).get("chatgptAccountId") != account_id):
             raise RuntimeError("Codex signed-in account does not match the configured account.")
+        key, value = scope
         result = await self.call("thread/list", {
-            "cwd": workspace, "currentAccountOnly": True, "limit": 50, "sortKey": "updated_at"
+            key: value, "currentAccountOnly": True, "limit": 50, "sortKey": "updated_at",
         })
         statuses = {}
         for chat in result.get("data", []):
-            if chat.get("cwd") != workspace or not isinstance(chat.get("id"), str):
+            if chat.get(key) != value or not isinstance(chat.get("id"), str):
                 continue
             status = chat.get("status", {})
             kind = status.get("type")
@@ -109,8 +110,16 @@ async def watch(args):
     bearer = token_from(args.bearer_file)
     publisher = token_from(args.publisher_token_file)
     account_id = read_secret(args.account_id_file)
-    if not account_id or not args.cwd.startswith("/"):
-        raise ValueError("Supply an account ID file and an absolute Codex workspace.")
+    if not account_id:
+        raise ValueError("Supply a Codex account ID file.")
+    if args.project_id is not None:
+        if not 1 <= len(args.project_id) <= 200 or any(ch.isspace() for ch in args.project_id):
+            raise ValueError("Supply the Codex project ID returned by project/list.")
+        scope = ("projectId", args.project_id)
+    else:
+        if not args.cwd.startswith("/"):
+            raise ValueError("Supply an absolute Codex workspace.")
+        scope = ("cwd", args.cwd)
     statuses, pending, active_receipts = {}, {}, {}
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=5) as client:
         while True:
@@ -119,7 +128,7 @@ async def watch(args):
                                    open_timeout=8, max_size=4 * 1024 * 1024) as socket:
                     server = AppServer(socket)
                     await server.initialize()
-                    updated = await server.list_status(args.cwd, account_id)
+                    updated = await server.list_status(account_id, scope=scope)
                     eligible = []
                     for chat, reason, state, stamp in transitions(statuses, updated):
                         preview = None
@@ -163,7 +172,9 @@ def main():
     parser.add_argument("--app-server", required=True)
     parser.add_argument("--bearer-file", required=True)
     parser.add_argument("--account-id-file", required=True)
-    parser.add_argument("--cwd", required=True)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--cwd", help="Watch an older path-scoped pairing.")
+    scope.add_argument("--project-id", help="Watch a native Codex project across its folders and worktrees.")
     parser.add_argument("--agent", required=True)
     parser.add_argument("--relay", required=True)
     parser.add_argument("--publisher-token-file", required=True)

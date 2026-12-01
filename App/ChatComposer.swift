@@ -42,8 +42,11 @@ struct ChatComposer: View {
     var stopping = false
     var stop: (() -> Void)? = nil
     var enqueue: (() -> Void)? = nil
+    var followUpAlternative: ComposerAction.Alternative?
+    var identifiesDictationSubmission = false
     var mentions: [Mention] = []
     var onMention: ((String) -> Void)? = nil
+    var codexTools: CodexComposerTools?
     let submit: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -56,7 +59,7 @@ struct ChatComposer: View {
     }
 
     var body: some View {
-        let compact = submission != .send && draft.isEmpty && attachments.isEmpty
+        let compact = submission != .send && draft.isEmpty && attachments.isEmpty && (codexTools?.selected.isEmpty ?? true)
             && !editorFocus && !modelPickerVisible && !dynamicTypeSize.isAccessibilitySize
         VStack(spacing: 0) {
             if !modelPickerVisible, let error = settings.error {
@@ -67,7 +70,7 @@ struct ChatComposer: View {
                 focused: $editorFocus, prompt: prompt, editorIdentifier: fieldID, editorEnabled: ready,
                 chatID: chatID, canDictate: canDictate, draft: $draft, attachments: $attachments,
                 acceptsImages: acceptsImages, attachmentByteLimit: attachmentByteLimit, canAttach: ready && attachmentsAvailable,
-                privateFileTransfer: privateFileTransfer,
+                privateFileTransfer: privateFileTransfer, codexTools: codexTools,
                 transcribe: transcribe,
                 dismissKeyboard: {
                     editorFocus = false
@@ -76,7 +79,8 @@ struct ChatComposer: View {
                 },
                 canSubmit: canSubmit,
                 submitDraft: submitDraft,
-                queueDraft: queueDraft,
+                dictationSubmission: identifiesDictationSubmission ? submission : .send,
+                alternative: alternative, showsAlternativeMenu: followUpAlternative != nil,
                 compact: compact
             ) {
                 contextButton
@@ -173,29 +177,32 @@ struct ChatComposer: View {
         }
     }
 
-    private var queueDraft: (() -> Void)? {
-        enqueue.map { enqueue in { perform(enqueue) } }
+    private var alternative: ComposerAction.Alternative? {
+        let option = followUpAlternative ?? enqueue.map { ComposerAction.Alternative(submission: .queue, action: $0) }
+        return option.map { option in
+            .init(submission: option.submission, action: { perform(option.action) })
+        }
     }
 
     private func submitDraft() { perform(submit) }
 
     private func perform(_ action: () -> Void) {
-        guard canSubmit, retrying || ComposerDraft(text: $draft, files: $attachments).hasContent else { return }
+        guard canSubmit, retrying || ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent else { return }
         editorFocus = false
         modelPickerVisible = false
         action()
     }
 
     @ViewBuilder private func actions(canSend: Bool) -> some View {
-        let hasSubmission = retrying || ComposerDraft(text: $draft, files: $attachments).hasContent
+        let hasSubmission = retrying || ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
         if let stop, !hasSubmission {
             ComposerAction(stopTitle, symbol: "stop.fill", disabled: stopping, action: stop)
                 .accessibilityIdentifier(stopID)
         } else if hasSubmission || submission == .send {
             let send = retrying ? ("Retry send", "arrow.clockwise") : (submission.rawValue, submission.symbol)
-            ComposerAction(send.0, symbol: send.1,
-                           disabled: !canSend && !(retrying && canSubmit),
-                           queue: queueDraft, action: submitDraft)
+            let disabled = !canSend && !(retrying && canSubmit)
+            ComposerAction(send.0, symbol: send.1, disabled: disabled,
+                           alternative: alternative, action: submitDraft)
                 .accessibilityIdentifier(sendID)
         }
     }
@@ -277,52 +284,79 @@ extension View {
 }
 
 struct ComposerAction: View {
+    struct Alternative {
+        let submission: ChatComposer.Submission
+        let action: () -> Void
+
+        var identifier: String { submission == .queue ? "queue-follow-up" : "steer-follow-up" }
+
+        var button: some View {
+            Button(submission.rawValue, systemImage: submission.symbol, action: action)
+                .accessibilityIdentifier(identifier)
+        }
+
+        func menu(disabled: Bool) -> some View {
+            Menu {
+                button
+            } label: {
+                Label("Follow-up options", systemImage: "chevron.down")
+                    .labelStyle(.iconOnly)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(disabled ? ChatTheme.muted : ChatTheme.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(disabled)
+            .accessibilityIdentifier("codex-follow-up-options")
+        }
+    }
+
     let title: String
     let symbol: String
     let disabled: Bool
-    let queue: (() -> Void)?
+    let alternative: Alternative?
     let action: () -> Void
-    @State private var showingQueueOptions = false
-    @State private var queueSelection: (() -> Void)?
+    @State private var showingOptions = false
+    @State private var heldAlternative: Alternative?
 
-    init(_ title: String, symbol: String, disabled: Bool, queue: (() -> Void)? = nil,
+    init(_ title: String, symbol: String, disabled: Bool, alternative: Alternative? = nil,
          action: @escaping () -> Void) {
         self.title = title
         self.symbol = symbol
         self.disabled = disabled
-        self.queue = queue
+        self.alternative = alternative
         self.action = action
     }
 
     var body: some View {
         button
             .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-                guard let queue, !disabled else { return }
-                queueSelection = queue
-                showingQueueOptions = true
-            }, including: queue != nil && !disabled ? .all : .none)
-            .popover(isPresented: $showingQueueOptions, arrowEdge: .bottom) {
-                Button("Queue", systemImage: "text.append") {
-                    let selection = queueSelection
-                    showingQueueOptions = false
-                    selection?()
+                guard let alternative, !disabled else { return }
+                heldAlternative = alternative
+                showingOptions = true
+            }, including: alternative != nil && !disabled ? .all : .none)
+            .popover(isPresented: $showingOptions, arrowEdge: .bottom) {
+                if let heldAlternative {
+                    Alternative(submission: heldAlternative.submission) {
+                        showingOptions = false
+                        heldAlternative.action()
+                    }.button
+                        .foregroundStyle(ChatTheme.ink)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .presentationCompactAdaptation(.popover)
                 }
-                .foregroundStyle(ChatTheme.ink)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 44)
-                .presentationCompactAdaptation(.popover)
-                .accessibilityIdentifier("queue-follow-up")
             }
-            .onChange(of: showingQueueOptions) { if !showingQueueOptions { queueSelection = nil } }
-            .accessibilityHint(queue == nil ? Text("") : Text("Touch and hold for Queue."))
+            .onChange(of: showingOptions) { if !showingOptions { heldAlternative = nil } }
+            .accessibilityHint(alternative.map { Text("Touch and hold for \($0.submission.rawValue).") } ?? Text(""))
             .accessibilityActions {
-                if let queue, !disabled { Button("Queue", action: queue) }
+                if let alternative, !disabled { Button(alternative.submission.rawValue, action: alternative.action) }
             }
     }
 
     private var button: some View {
         Button {
-            if !showingQueueOptions { action() }
+            if !showingOptions { action() }
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: symbol == "stop.fill" ? 11 : 16, weight: .semibold))

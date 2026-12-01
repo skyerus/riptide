@@ -3,17 +3,17 @@ import Foundation
 
 public struct CodexLocalEndpoint: Sendable {
     public let workspace: String
+    private let projectID: String?
     private let url: URL
     private let bearer: String
     private let accountFingerprint: String?
 
     public init?(remote: RemoteProfile, bearer: String) {
         guard remote.kind.chatProtocol == .codexAppServer, let url = RemoteProfile.secureURL(remote.address),
-              remote.workspace.hasPrefix("/"), RemoteProfile.validBearer(bearer) else { return nil }
-        self.url = url
-        self.bearer = bearer
-        workspace = remote.workspace
-        accountFingerprint = remote.accountFingerprint
+              RemoteProfile.validBearer(bearer),
+              remote.codexProjectID != nil || remote.workspace.hasPrefix("/") else { return nil }
+        self.init(url: url, bearer: bearer, workspace: remote.workspace, projectID: remote.codexProjectID,
+                  accountFingerprint: remote.accountFingerprint)
     }
 
     public init?(environment: [String: String]) {
@@ -23,11 +23,34 @@ public struct CodexLocalEndpoint: Sendable {
               let token = environment["RIPTIDE_CODEX_BEARER"], token.count >= 32,
               token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) }),
               let workspace = environment["RIPTIDE_CODEX_WORKSPACE"], workspace.hasPrefix("/") else { return nil }
-        self.url = url
-        bearer = token
-        self.workspace = workspace
-        accountFingerprint = nil
+        self.init(url: url, bearer: token, workspace: workspace, projectID: nil, accountFingerprint: nil)
     }
+
+    private init(url: URL, bearer: String, workspace: String, projectID: String?, accountFingerprint: String?) {
+        self.url = url
+        self.bearer = bearer
+        self.workspace = workspace
+        self.projectID = projectID
+        self.accountFingerprint = accountFingerprint
+    }
+
+    #if DEBUG
+    public init?(projectFixture remote: RemoteProfile, bearer: String, environment: [String: String]) {
+        guard let url = CodexProjectEndpoint.fixtureURL(address: remote.address, environment: environment),
+              RemoteProfile.validBearer(bearer) else { return nil }
+        self.init(url: url, bearer: bearer, workspace: remote.workspace, projectID: remote.codexProjectID,
+                  accountFingerprint: remote.accountFingerprint)
+    }
+    #endif
+
+    public var supportsRunLocation: Bool { projectID != nil }
+
+    #if DEBUG && targetEnvironment(simulator)
+    public var isApprovalAuthenticationFixture: Bool {
+        url.scheme == "ws" && url.host == "127.0.0.1" && workspace == "/riptide-ux-fixture"
+            && bearer == "fixture-" + String(repeating: "x", count: 40)
+    }
+    #endif
 
     public var dictation: CodexDictation {
         .webSocket(at: url, bearer: bearer, accountFingerprint: accountFingerprint)
@@ -47,7 +70,8 @@ public struct CodexLocalEndpoint: Sendable {
 
     public func makeClient() -> CodexLiveClient {
         let transport = RemoteWebSocketTransport(url: url, bearer: bearer)
-        return CodexLiveClient(transport: transport, workspace: workspace, accountFingerprint: accountFingerprint)
+        return CodexLiveClient(transport: transport, workspace: CodexProject.validPath(workspace),
+                               accountFingerprint: accountFingerprint, projectID: projectID)
     }
 }
 
@@ -90,7 +114,8 @@ public enum CodexLiveError: LocalizedError, Equatable {
     case connectionClosed, timedOut, noActiveTurn, multipleActiveThreads, invalidResponse, wrongTurn
     case requiresChatGPTSignIn
     case wrongWorkspace, expiredApproval, notSignedIn, accountChanged, accountUnidentified
-    case rejected(String)
+    case rejected(String), methodUnavailable(String), projectCatalogUnavailable
+    case initialApprovalPolicyMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -106,23 +131,29 @@ public enum CodexLiveError: LocalizedError, Equatable {
         case .notSignedIn: "Sign in to Codex on the host before pairing."
         case .accountChanged: "The host’s Codex account or workspace changed. Pair it again to use that account."
         case .accountUnidentified: "The host did not return a ChatGPT account identity. Use a current, signed-in App Server."
+        case .methodUnavailable(let reason): reason
         case .rejected(let reason): reason
+        case .projectCatalogUnavailable: "This Codex host doesn’t support projects in App Server."
+        case .initialApprovalPolicyMismatch: "Codex created this chat with the host’s required approval policy. Open it from Chats."
         }
     }
 }
 
 public actor CodexLiveClient {
+    private static let pinnedSectionID = "01984de2-8f74-7c91-a3b2-5c5e937cf318"
     public nonisolated let events: AsyncThrowingStream<CodexLiveEvent, any Error>
     public nonisolated let chatEvents: AsyncThrowingStream<CodexChatEvent, any Error>
     private let emit: AsyncThrowingStream<CodexLiveEvent, any Error>.Continuation
     private var emitVoice: AsyncThrowingStream<CodexCallEvent, any Error>.Continuation?
     private let emitChat: AsyncThrowingStream<CodexChatEvent, any Error>.Continuation
     private let transport: any JSONMessageTransport
-    private let workspace: String
+    private let workspace: String?
+    private let projectID: String?
+    private var catalogFingerprint: String?
     private var codexHome: String?
     private let accountFingerprint: String?
     private var reader: Task<Void, Never>?
-    private var pending: [JSON: CheckedContinuation<JSON, any Error>] = [:]
+    private var pending: [JSON: (method: String, continuation: CheckedContinuation<JSON, any Error>)] = [:]
     private var nextID = 0
     private var closed = false
     private var threadID: String?
@@ -138,20 +169,35 @@ public actor CodexLiveClient {
     private var joiningEvents: [CodexLiveEvent] = []
     private var savedChat = false
     private var verifiedChat = false
+    private var composerCWD: String?
     private var turnChanged = false
     private var submitting = false
     private var latestCompletedTurn: String?
     private var approvals: [JSON: CodexChatApproval] = [:]
     private var responsesInFlight = Set<JSON>()
+    private var fileApprovalChanges: [CodexFileApprovalItem: [CodexChatApproval.FileChange]] = [:]
     private var threadSettings: CodexThreadSettings?
     private var modelCatalog: [CodexCatalogModel] = []
     private var settingsRevision = 0
+    private var olderTurnsCursor: String?
+    private var seenHistoryCursors = Set<String>()
+    private var fetchingHistory = false
+    private var collaborationPresets: [CodexCollaborationMode: CodexCollaborationPreset] = [:]
+    private var collaborationMode: CodexCollaborationMode = .standard
+    private var selectedMode: CodexCollaborationMode?
+    private var modeRevision = 0
+    private var goalsAvailable = false
+    private var goalRevision = 0
+    private var compactionStart: AsyncStream<Void>.Continuation?
+    private var workflowTurnID: String?
 
     private var configOptions: [SessionConfigOption] { threadSettings?.configOptions(catalog: modelCatalog) ?? [] }
 
-    init(transport: any JSONMessageTransport, workspace: String, accountFingerprint: String? = nil) {
+    init(transport: any JSONMessageTransport, workspace: String?, accountFingerprint: String? = nil,
+         projectID: String? = nil) {
         self.transport = transport
         self.workspace = workspace
+        self.projectID = projectID
         self.accountFingerprint = accountFingerprint
         (events, emit) = AsyncThrowingStream.makeStream()
         (chatEvents, emitChat) = AsyncThrowingStream.makeStream()
@@ -159,38 +205,262 @@ public actor CodexLiveClient {
 
     deinit { reader?.cancel(); emit.finish(); emitVoice?.finish(); emitChat.finish() }
 
-    public func listSavedChats(maximumPages: Int = 20) async throws -> [CodexChatSummary] {
+    func threadListScope() throws -> [String: JSON] {
+        if let projectID { return ["projectId": .string(projectID)] }
+        if let workspace { return ["cwd": .string(workspace)] }
+        throw CodexLiveError.wrongWorkspace
+    }
+
+    func matchesWorkspace(_ thread: JSON?) -> Bool {
+        if let projectID { return thread?["projectId"]?.string == projectID }
+        guard let workspace else { return false }
+        return thread?["cwd"]?.string == workspace
+    }
+
+    public func listSavedChats(maximumPages: Int = 20, archived: Bool = false) async throws -> [CodexChatSummary] {
+        try await connectForChatManagement()
+        return try await listChats(maximumPages: maximumPages, archived: archived)
+    }
+
+    private func connectForChatManagement() async throws {
         if reader == nil { try await connect(experimental: true) }
         let account = try await checkedAccount()
         guard account["account"]?["type"]?.string != nil else { throw CodexLiveError.notSignedIn }
+    }
+
+    private func listChats(maximumPages: Int = 20, archived: Bool = false,
+                           section: String? = nil, titleQuery: String? = nil,
+                           attachedTo: String? = nil) async throws -> [CodexChatSummary] {
+        var params = try threadListScope()
+        params["currentAccountOnly"] = .boolean(true)
+        params["archived"] = .boolean(archived)
+        params["limit"] = .integer(50)
+        params["sortKey"] = section == nil ? "updated_at" : "section_position"
+        if let section { params["sectionId"] = .string(section) }
+        if let titleQuery { params["searchTerm"] = .string(titleQuery) }
+        if let attachedTo { params["attachedToThreadId"] = .string(attachedTo) }
+        return try await catalogPages("thread/list", params, maximumPages: maximumPages) { thread in
+            guard let chat = scopedChat(thread), chat.attachedToThreadID == attachedTo else { return nil }
+            if let titleQuery, !chat.title.localizedCaseInsensitiveContains(titleQuery) { return nil }
+            return (chat.id, chat)
+        }
+    }
+
+    public func searchSavedChats(_ query: String, archived: Bool = false,
+                                 attachedTo: String? = nil) async throws -> [CodexChatSearchResult] {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        try await connectForChatManagement()
+        var params: [String: JSON] = [
+            "currentAccountOnly": .boolean(true), "archived": .boolean(archived),
+            "searchTerm": .string(query), "limit": .integer(50), "sortKey": "updated_at"
+        ]
+        if attachedTo != nil { params["includeAttachedThreads"] = .boolean(true) }
+        do {
+            return try await catalogPages("thread/search", params, maximumPages: 20) { result in
+                guard let thread = result["thread"], let chat = scopedChat(thread), chat.attachedToThreadID == attachedTo else {
+                    return nil
+                }
+                let snippet = result["snippet"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (chat.id, .init(chat: chat, snippet: snippet?.isEmpty == false ? snippet : nil))
+            }
+        } catch CodexLiveError.methodUnavailable {
+            return try await listChats(archived: archived, titleQuery: query, attachedTo: attachedTo)
+                .map { .init(chat: $0, snippet: nil) }
+        }
+    }
+
+    /// Returns nil on servers that do not advertise the built-in pinned section.
+    public func listPinnedChats() async throws -> [CodexChatSummary]? {
+        try await connectForChatManagement()
+        guard try await supportsPinnedSection() else { return nil }
+        return try await listChats(section: Self.pinnedSectionID)
+    }
+
+    public func setSavedChatPinned(_ chatID: String, pinned: Bool) async throws {
+        try await connectForChatManagement()
+        guard try await supportsPinnedSection() else {
+            throw CodexLiveError.methodUnavailable("Pinning requires a newer Codex App Server.")
+        }
+        _ = try await readManagedChat(chatID)
+        try await acknowledgeChatMutation("thread/section/move", [
+            "threadId": .string(chatID), "sectionId": pinned ? .string(Self.pinnedSectionID) : .null
+        ])
+    }
+
+    public func renameSavedChat(_ chatID: String, name: String) async throws -> CodexChatSummary {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw CodexLiveError.rejected("Enter a chat name.") }
+        try await connectForChatManagement()
+        let chat = try await readManagedChat(chatID)
+        try await acknowledgeChatMutation("thread/name/set", ["threadId": .string(chatID), "name": .string(name)])
+        return chat.renamed(to: name)
+    }
+
+    public func forkSavedChat(_ chatID: String) async throws -> CodexChatSummary {
+        try await connectForChatManagement()
+        _ = try await readManagedChat(chatID)
+        let result = try await call("thread/fork", [
+            "threadId": .string(chatID), "ephemeral": .boolean(false), "excludeTurns": .boolean(true),
+            "deferGoalContinuation": .boolean(true)
+        ])
+        guard let thread = result["thread"], let chat = scopedChat(thread), chat.id != chatID else {
+            throw CodexLiveError.invalidResponse
+        }
+        return chat
+    }
+
+    public func listAttachedChats(to chatID: String, archived: Bool = false) async throws -> [CodexChatSummary] {
+        try await connectForChatManagement()
+        try await checkAttachedChatSupport(chatID)
+        return try await listChats(archived: archived, attachedTo: chatID)
+    }
+
+    public func createAttachedChat(to chatID: String) async throws -> CodexChatSummary {
+        try await connectForChatManagement()
+        try await checkAttachedChatSupport(chatID)
+        let result = try await call("thread/fork", [
+            "threadId": .string(chatID), "attachToSource": .boolean(true),
+            "ephemeral": .boolean(false), "excludeTurns": .boolean(true)
+        ])
+        guard let thread = result["thread"], let chat = scopedChat(thread), chat.id != chatID,
+              chat.attachedToThreadID == chatID else { throw CodexLiveError.invalidResponse }
+        return chat
+    }
+
+    private func checkAttachedChatSupport(_ chatID: String) async throws {
+        let source = try await readManagedChat(chatID)
+        guard source.canHaveAttachedChats else {
+            throw CodexLiveError.methodUnavailable("Linked chats require a Codex chat with paginated history on a supported server.")
+        }
+    }
+
+    public func archiveSavedChat(_ chatID: String) async throws -> CodexChatSummary {
+        try await connectForChatManagement()
+        let chat = try await readManagedChat(chatID)
+        guard !chat.status.hasActiveTurn else {
+            throw CodexLiveError.rejected("Wait for this chat to finish working before archiving it.")
+        }
+        try await acknowledgeChatMutation("thread/archive", ["threadId": .string(chatID)])
+        return chat
+    }
+
+    public func restoreSavedChat(_ chatID: String) async throws -> CodexChatSummary {
+        try await connectForChatManagement()
+        _ = try await readManagedChat(chatID)
+        let result = try await call("thread/unarchive", ["threadId": .string(chatID)])
+        guard let thread = result["thread"], let chat = scopedChat(thread), chat.id == chatID else {
+            throw CodexLiveError.invalidResponse
+        }
+        return chat
+    }
+
+    public func readArchivedChat(_ chatID: String, before cursor: String? = nil) async throws -> CodexChatSnapshot {
+        try await connectForChatManagement()
+        let chat = try await readManagedChat(chatID)
+        let page = try await savedChatTurnPage(chatID, cursor: cursor)
+        let turns = page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: true) }
+        return CodexChatSnapshot(chat: chat, turns: turns, activeTurnID: nil, activeTurnStartedAt: nil,
+                                 olderTurnsCursor: page.cursor)
+    }
+
+    private func supportsPinnedSection() async throws -> Bool {
+        do {
+            let sections = try await catalogPages("threadSection/list", ["limit": .integer(100)], maximumPages: 20) { section in
+                section["id"]?.string.map { ($0, $0) }
+            }
+            return sections.contains(Self.pinnedSectionID)
+        } catch CodexLiveError.methodUnavailable {
+            return false
+        }
+    }
+
+    private func readManagedChat(_ id: String) async throws -> CodexChatSummary {
+        let result = try await call("thread/read", ["threadId": .string(id), "includeTurns": .boolean(false)])
+        guard let thread = result["thread"], let chat = scopedChat(thread), chat.id == id else {
+            throw CodexLiveError.wrongWorkspace
+        }
+        return chat
+    }
+
+    private func scopedChat(_ thread: JSON) -> CodexChatSummary? {
+        guard matchesWorkspace(thread) else { return nil }
+        return CodexChatSummary(thread)
+    }
+
+    private func acknowledgeChatMutation(_ method: String, _ params: JSON) async throws {
+        guard try await call(method, params).isObject else { throw CodexLiveError.invalidResponse }
+    }
+
+    private func catalogPages<Row>(_ method: String, _ parameters: [String: JSON], maximumPages: Int,
+                                   row: (JSON) -> (String, Row)?) async throws -> [Row] {
         var page: String?
         var cursors = Set<String>()
         var ids = Set<String>()
-        var chats: [CodexChatSummary] = []
+        var rows: [Row] = []
         repeat {
-            var params: [String: JSON] = [
-                "cwd": .string(workspace), "currentAccountOnly": .boolean(true), "limit": .integer(50),
-                "sortKey": "updated_at"
-            ]
+            var params = parameters
             if let page { params["cursor"] = .string(page) }
-            let response = try await call("thread/list", .object(params))
+            let response = try await call(method, .object(params))
             guard let data = response["data"]?.array else { throw CodexLiveError.invalidResponse }
-            for thread in data where thread["cwd"]?.string == workspace {
-                if let chat = CodexChatSummary(thread), ids.insert(chat.id).inserted { chats.append(chat) }
+            for item in data {
+                if let (id, value) = row(item), ids.insert(id).inserted { rows.append(value) }
             }
             page = response["nextCursor"]?.string
             if let page, !cursors.insert(page).inserted { throw CodexLiveError.invalidResponse }
         } while page != nil && cursors.count < max(1, min(20, maximumPages))
-        return chats
+        return rows
     }
 
-    public func createSavedChat() async throws -> CodexChatSummary {
+    public func initialApprovalPolicies() async throws -> [CodexInitialApprovalPolicy] {
+        try await connectForChatManagement()
+        let result = try await call("configRequirements/read", .null)
+        guard let requirements = result["requirements"] else { throw CodexLiveError.invalidResponse }
+        guard requirements == .null || requirements.isObject else { throw CodexLiveError.invalidResponse }
+        if requirements == .null || requirements["allowedApprovalPolicies"] == .null
+            || requirements["allowedApprovalPolicies"] == nil {
+            return CodexInitialApprovalPolicy.allCases
+        }
+        guard let allowed = requirements["allowedApprovalPolicies"]?.array else {
+            throw CodexLiveError.invalidResponse
+        }
+        return CodexInitialApprovalPolicy.allCases.filter { allowed.contains(.string($0.rawValue)) }
+    }
+
+    public func createSavedChat(at location: CodexChatStartLocation? = nil,
+                                approvalPolicy: CodexInitialApprovalPolicy? = nil) async throws -> CodexChatSummary {
         if reader == nil { try await connect(experimental: true) }
         if accountFingerprint != nil { _ = try await checkedAccount() }
-        let result = try await call("thread/start", ["cwd": .string(workspace), "ephemeral": .boolean(false)])
-        guard let thread = result["thread"], thread["cwd"]?.string == workspace,
+        var params = try threadListScope()
+        if let projectID {
+            let project = try await readProject(projectID)
+            switch location {
+            case .currentCheckout(let path):
+                guard project.roots.contains(path) else { throw CodexLiveError.wrongWorkspace }
+                params["cwd"] = .string(path)
+            case .worktree(let worktree):
+                guard worktree.projectID == projectID, project.roots.contains(worktree.sourceRoot) else {
+                    throw CodexLiveError.wrongWorkspace
+                }
+                params["cwd"] = .string(worktree.cwd)
+            case nil:
+                if let root = project.roots.first { params["cwd"] = .string(root) }
+                else { params["environments"] = .array([]) }
+            }
+        } else if location != nil {
+            throw CodexLiveError.wrongWorkspace
+        }
+        if let approvalPolicy { params["approvalPolicy"] = .string(approvalPolicy.rawValue) }
+        params["ephemeral"] = .boolean(false)
+        let result = try await call("thread/start", .object(params))
+        guard let thread = result["thread"], matchesWorkspace(thread),
+              params["cwd"] == nil || thread["cwd"] == params["cwd"],
               let chat = CodexChatSummary(thread) else { throw CodexLiveError.invalidResponse }
+        if let approvalPolicy, result["approvalPolicy"] != .string(approvalPolicy.rawValue) {
+            throw CodexLiveError.initialApprovalPolicyMismatch
+        }
         threadID = chat.id
+        composerCWD = chat.workingDirectory
         threadSettings = CodexThreadSettings(result)
         savedChat = true
         verifiedChat = true
@@ -202,12 +472,12 @@ public actor CodexLiveClient {
         if accountFingerprint != nil { _ = try await checkedAccount() }
         let result = try await call("thread/read", ["threadId": .string(chatID), "includeTurns": .boolean(false)])
         guard result["thread"]?["id"]?.string == chatID,
-              result["thread"]?["cwd"]?.string == workspace else { throw CodexLiveError.wrongWorkspace }
+              matchesWorkspace(result["thread"]) else { throw CodexLiveError.wrongWorkspace }
         let history = try await call("thread/turns/list", [
             "threadId": .string(chatID), "limit": .integer(1), "itemsView": "full", "sortDirection": "desc"
         ])
         guard let turn = history["data"]?.array?.first, turn["status"] == "completed" else { return nil }
-        return CodexTranscriptTurn.replyText(in: (turn["items"]?.array ?? []).compactMap { CodexChatMessage($0) })
+        return CodexTranscriptTurn(history: turn)?.replyText
     }
 
     public func openSavedChat(_ id: String) async throws -> CodexChatSnapshot {
@@ -215,34 +485,70 @@ public actor CodexLiveClient {
         if accountFingerprint != nil { _ = try await checkedAccount() }
         savedChat = true
         threadID = id
-        threadSettings = CodexThreadSettings(try await resumeSavedThread(id, restoreContext: true))
-        let history = try await call("thread/turns/list", [
-            "threadId": .string(id), "limit": .integer(30), "itemsView": "full", "sortDirection": "desc"
-        ])
-        guard let turns = history["data"]?.array else { throw CodexLiveError.invalidResponse }
+        let resume = try await resumeSavedThread(id, restoreContext: true)
+        guard let thread = resume["thread"], let chat = scopedChat(thread) else { throw CodexLiveError.invalidResponse }
+        composerCWD = chat.workingDirectory
+        threadSettings = CodexThreadSettings(resume)
+        collaborationMode = resume["collaborationMode"]?["mode"]?.string
+            .flatMap(CodexCollaborationMode.init(rawValue:)) ?? collaborationMode
+        let turns: [JSON]
+        do {
+            let page = try await savedChatTurnPage(id, cursor: nil)
+            turns = page.turns
+            olderTurnsCursor = page.cursor
+            if let cursor = page.cursor { seenHistoryCursors.insert(cursor) }
+        } catch CodexLiveError.methodUnavailable {
+            let history = try await call("thread/read", ["threadId": .string(id), "includeTurns": .boolean(true)])
+            guard let thread = history["thread"], thread["id"]?.string == id,
+                  matchesWorkspace(thread),
+                  let savedTurns = thread["turns"]?.array else { throw CodexLiveError.invalidResponse }
+            turns = Array(savedTurns.reversed())
+        }
         verifiedChat = true
         if !turnChanged {
             activeTurnID = turns.first(where: { $0["status"] == "inProgress" })?["id"]?.string
         }
-        let transcript = turns.reversed().compactMap { turn -> CodexTranscriptTurn? in
-            guard let id = turn["id"]?.string else { return nil }
-            var entry = CodexTranscriptTurn(id: id)
-            for item in turn["items"]?.array ?? [] {
-                if var message = CodexChatMessage(item) {
-                    message.streaming = turn["status"] == "inProgress" && message.role == .assistant
-                    entry.upsert(message)
-                } else if let compaction = ContextCompaction(historicalItem: item, turnInProgress: turn["status"] == "inProgress") {
-                    entry.upsert(compaction)
-                } else if let work = CodexWorkItem(item, completed: turn["status"] != "inProgress") {
-                    entry.apply(.item(work))
+        if let activeTurnID, let turn = turns.first(where: { $0["id"] == .string(activeTurnID) }) {
+            for item in turn["items"]?.array ?? [] where item["type"] == "fileChange" && item["status"] == "inProgress" {
+                if let itemID = item["id"]?.string {
+                    let key = CodexFileApprovalItem(turn: activeTurnID, item: itemID)
+                    if fileApprovalChanges[key] == nil { recordFileApprovalChanges(item["changes"], for: key) }
                 }
             }
-            return entry
         }
+        let transcript = turns.reversed().compactMap { CodexTranscriptTurn(history: $0) }
         let activeTurn = activeTurnID.flatMap { id in turns.first { $0["id"]?.string == id } }
-        return CodexChatSnapshot(turns: transcript, activeTurnID: activeTurnID,
+        if let current = transcript.last(where: { $0.id == activeTurnID }),
+           current.isCompactingContext || current.isReviewing {
+            markWorkflowTurn(current.id)
+        }
+        return CodexChatSnapshot(chat: chat, turns: transcript, activeTurnID: activeTurnID,
                                  activeTurnStartedAt: activeTurn.flatMap(Self.turnStartDate),
-                                 hasOlderTurns: history["nextCursor"]?.string != nil)
+                                 olderTurnsCursor: olderTurnsCursor)
+    }
+
+    public func loadOlderSavedChatTurns() async throws -> (turns: [CodexTranscriptTurn], hasOlderTurns: Bool) {
+        guard verifiedChat, let threadID, !fetchingHistory else { throw CodexLiveError.connectionClosed }
+        guard let cursor = olderTurnsCursor else { return ([], false) }
+        fetchingHistory = true
+        defer { fetchingHistory = false }
+        let page = try await savedChatTurnPage(threadID, cursor: cursor)
+        if let next = page.cursor, !seenHistoryCursors.insert(next).inserted {
+            olderTurnsCursor = nil
+            throw CodexLiveError.invalidResponse
+        }
+        olderTurnsCursor = page.cursor
+        return (page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0) }, page.cursor != nil)
+    }
+
+    private func savedChatTurnPage(_ threadID: String, cursor: String?) async throws -> (turns: [JSON], cursor: String?) {
+        var params: [String: JSON] = [
+            "threadId": .string(threadID), "limit": .integer(30), "itemsView": "full", "sortDirection": "desc"
+        ]
+        if let cursor { params["cursor"] = .string(cursor) }
+        let history = try await call("thread/turns/list", .object(params))
+        guard let turns = history["data"]?.array else { throw CodexLiveError.invalidResponse }
+        return (turns, history["nextCursor"]?.string)
     }
 
     public func discoverSavedChatConfiguration() async {
@@ -299,19 +605,37 @@ public actor CodexLiveClient {
         return configOptions
     }
 
+    public func savedChatComposerTools() async throws -> CodexComposerToolCatalog {
+        guard verifiedChat, let cwd = composerCWD, !cwd.isEmpty, !closed else {
+            throw CodexLiveError.connectionClosed
+        }
+        let scope: JSON = ["cwds": .array([.string(cwd)])]
+        async let skills = try? call("skills/list", scope)
+        async let plugins = try? call("plugin/installed", scope)
+        return await CodexComposerToolCatalog(skills: skills, plugins: plugins, cwd: cwd)
+    }
+
     @discardableResult
-    public func sendToSavedChat(_ text: String, attachments: [ChatAttachment] = [], startOnly: Bool = false) async throws -> CodexMessageDelivery {
+    public func sendToSavedChat(_ text: String, attachments: [ChatAttachment] = [],
+                                tools: [CodexComposerTool] = [], startOnly: Bool = false,
+                                expectedSteeringTurnID: String? = nil) async throws -> CodexMessageDelivery {
         guard verifiedChat, let threadID, !submitting else { throw CodexLiveError.connectionClosed }
         let turnID = activeTurnID
-        if startOnly, turnID != nil {
+        let staleSteer = CodexLiveError.rejected("The Codex turn changed. Your follow-up is still in the composer.")
+        if let expectedSteeringTurnID, turnID != expectedSteeringTurnID { throw staleSteer }
+        if let turnID, startOnly || workflowTurnID == turnID {
             throw CodexLiveError.rejected("Codex is already working on this chat.")
         }
         submitting = true
         defer { submitting = false }
-        let (input, directory) = try await savedChatInput(text, attachments: attachments)
+        let (input, directory) = try await savedChatInput(text, attachments: attachments, tools: tools)
         if closed {
             await removeUnsentAttachments(directory)
             throw CodexLiveError.connectionClosed
+        }
+        if let expectedSteeringTurnID, activeTurnID != expectedSteeringTurnID {
+            await removeUnsentAttachments(directory)
+            throw staleSteer
         }
         if let current = activeTurnID, current != turnID {
             await removeUnsentAttachments(directory)
@@ -326,23 +650,29 @@ public actor CodexLiveClient {
                 return .steered(turnID: turnID)
             } catch CodexLiveError.rejected(let message)
                 where message == "no active turn to steer" && (activeTurnID == turnID || activeTurnID == nil) {
+                if expectedSteeringTurnID != nil {
+                    await removeUnsentAttachments(directory)
+                    throw staleSteer
+                }
                 // App Server explicitly rejected the input before the completion notification arrived.
             }
         }
-        let result = try await call("turn/start", ["threadId": .string(threadID), "input": input])
-        guard let turn = result["turn"], let id = turn["id"]?.string else { throw CodexLiveError.invalidResponse }
-        let startedAt = Self.turnStartDate(turn)
-        if latestCompletedTurn != id, activeTurnID == nil || activeTurnID == turnID
-            || (activeTurnID == id && startedAt != nil) {
-            activeTurnID = id
-            emitChat.yield(.turnStarted(id, startedAt: startedAt))
+        var params: [String: JSON] = ["threadId": .string(threadID), "input": input]
+        if let selectedMode, let settings = threadSettings, let preset = collaborationPresets[selectedMode] {
+            params["collaborationMode"] = preset.parameters(mode: selectedMode, settings: settings)
         }
+        let result = try await call("turn/start", .object(params))
+        guard let turn = result["turn"], let id = turn["id"]?.string else { throw CodexLiveError.invalidResponse }
+        acceptStartedTurn(turn, id: id, replacing: turnID)
         return .started(turnID: id)
     }
 
     // Like Codex's TUI, stage files on the app-server host before referencing them in a turn.
-    private func savedChatInput(_ text: String, attachments: [ChatAttachment]) async throws -> (JSON, String?) {
-        var input: [JSON] = text.isEmpty && !attachments.isEmpty ? [] : [["type": "text", "text": .string(text)]]
+    private func savedChatInput(_ text: String, attachments: [ChatAttachment],
+                                tools: [CodexComposerTool] = []) async throws -> (JSON, String?) {
+        var input: [JSON] = text.isEmpty && (!attachments.isEmpty || !tools.isEmpty)
+            ? [] : [["type": "text", "text": .string(text)]]
+        input.append(contentsOf: tools.map(\.input))
         guard !attachments.isEmpty else { return (.array(input), nil) }
         guard attachments.count <= ChatAttachment.maxCount,
               attachments.reduce(0, { $0 + $1.data.count }) <= ChatAttachment.codexByteLimit else {
@@ -386,17 +716,61 @@ public actor CodexLiveClient {
         return data
     }
 
+    public func readChangedFile(_ file: CodeReviewDiff.File, in chatID: String) async throws -> CodeReviewSource {
+        guard let changedPath = file.newPath else {
+            throw CodexLiveError.rejected("This file was deleted. Its previous contents are available in the diff.")
+        }
+        guard verifiedChat, threadID == chatID else { throw CodexLiveError.wrongWorkspace }
+        let response = try await call("thread/read", ["threadId": .string(chatID), "includeTurns": .boolean(false)])
+        guard let thread = response["thread"], thread["id"]?.string == chatID,
+              matchesWorkspace(thread), threadID == chatID, let cwd = thread["cwd"]?.string,
+              let path = CodeReviewSource.relativePath(for: changedPath, in: cwd) else {
+            throw CodexLiveError.rejected("This file is outside the current chat workspace or its path is unavailable.")
+        }
+        guard CodeReviewSource.supportsLocalEnvironment(thread["environments"], cwd: cwd) else {
+            throw CodexLiveError.rejected("This chat uses an execution environment that source preview can’t open.")
+        }
+        let result = try await call("command/exec", [
+            "command": .array(CodeReviewSource.readCommand(cwd: cwd, path: path).map(JSON.string)),
+            "cwd": .string(cwd), "env": ["PATH": .string(CodeReviewSource.interpreterPath)],
+            "outputBytesCap": .integer(CodeReviewSource.base64Limit + 256),
+            "timeoutMs": .integer(5_000)
+        ])
+        guard threadID == chatID else { throw CodexLiveError.wrongWorkspace }
+        switch result["exitCode"]?.integer {
+        case 0: break
+        case 2: throw CodexLiveError.rejected("This file is missing from the current workspace.")
+        case 3: throw CodexLiveError.rejected("This file could not be opened as a regular file in the workspace.")
+        case 4: throw CodexLiveError.rejected("This file exceeds the 96 KB source preview limit.")
+        case 5: throw CodexLiveError.rejected("Only UTF-8 text files can be opened.")
+        default: throw CodexLiveError.rejected("The paired host could not open this source file.")
+        }
+        guard let output = result["stdout"]?.string, output.utf8.count <= CodeReviewSource.base64Limit,
+              let bytes = Data(base64Encoded: output), bytes.count <= CodeReviewSource.byteLimit,
+              let text = String(data: bytes, encoding: .utf8),
+              text.unicodeScalars.allSatisfy(CodeReviewSource.isTextScalar) else {
+            throw CodexLiveError.invalidResponse
+        }
+        return CodeReviewSource(path: path, text: text)
+    }
+
     private func removeUnsentAttachments(_ directory: String?) async {
         guard let directory else { return }
         _ = try? await call("fs/remove", ["path": .string(directory), "recursive": .boolean(true)])
     }
 
     public func answer(_ approval: CodexChatApproval, allow: Bool) async throws {
+        try await answer(approval, decision: allow ? .accept : .decline)
+    }
+
+    public func answer(_ approval: CodexChatApproval, decision: CodexApprovalDecision) async throws {
         guard verifiedChat, !closed, let id = approvals.first(where: { $0.value.id == approval.id })?.key,
-              let current = approvals[id], allow ? current.canAllow : current.canDecline,
+              let current = approvals[id], current.decisions.contains(decision),
+              current.turnID == nil || current.turnID == activeTurnID,
+              !decision.grantsAccess || current == approval,
               responsesInFlight.insert(id).inserted else { throw CodexLiveError.expiredApproval }
         do {
-            try await send(JSON.reply(id, result: ["decision": allow ? "accept" : "decline"]))
+            try await send(JSON.reply(id, result: current.reply(decision)))
         } catch {
             responsesInFlight.remove(id)
             throw error
@@ -435,9 +809,108 @@ public actor CodexLiveClient {
         return fingerprint
     }
 
+    func projectCatalog() async throws -> CodexProjectCatalog {
+        let fingerprint = try await bindProjectCatalog()
+        var projects: [CodexProject] = []
+        var cursor: String?
+        var cursors = Set<String>()
+        var ids = Set<String>()
+        repeat {
+            var params: [String: JSON] = ["limit": .integer(50), "sortKey": "position"]
+            if let cursor { params["cursor"] = .string(cursor) }
+            let result = try await call("project/list", .object(params))
+            guard let rows = result["data"]?.array else { throw CodexLiveError.invalidResponse }
+            for row in rows {
+                guard let project = CodexProject(row), ids.insert(project.id).inserted else {
+                    throw CodexLiveError.invalidResponse
+                }
+                projects.append(project)
+            }
+            cursor = result["nextCursor"]?.string
+            if let cursor, !cursors.insert(cursor).inserted || cursors.count >= 100 {
+                throw CodexLiveError.invalidResponse
+            }
+        } while cursor != nil
+        _ = try await checkedAccount()
+        return CodexProjectCatalog(accountFingerprint: fingerprint, projects: projects)
+    }
+
+    private func bindProjectCatalog() async throws -> String {
+        let fingerprint = try await pairingFingerprint()
+        catalogFingerprint = fingerprint
+        return fingerprint
+    }
+
+    private func readProject(_ id: String) async throws -> CodexProject {
+        let response = try await call("project/read", ["projectId": .string(id)])
+        guard let project = CodexProject(response["project"]), project.id == id else {
+            throw CodexLiveError.invalidResponse
+        }
+        return project
+    }
+
+    func addProject(name: String, folder: String, idempotencyKey: UUID) async throws -> CodexProject {
+        guard let name = CodexProject.validName(name), let folder = CodexProject.directoryPath(folder) else {
+            throw CodexLiveError.rejected("Enter a project name and an absolute folder path on the host.")
+        }
+        _ = try await bindProjectCatalog()
+        try await verifyProjectDirectory(folder)
+        let response = try await call("project/create", [
+            "name": .string(name), "roots": .array([["path": .string(folder)]]), "idempotencyKey": .string(idempotencyKey.uuidString)
+        ])
+        guard let project = CodexProject(response["project"]) else { throw CodexLiveError.invalidResponse }
+        return project
+    }
+
+    func projectSubfolders(root: String, components: [String]) async throws -> [String] {
+        guard var path = CodexProject.directoryPath(root), components.count <= 12,
+              components.allSatisfy(CodexProject.validDirectoryName) else {
+            throw CodexLiveError.rejected("Enter a specific absolute folder on the host before browsing.")
+        }
+        _ = try await bindProjectCatalog()
+        try await verifyProjectDirectory(path)
+        for component in components {
+            path += "/" + component
+            guard CodexProject.validPath(path) != nil else { throw CodexLiveError.invalidResponse }
+            try await verifyProjectDirectory(path)
+        }
+        let result = try await call("fs/readDirectory", ["path": .string(path)])
+        guard let entries = result["entries"]?.array else { throw CodexLiveError.invalidResponse }
+        let folders = entries.compactMap { entry -> String? in
+            guard entry["isDirectory"] == .boolean(true), let name = entry["fileName"]?.string,
+                  CodexProject.validDirectoryName(name), !name.hasPrefix(".") else { return nil }
+            return name
+        }
+        return Set(folders).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    private func verifyProjectDirectory(_ path: String) async throws {
+        let metadata = try await call("fs/getMetadata", ["path": .string(path)])
+        guard metadata["isDirectory"] == .boolean(true), metadata["isSymlink"] == .boolean(false) else {
+            throw CodexLiveError.rejected("Choose a folder on the host. Symbolic links can’t be opened here.")
+        }
+    }
+
+    func renameProject(_ id: String, name: String) async throws -> CodexProject {
+        guard let name = CodexProject.validName(name) else {
+            throw CodexLiveError.rejected("Enter a project name.")
+        }
+        _ = try await bindProjectCatalog()
+        let response = try await call("project/update", ["projectId": .string(id), "name": .string(name)])
+        guard let project = CodexProject(response["project"]), project.id == id else {
+            throw CodexLiveError.invalidResponse
+        }
+        return project
+    }
+
+    func removeProject(_ id: String) async throws {
+        _ = try await bindProjectCatalog()
+        _ = try await call("project/delete", ["projectId": .string(id)])
+    }
+
     private func checkedAccount() async throws -> JSON {
         let reply = try await call("account/read", ["refreshToken": .boolean(false)])
-        if let accountFingerprint, Self.fingerprint(reply) != accountFingerprint {
+        if let accountFingerprint = accountFingerprint ?? catalogFingerprint, Self.fingerprint(reply) != accountFingerprint {
             throw CodexLiveError.accountChanged
         }
         return reply
@@ -455,15 +928,18 @@ public actor CodexLiveClient {
     public func attach() async throws -> CodexLiveTurn {
         try await connect(experimental: false)
 
-        let listing = try await call("thread/list", ["cwd": .string(workspace), "limit": .integer(20)])
+        var params = try threadListScope()
+        params["limit"] = .integer(20)
+        let listing = try await call("thread/list", .object(params))
         guard let entries = listing["data"]?.array else { throw CodexLiveError.invalidResponse }
-        let activeThreads = entries.filter { $0["cwd"]?.string == workspace && $0["status"]?["type"] == "active" }
+        let activeThreads = entries.filter { matchesWorkspace($0) && $0["status"]?["type"] == "active" }
         guard activeThreads.count < 2 else { throw CodexLiveError.multipleActiveThreads }
         guard let selected = activeThreads.first?["id"]?.string else { throw CodexLiveError.noActiveTurn }
         threadID = selected
 
         let resume = try await call("thread/resume", ["threadId": .string(selected), "excludeTurns": .boolean(true)])
-        guard resume["thread"]?["id"]?.string == selected else { throw CodexLiveError.invalidResponse }
+        guard resume["thread"]?["id"]?.string == selected,
+              projectID == nil || matchesWorkspace(resume["thread"]) else { throw CodexLiveError.invalidResponse }
         let history = try await call("thread/turns/list", [
             "threadId": .string(selected), "limit": .integer(3), "itemsView": "full", "sortDirection": "desc"
         ])
@@ -547,13 +1023,16 @@ public actor CodexLiveClient {
             if !verifiedChat { _ = try await resumeSavedThread(threadID) }
             id = threadID
         } else {
-            let created = try await call("thread/start", [
-                "cwd": .string(workspace), "modelProvider": "openai", "ephemeral": .boolean(true),
-                "sandbox": "read-only", "approvalPolicy": "never", "environments": .array([]),
-                "developerInstructions": "This is an isolated voice call. Do not use tools or take external actions."
-            ])
+            var params = try threadListScope()
+            params["modelProvider"] = "openai"
+            params["ephemeral"] = .boolean(true)
+            params["sandbox"] = "read-only"
+            params["approvalPolicy"] = "never"
+            params["environments"] = .array([])
+            params["developerInstructions"] = "This is an isolated voice call. Do not use tools or take external actions."
+            let created = try await call("thread/start", .object(params))
             guard let createdID = created["thread"]?["id"]?.string,
-                  created["thread"]?["cwd"]?.string == workspace else { throw CodexLiveError.invalidResponse }
+                  matchesWorkspace(created["thread"]) else { throw CodexLiveError.invalidResponse }
             id = createdID
         }
         guard voiceAttempt == attempt else { throw CancellationError() }
@@ -602,7 +1081,7 @@ public actor CodexLiveClient {
         let params: JSON = ["threadId": .string(id), "includeTurns": .boolean(false)]
         let read = try await call("thread/read", params)
         guard read["thread"]?["id"]?.string == id,
-              read["thread"]?["cwd"]?.string == workspace else { throw CodexLiveError.wrongWorkspace }
+              matchesWorkspace(read["thread"]) else { throw CodexLiveError.wrongWorkspace }
         var resumeParams: [String: JSON] = ["threadId": .string(id), "excludeTurns": .boolean(true)]
         if restoreContext {
             // Give paginated servers a turn to associate with restored usage while keeping history bounded.
@@ -610,7 +1089,7 @@ public actor CodexLiveClient {
         }
         let resume = try await call("thread/resume", .object(resumeParams))
         guard resume["thread"]?["id"]?.string == id,
-              resume["thread"]?["cwd"]?.string == workspace else { throw CodexLiveError.wrongWorkspace }
+              matchesWorkspace(resume["thread"]) else { throw CodexLiveError.wrongWorkspace }
         return resume
     }
 
@@ -654,7 +1133,7 @@ public actor CodexLiveClient {
         defer { timeout.cancel() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                pending[id] = continuation
+                pending[id] = (method, continuation)
                 Task {
                     guard pending[id] != nil else { return }
                     do { try await send(["id": id, "method": .string(method), "params": params]) }
@@ -669,8 +1148,14 @@ public actor CodexLiveClient {
     private func receive(_ data: Data) {
         guard let packet = try? JSONDecoder().decode(JSON.self, from: data) else { return }
         if let method = packet["method"]?.string {
-            if accountFingerprint != nil && method == "account/updated" && packet["id"] == nil {
+            if (accountFingerprint != nil || catalogFingerprint != nil) && method == "account/updated" && packet["id"] == nil {
                 close(CodexLiveError.accountChanged)
+                return
+            }
+            if let projectID, let threadID, method == "thread/project/updated", packet["id"] == nil,
+               let params = packet["params"], params["threadId"]?.string == threadID,
+               params["projectId"]?.string != projectID {
+                close(CodexLiveError.wrongWorkspace)
                 return
             }
             if method.hasPrefix("thread/realtime/"), packet["id"] == nil, let voiceThreadID,
@@ -720,9 +1205,22 @@ public actor CodexLiveClient {
                 emit.yield(event)
             }
         } else if let id = packet["id"], let request = pending.removeValue(forKey: id) {
-            if let reason = packet["error"]?["message"]?.string { request.resume(throwing: CodexLiveError.rejected(reason)) }
-            else if let result = packet["result"] { request.resume(returning: result) }
-            else { request.resume(throwing: CodexLiveError.invalidResponse) }
+            if let reason = packet["error"]?["message"]?.string {
+                let code = packet["error"]?["code"]?.integer
+                let unsupported = code == -32601 ||
+                    (code == -32600 && reason.hasPrefix("Invalid request: unknown variant `\(request.method)`"))
+                let error: CodexLiveError
+                if unsupported {
+                    error = request.method == "project/list" ? .projectCatalogUnavailable : .methodUnavailable(reason)
+                } else {
+                    error = .rejected(reason)
+                }
+                request.continuation.resume(throwing: error)
+            } else if let result = packet["result"] {
+                request.continuation.resume(returning: result)
+            } else {
+                request.continuation.resume(throwing: CodexLiveError.invalidResponse)
+            }
         }
     }
 
@@ -752,31 +1250,16 @@ public actor CodexLiveClient {
             guard approvals[requestID] == nil else { return }
             if let turnID = params["turnId"]?.string,
                turnID == latestCompletedTurn || (activeTurnID != nil && turnID != activeTurnID) { return }
-            let command = params["command"]?.string
-            let kind = params["kind"]?.string ?? "command"
-            let decisions = params["availableDecisions"]?.array
-            let plainCommand = method == "item/commandExecution/requestApproval" && kind == "command" &&
-                params["networkApprovalContext"]?.isObject != true &&
-                params["additionalPermissions"]?.isObject != true && command?.isEmpty == false
-            let isInput = method == "item/tool/requestUserInput"
-            let rawQuestions = params["questions"]?.array ?? []
-            let parsed = isInput && (1...3).contains(rawQuestions.count) ? rawQuestions.compactMap { CodexInputQuestion($0) } : []
-            let questions = !parsed.isEmpty && parsed.count == rawQuestions.count &&
-                Set(parsed.map(\.id)).count == parsed.count ? parsed : nil
-            let approval = CodexChatApproval(
-                id: UUID(), command: command, cwd: params["cwd"]?.string, reason: params["reason"]?.string,
-                canAllow: plainCommand && (decisions?.contains("accept") ?? true),
-                canDecline: (method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval")
-                    && (decisions?.contains("decline") ?? true),
-                isInput: isInput, questions: questions
-            )
+            var approval = CodexChatApproval(method: method, params: params)
+            if let item = approval.fileItem, let changes = fileApprovalChanges[item], !changes.isEmpty {
+                approval.fileChanges = changes
+            }
             approvals[requestID] = approval
             emitChat.yield(.approval(approval))
             return
         }
         if method == "serverRequest/resolved", let id = params["requestId"] {
-            responsesInFlight.remove(id)
-            if let approval = approvals.removeValue(forKey: id) { emitChat.yield(.approvalResolved(approval.id)) }
+            resolveApproval(id)
             return
         }
         if method == "thread/settings/updated", let value = params["threadSettings"], let settings = CodexThreadSettings(value) {
@@ -784,21 +1267,55 @@ public actor CodexLiveClient {
             if threadSettings?.model != settings.model { emitChat.yield(.context(nil)) }
             threadSettings = settings
             settingsRevision += 1
+            if let mode = value["collaborationMode"]?["mode"]?.string.flatMap(CodexCollaborationMode.init(rawValue:)) {
+                if selectedMode != mode { selectedMode = nil }
+                collaborationMode = mode
+                modeRevision += 1
+                emitCollaborationMode()
+            }
             if configOptions != previous { emitChat.yield(.configOptions(configOptions)) }
+            return
+        }
+        if method == "thread/goal/cleared" {
+            updateGoal(nil)
+            return
+        }
+        if method == "thread/goal/updated", let threadID, let value = params["goal"],
+           let goal = CodexChatGoal(value, threadID: threadID) {
+            updateGoal(goal)
             return
         }
         if method == "turn/started", let turn = params["turn"], let id = turn["id"]?.string {
             let startedAt = Self.turnStartDate(turn)
             guard id != latestCompletedTurn, id != activeTurnID || startedAt != nil else { return }
             turnChanged = true
+            if activeTurnID != id { workflowTurnID = nil }
             activeTurnID = id
             emitChat.yield(.turnStarted(id, startedAt: startedAt))
+            if let compactionStart {
+                self.compactionStart = nil
+                markWorkflowTurn(id)
+                compactionStart.yield(())
+            }
             return
         }
         if let reportedTurn = params["turnId"]?.string,
            reportedTurn == latestCompletedTurn || (activeTurnID != nil && reportedTurn != activeTurnID) { return }
         if method == "turn/completed", let reportedTurn = params["turn"]?["id"]?.string,
            reportedTurn == latestCompletedTurn || (activeTurnID != nil && reportedTurn != activeTurnID) { return }
+        receiveFileApprovalContext(method, params: params)
+        if method == "item/plan/delta", let turn = params["turnId"]?.string,
+           let id = params["itemId"]?.string, let text = params["delta"]?.string {
+            emitChat.yield(.planDelta(turnID: turn, itemID: id, text: text))
+            return
+        }
+        if method == "item/started" || method == "item/completed",
+           let turn = params["turnId"]?.string, let item = params["item"],
+           let artifact = CodexTurnArtifact(item, starting: method == "item/started") {
+            if artifact.kind == .reviewTarget, activeTurnID == turn { markWorkflowTurn(turn) }
+            emitChat.yield(.artifact(artifact, turnID: turn))
+            return
+        }
         if let progress = CodexWorkDecoder.decode(method, params) { emitChat.yield(.progress(progress)) }
         if method == "error", let message = params["error"]?["message"]?.string {
             emitChat.yield(.issue(params["willRetry"] == .boolean(true)
@@ -807,6 +1324,10 @@ public actor CodexLiveClient {
         if method == "item/started", let item = params["item"],
            let message = CodexChatMessage(item, starting: item["type"] == "agentMessage") {
             emitChat.yield(.message(message, turnID: params["turnId"]?.string ?? activeTurnID))
+        }
+        if method == "item/completed", let item = params["item"], let change = CodexFileChange(item),
+           let turnID = params["turnId"]?.string ?? activeTurnID {
+            emitChat.yield(.fileChange(change, turnID: turnID))
         }
         if method == "item/completed", let item = params["item"], let message = CodexChatMessage(item) {
             emitChat.yield(.message(message, turnID: params["turnId"]?.string ?? activeTurnID))
@@ -822,10 +1343,64 @@ public actor CodexLiveClient {
             if case .completed(let id, _) = event {
                 turnChanged = true
                 latestCompletedTurn = id
-                if activeTurnID == id { activeTurnID = nil }
+                if activeTurnID == id {
+                    activeTurnID = nil
+                    workflowTurnID = nil
+                }
+                for (requestID, approval) in approvals where approval.turnID == id { resolveApproval(requestID) }
+                fileApprovalChanges = fileApprovalChanges.filter { $0.key.turn != id }
             }
             emitChat.yield(.live(event))
         }
+    }
+
+    private func acceptStartedTurn(_ turn: JSON, id: String, replacing previous: String? = nil) {
+        let startedAt = Self.turnStartDate(turn)
+        if latestCompletedTurn != id, activeTurnID == nil || activeTurnID == previous
+            || (activeTurnID == id && startedAt != nil) {
+            activeTurnID = id
+            emitChat.yield(.turnStarted(id, startedAt: startedAt))
+        }
+    }
+
+    private func markWorkflowTurn(_ id: String) {
+        guard workflowTurnID != id else { return }
+        workflowTurnID = id
+        emitChat.yield(.workflowTurn(id))
+    }
+
+    private func receiveFileApprovalContext(_ method: String, params: JSON) {
+        guard let turn = params["turnId"]?.string else { return }
+        let item = params["item"]
+        if method == "item/fileChange/patchUpdated", let id = params["itemId"]?.string {
+            recordFileApprovalChanges(params["changes"], for: CodexFileApprovalItem(turn: turn, item: id))
+        } else if item?["type"] == "fileChange", let id = item?["id"]?.string {
+            let key = CodexFileApprovalItem(turn: turn, item: id)
+            if method == "item/started", item?["status"] == "inProgress" {
+                recordFileApprovalChanges(item?["changes"], for: key)
+            } else if method == "item/completed" {
+                recordFileApprovalChanges(nil, for: key)
+                for (requestID, approval) in approvals where approval.fileItem == key { resolveApproval(requestID) }
+            }
+        }
+    }
+
+    private func recordFileApprovalChanges(_ payload: JSON?, for item: CodexFileApprovalItem) {
+        guard fileApprovalChanges[item] != nil || fileApprovalChanges.count < 64 else { return }
+        let changes = CodexChatApproval.FileChange.changes(payload)
+        // Record invalid live context too so an older history snapshot cannot restore it.
+        fileApprovalChanges[item] = changes ?? []
+        for (id, current) in approvals where current.fileItem == item && current.fileChanges != changes {
+            var updated = current
+            updated.fileChanges = changes
+            approvals[id] = updated
+            emitChat.yield(.approval(updated))
+        }
+    }
+
+    private func resolveApproval(_ id: JSON) {
+        responsesInFlight.remove(id)
+        if let approval = approvals.removeValue(forKey: id) { emitChat.yield(.approvalResolved(approval.id)) }
     }
 
     private static func turnStartDate(_ turn: JSON) -> Date? {
@@ -867,25 +1442,193 @@ public actor CodexLiveClient {
     }
 
     private func fail(_ id: JSON, _ error: any Error) {
-        pending.removeValue(forKey: id)?.resume(throwing: error)
+        pending.removeValue(forKey: id)?.continuation.resume(throwing: error)
     }
 
     private func close(_ error: any Error) {
         guard !closed else { return }
         closed = true
         activeTurnID = nil
+        compactionStart?.finish()
         reader?.cancel()
         reader = nil
         let requests = pending.values
         pending.removeAll()
-        for request in requests { request.resume(throwing: error) }
+        for request in requests { request.continuation.resume(throwing: error) }
         emit.finish(throwing: error)
         emitVoice?.finish(throwing: error)
         approvals.removeAll()
+        fileApprovalChanges.removeAll()
         responsesInFlight.removeAll()
         emitChat.finish(throwing: error)
     }
 }
+
+
+extension CodexLiveClient {
+    public func discoverSavedChatWorkflow() async {
+        guard verifiedChat, let threadID else { return }
+        async let modes: Void = discoverCollaborationModes()
+        async let goal: Void = discoverThreadGoal(threadID)
+        _ = await (modes, goal)
+    }
+
+    private func discoverCollaborationModes() async {
+        if let result = try? await call("collaborationMode/list", [:]), let presets = result["data"]?.array {
+            for preset in presets {
+                guard let mode = preset["mode"]?.string.flatMap(CodexCollaborationMode.init(rawValue:)) else { continue }
+                collaborationPresets[mode] = CodexCollaborationPreset(preset)
+            }
+        }
+        emitCollaborationMode()
+    }
+
+    private func emitCollaborationMode() {
+        emitChat.yield(.collaborationMode(collaborationMode,
+                                         planAvailable: collaborationPresets[.plan] != nil && threadSettings != nil))
+    }
+
+    public func setSavedChatMode(_ mode: CodexCollaborationMode) async throws {
+        guard verifiedChat, let threadID, let settings = threadSettings, !submitting, activeTurnID == nil,
+              collaborationPresets[.plan] != nil else {
+            throw CodexLiveError.rejected("Plan mode is unavailable in this chat right now.")
+        }
+        let preset = collaborationPresets[mode] ?? CodexCollaborationPreset([:])
+        submitting = true
+        defer { submitting = false }
+        let revision = modeRevision
+        do {
+            _ = try await call("thread/settings/update", [
+                "threadId": .string(threadID), "collaborationMode": preset.parameters(mode: mode, settings: settings)
+            ])
+        } catch CodexLiveError.methodUnavailable {
+            // Older App Servers accept collaboration mode when a turn starts.
+        }
+        collaborationPresets[mode] = preset
+        if modeRevision == revision { collaborationMode = mode }
+        selectedMode = collaborationMode == mode ? mode : nil
+        emitCollaborationMode()
+    }
+
+    private func discoverThreadGoal(_ threadID: String) async {
+        let revision = goalRevision
+        guard let result = try? await call("thread/goal/get", ["threadId": .string(threadID)]),
+              let value = result["goal"], goalRevision == revision else { return }
+        if value == .null {
+            updateGoal(nil)
+        } else if let goal = CodexChatGoal(value, threadID: threadID) {
+            updateGoal(goal)
+        }
+    }
+
+    private func updateGoal(_ goal: CodexChatGoal?) {
+        goalsAvailable = true
+        goalRevision += 1
+        emitChat.yield(.goal(goal))
+    }
+
+    public func changeSavedChatGoal(_ action: CodexGoalAction) async throws {
+        guard verifiedChat, let threadID, goalsAvailable, !submitting else {
+            throw CodexLiveError.rejected("Goals are unavailable in this chat right now.")
+        }
+        submitting = true
+        defer { submitting = false }
+        let revision = goalRevision
+        var params: [String: JSON] = ["threadId": .string(threadID), "origin": "user"]
+        switch action {
+        case .create(let objective):
+            let objective = objective.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !objective.isEmpty, objective.unicodeScalars.count <= 4_000 else {
+                throw CodexLiveError.rejected("Enter a goal of up to 4,000 characters.")
+            }
+            params["objective"] = .string(objective)
+            params["status"] = "active"
+        case .pause:
+            params["status"] = "paused"
+        case .resume:
+            params["status"] = "active"
+        case .clear:
+            let result = try await call("thread/goal/clear", .object(params))
+            guard result["cleared"] == .boolean(true) || result["cleared"] == .boolean(false) else {
+                throw CodexLiveError.invalidResponse
+            }
+            if goalRevision == revision { updateGoal(nil) }
+            return
+        }
+        let result = try await call("thread/goal/set", .object(params))
+        guard let value = result["goal"], let goal = CodexChatGoal(value, threadID: threadID) else {
+            throw CodexLiveError.invalidResponse
+        }
+        if goalRevision == revision { updateGoal(goal) }
+    }
+
+    public func compactSavedChat() async throws -> String? {
+        guard verifiedChat, let threadID, !submitting, activeTurnID == nil else {
+            throw CodexLiveError.rejected("Wait for the current turn before compacting context.")
+        }
+        let (started, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        compactionStart = signal
+        submitting = true
+        defer {
+            signal.finish()
+            compactionStart = nil
+            submitting = false
+        }
+        let result = try await call("thread/compact/start", ["threadId": .string(threadID)])
+        guard result.isObject else { throw CodexLiveError.invalidResponse }
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            signal.finish()
+        }
+        defer { timeout.cancel() }
+        var iterator = started.makeAsyncIterator()
+        if await iterator.next() == nil {
+            try Task.checkCancellation()
+            if closed { throw CodexLiveError.connectionClosed }
+            throw CodexLiveError.timedOut
+        }
+        return workflowTurnID
+    }
+
+    public func startSavedChatReview(_ target: CodexInlineReviewTarget) async throws -> String? {
+        guard verifiedChat, let threadID, !submitting, activeTurnID == nil else {
+            throw CodexLiveError.rejected("Wait for the current turn before starting a review.")
+        }
+        submitting = true
+        defer { submitting = false }
+        let result = try await call("review/start", [
+            "threadId": .string(threadID), "delivery": "inline", "target": target.parameters
+        ])
+        guard result["reviewThreadId"]?.string == threadID, let turn = result["turn"],
+              let id = turn["id"]?.string else { throw CodexLiveError.invalidResponse }
+        acceptStartedTurn(turn, id: id)
+        if activeTurnID == id {
+            markWorkflowTurn(id)
+            for item in turn["items"]?.array ?? [] {
+                if let message = CodexChatMessage(item) { emitChat.yield(.message(message, turnID: id)) }
+            }
+        }
+        return workflowTurnID == id ? id : nil
+    }
+
+    public func savedChatRateLimits() async throws -> [CodexRateLimit] {
+        guard verifiedChat else { throw CodexLiveError.connectionClosed }
+        let result = try await call("account/rateLimits/read", [:], timeout: .seconds(6))
+        guard let fallback = result["rateLimits"], fallback.isObject else { throw CodexLiveError.invalidResponse }
+        let snapshots: [String: JSON]
+        if case .object(let buckets) = result["rateLimitsByLimitId"], !buckets.isEmpty {
+            snapshots = buckets
+        } else {
+            snapshots = [fallback["limitId"]?.string ?? "codex": fallback]
+        }
+        return snapshots.keys.sorted().flatMap { key in
+            ["primary", "secondary"].compactMap { window in
+                snapshots[key].flatMap { CodexRateLimit(bucketID: key, window: window, snapshot: $0) }
+            }
+        }
+    }
+}
+
 
 final class RemoteWebSocketTransport: JSONMessageTransport {
     let incoming: AsyncThrowingStream<Data, any Error>
@@ -941,5 +1684,127 @@ final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+extension CodexLiveClient {
+    public func projectRunRoots() async throws -> [String] {
+        try await selectedRunProject().roots
+    }
+
+    public func worktreeBranches(in root: String) async throws -> [CodexWorktreeBranch] {
+        _ = try await worktreeProject(in: root)
+        _ = try await worktreeRepositoryPrefix(in: root)
+        return try await CodexWorktreeGit.branches(runWorktreeGit(CodexWorktreeGit.listBranches, in: root))
+    }
+
+    public func prepareWorktree(in root: String, from branch: CodexWorktreeBranch,
+                                requestID: UUID) async throws -> CodexPreparedWorktree {
+        let project = try await worktreeProject(in: root)
+        guard let codexHome, let home = CodexProject.directoryPath(codexHome) else {
+            throw CodexLiveError.rejected("This host did not provide a worktree location.")
+        }
+        let prefix = try await worktreeRepositoryPrefix(in: root)
+        let destination = "\(home)/worktrees/riptide-\(requestID.uuidString.lowercased())"
+        let cwd = prefix.isEmpty ? destination : "\(destination)/\(prefix.dropLast())"
+        guard CodexProject.directoryPath(cwd) != nil else { throw CodexLiveError.invalidResponse }
+
+        let listed = try await runWorktreeGit(CodexWorktreeGit.listWorktrees, in: root)
+        if let registered = try CodexWorktreeGit.registeredCommit(listed, destination: destination) {
+            guard registered == branch.commit,
+                  try await worktreeRepositoryPrefix(in: cwd) == prefix else {
+                throw CodexLiveError.rejected("The existing worktree could not be verified. Check it on the Codex host.")
+            }
+            // A lost response can leave registration on the host. Reuse only a populated checkout.
+            try await verifyWorktree(destination, commit: registered)
+        } else {
+            let ref = try await runWorktreeGit(
+                ["rev-parse", "--verify", "--end-of-options", "\(branch.reference)^{commit}"], in: root
+            ).trimmingCharacters(in: .newlines)
+            guard ref == branch.commit else {
+                throw CodexLiveError.rejected("The base branch changed. Choose the branch again.")
+            }
+            if !prefix.isEmpty {
+                let object = try await runWorktreeGit(["cat-file", "-t", "\(ref):\(prefix.dropLast())"], in: root)
+                guard object == "tree\n" else {
+                    throw CodexLiveError.rejected("The selected project folder is missing on this base branch.")
+                }
+            }
+            _ = try await runWorktreeGit(["worktree", "add", "--detach", "--no-checkout", "--", destination, ref], in: root)
+            do {
+                // Resolve the destination's effective Git config before populating files.
+                let filters = try await worktreeFilters(in: destination)
+                _ = try await runWorktreeGit(["--work-tree=.", "reset", "--hard", "--no-recurse-submodules", ref],
+                                             in: destination, filters: filters)
+                guard try await worktreeRepositoryPrefix(in: cwd) == prefix else {
+                    throw CodexLiveError.rejected("The selected project folder could not be verified in the new worktree.")
+                }
+            } catch {
+                // Git refuses ordinary removal when files are dirty or untracked.
+                if !Task.isCancelled {
+                    _ = try? await runWorktreeGit(["worktree", "remove", "--", destination], in: root)
+                }
+                throw error
+            }
+        }
+        return CodexPreparedWorktree(projectID: project.id, sourceRoot: root, cwd: cwd)
+    }
+
+    private func selectedRunProject() async throws -> CodexProject {
+        guard let projectID else { throw CodexLiveError.wrongWorkspace }
+        if reader == nil { try await connect(experimental: true) }
+        _ = try await checkedAccount()
+        return try await readProject(projectID)
+    }
+
+    private func worktreeProject(in root: String) async throws -> CodexProject {
+        let project = try await selectedRunProject()
+        guard project.roots.contains(root), CodexProject.directoryPath(root) != nil else {
+            throw CodexLiveError.wrongWorkspace
+        }
+        return project
+    }
+
+    private func worktreeRepositoryPrefix(in root: String) async throws -> String {
+        let output = try await runWorktreeGit(["rev-parse", "--show-prefix"], in: root)
+        guard output.hasSuffix("\n") else { throw CodexLiveError.invalidResponse }
+        let prefix = String(output.dropLast())
+        guard prefix.isEmpty ||
+                (prefix.hasSuffix("/") && CodexProject.directoryPath("/" + prefix.dropLast()) != nil) else {
+            throw CodexLiveError.invalidResponse
+        }
+        return prefix
+    }
+
+    private func worktreeFilters(in cwd: String) async throws -> [String] {
+        try await CodexWorktreeGit.filters(runWorktreeGit(CodexWorktreeGit.readFilters, in: cwd, accepted: [0, 1]))
+    }
+
+    private func verifyWorktree(_ cwd: String, commit: String) async throws {
+        let filters = try await worktreeFilters(in: cwd)
+        _ = try await runWorktreeGit(["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", commit, "--"],
+                                     in: cwd, filters: filters)
+        _ = try await runWorktreeGit(["diff-files", "--quiet", "--no-ext-diff", "--no-textconv", "--"],
+                                     in: cwd, filters: filters)
+    }
+
+    private func runWorktreeGit(_ arguments: [String], in cwd: String, filters: [String] = [],
+                                accepted: Set<Int> = [0]) async throws -> String {
+        let result = try await call("command/exec", [
+            "command": .array(CodexWorktreeGit.command(arguments, filters: filters).map(JSON.string)),
+            "cwd": .string(cwd), "env": .object(CodexWorktreeGit.gitEnvironment),
+            "outputBytesCap": .integer(512_000), "timeoutMs": .integer(60_000)
+        ], timeout: .seconds(65))
+        guard let status = result["exitCode"]?.integer, let output = result["stdout"]?.string,
+              let standardError = result["stderr"]?.string else { throw CodexLiveError.invalidResponse }
+        guard accepted.contains(status) else {
+            let detail = standardError.trimmingCharacters(in: .whitespacesAndNewlines).suffix(600)
+            if detail.localizedCaseInsensitiveContains("permission denied") ||
+                detail.localizedCaseInsensitiveContains("operation not permitted") {
+                throw CodexLiveError.rejected("The Codex host’s permissions blocked this Git operation.")
+            }
+            throw CodexLiveError.rejected(detail.isEmpty ? "Codex could not verify the Git worktree." : String(detail))
+        }
+        return output
     }
 }

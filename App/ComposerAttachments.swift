@@ -13,11 +13,13 @@ struct ComposerAttachmentPicker: View {
     let byteLimit: Int
     let canAttach: Bool
     let privateFileTransfer: PrivateFileTransfer?
+    let codexTools: CodexComposerTools?
 
     @State private var showCamera = false
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var showPrivateFileTransfer = false
+    @State private var showCodexTools = false
     @State private var photos: [PhotosPickerItem] = []
     @State private var importing: Task<Void, Never>?
     @State private var problem: String?
@@ -41,6 +43,10 @@ struct ComposerAttachmentPicker: View {
             }
             Button("Files", systemImage: "paperclip") { showFiles = true }
                 .disabled(!canAddAttachment)
+            if codexTools != nil {
+                Button("Skills and plugins", systemImage: "puzzlepiece") { showCodexTools = true }
+                    .accessibilityIdentifier("codex-add-tools")
+            }
             if privateFileTransfer != nil {
                 Button("Send File to VPS", systemImage: "lock") { showPrivateFileTransfer = true }
             }
@@ -58,7 +64,7 @@ struct ComposerAttachmentPicker: View {
         .menuOrder(.fixed)
         .buttonStyle(.plain)
         .foregroundStyle(ChatTheme.ink)
-        .disabled(!canAddAttachment && privateFileTransfer == nil)
+        .disabled(!canAddAttachment && privateFileTransfer == nil && codexTools == nil)
         .accessibilityLabel("Add attachments")
         .accessibilityIdentifier("add-attachments")
         .photosPicker(isPresented: $showPhotos, selection: $photos,
@@ -110,6 +116,9 @@ struct ComposerAttachmentPicker: View {
             if let privateFileTransfer {
                 PrivateFileTransferSheet(transfer: privateFileTransfer)
             }
+        }
+        .sheet(isPresented: $showCodexTools) {
+            if let codexTools { CodexComposerToolPicker(tools: codexTools) }
         }
         .alert("Attachments", isPresented: Binding(
             get: { problem != nil }, set: { if !$0 { problem = nil } }

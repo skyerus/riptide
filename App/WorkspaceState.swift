@@ -11,9 +11,15 @@ enum WorkspaceTab: Hashable {
 struct WorkspaceRoute: Hashable {
     let workspace: String
     var chat: String?
-    var startsNewChat = false
+    var newChatRequestID: UUID?
     var hermesGroup: String?
     var opensMainChat = false
+
+    var startsNewChat: Bool { newChatRequestID != nil }
+
+    static func newCodexChat(in workspace: String) -> Self {
+        Self(workspace: workspace, newChatRequestID: UUID())
+    }
 }
 
 struct WorkspaceAgent: Identifiable, Equatable {
@@ -26,12 +32,18 @@ struct WorkspaceAgent: Identifiable, Equatable {
 struct WorkspaceVisit: Identifiable, Codable, Equatable {
     let id: WorkspaceChatID
     let title: String
+    var attachedTo: String? = nil
+}
+
+enum CodexChatAction {
+    case rename(String), fork, link, archive, restore, pin(Bool)
 }
 
 @MainActor @Observable
 final class WorkspaceDrafts {
     private var values: [WorkspaceChatID: String] = [:]
     private var files: [WorkspaceChatID: [ChatAttachment]] = [:]
+    private var tools: [WorkspaceChatID: [CodexComposerTool]] = [:]
 
     subscript(id: WorkspaceChatID) -> String {
         get { values[id] ?? "" }
@@ -43,7 +55,13 @@ final class WorkspaceDrafts {
         set { files[id] = newValue.isEmpty ? nil : newValue }
     }
 
+    subscript(codexTools id: WorkspaceChatID) -> [CodexComposerTool] {
+        get { tools[id] ?? [] }
+        set { tools[id] = newValue.isEmpty ? nil : newValue }
+    }
+
     func remove(workspace: String) {
+        tools = tools.filter { $0.key.workspace != workspace }
         values = values.filter { $0.key.workspace != workspace }
         files = files.filter { $0.key.workspace != workspace }
     }
@@ -76,6 +94,7 @@ final class WorkspaceState {
     private(set) var inboxReset = 0
     var showingSwitcher = false
     var showingAlerts = false
+    var showingCodexProjects = false
     var sidebarRequested: WorkspaceTab?
     var alertsRequested = false
     private(set) var visibleChat: WorkspaceChatID? {
@@ -93,6 +112,11 @@ final class WorkspaceState {
     private var remoteModels: [String: AgentChatModel] = [:]
     private var codexChats: [String: [CodexChatSummary]] = [:]
     private var codexSearchCatalog: [String: [CodexChatSummary]] = [:]
+    private var codexArchiveCatalog: [String: [CodexChatSummary]] = [:]
+    private var codexPinnedCatalog: [String: [String]] = [:]
+    private var codexCatalogRevisions: [String: Int] = [:]
+    @ObservationIgnored private var checkedCodexPins = Set<String>()
+    private(set) var managingCodexChats = Set<WorkspaceChatID>()
     private var codexMainChats: [String: String]
     @ObservationIgnored private var pendingCodexMainSessions: [String: CodexWorkspaceSession] = [:]
     private var lastCatalogRefresh: Date?
@@ -114,6 +138,10 @@ final class WorkspaceState {
     @ObservationIgnored private var attemptedMainChatPreload = false
     private(set) var sceneIsActive = true
     private(set) var observedApprovals = Set<WorkspaceAttention.ID>()
+
+    var requiresCodexApprovalAuthentication: Bool {
+        defaults.bool(forKey: CodexApprovalAuthentication.preferenceKey)
+    }
 
     init(roster: [AgentChatModel], localCodex: CodexLocalEndpoint?, remotes: RemoteStore,
          defaults: UserDefaults, avatarNamespace: UUID?) {
@@ -139,7 +167,9 @@ final class WorkspaceState {
         showDemoAgents = defaults.bool(forKey: "roster.show-demos")
     }
 
-    var needsFirstAgent: Bool { remotes.profiles.isEmpty && localCodex == nil && roster.isEmpty }
+    var needsFirstAgent: Bool {
+        remotes.profiles.isEmpty && remotes.codexHosts.isEmpty && localCodex == nil && roster.isEmpty
+    }
 
     func lastReportedContext(for chat: WorkspaceChatID, model: String?) -> ContextUsage? {
         guard let report = reportedContexts.first(where: { $0.chat == chat }),
@@ -188,14 +218,14 @@ final class WorkspaceState {
             }
         }
         let codex = codexChats.flatMap { id, chats in
-            chats.map { WorkspaceVisit(id: .init(workspace: id, chat: $0.id), title: $0.title) }
+            chats.map { WorkspaceVisit(id: .init(workspace: id, chat: $0.id), title: $0.title, attachedTo: $0.attachedToThreadID) }
         }
         let indexed = codexSearchCatalog.flatMap { id, chats in
-            chats.map { WorkspaceVisit(id: .init(workspace: id, chat: $0.id), title: $0.title) }
+            chats.map { WorkspaceVisit(id: .init(workspace: id, chat: $0.id), title: $0.title, attachedTo: $0.attachedToThreadID) }
         }
         let available = Set(agents.map(\.id))
         return (recent + acp + codex + indexed).filter { visit in
-            available.contains(visit.id.workspace) && seen.insert(visit.id).inserted
+            available.contains(visit.id.workspace) && !isCodexArchived(visit.id) && seen.insert(visit.id).inserted
         }
     }
 
@@ -207,7 +237,7 @@ final class WorkspaceState {
     var inbox: [WorkspaceAttention] {
         var unique: [WorkspaceAttention.ID: WorkspaceAttention] = [:]
         let now = Date.distantPast
-        for entry in savedAttention where agent(entry.chat.workspace) != nil { unique[entry.id] = entry }
+        for entry in savedAttention where agent(entry.chat.workspace) != nil && !isCodexArchived(entry.chat) { unique[entry.id] = entry }
         for entry in relayedInbox where agent(entry.workspace) != nil &&
             !readRelayReplies.contains(entry.receipt) && !clearedRelayEvents.contains(entry.receipt) {
             let row = WorkspaceAttention(chat: entry.locator, title: displayName(for: entry.locator),
@@ -236,7 +266,7 @@ final class WorkspaceState {
             let key = WorkspaceAttention.ID(chat: chat, reason: reason)
             unique[key] = .init(chat: chat, title: displayName(for: chat), reason: reason, date: state.date)
         }
-        return WorkspaceAttention.prioritized(Array(unique.values))
+        return WorkspaceAttention.prioritized(unique.values.filter { !isCodexArchived($0.chat) })
     }
 
     var approvalIDs: Set<WorkspaceAttention.ID> {
@@ -305,7 +335,7 @@ final class WorkspaceState {
     func codexEndpoint(for workspaceID: String) -> CodexLocalEndpoint? {
         if workspaceID == Self.localID { return localCodex }
         guard let profile = profile(workspaceID), let bearer = remotes.bearer(for: profile) else { return nil }
-        return CodexLocalEndpoint(remote: profile, bearer: bearer)
+        return remotes.codexEndpoint(for: profile, credential: bearer)
     }
 
     func agentChatModel(for workspaceID: String) -> AgentChatModel? {
@@ -337,15 +367,187 @@ final class WorkspaceState {
         }
     }
 
-    func rememberCodexCatalog(_ chats: [CodexChatSummary], workspaceID: String) {
-        guard agent(workspaceID) != nil else { return }
-        codexSearchCatalog[workspaceID] = chats
+    func codexCatalogRevision(for workspaceID: String) -> Int { codexCatalogRevisions[workspaceID, default: 0] }
+
+    func rememberCodexCatalog(_ chats: [CodexChatSummary], workspaceID: String, revision: Int) {
+        guard agent(workspaceID) != nil, revision == codexCatalogRevision(for: workspaceID) else { return }
+        let ids = Set(chats.map(\.id))
+        codexSearchCatalog[workspaceID] = chats + (codexSearchCatalog[workspaceID] ?? []).filter { !ids.contains($0.id) }
+        codexArchiveCatalog[workspaceID]?.removeAll { ids.contains($0.id) }
+        refreshCodexTitles(chats, workspaceID: workspaceID)
+    }
+
+    func rememberCodexArchive(_ chats: [CodexChatSummary], workspaceID: String, revision: Int) {
+        guard agent(workspaceID) != nil, revision == codexCatalogRevision(for: workspaceID) else { return }
+        let ids = Set(chats.map(\.id))
+        codexArchiveCatalog[workspaceID] = chats + (codexArchiveCatalog[workspaceID] ?? []).filter { !ids.contains($0.id) }
+        hideArchivedCodexChats(ids, workspaceID: workspaceID)
+    }
+
+    func rememberPinnedCodexChats(_ chats: [CodexChatSummary]?, workspaceID: String, revision: Int) {
+        guard agent(workspaceID) != nil, revision == codexCatalogRevision(for: workspaceID) else { return }
+        codexPinnedCatalog[workspaceID] = chats?.map(\.id)
+        checkedCodexPins.insert(workspaceID)
+        if let chats {
+            let existing = Set((codexSearchCatalog[workspaceID] ?? []).map(\.id))
+            codexSearchCatalog[workspaceID, default: []].append(contentsOf: chats.filter { !existing.contains($0.id) })
+        }
+    }
+
+    func refreshCodexPins(for workspaceID: String, force: Bool = false) async {
+        guard force || !checkedCodexPins.contains(workspaceID), let endpoint = codexEndpoint(for: workspaceID) else { return }
+        let revision = codexCatalogRevision(for: workspaceID)
+        let client = endpoint.makeClient()
+        do {
+            let chats = try await client.listPinnedChats()
+            if !Task.isCancelled { rememberPinnedCodexChats(chats, workspaceID: workspaceID, revision: revision) }
+        } catch {
+            // An unavailable or interrupted capability probe can be retried on the next open.
+        }
+        await client.close()
+    }
+
+    func archivedCodexChats(for workspaceID: String) -> [CodexChatSummary] { codexArchiveCatalog[workspaceID] ?? [] }
+
+    func pinnedCodexChatIDs(for workspaceID: String) -> [String]? { codexPinnedCatalog[workspaceID] }
+
+    func isCodexArchived(_ chat: WorkspaceChatID) -> Bool {
+        archivedCodexChats(for: chat.workspace).contains { $0.id == chat.chat }
+    }
+
+    func codexChatSummary(for locator: WorkspaceChatID) -> CodexChatSummary? {
+        codexSearchCatalog[locator.workspace]?.first { $0.id == locator.chat } ??
+            codexChats[locator.workspace]?.first { $0.id == locator.chat }
+    }
+
+    func codexChatTitle(for locator: WorkspaceChatID) -> String? { codexChatSummary(for: locator)?.title }
+
+    func linkedCodexChats(to parent: WorkspaceChatID, archived: Bool) -> [WorkspaceVisit] {
+        let catalog = archived ? codexArchiveCatalog : codexSearchCatalog
+        return (catalog[parent.workspace] ?? []).filter { $0.attachedToThreadID == parent.chat }.map {
+            .init(id: .init(workspace: parent.workspace, chat: $0.id), title: $0.title, attachedTo: parent.chat)
+        }
+    }
+
+    func canArchiveCodexChat(_ chat: WorkspaceChatID) -> Bool {
+        !runningCodexChats.contains(chat) && codexSessions[chat]?.needsConnection != true && calls.active?.chat != chat
+    }
+
+    @discardableResult
+    func performCodexChatAction(_ action: CodexChatAction, chat: WorkspaceChatID) async throws -> CodexChatSummary? {
+        guard let endpoint = codexEndpoint(for: chat.workspace) else {
+            throw CodexLiveError.rejected("Unlock this device or pair the remote again.")
+        }
+        guard managingCodexChats.insert(chat).inserted else { return nil }
+        defer { managingCodexChats.remove(chat) }
+        let client = endpoint.makeClient()
+        let result: CodexChatSummary?
+        do {
+            switch action {
+            case .rename(let name): result = try await client.renameSavedChat(chat.chat, name: name)
+            case .fork: result = try await client.forkSavedChat(chat.chat)
+            case .link: result = try await client.createAttachedChat(to: chat.chat)
+            case .archive:
+                guard canArchiveCodexChat(chat) else {
+                    throw CodexLiveError.rejected("Wait for this chat to finish working before archiving it.")
+                }
+                result = try await client.archiveSavedChat(chat.chat)
+            case .restore: result = try await client.restoreSavedChat(chat.chat)
+            case .pin(let pinned):
+                try await client.setSavedChatPinned(chat.chat, pinned: pinned)
+                result = nil
+            }
+        } catch {
+            await client.close()
+            throw error
+        }
+        if agent(chat.workspace) != nil { applyCodexChatAction(action, chat: chat, result: result) }
+        await client.close()
+        return result
+    }
+
+    private func applyCodexChatAction(_ action: CodexChatAction, chat: WorkspaceChatID, result: CodexChatSummary?) {
+        let workspaceID = chat.workspace
+        codexCatalogRevisions[workspaceID, default: 0] += 1
+        let revision = codexCatalogRevision(for: workspaceID)
+        switch action {
+        case .rename:
+            if let result {
+                if let index = codexChats[workspaceID]?.firstIndex(where: { $0.id == result.id }) {
+                    codexChats[workspaceID]?[index] = result
+                }
+                rememberCodexCatalog([result], workspaceID: workspaceID, revision: revision)
+            }
+        case .fork, .link, .restore:
+            if let result { rememberCodexCatalog([result], workspaceID: workspaceID, revision: revision) }
+        case .archive:
+            if let result { rememberCodexArchive([result], workspaceID: workspaceID, revision: revision) }
+        case .pin(let pinned):
+            if let existing = codexPinnedCatalog[workspaceID] {
+                var ids = existing.filter { $0 != chat.chat }
+                if pinned { ids.append(chat.chat) }
+                codexPinnedCatalog[workspaceID] = ids
+            }
+        }
+    }
+
+    private func refreshCodexTitles(_ chats: [CodexChatSummary], workspaceID: String) {
+        let summaries = Dictionary(uniqueKeysWithValues: chats.map { ($0.id, $0) })
+        for chat in chats {
+            codexSessions[.init(workspace: workspaceID, chat: chat.id)]?.updateChatSummary(chat)
+        }
+        let updatedRecent = recent.map { entry in
+            guard entry.id.workspace == workspaceID, !isMainChat(entry.id), let summary = summaries[entry.id.chat] else { return entry }
+            return WorkspaceVisit(id: entry.id, title: summary.title, attachedTo: summary.attachedToThreadID)
+        }
+        if updatedRecent != recent {
+            recent = updatedRecent
+            persistRecent()
+        }
+        let updatedAttention = savedAttention.map { entry in
+            guard entry.chat.workspace == workspaceID, let title = summaries[entry.chat.chat]?.title, title != entry.title else { return entry }
+            return WorkspaceAttention(chat: entry.chat, title: title, reason: entry.reason, date: entry.date,
+                                      replyText: entry.reason == .reply ? entry.notificationBody : nil)
+        }
+        if updatedAttention != savedAttention {
+            savedAttention = updatedAttention
+            persistAttention()
+        }
+    }
+
+    private func hideArchivedCodexChats(_ ids: Set<String>, workspaceID: String) {
+        guard !ids.isEmpty else { return }
+        codexChats[workspaceID]?.removeAll { ids.contains($0.id) }
+        codexSearchCatalog[workspaceID]?.removeAll { ids.contains($0.id) }
+        codexPinnedCatalog[workspaceID]?.removeAll { ids.contains($0) }
+        for id in ids {
+            let key = WorkspaceChatID(workspace: workspaceID, chat: id)
+            if codexSessions[key]?.needsConnection == false, calls.active?.chat != key {
+                codexSessions.removeValue(forKey: key)?.detach()
+                codexRecency.removeAll { $0 == key }
+            }
+        }
+        let recentCount = recent.count
+        recent.removeAll { $0.id.workspace == workspaceID && ids.contains($0.id.chat) }
+        if recent.count != recentCount { persistRecent() }
+        let attentionCount = savedAttention.count
+        savedAttention.removeAll { $0.chat.workspace == workspaceID && ids.contains($0.chat.chat) }
+        if savedAttention.count != attentionCount { persistAttention() }
+        if let main = codexMainChats[workspaceID], ids.contains(main) {
+            let next = codexChats[workspaceID]?.first ?? codexSearchCatalog[workspaceID]?.first { $0.attachedToThreadID == nil }
+            codexMainChats[workspaceID] = next?.id
+            persistCodexMainChats()
+        }
+        let route = path.last
+        if route?.workspace == workspaceID, !((route?.opensMainChat) ?? false),
+           let current = route?.chat ?? visibleChat?.chat, ids.contains(current) {
+            openMainChat(workspaceID)
+        }
     }
 
     func displayName(for locator: WorkspaceChatID) -> String {
-        recent.first { $0.id == locator }?.title ??
-            codexChats[locator.workspace]?.first { $0.id == locator.chat }?.title ??
-            codexSearchCatalog[locator.workspace]?.first { $0.id == locator.chat }?.title ??
+        codexChatTitle(for: locator) ??
+            recent.first { $0.id == locator }?.title ??
             models.first { $0.target.id == locator.workspace }?.title(for: locator.chat) ??
             agent(locator.workspace)?.name ?? "Saved chat"
     }
@@ -388,6 +590,30 @@ final class WorkspaceState {
 
     func openMainChat(_ workspaceID: String) {
         open(WorkspaceRoute(workspace: workspaceID, opensMainChat: true))
+    }
+
+    func openCodexFromShortcut() -> Bool {
+        if let route = path.last, codexEndpoint(for: route.workspace) != nil {
+            return true
+        }
+        if let chat = recent.first(where: { codexEndpoint(for: $0.id.workspace) != nil && !isCodexArchived($0.id) }) {
+            open(chat.id.workspace, chat: chat.id.chat)
+            return true
+        }
+        if let profile = orderedProfiles.first(where: { $0.kind == .codex && codexEndpoint(for: $0.id.uuidString) != nil }) {
+            openMainChat(profile.id.uuidString)
+            return true
+        }
+        if localCodex != nil {
+            openMainChat(Self.localID)
+            return true
+        }
+        if !remotes.codexConnections.isEmpty {
+            showSidebar(.agents)
+            showingCodexProjects = true
+            return true
+        }
+        return false
     }
 
     var hermesGroupSources: [WorkspaceAgent] { agents.filter { supportsHermesGroups($0.id) } }
@@ -471,12 +697,12 @@ final class WorkspaceState {
     }
 
     func visit(_ chat: WorkspaceChatID, title: String) {
-        guard let route = path.last, route.workspace == chat.workspace else { return }
+        guard let route = path.last, route.workspace == chat.workspace, !isCodexArchived(chat) else { return }
         if route.opensMainChat, !isMainChat(chat) { return }
         if let expected = route.chat, expected != chat.chat { return }
         visibleChat = chat
         let title = String(title.prefix(180))
-        let entry = WorkspaceVisit(id: chat, title: title)
+        let entry = WorkspaceVisit(id: chat, title: title, attachedTo: codexChatSummary(for: chat)?.attachedToThreadID)
         if recent.first != entry {
             recent.removeAll { $0.id == chat }
             recent.insert(entry, at: 0)
@@ -532,6 +758,10 @@ final class WorkspaceState {
         remoteModels.removeValue(forKey: workspaceID)
         codexChats.removeValue(forKey: workspaceID)
         codexSearchCatalog.removeValue(forKey: workspaceID)
+        codexArchiveCatalog.removeValue(forKey: workspaceID)
+        codexPinnedCatalog.removeValue(forKey: workspaceID)
+        checkedCodexPins.remove(workspaceID)
+        codexCatalogRevisions[workspaceID, default: 0] += 1
         if codexMainChats.removeValue(forKey: workspaceID) != nil { persistCodexMainChats() }
         pendingCodexMainSessions.removeValue(forKey: workspaceID)?.detach()
         lastCatalogRefresh = nil
@@ -557,7 +787,7 @@ final class WorkspaceState {
         if let localCodex { codex.append((Self.localID, localCodex)) }
         for profile in remotes.profiles {
             guard let bearer = remotes.bearer(for: profile) else { continue }
-            if let endpoint = CodexLocalEndpoint(remote: profile, bearer: bearer) {
+            if let endpoint = remotes.codexEndpoint(for: profile, credential: bearer) {
                 codex.append((profile.id.uuidString, endpoint))
             } else if let model = configuredModel(profile, bearer: bearer) {
                 acp.append(model)
@@ -573,17 +803,18 @@ final class WorkspaceState {
         }
         for offset in stride(from: 0, to: codex.count, by: 4) {
             guard !Task.isCancelled else { return }
-            await withTaskGroup(of: (String, [CodexChatSummary]?).self) { group in
+            await withTaskGroup(of: (String, Int, [CodexChatSummary]?).self) { group in
                 for (id, endpoint) in codex.dropFirst(offset).prefix(4) {
+                    let revision = codexCatalogRevision(for: id)
                     group.addTask {
                         let client = endpoint.makeClient()
                         let rows = try? await client.listSavedChats(maximumPages: 2)
                         await client.close()
-                        return (id, rows)
+                        return (id, revision, rows)
                     }
                 }
-                for await (id, rows) in group where !Task.isCancelled && agent(id) != nil {
-                    if let rows { codexSearchCatalog[id] = rows }
+                for await (id, revision, rows) in group where !Task.isCancelled {
+                    if let rows { rememberCodexCatalog(rows, workspaceID: id, revision: revision) }
                 }
             }
         }
@@ -616,7 +847,8 @@ final class WorkspaceState {
     }
 
     func useCodexMainChat(_ id: String, workspaceID: String) {
-        guard agent(workspaceID) != nil, codexMainChats[workspaceID] == nil else { return }
+        guard agent(workspaceID) != nil, codexMainChats[workspaceID] == nil,
+              !isCodexArchived(.init(workspace: workspaceID, chat: id)) else { return }
         codexMainChats[workspaceID] = id
         persistCodexMainChats()
     }
@@ -626,13 +858,16 @@ final class WorkspaceState {
     }
 
     func codexSession(endpoint: CodexLocalEndpoint, initialChat: CodexChatSummary?, workspaceID: String,
-                      isMainChat: Bool = false) -> CodexWorkspaceSession {
+                      isMainChat: Bool = false, startLocation: CodexChatStartLocation? = nil,
+                      initialApprovalPolicy: CodexInitialApprovalPolicy? = nil) -> CodexWorkspaceSession {
         if let initialChat, let existing = codexSessions[.init(workspace: workspaceID, chat: initialChat.id)] {
             retain(existing)
             return existing
         }
         if isMainChat, let pending = pendingCodexMainSessions[workspaceID] { return pending }
-        let session = CodexWorkspaceSession(endpoint: endpoint, chat: initialChat, workspaceID: workspaceID, workspace: self)
+        let session = CodexWorkspaceSession(endpoint: endpoint, chat: initialChat, workspaceID: workspaceID,
+                                           workspace: self, startLocation: startLocation,
+                                           initialApprovalPolicy: initialApprovalPolicy)
         if isMainChat, initialChat == nil { pendingCodexMainSessions[workspaceID] = session }
         retain(session)
         return session
@@ -688,11 +923,12 @@ final class WorkspaceState {
         return recordReply(chat, title: title, date: .now, reply: reply)
     }
 
-    func updateCodexChats(_ chats: [CodexChatSummary], workspaceID: String,
+    func updateCodexChats(_ chats: [CodexChatSummary], workspaceID: String, revision: Int,
                           verifiedReplies: [String: String] = [:]) -> [WorkspaceAttention] {
-        guard agent(workspaceID) != nil else { return [] }
+        guard agent(workspaceID) != nil, revision == codexCatalogRevision(for: workspaceID) else { return [] }
         let previous = Dictionary(uniqueKeysWithValues: (codexChats[workspaceID] ?? []).map { ($0.id, $0.status) })
         codexChats[workspaceID] = chats
+        rememberCodexCatalog(chats, workspaceID: workspaceID, revision: revision)
         for chat in chats {
             let key = WorkspaceChatID(workspace: workspaceID, chat: chat.id)
             if liveCodexAttention[key]?.reason == nil, liveCodexAttention[key] != nil {
@@ -713,13 +949,14 @@ final class WorkspaceState {
     func pollCodex() async -> [WorkspaceAttention] {
         let endpoints: [(String, CodexLocalEndpoint)] = remotes.profiles.compactMap { profile in
             guard profile.kind.chatProtocol == .codexAppServer, let bearer = remotes.bearer(for: profile),
-                  let endpoint = CodexLocalEndpoint(remote: profile, bearer: bearer) else { return nil }
+                  let endpoint = remotes.codexEndpoint(for: profile, credential: bearer) else { return nil }
             return (profile.id.uuidString, endpoint)
         }
         var found: [WorkspaceAttention] = []
         let previous = codexChats
-        await withTaskGroup(of: (String, [CodexChatSummary]?, [String: String]).self) { group in
+        await withTaskGroup(of: (String, Int, [CodexChatSummary]?, [String: String]).self) { group in
             for (id, endpoint) in endpoints {
+                let revision = codexCatalogRevision(for: id)
                 group.addTask {
                     let client = endpoint.makeClient()
                     let result = try? await client.listSavedChats(maximumPages: 1)
@@ -733,13 +970,13 @@ final class WorkspaceState {
                         }
                     }
                     await client.close()
-                    return (id, result, verified)
+                    return (id, revision, result, verified)
                 }
             }
-            for await (id, chats, verified) in group {
+            for await (id, revision, chats, verified) in group {
                 guard !Task.isCancelled else { break }
-                if let chats { found += updateCodexChats(chats, workspaceID: id, verifiedReplies: verified) }
-                else { codexChats[id] = nil }
+                if let chats { found += updateCodexChats(chats, workspaceID: id, revision: revision, verifiedReplies: verified) }
+                else if revision == codexCatalogRevision(for: id) { codexChats[id] = nil }
             }
         }
         return found
@@ -747,6 +984,7 @@ final class WorkspaceState {
 
     private func recordReply(_ chat: WorkspaceChatID, title: String, date: Date, reply: String) -> WorkspaceAttention? {
         guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !isCodexArchived(chat),
               let agent = agent(chat.workspace), agent.connector != "Demo",
               !(sceneIsActive && visibleChat == chat && !showingSwitcher && !showingAlerts) else { return nil }
         let entry = WorkspaceAttention(chat: chat, title: String(title.prefix(180)), reason: .reply, date: date,
