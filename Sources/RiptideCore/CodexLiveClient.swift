@@ -525,18 +525,24 @@ public actor CodexLiveClient {
         return CodexTranscriptTurn(history: turn)?.replyText
     }
 
-    public func openSavedChat(_ id: String, showHistory: (@Sendable ([CodexTranscriptTurn]) async -> Void)? = nil)
+    public func openSavedChat(_ id: String, preferCompactHistory: Bool = false,
+                              showHistory: (@Sendable ([CodexTranscriptTurn]) async -> Void)? = nil)
         async throws -> CodexChatSnapshot {
         try await connect(experimental: true)
         if accountFingerprint != nil { _ = try await checkedAccount() }
         let summary = try await checkedSavedThread(id)
         savedChat = true
         threadID = id
+        let previewView: SavedChatItemsView = preferCompactHistory ? .summary : .full
+        let openingActiveTurn = preferCompactHistory && summary.status.hasActiveTurn
+        // Codex returns the active turn snapshot and starts live delivery at the same boundary.
+        let historyView: SavedChatItemsView = openingActiveTurn ? .full : previewView
+        let openingLimit = openingActiveTurn ? 1 : Self.initialTurnsLimit
         // A normal resume returns its first page. If the writer is slow to attach, show scoped history separately.
         let preview = showHistory.map { showHistory in
             Task {
                 try await Task.sleep(for: .milliseconds(350))
-                let page = try await firstSavedChatPage(id)
+                let page = try await firstSavedChatPage(id, itemsView: previewView)
                 // The indexed lookup runs independently of the pending writer request.
                 let canShow = await canPreviewSavedChat(id)
                 try Task.checkCancellation()
@@ -549,11 +555,11 @@ public actor CodexLiveClient {
         defer { preview?.cancel() }
         let resume: JSON
         do {
-            resume = try await resumeSavedThreadWithFirstPage(id)
+            resume = try await resumeSavedThreadWithFirstPage(id, limit: openingLimit, itemsView: historyView)
         } catch CodexLiveError.rejected(let message) where message == "thread \(id) already has an active writer" {
             savedChat = false
             if preview == nil { try await confirmReadOnlyHistoryScope(id) }
-            let page = if let preview { try await preview.value } else { try await firstSavedChatPage(id) }
+            let page = if let preview { try await preview.value } else { try await firstSavedChatPage(id, itemsView: previewView) }
             try await confirmReadOnlyHistoryScope(id)
             try Task.checkCancellation()
             guard !closed else { throw CodexLiveError.connectionClosed }
@@ -561,7 +567,8 @@ public actor CodexLiveClient {
             setInitialHistoryCursor(page.cursor)
             let turns = page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: true) }
             return CodexChatSnapshot(chat: summary, turns: turns, activeTurnID: nil, activeTurnStartedAt: nil,
-                                     olderTurnsCursor: page.cursor, isReadOnly: true)
+                                     olderTurnsCursor: page.cursor, isReadOnly: true,
+                                     hasDeferredHistoryDetails: page.itemsView == .summary && !turns.isEmpty)
         }
         guard let thread = resume["thread"], let chat = scopedChat(thread) else { throw CodexLiveError.invalidResponse }
         composerCWD = chat.workingDirectory
@@ -569,9 +576,9 @@ public actor CodexLiveClient {
         collaborationMode = resume["collaborationMode"]?["mode"]?.string
             .flatMap(CodexCollaborationMode.init(rawValue:)) ?? collaborationMode
         let page = if let initial = resume["initialTurnsPage"], let data = initial["data"]?.array {
-            (turns: data, cursor: initial["nextCursor"]?.string)
+            SavedChatOpeningPage(turns: data, cursor: initial["nextCursor"]?.string, itemsView: historyView)
         } else {
-            try await firstSavedChatPage(id)
+            try await firstSavedChatPage(id, limit: openingLimit, itemsView: historyView)
         }
         preview?.cancel()
         try Task.checkCancellation()
@@ -592,13 +599,47 @@ public actor CodexLiveClient {
         }
         let transcript = turns.reversed().compactMap { CodexTranscriptTurn(history: $0) }
         let activeTurn = activeTurnID.flatMap { id in turns.first { $0["id"]?.string == id } }
-        if let current = transcript.last(where: { $0.id == activeTurnID }),
-           current.isCompactingContext || current.isReviewing {
-            markWorkflowTurn(current.id)
+        if let current = transcript.last(where: { $0.id == activeTurnID }) {
+            // A turn can start after the status read. Queue follow-ups until that turn ends
+            // when the compact snapshot cannot establish whether it is safe to steer.
+            if page.itemsView == .summary || current.isCompactingContext || current.isReviewing {
+                markWorkflowTurn(current.id)
+            }
         }
         return CodexChatSnapshot(chat: chat, turns: transcript, activeTurnID: activeTurnID,
                                  activeTurnStartedAt: activeTurn.flatMap(Self.turnStartDate),
-                                 olderTurnsCursor: olderTurnsCursor)
+                                 olderTurnsCursor: olderTurnsCursor,
+                                 hasDeferredHistoryDetails: page.itemsView == .summary
+                                     && transcript.contains { $0.id != activeTurnID },
+                                 compactActiveTurnID: page.itemsView == .summary ? activeTurn?["id"]?.string : nil)
+    }
+
+    /// Uses a separate client so historical tool output cannot delay live turns and the composer.
+    public func readSavedChatOpeningDetails(_ id: String, turnIDs: Set<String>, readOnly: Bool)
+        async throws -> [CodexTranscriptTurn] {
+        guard !turnIDs.isEmpty else { return [] }
+        try await connect(experimental: true)
+        defer { close() }
+        if accountFingerprint != nil { _ = try await checkedAccount() }
+        try await confirmReadOnlyHistoryScope(id)
+        var remaining = turnIDs
+        var details: [CodexTranscriptTurn] = []
+        var cursor: String?
+        var seenCursors = Set<String>()
+        for _ in 0..<6 {
+            let page = try await savedChatTurnPage(id, cursor: cursor, limit: 3)
+            for item in page.turns {
+                if let turn = CodexTranscriptTurn(history: item, readOnly: readOnly), remaining.remove(turn.id) != nil {
+                    details.append(turn)
+                }
+            }
+            guard !remaining.isEmpty, let next = page.cursor, seenCursors.insert(next).inserted else { break }
+            cursor = next
+        }
+        try await confirmReadOnlyHistoryScope(id)
+        try Task.checkCancellation()
+        guard !closed else { throw CodexLiveError.connectionClosed }
+        return details.reversed()
     }
 
     private func canPreviewSavedChat(_ id: String) async -> Bool {
@@ -625,14 +666,26 @@ public actor CodexLiveClient {
         if let cursor { seenHistoryCursors.insert(cursor) }
     }
 
-    private func firstSavedChatPage(_ id: String) async throws -> (turns: [JSON], cursor: String?) {
+    private enum SavedChatItemsView: String {
+        case full, summary
+    }
+
+    private struct SavedChatOpeningPage {
+        let turns: [JSON]
+        let cursor: String?
+        let itemsView: SavedChatItemsView
+    }
+
+    private func firstSavedChatPage(_ id: String, limit: Int = initialTurnsLimit, itemsView: SavedChatItemsView = .full)
+        async throws -> SavedChatOpeningPage {
         do {
-            return try await savedChatTurnPage(id, cursor: nil, limit: Self.initialTurnsLimit)
+            let page = try await savedChatTurnPage(id, cursor: nil, limit: limit, itemsView: itemsView)
+            return SavedChatOpeningPage(turns: page.turns, cursor: page.cursor, itemsView: itemsView)
         } catch CodexLiveError.methodUnavailable {
             let history = try await call("thread/read", ["threadId": .string(id), "includeTurns": .boolean(true)])
             guard let thread = history["thread"], thread["id"]?.string == id, matchesWorkspace(thread),
                   let turns = thread["turns"]?.array else { throw CodexLiveError.invalidResponse }
-            return (Array(turns.reversed()), nil)
+            return SavedChatOpeningPage(turns: Array(turns.reversed()), cursor: nil, itemsView: .full)
         }
     }
 
@@ -653,10 +706,11 @@ public actor CodexLiveClient {
                 page.cursor != nil)
     }
 
-    private func savedChatTurnPage(_ threadID: String, cursor: String?, limit: Int = 30)
+    private func savedChatTurnPage(_ threadID: String, cursor: String?, limit: Int = 30,
+                                   itemsView: SavedChatItemsView = .full)
         async throws -> (turns: [JSON], cursor: String?) {
         var params: [String: JSON] = [
-            "threadId": .string(threadID), "limit": .integer(limit), "itemsView": "full", "sortDirection": "desc"
+            "threadId": .string(threadID), "limit": .integer(limit), "itemsView": .string(itemsView.rawValue), "sortDirection": "desc"
         ]
         if let cursor { params["cursor"] = .string(cursor) }
         let history = try await call("thread/turns/list", .object(params))
@@ -1248,19 +1302,21 @@ public actor CodexLiveClient {
         return try await resumeCheckedSavedThread(id)
     }
 
-    private func resumeSavedThreadWithFirstPage(_ id: String) async throws -> JSON {
+    private func resumeSavedThreadWithFirstPage(_ id: String, limit: Int, itemsView: SavedChatItemsView) async throws -> JSON {
         do {
-            return try await resumeCheckedSavedThread(id, includeFirstPage: true)
+            return try await resumeCheckedSavedThread(id, initialPage: (limit, itemsView))
         } catch CodexLiveError.methodUnavailable(let reason) where reason == "list_turns is not supported yet" {
             // Some server backends support live resume before they support the optional history page.
             return try await resumeCheckedSavedThread(id)
         }
     }
 
-    private func resumeCheckedSavedThread(_ id: String, includeFirstPage: Bool = false) async throws -> JSON {
+    private func resumeCheckedSavedThread(_ id: String, initialPage: (limit: Int, itemsView: SavedChatItemsView)? = nil)
+        async throws -> JSON {
         var resumeParams: [String: JSON] = ["threadId": .string(id), "excludeTurns": .boolean(true)]
-        if includeFirstPage {
-            resumeParams["initialTurnsPage"] = ["limit": .integer(Self.initialTurnsLimit), "sortDirection": "desc", "itemsView": "full"]
+        if let initialPage {
+            resumeParams["initialTurnsPage"] = ["limit": .integer(initialPage.limit), "sortDirection": "desc",
+                                                  "itemsView": .string(initialPage.itemsView.rawValue)]
         }
         let resume = try await call("thread/resume", .object(resumeParams))
         guard resume["thread"]?["id"]?.string == id,

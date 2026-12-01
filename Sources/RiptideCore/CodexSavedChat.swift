@@ -364,15 +364,20 @@ public struct CodexChatSnapshot: Sendable {
     public let activeTurnStartedAt: Date?
     public let olderTurnsCursor: String?
     public let isReadOnly: Bool
+    public let hasDeferredHistoryDetails: Bool
+    public let compactActiveTurnID: String?
 
     init(chat: CodexChatSummary, turns: [CodexTranscriptTurn], activeTurnID: String?, activeTurnStartedAt: Date?,
-         olderTurnsCursor: String?, isReadOnly: Bool = false) {
+         olderTurnsCursor: String?, isReadOnly: Bool = false, hasDeferredHistoryDetails: Bool = false,
+         compactActiveTurnID: String? = nil) {
         self.chat = chat
         self.turns = turns
         self.activeTurnID = activeTurnID
         self.activeTurnStartedAt = activeTurnStartedAt
         self.olderTurnsCursor = olderTurnsCursor
         self.isReadOnly = isReadOnly
+        self.hasDeferredHistoryDetails = hasDeferredHistoryDetails
+        self.compactActiveTurnID = compactActiveTurnID
     }
 
     public var hasOlderTurns: Bool { olderTurnsCursor != nil }
