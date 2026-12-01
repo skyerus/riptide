@@ -9,16 +9,29 @@ enum WorkspaceTab: Hashable {
 }
 
 struct WorkspaceRoute: Hashable {
+    enum CodexPage: Hashable { case connector, host, project }
+
     let workspace: String
     var chat: String?
     var newChatRequestID: UUID?
     var hermesGroup: String?
     var opensMainChat = false
+    var codexPage: CodexPage?
 
     var startsNewChat: Bool { newChatRequestID != nil }
 
     static func newCodexChat(in workspace: String) -> Self {
         Self(workspace: workspace, newChatRequestID: UUID())
+    }
+
+    static let codexConnector = Self(workspace: "codex-connector", codexPage: .connector)
+
+    static func codexHost(_ id: UUID) -> Self {
+        Self(workspace: id.uuidString, codexPage: .host)
+    }
+
+    static func codexProject(_ workspace: String) -> Self {
+        Self(workspace: workspace, codexPage: .project)
     }
 }
 
@@ -94,7 +107,6 @@ final class WorkspaceState {
     private(set) var inboxReset = 0
     var showingSwitcher = false
     var showingAlerts = false
-    var showingCodexProjects = false
     var sidebarRequested: WorkspaceTab?
     var alertsRequested = false
     private(set) var visibleChat: WorkspaceChatID? {
@@ -207,6 +219,14 @@ final class WorkspaceState {
         let byID = Dictionary(uniqueKeysWithValues: remotes.profiles.map { ($0.id.uuidString, $0) })
         let first = favorites.compactMap { byID[$0] }
         return first + remotes.profiles.filter { !favorites.contains($0.id.uuidString) }
+    }
+
+    var connectorAgents: [WorkspaceAgent] {
+        let visible = agents.filter { profile($0.id)?.kind != .codex }
+        guard !remotes.codexConnections.isEmpty else { return visible }
+        let codex = WorkspaceAgent(id: WorkspaceRoute.codexConnector.workspace, name: "Codex",
+                                   connector: "Codex", symbol: RemoteKind.codex.connectorSymbol)
+        return visible + [codex]
     }
 
     var knownChats: [WorkspaceVisit] {
@@ -584,15 +604,30 @@ final class WorkspaceState {
 
     func open(_ workspaceID: String, chat: String) {
         guard agent(workspaceID) != nil else { return }
-        if isMainChat(.init(workspace: workspaceID, chat: chat)) { openMainChat(workspaceID) }
+        if profile(workspaceID)?.kind != .codex, isMainChat(.init(workspace: workspaceID, chat: chat)) {
+            openMainChat(workspaceID)
+        }
         else { open(WorkspaceRoute(workspace: workspaceID, chat: chat)) }
     }
 
     func openMainChat(_ workspaceID: String) {
+        if profile(workspaceID)?.kind == .codex {
+            open(.codexProject(workspaceID))
+            return
+        }
         open(WorkspaceRoute(workspace: workspaceID, opensMainChat: true))
     }
 
+    func openCodexProjects() {
+        sidebarTab = .agents
+        open(.codexConnector)
+    }
+
     func openCodexFromShortcut() -> Bool {
+        if !remotes.codexConnections.isEmpty {
+            openCodexProjects()
+            return true
+        }
         if let route = path.last, codexEndpoint(for: route.workspace) != nil {
             return true
         }
@@ -600,17 +635,8 @@ final class WorkspaceState {
             open(chat.id.workspace, chat: chat.id.chat)
             return true
         }
-        if let profile = orderedProfiles.first(where: { $0.kind == .codex && codexEndpoint(for: $0.id.uuidString) != nil }) {
-            openMainChat(profile.id.uuidString)
-            return true
-        }
         if localCodex != nil {
             openMainChat(Self.localID)
-            return true
-        }
-        if !remotes.codexConnections.isEmpty {
-            showSidebar(.agents)
-            showingCodexProjects = true
             return true
         }
         return false
@@ -655,15 +681,35 @@ final class WorkspaceState {
     }
 
     func open(_ route: WorkspaceRoute) {
-        guard agent(route.workspace) != nil else { return }
+        let destination: [WorkspaceRoute]
+        switch route.codexPage {
+        case .connector:
+            guard !remotes.codexConnections.isEmpty else { return }
+            destination = [.codexConnector]
+        case .host:
+            guard remotes.codexConnections.contains(where: { $0.id.uuidString == route.workspace }) else { return }
+            destination = [.codexConnector, route]
+        case .project, nil:
+            guard agent(route.workspace) != nil else { return }
+            if let profile = profile(route.workspace), profile.kind == .codex {
+                let hostID = profile.codexHostID ?? profile.id
+                var stack: [WorkspaceRoute] = [.codexConnector]
+                if remotes.codexConnections.count > 1 { stack.append(.codexHost(hostID)) }
+                stack.append(.codexProject(route.workspace))
+                if route.codexPage == nil && !route.opensMainChat { stack.append(route) }
+                destination = stack
+            } else {
+                destination = [route]
+            }
+        }
         showingSwitcher = false
-        if path != [route] {
+        if path != destination {
             if route.hermesGroup == nil, !route.startsNewChat, let model = agentChatModel(for: route.workspace),
                let chat = route.opensMainChat ? model.target.mainSessionID : route.chat {
                 model.prepareToOpen(chat)
             }
             visibleChat = nil
-            path = [route]
+            path = destination
         }
     }
 
@@ -676,10 +722,10 @@ final class WorkspaceState {
     }
 
     func rosterAgents() -> [WorkspaceAgent] {
-        let all = agents
+        let all = connectorAgents
         let paired = all.filter { $0.connector != "Demo" }
         let demos = all.filter { $0.connector == "Demo" }
-        guard remotes.profiles.isEmpty || showDemoAgents else {
+        guard (remotes.profiles.isEmpty && remotes.codexHosts.isEmpty) || showDemoAgents else {
             return paired
         }
         let byID = Dictionary(uniqueKeysWithValues: demos.map { ($0.id, $0) })

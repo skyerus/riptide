@@ -2,71 +2,73 @@ import RiptideCore
 import SwiftUI
 
 struct CodexProjectsScreen: View {
-    let initialHostID: UUID?
-    let open: (UUID) -> Void
+    let hostID: UUID?
     @Environment(WorkspaceState.self) private var workspace
-    @Environment(\.dismiss) private var dismiss
-    @State private var path = [UUID]()
-    @State private var initialized = false
     @State private var disconnecting: CodexProjectConnection?
     @State private var failure: String?
 
+    private var connection: CodexProjectConnection? {
+        let hosts = workspace.remotes.codexConnections
+        if let hostID { return hosts.first { $0.id == hostID } }
+        return hosts.count == 1 ? hosts.first : nil
+    }
+
     var body: some View {
-        NavigationStack(path: $path) {
-            List {
-                if workspace.remotes.codexConnections.isEmpty {
-                    ContentUnavailableView("No paired Codex hosts", systemImage: "desktopcomputer")
-                }
-                ForEach(workspace.remotes.codexConnections) { connection in
-                    NavigationLink(value: connection.id) {
-                        Label(connection.name, systemImage: "desktopcomputer")
-                    }
-                    .contextMenu {
-                        Button("Disconnect host", systemImage: "link.badge.minus", role: .destructive) {
-                            disconnecting = connection
+        Group {
+            if let connection {
+                CodexProjectList(connection: connection)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Menu {
+                                disconnectButton(connection)
+                            } label: {
+                                Label("Codex connection", systemImage: "ellipsis.circle")
+                            }
                         }
                     }
-                    .accessibilityIdentifier("codex-project-host-\(connection.name)")
+            } else if hostID != nil || workspace.remotes.codexConnections.isEmpty {
+                ContentUnavailableView("Codex host unavailable", systemImage: "desktopcomputer")
+                    .navigationTitle("Codex")
+            } else {
+                List(workspace.remotes.codexConnections) { host in
+                    NavigationLink(value: WorkspaceRoute.codexHost(host.id)) {
+                        Label(host.name, systemImage: "desktopcomputer")
+                    }
+                    .contextMenu { disconnectButton(host) }
+                    .accessibilityIdentifier("codex-project-host-\(host.name)")
                 }
-                if let failure { Text(failure).foregroundStyle(.secondary) }
-            }
-            .navigationTitle("Codex hosts")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { closeButton }
-            .navigationDestination(for: UUID.self) { id in
-                if let host = workspace.remotes.codexConnections.first(where: { $0.id == id }) {
-                    CodexProjectList(connection: host, open: open)
-                        .toolbar { closeButton }
-                }
-            }
-            .confirmationDialog("Disconnect this Codex host?", isPresented: Binding(
-                get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }
-            ), titleVisibility: .visible, presenting: disconnecting) { connection in
-                Button("Disconnect", role: .destructive) {
-                    do {
-                        for id in try workspace.remotes.disconnectCodexHost(connection) { workspace.forgot(id.uuidString) }
-                    } catch { failure = error.localizedDescription }
-                }
-            } message: { _ in
-                Text("This removes the credential and shortcuts from this iPhone. Projects and chats stay on the host.")
+                .navigationTitle("Codex hosts")
             }
         }
-        .onAppear {
-            guard !initialized else { return }
-            initialized = true
-            let hosts = workspace.remotes.codexConnections
-            if let id = initialHostID ?? (hosts.count == 1 ? hosts.first?.id : nil) { path = [id] }
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Disconnect this Codex host?", isPresented: Binding(
+            get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }
+        ), titleVisibility: .visible, presenting: disconnecting) { connection in
+            Button("Disconnect", role: .destructive) {
+                do {
+                    for id in try workspace.remotes.disconnectCodexHost(connection) { workspace.forgot(id.uuidString) }
+                    workspace.showSidebar(.agents)
+                } catch { failure = error.localizedDescription }
+            }
+        } message: { _ in
+            Text("This removes the host’s pairing from this iPhone. Projects and chats stay on the host.")
+        }
+        .alert("Couldn’t disconnect Codex", isPresented: Binding(
+            get: { failure != nil }, set: { if !$0 { failure = nil } }
+        )) {
+            Button("OK", role: .cancel) { failure = nil }
+        } message: {
+            Text(failure ?? "")
         }
     }
 
-    private var closeButton: some ToolbarContent {
-        ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+    private func disconnectButton(_ connection: CodexProjectConnection) -> some View {
+        Button("Disconnect host", systemImage: "link.badge.minus", role: .destructive) { disconnecting = connection }
     }
 }
 
 private struct CodexProjectList: View {
     let connection: CodexProjectConnection
-    let open: (UUID) -> Void
     @Environment(WorkspaceState.self) private var workspace
     @State private var catalog: CodexProjectCatalog?
     @State private var loading = true
@@ -75,12 +77,17 @@ private struct CodexProjectList: View {
     @State private var failure: String?
     @State private var editing: CodexProjectEdit?
     @State private var removing: CodexProject?
+    @State private var search = ""
 
     var body: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         List {
             if let catalog {
+                let projects = query.isEmpty ? catalog.projects : catalog.projects.filter {
+                    $0.name.localizedCaseInsensitiveContains(query) || $0.roots.contains { $0.localizedCaseInsensitiveContains(query) }
+                }
                 Section {
-                    ForEach(catalog.projects) { project in
+                    ForEach(projects) { project in
                         Button {
                             openProject(project, fingerprint: catalog.accountFingerprint)
                         } label: {
@@ -94,12 +101,10 @@ private struct CodexProjectList: View {
                     }
                     if catalog.projects.isEmpty {
                         Text("There are no projects on this host yet.").foregroundStyle(.secondary)
+                    } else if projects.isEmpty {
+                        ContentUnavailableView.search(text: query)
                     }
                 } header: { Text(connection.name) }
-                Section {
-                    Button("Add project", systemImage: "plus") { editing = .add }
-                        .accessibilityIdentifier("codex-add-project")
-                }
             }
             if loading { ProgressView("Loading projects…") }
             if unavailable {
@@ -107,7 +112,9 @@ private struct CodexProjectList: View {
                     Text("This host’s App Server supports workspace paths. Update Codex on the host to browse its projects.")
                         .foregroundStyle(.secondary)
                     if case .legacy(let profile) = connection {
-                        Button("Open \(profile.name)", systemImage: "folder") { open(profile.id) }
+                        Button("Open \(profile.name)", systemImage: "folder") {
+                            workspace.open(.codexProject(profile.id.uuidString))
+                        }
                     }
                 }
             }
@@ -120,6 +127,15 @@ private struct CodexProjectList: View {
         }
         .navigationTitle("Projects")
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find a project")
+        .toolbar {
+            if catalog != nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Add project", systemImage: "plus") { editing = .add }
+                        .accessibilityIdentifier("codex-add-project")
+                }
+            }
+        }
         .disabled(updating)
         .task { await load() }
         .refreshable { await load() }
@@ -145,7 +161,8 @@ private struct CodexProjectList: View {
 
     private func openProject(_ project: CodexProject, fingerprint: String) {
         do {
-            open(try workspace.remotes.openCodexProject(project, on: connection, accountFingerprint: fingerprint))
+            let id = try workspace.remotes.openCodexProject(project, on: connection, accountFingerprint: fingerprint)
+            workspace.open(.codexProject(id.uuidString))
         } catch { failure = error.localizedDescription }
     }
 

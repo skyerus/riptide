@@ -4,25 +4,51 @@ final class CodexProjectsUITests: XCTestCase {
     @MainActor
     func testPairsOnceSwitchesProjectsAndAddsFolder() throws {
         continueAfterFailure = false
-        let app = try pairStudio(capturePairing: true)
-        app.buttons["sidebar-agents"].tap()
+        let app = try pairHost()
+        capture(app, "Projects from the paired Codex host")
+        back(app)
         let projects = app.buttons["open-codex-projects"]
         XCTAssertTrue(projects.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons.matching(identifier: "open-codex-projects").count, 1)
+        capture(app, "One Codex connector in Agents")
         projects.tap()
+
         let selectedStudio = app.buttons["codex-project-studio"]
         XCTAssertTrue(selectedStudio.waitForExistence(timeout: 6))
-        capture(app, "Projects from the paired Codex host")
         selectedStudio.tap()
-        XCTAssertTrue(app.staticTexts["Reply from Studio."].waitForExistence(timeout: 6))
+        let studioChat = app.buttons["sidebar-chat-studio-main"]
+        let olderChat = app.buttons["sidebar-chat-studio-legacy"]
+        let researchChat = app.buttons["sidebar-chat-research-main"]
+        XCTAssertTrue(studioChat.waitForExistence(timeout: 8))
+        XCTAssertTrue(olderChat.waitForExistence(timeout: 8))
+        XCTAssertFalse(researchChat.exists)
+        XCTAssertFalse(app.buttons["sidebar-chat-research-shared-folder"].exists)
+        XCTAssertFalse(app.buttons["sidebar-chat-unassigned-other"].exists)
+        XCTAssertFalse(app.staticTexts["Reply from Studio."].exists)
+        capture(app, "Chats in the Studio project")
+        studioChat.tap()
+        XCTAssertTrue(app.staticTexts["Reply from Studio."].waitForExistence(timeout: 8))
+        capture(app, "Opened the Studio briefing")
 
-        openProjectPicker(app)
+        back(app)
+        XCTAssertTrue(olderChat.waitForExistence(timeout: 6))
+        olderChat.tap()
+        XCTAssertTrue(app.staticTexts["Reply from the earlier studio chat."].waitForExistence(timeout: 8))
+        back(app)
+        XCTAssertTrue(olderChat.waitForExistence(timeout: 6))
+        back(app)
         let research = app.buttons["codex-project-research"]
         XCTAssertTrue(research.waitForExistence(timeout: 6))
         research.tap()
-        XCTAssertTrue(app.staticTexts["Reply from Research."].waitForExistence(timeout: 6))
-        capture(app, "Switched to Research on the same host")
+        XCTAssertTrue(researchChat.waitForExistence(timeout: 8))
+        XCTAssertFalse(studioChat.exists)
+        researchChat.tap()
+        XCTAssertTrue(app.staticTexts["Reply from Research."].waitForExistence(timeout: 8))
+        capture(app, "Opened a Research chat on the same host")
 
-        openProjectPicker(app)
+        back(app)
+        XCTAssertTrue(researchChat.waitForExistence(timeout: 6))
+        back(app)
         let add = app.buttons["codex-add-project"]
         XCTAssertTrue(add.waitForExistence(timeout: 6))
         add.tap()
@@ -45,10 +71,11 @@ final class CodexProjectsUITests: XCTestCase {
         let added = app.buttons["codex-project-fieldwork"]
         XCTAssertTrue(added.waitForExistence(timeout: 6))
         added.tap()
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "codex-composer").firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.navigationBars["Fieldwork"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["new-chat"].exists)
         capture(app, "Newly registered Codex project ready for a chat")
 
-        openProjectPicker(app)
+        back(app)
         XCTAssertTrue(added.waitForExistence(timeout: 6))
         added.press(forDuration: 1)
         app.buttons["Rename"].tap()
@@ -63,9 +90,6 @@ final class CodexProjectsUITests: XCTestCase {
                                                 object: added)
         XCTAssertEqual(XCTWaiter.wait(for: [renamed], timeout: 8), .completed)
 
-        selectedStudio.tap()
-        XCTAssertTrue(app.staticTexts["Reply from Studio."].waitForExistence(timeout: 8))
-        openProjectPicker(app)
         XCTAssertTrue(added.waitForExistence(timeout: 6))
         added.press(forDuration: 1)
         app.buttons["Remove from Codex"].tap()
@@ -74,12 +98,23 @@ final class CodexProjectsUITests: XCTestCase {
         capture(app, "Remove a Codex project registration")
         remove.tap()
         XCTAssertTrue(added.waitForNonExistence(timeout: 8))
+
+        app.terminate()
+        app.launch()
+        let agents = app.buttons["sidebar-agents"]
+        XCTAssertTrue(agents.waitForExistence(timeout: 8))
+        agents.tap()
+        XCTAssertEqual(app.buttons.matching(identifier: "open-codex-projects").count, 1)
+        XCTAssertFalse(app.buttons["Studio"].exists)
+        XCTAssertFalse(app.buttons["Research"].exists)
+        projects.tap()
+        XCTAssertTrue(selectedStudio.waitForExistence(timeout: 8))
     }
 
     @MainActor
     func testStartsProjectChatInWorktreeAndCapturesRunLocation() throws {
         continueAfterFailure = false
-        let app = try pairStudio()
+        let app = try pairHost()
         openNewChat(app)
 
         let start = app.buttons["codex-run-start"]
@@ -108,7 +143,7 @@ final class CodexProjectsUITests: XCTestCase {
     @MainActor
     func testStartsProjectChatAtAnotherRegisteredRoot() throws {
         continueAfterFailure = false
-        let app = try pairStudio()
+        let app = try pairHost()
         openNewChat(app)
         let folder = app.buttons["codex-run-folder"]
         XCTAssertTrue(folder.waitForExistence(timeout: 6))
@@ -127,7 +162,40 @@ final class CodexProjectsUITests: XCTestCase {
     }
 
     @MainActor
-    private func pairStudio(capturePairing: Bool = false) throws -> XCUIApplication {
+    func testBuild29PairingOpensProjectChatsAfterUpgrade() throws {
+        continueAfterFailure = false
+        let environment = ProcessInfo.processInfo.environment
+        guard let namespace = environment["RIPTIDE_UX_BUILD29_FIXTURE_NAMESPACE"],
+              let port = environment["RIPTIDE_UX_PROJECTS_FIXTURE_PORT"] else {
+            throw XCTSkip("Requires a Codex pairing saved by build 29 on this simulator.")
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = namespace
+        app.launchEnvironment["RIPTIDE_DEMO"] = "0"
+        app.launchEnvironment["RIPTIDE_PROJECTS_FIXTURE_URL"] = "ws://127.0.0.1:\(port)"
+        app.launch()
+
+        let agents = app.buttons["sidebar-agents"]
+        XCTAssertTrue(agents.waitForExistence(timeout: 8))
+        agents.tap()
+        let codex = app.buttons["open-codex-projects"]
+        XCTAssertTrue(codex.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons.matching(identifier: "open-codex-projects").count, 1)
+        XCTAssertFalse(app.buttons["connect-codex"].exists)
+        codex.tap()
+
+        let project = app.buttons["codex-project-studio"]
+        XCTAssertTrue(project.waitForExistence(timeout: 8))
+        project.tap()
+        let chat = app.buttons["sidebar-chat-studio-main"]
+        XCTAssertTrue(chat.waitForExistence(timeout: 8))
+        chat.tap()
+        XCTAssertTrue(app.staticTexts["Reply from Studio."].waitForExistence(timeout: 8))
+        capture(app, "Opened a saved Codex chat after upgrading from build 29")
+    }
+
+    @MainActor
+    private func pairHost() throws -> XCUIApplication {
         guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UX_PROJECTS_FIXTURE_PORT"] else {
             throw XCTSkip("Requires Host/ux_codex_projects_fixture.py.")
         }
@@ -149,33 +217,24 @@ final class CodexProjectsUITests: XCTestCase {
         token.typeText("projects-fixture-" + String(repeating: "x", count: 32))
         app.buttons["pair-submit"].tap()
 
-        let studio = app.buttons["pair-project-studio"]
-        XCTAssertTrue(studio.waitForExistence(timeout: 6))
-        if capturePairing { capture(app, "Pairing with Codex projects on one host") }
-        studio.tap()
+        XCTAssertTrue(app.buttons["codex-project-studio"].waitForExistence(timeout: 8))
         return app
     }
 
     private func openNewChat(_ app: XCUIApplication) {
-        let agents = app.buttons["sidebar-agents"]
-        XCTAssertTrue(agents.waitForExistence(timeout: 8))
-        agents.tap()
-        app.buttons["open-codex-projects"].tap()
         let studio = app.buttons["codex-project-studio"]
         XCTAssertTrue(studio.waitForExistence(timeout: 8))
         studio.tap()
-        XCTAssertTrue(app.staticTexts["Reply from Studio."].waitForExistence(timeout: 8))
-        app.buttons["codex-chat-actions"].tap()
-        app.buttons["open-side-chats"].tap()
+        XCTAssertTrue(app.buttons["sidebar-chat-studio-main"].waitForExistence(timeout: 8))
         let newChat = app.buttons["new-chat"]
         XCTAssertTrue(newChat.waitForExistence(timeout: 6))
         newChat.tap()
     }
 
-    private func openProjectPicker(_ app: XCUIApplication) {
-        app.buttons["codex-chat-actions"].tap()
-        app.buttons["workspace-search"].tap()
-        app.buttons["switcher-codex-projects"].tap()
+    private func back(_ app: XCUIApplication) {
+        let button = app.navigationBars.buttons["BackButton"]
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        button.tap()
     }
 
     private func capture(_ app: XCUIApplication, _ name: String) {

@@ -29,7 +29,7 @@ final class CodexPairingCodeUITests: XCTestCase {
         XCTAssertEqual(app.descendants(matching: .any)["pair-invitation-address"].firstMatch.value as? String, address)
         XCTAssertTrue(app.descendants(matching: .any)["pair-codex-ssh-fingerprint"].firstMatch.exists)
         XCTAssertFalse(app.secureTextFields["pair-token"].exists)
-        XCTAssertFalse(app.navigationBars["Choose a project"].exists)
+        XCTAssertFalse(app.navigationBars["Projects"].exists)
         let copy = app.buttons["pair-ssh-public-key"]
         XCTAssertTrue(copy.exists)
         capture("Codex pinned SSH pairing review", app)
@@ -38,18 +38,9 @@ final class CodexPairingCodeUITests: XCTestCase {
         guard fixturePort != nil else { return }
 
         app.buttons["pair-submit"].tap()
-        let project = app.buttons["pair-project-studio"]
-        XCTAssertTrue(project.waitForExistence(timeout: 15))
-        capture("Codex project choices after pinned SSH pairing", app)
-        project.tap()
-        XCTAssertTrue(app.buttons["sidebar-agents"].waitForExistence(timeout: 8))
-        app.terminate()
-        app.launch()
-        let agents = app.buttons["sidebar-agents"]
-        XCTAssertTrue(agents.waitForExistence(timeout: 8))
-        agents.tap()
-        app.buttons["open-codex-projects"].tap()
-        XCTAssertTrue(app.buttons["codex-project-studio"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["codex-project-studio"].waitForExistence(timeout: 15))
+        capture("Codex projects after pinned SSH pairing", app)
+        verifyPairedHostAfterRelaunch(app)
     }
 
     @MainActor
@@ -96,7 +87,7 @@ final class CodexPairingCodeUITests: XCTestCase {
         XCTAssertNotEqual(credential.value as? String, token)
         XCTAssertNotEqual(credential.value as? String, credential.placeholderValue)
         XCTAssertTrue(app.buttons["pair-submit"].isEnabled)
-        XCTAssertFalse(app.navigationBars["Choose a project"].exists)
+        XCTAssertFalse(app.navigationBars["Projects"].exists)
         XCTAssertFalse(app.buttons["sidebar-inbox"].exists)
         capture("Codex pairing review", app)
     }
@@ -132,7 +123,7 @@ final class CodexPairingCodeUITests: XCTestCase {
         XCTAssertEqual(hostAddress.value as? String, address)
         XCTAssertFalse(app.textFields["pair-address"].exists)
         XCTAssertFalse(app.secureTextFields["pair-token"].exists)
-        XCTAssertFalse(app.navigationBars["Choose a project"].exists)
+        XCTAssertFalse(app.navigationBars["Projects"].exists)
         capture("Review one-time Codex pairing", app)
 
         let submit = app.buttons["pair-submit"]
@@ -147,18 +138,13 @@ final class CodexPairingCodeUITests: XCTestCase {
             submit.tap()
         }
 
-        let studio = app.buttons["pair-project-studio"]
-        XCTAssertTrue(studio.waitForExistence(timeout: 12))
-        capture("Choose a project after verifying the Codex account", app)
-        studio.tap()
-        let pairError = app.staticTexts["pair-error"]
-        if pairError.exists {
-            XCTFail(pairError.label)
-            return
-        }
-        XCTAssertTrue(app.buttons["sidebar-agents"].waitForExistence(timeout: 8))
-        XCTAssertFalse(app.navigationBars["Choose a project"].exists)
+        XCTAssertTrue(app.buttons["codex-project-studio"].waitForExistence(timeout: 12))
+        capture("Codex projects after one-time device pairing", app)
+        verifyPairedHostAfterRelaunch(app)
+    }
 
+    @MainActor
+    private func verifyPairedHostAfterRelaunch(_ app: XCUIApplication) {
         app.terminate()
         app.launch()
         let agents = app.buttons["sidebar-agents"]

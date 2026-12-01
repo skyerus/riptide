@@ -278,7 +278,7 @@ struct CodexSavedChatScreen: View {
     private var keyboardActions: CodexKeyboardActions {
         guard workflowSheet == nil, linkedParent == nil, linkedReply == nil, promptEdit == nil,
               !showVoiceSettings, !showFollowUpSettings, chatActions.renameChat == nil, !chatActions.archivePresented,
-              !workspace.showingSwitcher, !workspace.showingCodexProjects, !workspace.showingAlerts,
+              !workspace.showingSwitcher, !workspace.showingAlerts,
               workspace.calls.presentation == nil else { return .init() }
         var keys = CodexKeyboardActions(switchChat: showSideChats)
         guard let visit = savedChatVisit else { return keys }

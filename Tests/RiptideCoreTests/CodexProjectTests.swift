@@ -47,6 +47,70 @@ struct CodexProjectTests {
         await #expect(throws: CodexLiveError.accountChanged) { try await changedEndpoint.catalog() }
     }
 
+    @Test(arguments: ["initialize", "account/read"])
+    func listsProjectChatsAfterStartupAccountNotification(before method: String) async throws {
+        let fingerprint = try await pairedFingerprint()
+        let transport = ProjectScript(notifyBefore: [method: "workspaceRoutingReady"]) { method, _ in
+            switch method {
+            case "account/read": Self.account
+            case "project/read": ["project": Self.project("r1", name: "Studio", roots: ["/studio"])]
+            case "thread/list": ["data": .array([Self.thread("own", project: "r1", cwd: "/studio")])]
+            default: nil
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/studio",
+                                     accountFingerprint: fingerprint, projectID: "r1")
+        #expect(try await client.listSavedChats().map(\.id) == ["own"])
+        await client.close()
+    }
+
+    @Test func rejectsChangedAccountAfterStartupNotification() async throws {
+        let fingerprint = try await pairedFingerprint()
+        let transport = ProjectScript(notifyBefore: ["account/read": "workspaceRoutingReady"]) { method, _ in
+            #expect(method == "account/read")
+            return ["account": ["type": "chatgpt"], "workspaceRouting": ["chatgptAccountId": "different-account"]]
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/studio",
+                                     accountFingerprint: fingerprint, projectID: "r1")
+        await #expect(throws: CodexLiveError.accountChanged) { try await client.listSavedChats() }
+    }
+
+    @Test func rejectsOtherAccountNotificationsWhileVerifyingTheAccount() async throws {
+        let fingerprint = try await pairedFingerprint()
+        let transport = ProjectScript(notifyBefore: ["account/read": "logout"]) { method, _ in
+            #expect(method == "account/read")
+            return Self.account
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/studio",
+                                     accountFingerprint: fingerprint, projectID: "r1")
+        await #expect(throws: CodexLiveError.accountChanged) { try await client.listSavedChats() }
+    }
+
+    @Test func closesProjectChatConnectionOnAccountNotificationAfterVerification() async throws {
+        let fingerprint = try await pairedFingerprint()
+        let transport = ProjectScript(notifyBefore: ["thread/list": "workspaceRoutingReady"]) { method, _ in
+            switch method {
+            case "account/read": Self.account
+            case "project/read": ["project": Self.project("r1", name: "Studio", roots: ["/studio"])]
+            case "thread/list": ["data": .array([Self.thread("own", project: "r1", cwd: "/studio")])]
+            default: nil
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/studio",
+                                     accountFingerprint: fingerprint, projectID: "r1")
+        await #expect(throws: CodexLiveError.accountChanged) { try await client.listSavedChats() }
+    }
+
+    private func pairedFingerprint() async throws -> String {
+        let client = CodexLiveClient(transport: ProjectScript { method, _ in
+            #expect(method == "account/read")
+            return Self.account
+        }, workspace: nil)
+        let fingerprint = try await client.pairingFingerprint()
+        await client.close()
+        return fingerprint
+    }
+
     @Test func startsAndOpensThreadsByProjectMembership() async throws {
         let own = Self.thread("own", project: "r1", cwd: "/studio/worktree")
         let other = Self.thread("other", project: "r2", cwd: "/studio")
@@ -55,8 +119,12 @@ struct CodexProjectTests {
             switch method {
             case "account/read": return Self.account
             case "thread/list":
-                #expect(params["projectId"] == "r1")
                 #expect(params["currentAccountOnly"] == .boolean(true))
+                if params["projectId"] == .null {
+                    #expect(params["cwd"] == .array(["/renamed-studio"]))
+                    return ["data": .array([])]
+                }
+                #expect(params["projectId"] == "r1")
                 #expect(params["cwd"] == nil)
                 return ["data": .array([own, other])]
             case "project/read":
@@ -94,6 +162,106 @@ struct CodexProjectTests {
         }, workspace: "/studio", projectID: "r1")
         #expect(try await opener.openSavedChat("own").turns.isEmpty)
         await opener.close()
+    }
+
+    @Test func combinesProjectAndOlderChatsAcrossPagesAndKeepsPinnedOrder() async throws {
+        let explicit = Self.thread("project", project: "r1", cwd: "/studio/worktree", updatedAt: 3)
+        let older = Self.thread("older", project: .null, cwd: "/second-root", updatedAt: 5)
+        let pinnedSection = JSON.string("01984de2-8f74-7c91-a3b2-5c5e937cf318")
+        let missingAssignment = Self.thread("absent", project: nil, cwd: "/studio", updatedAt: 2)
+        let another = Self.thread("another-project", project: "r2", cwd: "/studio", updatedAt: 8)
+        let stale = Self.thread("old-root", project: .null, cwd: "/stale-root", updatedAt: 6)
+        let child = Self.thread("child", project: .null, cwd: "/studio/child", updatedAt: 7)
+        let fingerprint = try await pairedFingerprint()
+        let transport = ProjectScript { method, params in
+            switch method {
+            case "account/read":
+                return Self.account
+            case "project/read":
+                #expect(params["projectId"] == "r1")
+                return ["project": Self.project("r1", name: "Studio", roots: ["/studio", "/second-root"])]
+            case "threadSection/list":
+                return ["data": .array([["id": pinnedSection]])]
+            case "thread/search":
+                return ["data": .array([older, another, stale, child, explicit, missingAssignment].map {
+                    ["thread": $0, "snippet": "found"]
+                })]
+            case "thread/list":
+                #expect(params["currentAccountOnly"] == .boolean(true))
+                if params["sectionId"] == pinnedSection {
+                    #expect(params["projectId"] == nil && params["cwd"] == nil)
+                    #expect(params["sortKey"] == "section_position")
+                    return ["data": .array([missingAssignment, another, explicit, older])]
+                }
+                if params["projectId"] == .null {
+                    #expect(params["cwd"] == .array(["/second-root", "/studio"]))
+                    if params["archived"] == .boolean(true) { return ["data": .array([older, another, stale])] }
+                    if params["cursor"] == "next" { return ["data": .array([missingAssignment, child])] }
+                    return ["data": .array([older, another, stale]), "nextCursor": "next"]
+                }
+                #expect(params["projectId"] == "r1" && params["cwd"] == nil)
+                return ["data": .array([explicit])]
+            default:
+                return nil
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/stale-root",
+                                     accountFingerprint: fingerprint, projectID: "r1")
+        #expect(try await client.listSavedChats().map(\.id) == ["older", "project", "absent"])
+        #expect(try await client.listSavedChats(maximumPages: 1).map(\.id) == ["older", "project"])
+        #expect(try await client.listSavedChats(archived: true).map(\.id) == ["older", "project"])
+        #expect(try await client.listPinnedChats()?.map(\.id) == ["absent", "project", "older"])
+        #expect(try await client.searchSavedChats("query").map(\.id) == ["older", "project", "absent"])
+        await client.close()
+    }
+
+    @Test func reopensAndRejoinsAnOlderChatWithoutAssigningItToAProject() async throws {
+        let older = Self.thread("older", project: .null, cwd: "/second-root", active: true)
+        let another = Self.thread("another-project", project: "r2", cwd: "/second-root", active: true)
+        let outside = Self.thread("outside", project: nil, cwd: "/outside", active: true)
+        let fingerprint = try await pairedFingerprint()
+        let script: @Sendable (String, JSON) throws -> JSON? = { method, params in
+            switch method {
+            case "account/read":
+                return Self.account
+            case "project/read":
+                return ["project": Self.project("r1", name: "Studio", roots: ["/studio", "/second-root"])]
+            case "thread/list":
+                #expect(params["currentAccountOnly"] == .boolean(true))
+                return ["data": .array(params["projectId"] == .null ? [older, another, outside] : [])]
+            case "thread/read":
+                return ["thread": params["threadId"] == "older" ? older : another]
+            case "thread/resume":
+                #expect(params["threadId"] == "older" && params["projectId"] == nil)
+                return ["thread": older]
+            case "thread/turns/list":
+                return ["data": .array([["id": "turn", "status": "inProgress", "items": .array([])]])]
+            default:
+                return nil
+            }
+        }
+        let saved = CodexLiveClient(transport: ProjectScript(script), workspace: "/studio",
+                                    accountFingerprint: fingerprint, projectID: "r1")
+        #expect(try await saved.openSavedChat("older").chat.id == "older")
+        await #expect(throws: CodexLiveError.wrongWorkspace) { try await saved.latestReply(in: "another-project") }
+        await saved.close()
+        let live = CodexLiveClient(transport: ProjectScript(script), workspace: "/studio",
+                                   accountFingerprint: fingerprint, projectID: "r1")
+        #expect(try await live.attach().threadID == "older")
+        await live.close()
+    }
+
+    @Test func refusesToListChatsWithoutReadingTheRegisteredProject() async throws {
+        let fingerprint = try await pairedFingerprint()
+        let transport = ProjectScript { method, _ in
+            if method == "account/read" { return Self.account }
+            #expect(method == "project/read")
+            throw ProjectScript.Refusal(code: -32602, message: "Project is unavailable.")
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/stale-root",
+                                     accountFingerprint: fingerprint, projectID: "r1")
+        await #expect(throws: CodexLiveError.rejected("Project is unavailable.")) { try await client.listSavedChats() }
+        await client.close()
     }
 
     @Test func browsesOnlyWithinTheSelectedFolderAndRefusesSymlinks() async throws {
@@ -139,9 +307,13 @@ struct CodexProjectTests {
         ["id": .string(id), "name": .string(name), "roots": .array(roots.map { ["path": .string($0)] })]
     }
 
-    private static func thread(_ id: String, project: String, cwd: String) -> JSON {
-        ["id": .string(id), "name": .string(id), "projectId": .string(project), "cwd": .string(cwd),
-         "status": ["type": "idle"]]
+    private static func thread(_ id: String, project: JSON?, cwd: String, updatedAt: Int = 1,
+                               active: Bool = false) -> JSON {
+        var thread: [String: JSON] = ["id": .string(id), "name": .string(id), "cwd": .string(cwd),
+                                      "updatedAt": .integer(updatedAt),
+                                      "status": ["type": .string(active ? "active" : "idle")]]
+        thread["projectId"] = project
+        return .object(thread)
     }
 }
 
@@ -153,10 +325,12 @@ private struct ProjectScript: JSONMessageTransport {
 
     let incoming: AsyncThrowingStream<Data, any Error>
     private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private let notifyBefore: [String: String]
     private let script: @Sendable (String, JSON) throws -> JSON?
 
-    init(_ script: @escaping @Sendable (String, JSON) throws -> JSON?) {
+    init(notifyBefore: [String: String] = [:], _ script: @escaping @Sendable (String, JSON) throws -> JSON?) {
         (incoming, output) = AsyncThrowingStream.makeStream()
+        self.notifyBefore = notifyBefore
         self.script = script
     }
 
@@ -174,6 +348,11 @@ private struct ProjectScript: JSONMessageTransport {
             response = ["id": id, "result": result]
         } catch let error as Refusal {
             response = ["id": id, "error": ["code": .integer(error.code), "message": .string(error.message)]]
+        }
+        if let reason = notifyBefore[method] {
+            let notification: JSON = ["method": "account/updated",
+                                      "params": ["authMode": "chatgpt", "planType": "plus", "reason": .string(reason)]]
+            output.yield(try JSONEncoder().encode(notification))
         }
         output.yield(try JSONEncoder().encode(response))
     }

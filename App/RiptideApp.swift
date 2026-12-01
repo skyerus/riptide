@@ -64,7 +64,7 @@ struct RiptideApp: App {
         WindowGroup {
             Group {
                 if workspace.needsFirstAgent {
-                    FirstAgentOnboarding(remotes: remotes)
+                    FirstAgentOnboarding(remotes: remotes, codexConnected: workspace.openCodexProjects)
                 } else {
                     WorkspaceNavigation(workspace: workspace)
                 }
@@ -73,7 +73,7 @@ struct RiptideApp: App {
             .preferredColorScheme(.dark)
             .tint(ChatTheme.accent)
             .sheet(isPresented: $showingCodexPairing) {
-                PairRemoteScreen(store: remotes, initialKind: .codex)
+                PairRemoteScreen(store: remotes, initialKind: .codex, codexConnected: workspace.openCodexProjects)
             }
             .onChange(of: CodexShortcutRoute.shared.pending, initial: true) {
                 if CodexShortcutRoute.shared.consume() {

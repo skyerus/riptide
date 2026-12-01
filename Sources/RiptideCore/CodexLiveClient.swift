@@ -149,7 +149,9 @@ public actor CodexLiveClient {
     private let transport: any JSONMessageTransport
     private let workspace: String?
     private let projectID: String?
+    private var projectRoots: Set<String>?
     private var catalogFingerprint: String?
+    private var verifiedAccount = false
     private var codexHome: String?
     private let accountFingerprint: String?
     private var reader: Task<Void, Never>?
@@ -212,9 +214,31 @@ public actor CodexLiveClient {
     }
 
     func matchesWorkspace(_ thread: JSON?) -> Bool {
-        if let projectID { return thread?["projectId"]?.string == projectID }
+        guard let projectID else { return matchesNewChatScope(thread) }
+        if !Self.isUnassigned(thread) { return thread?["projectId"] == .string(projectID) }
+        guard let cwd = thread?["cwd"]?.string else { return false }
+        return projectRoots?.contains(cwd) == true
+    }
+
+    private static func isUnassigned(_ thread: JSON?) -> Bool {
+        guard let thread else { return false }
+        return thread["projectId"] == nil || thread["projectId"] == .null
+    }
+
+    private func matchesNewChatScope(_ thread: JSON?) -> Bool {
+        if let projectID { return thread?["projectId"] == .string(projectID) }
         guard let workspace else { return false }
-        return thread?["cwd"]?.string == workspace
+        return thread?["cwd"] == .string(workspace)
+    }
+
+    private func loadProjectRoots() async throws {
+        guard let projectID, projectRoots == nil else { return }
+        projectRoots = Set(try await readProject(projectID).roots)
+    }
+
+    private var unassignedThreadScope: [String: JSON]? {
+        guard let projectRoots, !projectRoots.isEmpty else { return nil }
+        return ["projectId": .null, "cwd": .array(projectRoots.sorted().map(JSON.string))]
     }
 
     public func listSavedChats(maximumPages: Int = 20, archived: Bool = false) async throws -> [CodexChatSummary] {
@@ -226,6 +250,7 @@ public actor CodexLiveClient {
         if reader == nil { try await connect(experimental: true) }
         let account = try await checkedAccount()
         guard account["account"]?["type"]?.string != nil else { throw CodexLiveError.notSignedIn }
+        try await loadProjectRoots()
     }
 
     private func listChats(maximumPages: Int = 20, archived: Bool = false,
@@ -239,7 +264,23 @@ public actor CodexLiveClient {
         if let section { params["sectionId"] = .string(section) }
         if let titleQuery { params["searchTerm"] = .string(titleQuery) }
         if let attachedTo { params["attachedToThreadId"] = .string(attachedTo) }
-        return try await catalogPages("thread/list", params, maximumPages: maximumPages) { thread in
+        if section != nil, unassignedThreadScope != nil {
+            // One section query retains the server's ordering across assigned and older chats.
+            params["projectId"] = nil
+        }
+        let listed = try await listScopedChats(params, maximumPages: maximumPages, titleQuery: titleQuery, attachedTo: attachedTo)
+        guard section == nil, let unassignedThreadScope else { return listed }
+        let unassignedParams = params.merging(unassignedThreadScope) { _, replacement in replacement }
+        let unassigned = try await listScopedChats(unassignedParams, maximumPages: maximumPages,
+                                                  titleQuery: titleQuery, attachedTo: attachedTo)
+        var seen = Set<String>()
+        return (listed + unassigned).filter { seen.insert($0.id).inserted }
+            .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+    }
+
+    private func listScopedChats(_ params: [String: JSON], maximumPages: Int, titleQuery: String?,
+                                 attachedTo: String?) async throws -> [CodexChatSummary] {
+        try await catalogPages("thread/list", params, maximumPages: maximumPages) { thread in
             guard let chat = scopedChat(thread), chat.attachedToThreadID == attachedTo else { return nil }
             if let titleQuery, !chat.title.localizedCaseInsensitiveContains(titleQuery) { return nil }
             return (chat.id, chat)
@@ -453,7 +494,7 @@ public actor CodexLiveClient {
         if let approvalPolicy { params["approvalPolicy"] = .string(approvalPolicy.rawValue) }
         params["ephemeral"] = .boolean(false)
         let result = try await call("thread/start", .object(params))
-        guard let thread = result["thread"], matchesWorkspace(thread),
+        guard let thread = result["thread"], matchesNewChatScope(thread),
               params["cwd"] == nil || thread["cwd"] == params["cwd"],
               let chat = CodexChatSummary(thread) else { throw CodexLiveError.invalidResponse }
         if let approvalPolicy, result["approvalPolicy"] != .string(approvalPolicy.rawValue) {
@@ -471,6 +512,7 @@ public actor CodexLiveClient {
         if reader == nil { try await connect(experimental: true) }
         if accountFingerprint != nil { _ = try await checkedAccount() }
         let result = try await call("thread/read", ["threadId": .string(chatID), "includeTurns": .boolean(false)])
+        if Self.isUnassigned(result["thread"]) { try await loadProjectRoots() }
         guard result["thread"]?["id"]?.string == chatID,
               matchesWorkspace(result["thread"]) else { throw CodexLiveError.wrongWorkspace }
         let history = try await call("thread/turns/list", [
@@ -926,11 +968,7 @@ public actor CodexLiveClient {
     }
 
     private func checkedAccount() async throws -> JSON {
-        let reply = try await call("account/read", ["refreshToken": .boolean(false)])
-        if let accountFingerprint = accountFingerprint ?? catalogFingerprint, Self.fingerprint(reply) != accountFingerprint {
-            throw CodexLiveError.accountChanged
-        }
-        return reply
+        try await call("account/read", ["refreshToken": .boolean(false)])
     }
 
     private static func fingerprint(_ response: JSON) -> String? {
@@ -943,20 +981,29 @@ public actor CodexLiveClient {
     }
 
     public func attach() async throws -> CodexLiveTurn {
-        try await connect(experimental: false)
+        try await connect(experimental: projectID != nil)
+        if accountFingerprint != nil { _ = try await checkedAccount() }
+        try await loadProjectRoots()
 
         var params = try threadListScope()
         params["limit"] = .integer(20)
-        let listing = try await call("thread/list", .object(params))
-        guard let entries = listing["data"]?.array else { throw CodexLiveError.invalidResponse }
-        let activeThreads = entries.filter { matchesWorkspace($0) && $0["status"]?["type"] == "active" }
+        if projectID != nil { params["currentAccountOnly"] = .boolean(true) }
+        var activeThreads = try await activeChatIDs(params)
+        if let unassignedThreadScope {
+            let unassignedParams = params.merging(unassignedThreadScope) { _, replacement in replacement }
+            activeThreads.formUnion(try await activeChatIDs(unassignedParams))
+        }
         guard activeThreads.count < 2 else { throw CodexLiveError.multipleActiveThreads }
-        guard let selected = activeThreads.first?["id"]?.string else { throw CodexLiveError.noActiveTurn }
+        guard let selected = activeThreads.first else { throw CodexLiveError.noActiveTurn }
         threadID = selected
 
-        let resume = try await call("thread/resume", ["threadId": .string(selected), "excludeTurns": .boolean(true)])
-        guard resume["thread"]?["id"]?.string == selected,
-              projectID == nil || matchesWorkspace(resume["thread"]) else { throw CodexLiveError.invalidResponse }
+        let resume: JSON
+        if projectID != nil {
+            resume = try await resumeSavedThread(selected)
+        } else {
+            resume = try await call("thread/resume", ["threadId": .string(selected), "excludeTurns": .boolean(true)])
+            guard resume["thread"]?["id"]?.string == selected else { throw CodexLiveError.invalidResponse }
+        }
         let history = try await call("thread/turns/list", [
             "threadId": .string(selected), "limit": .integer(3), "itemsView": "full", "sortDirection": "desc"
         ])
@@ -978,6 +1025,15 @@ public actor CodexLiveClient {
         return CodexLiveTurn(threadID: selected, turnID: inFlight, startedAt: Self.turnStartDate(turn),
                              model: resume["model"]?.string,
                              prompt: prompt, compactions: compactions)
+    }
+
+    private func activeChatIDs(_ params: [String: JSON]) async throws -> Set<String> {
+        let listing = try await call("thread/list", .object(params))
+        guard let entries = listing["data"]?.array else { throw CodexLiveError.invalidResponse }
+        return Set(entries.compactMap { thread in
+            guard matchesWorkspace(thread), thread["status"]?["type"] == "active" else { return nil }
+            return thread["id"]?.string
+        })
     }
 
     @discardableResult
@@ -1049,7 +1105,7 @@ public actor CodexLiveClient {
             params["developerInstructions"] = "This is an isolated voice call. Do not use tools or take external actions."
             let created = try await call("thread/start", .object(params))
             guard let createdID = created["thread"]?["id"]?.string,
-                  matchesWorkspace(created["thread"]) else { throw CodexLiveError.invalidResponse }
+                  matchesNewChatScope(created["thread"]) else { throw CodexLiveError.invalidResponse }
             id = createdID
         }
         guard voiceAttempt == attempt else { throw CancellationError() }
@@ -1097,6 +1153,7 @@ public actor CodexLiveClient {
     private func resumeSavedThread(_ id: String, restoreContext: Bool = false) async throws -> JSON {
         let params: JSON = ["threadId": .string(id), "includeTurns": .boolean(false)]
         let read = try await call("thread/read", params)
+        if Self.isUnassigned(read["thread"]) { try await loadProjectRoots() }
         guard read["thread"]?["id"]?.string == id,
               matchesWorkspace(read["thread"]) else { throw CodexLiveError.wrongWorkspace }
         var resumeParams: [String: JSON] = ["threadId": .string(id), "excludeTurns": .boolean(true)]
@@ -1166,7 +1223,11 @@ public actor CodexLiveClient {
         guard let packet = try? JSONDecoder().decode(JSON.self, from: data) else { return }
         if let method = packet["method"]?.string {
             if (accountFingerprint != nil || catalogFingerprint != nil) && method == "account/updated" && packet["id"] == nil {
-                close(CodexLiveError.accountChanged)
+                // App Server can publish the initial account state before replying to the first account/read.
+                // That reply must match the pairing before any project or chat request proceeds.
+                if verifiedAccount || packet["params"]?["reason"] != "workspaceRoutingReady" {
+                    close(CodexLiveError.accountChanged)
+                }
                 return
             }
             if let projectID, let threadID, method == "thread/project/updated", packet["id"] == nil,
@@ -1234,6 +1295,14 @@ public actor CodexLiveClient {
                 }
                 request.continuation.resume(throwing: error)
             } else if let result = packet["result"] {
+                if request.method == "account/read", let expected = accountFingerprint ?? catalogFingerprint {
+                    guard Self.fingerprint(result) == expected else {
+                        close(CodexLiveError.accountChanged)
+                        request.continuation.resume(throwing: CodexLiveError.accountChanged)
+                        return
+                    }
+                    verifiedAccount = true
+                }
                 request.continuation.resume(returning: result)
             } else {
                 request.continuation.resume(throwing: CodexLiveError.invalidResponse)

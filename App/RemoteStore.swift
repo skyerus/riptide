@@ -85,11 +85,6 @@ final class RemoteStore {
         }.map(CodexProjectConnection.legacy)
     }
 
-    func projectConnection(for profile: RemoteProfile) -> CodexProjectConnection? {
-        guard profile.kind == .codex else { return nil }
-        return codexConnections.first { $0.id == (profile.codexHostID ?? profile.id) }
-    }
-
     func projectEndpoint(for connection: CodexProjectConnection,
                          verifiedFingerprint: String? = nil) throws -> CodexProjectEndpoint {
         guard let current = codexConnections.first(where: { $0.id == connection.id }),
@@ -121,14 +116,15 @@ final class RemoteStore {
         return CodexLocalEndpoint(remote: profile, bearer: credential)
     }
 
-    func pairCodexHost(_ host: CodexRemoteHost, credential: String, project: CodexProject?) throws {
-        let added = project.map { [RemoteProfile(host: host, project: $0)] } ?? []
-        let updated = profiles + added
-        let hosts = codexHosts + [host]
-        let metadata = try encodePairings(updated, hosts)
-        try KeychainToken.save(credential, for: host.id)
+    func pairCodexHost(_ host: CodexRemoteHost, credential: String) throws {
+        let existing = codexHosts.first {
+            $0.address == host.address && $0.sshHostFingerprint == host.sshHostFingerprint &&
+                $0.accountFingerprint == host.accountFingerprint
+        }
+        let hosts = existing == nil ? codexHosts + [host] : codexHosts
+        let metadata = try encodePairings(profiles, hosts)
+        try KeychainToken.save(credential, for: existing?.id ?? host.id)
         defaults.set(metadata, forKey: metadataKey)
-        profiles = updated
         codexHosts = hosts
     }
 

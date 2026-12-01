@@ -17,6 +17,7 @@ struct ChatPicker: View {
 
     let agent: WorkspaceAgent
     var attachedTo: WorkspaceVisit? = nil
+    var isProjectPage = false
     let openRoute: (WorkspaceRoute) -> Void
     @Environment(WorkspaceState.self) private var workspace
     @Environment(\.dismiss) private var dismiss
@@ -38,12 +39,31 @@ struct ChatPicker: View {
         attachedTo != nil || agent.id == WorkspaceState.localID || workspace.profile(agent.id)?.kind.chatProtocol == .codexAppServer
     }
     private var compactDetent: PresentationDetent { isCodex ? Self.codexDetent : Self.compactDetent }
+    private var usesMainChat: Bool { workspace.profile(agent.id)?.kind != .codex }
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searchRequest: SearchRequest {
         .init(query: query, catalog: catalog, revision: workspace.codexCatalogRevision(for: agent.id))
     }
 
     var body: some View {
+        if isProjectPage {
+            content.background(ChatTheme.background)
+        } else {
+            content
+                .presentationBackground(ChatTheme.background)
+                .presentationDetents([compactDetent, .large], selection: $detent)
+                .presentationContentInteraction(.scrolls)
+                .presentationDragIndicator(.visible)
+                .onChange(of: dynamicTypeSize, initial: true) {
+                    detent = dynamicTypeSize.isAccessibilitySize ? .large : compactDetent
+                }
+                .onChange(of: searching) {
+                    if searching { detent = .large }
+                }
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
                 .padding(.horizontal, ChatTheme.gutter)
@@ -61,16 +81,6 @@ struct ChatPicker: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(ChatTheme.ink)
-        .presentationBackground(ChatTheme.background)
-        .presentationDetents([compactDetent, .large], selection: $detent)
-        .presentationContentInteraction(.scrolls)
-        .presentationDragIndicator(.visible)
-        .onChange(of: dynamicTypeSize, initial: true) {
-            detent = dynamicTypeSize.isAccessibilitySize ? .large : compactDetent
-        }
-        .onChange(of: searching) {
-            if searching { detent = .large }
-        }
         .task(id: catalog) { await loadChats() }
         .task(id: searchRequest) { await searchChats(searchRequest) }
         .task(id: searchAttempt) {
@@ -93,7 +103,26 @@ struct ChatPicker: View {
             : AnyLayout(HStackLayout(spacing: 10))
 
         return VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 12) {
+            if !isProjectPage {
+                sheetHeading
+            }
+            controls {
+                searchField
+                if catalog == .current { newChatButton }
+            }
+            if isCodex {
+                Picker("Chat history", selection: $catalog) {
+                    Text("Current").tag(Catalog.current)
+                    Text("Archived").tag(Catalog.archived)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("codex-chat-catalog")
+            }
+        }
+    }
+
+    private var sheetHeading: some View {
+        HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(attachedTo != nil ? "Linked chats" : isCodex ? "Chats" : "Side chats")
                         .font(.largeTitle.bold())
@@ -116,20 +145,6 @@ struct ChatPicker: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close chats")
                 .accessibilityIdentifier("close-chats")
-            }
-
-            controls {
-                searchField
-                if catalog == .current { newChatButton }
-            }
-            if isCodex {
-                Picker("Chat history", selection: $catalog) {
-                    Text("Current").tag(Catalog.current)
-                    Text("Archived").tag(Catalog.archived)
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("codex-chat-catalog")
-            }
         }
     }
 
@@ -332,7 +347,7 @@ struct ChatPicker: View {
 
     private func chatLink(_ chat: WorkspaceVisit, status: AttentionReason?, snippet: String?, symbol: String) -> some View {
         Button {
-            if workspace.isMainChat(chat.id) { openRoute(.init(workspace: agent.id, opensMainChat: true)) }
+            if usesMainChat && workspace.isMainChat(chat.id) { openRoute(.init(workspace: agent.id, opensMainChat: true)) }
             else { openRoute(.init(workspace: agent.id, chat: chat.id.chat)) }
         } label: {
             WorkspaceRow(title: chat.title, subtitle: snippet ?? rowDetail(for: chat, status: status), symbol: symbol)
@@ -344,7 +359,7 @@ struct ChatPicker: View {
 
     private func rowDetail(for chat: WorkspaceVisit, status: AttentionReason?) -> String {
         if let status, status != .followUp { return status.title }
-        return isCodex && workspace.isMainChat(chat.id) ? "Main Chat" : ""
+        return isCodex && usesMainChat && workspace.isMainChat(chat.id) ? "Main Chat" : ""
     }
 
     @ViewBuilder
@@ -373,7 +388,7 @@ struct ChatPicker: View {
                 } else {
                     workspace.rememberCodexCatalog(chats, workspaceID: agent.id, revision: revision)
                     if attachedTo == nil {
-                        if revision == workspace.codexCatalogRevision(for: agent.id), let first = chats.first {
+                        if usesMainChat, revision == workspace.codexCatalogRevision(for: agent.id), let first = chats.first {
                             workspace.useCodexMainChat(first.id, workspaceID: agent.id)
                         }
                         await workspace.refreshCodexPins(for: agent.id, force: true)
