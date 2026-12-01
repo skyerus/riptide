@@ -100,11 +100,13 @@ class HermesExecutionRuntimeTests(unittest.TestCase):
 
     def test_connection_has_no_alternative_api_route(self):
         fixture = 'import sys, json; r=json.loads(sys.stdin.readline()); print(json.dumps({"jsonrpc":"2.0", "id":r["id"], "error":{"code":-32000}}))'
+        before_prompt = Mock()
         with tempfile.TemporaryDirectory() as workspace:
             with ACPProcess([sys.executable, "-c", fixture], workspace, lambda: False, None, None,
                             timeout=3) as client:
                 with self.assertRaisesRegex(ACPFailure, "Google sign-in is required"):
-                    client.turn(_prompt_blocks("hello"), [])
+                    client.turn(_prompt_blocks("hello"), [], before_prompt=before_prompt)
+        before_prompt.assert_not_called()
 
     def test_multimodal_prompt_uses_standard_acp_and_refuses_external_urls(self):
         content = [{"type": "text", "text": "photo"},

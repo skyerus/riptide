@@ -68,7 +68,7 @@ def run_selected_turn(agent, state):
         return None
     from agent.codex_runtime import (
         _close_codex_session, _consume_user_interrupt, _persist_projected_messages,
-        _store_codex_thread_id, _transform_codex_reply, _turn_result,
+        _stored_codex_thread_id, _store_codex_thread_id, _transform_codex_reply, _turn_result,
     )
 
     workspace, config = selection
@@ -83,14 +83,19 @@ def run_selected_turn(agent, state):
         blocks = _prompt_blocks(state.user_message)
         if context := _context(agent, state.messages):
             blocks.insert(0, {"type": "text", "text": context})
-        # A Codex thread retains its own past. After another agent runs a turn Hermes
-        # must seed a fresh Codex thread from the combined canonical transcript.
-        _close_codex_session(agent)
-        _store_codex_thread_id(agent, None)
+        def prepare_handoff():
+            # Only retire Codex after ACP accepted the workspace. The next Codex
+            # turn must seed its model-side thread from the combined transcript.
+            if _stored_codex_thread_id(agent) is not None:
+                _store_codex_thread_id(agent, None)
+                if _stored_codex_thread_id(agent) is not None:
+                    raise ACPFailure("Hermes could not save the Codex handoff.")
+            _close_codex_session(agent)
+
         attempted = True
         with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
                         output.update, _approve) as process:
-            stop_reason = process.turn(blocks, config.get("mcp_servers") or [])
+            stop_reason = process.turn(blocks, config.get("mcp_servers") or [], before_prompt=prepare_handoff)
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
     except InterruptedError:

@@ -128,7 +128,7 @@ class ACPProcess:
             return
         self.send(id=data["id"], error={"code": -32601, "message": "ACP client operation unavailable."})
 
-    def turn(self, blocks, servers):
+    def turn(self, blocks, servers, before_prompt=None):
         hello = self.call("initialize", {
             "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "Hermes ACP runtime"},
         })
@@ -138,6 +138,8 @@ class ACPProcess:
         self.session_id = session.get("sessionId")
         if not isinstance(self.session_id, str) or not self.session_id:
             raise ACPFailure("Antigravity did not open an ACP session")
+        if before_prompt is not None:
+            before_prompt()
         return self.call("session/prompt", {"sessionId": self.session_id, "prompt": blocks})["stopReason"]
 
 
