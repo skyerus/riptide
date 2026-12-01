@@ -185,7 +185,7 @@ class ProjectsFixture:
 
         async def respond(packet, delay=0, reject=False):
             method = packet["method"]
-            params = packet.get("params", {})
+            params = packet.get("params") or {}
             if delay:
                 await asyncio.sleep(delay)
             if reject:
@@ -212,7 +212,7 @@ class ProjectsFixture:
                     }))
                 if "id" not in packet:
                     continue
-                params = packet.get("params", {})
+                params = packet.get("params") or {}
                 studio_main = params.get("threadId") == "studio-main"
                 reject = self.writer_lock and studio_main and method == "thread/resume"
                 slow_details = self.slow_details and studio_main and (
