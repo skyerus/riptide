@@ -19,6 +19,7 @@ PRIVATE_FILE_GREETING = {"version": 1, "streaming": {"chunkBytes": PRIVATE_FILE_
 STAGE_ATTACHMENTS = "riptide/stageAttachments"
 FAST_RESUME = "_riptide/session/resume"
 RECENT_HISTORY = "_riptide/session/recent"
+READ_IMAGE = "_riptide/image/read"
 SESSION_OPENINGS = ("session/new", "session/load", FAST_RESUME)
 REQUESTS = {
     "initialize": {"protocolVersion", "clientCapabilities", "clientInfo"},
@@ -27,6 +28,7 @@ REQUESTS = {
     "session/load": {"sessionId", "cwd", "mcpServers"},
     FAST_RESUME: {"sessionId", "cwd", "mcpServers", "checkpoint"},
     RECENT_HISTORY: {"sessionId", "cwd"},
+    READ_IMAGE: {"sessionId", "imageId", "offset"},
     "session/prompt": {"sessionId", "prompt"},
     "_riptide/session/steer": {"sessionId", "text", "admissionId"},
     "session/cancel": {"sessionId"},
@@ -259,8 +261,9 @@ def admitted(packet, workspace, pending, session_settings=None):
             return False
         metadata = capabilities["_meta"]
         return (isinstance(metadata, dict)
-                and metadata.keys() in ({"app.riptide.assistantProgress"},
-                                        {"app.riptide.assistantProgress", "app.riptide.fastResume"})
+                and "app.riptide.assistantProgress" in metadata
+                and metadata.keys() <= {"app.riptide.assistantProgress", "app.riptide.fastResume",
+                                        "app.riptide.generatedImage"}
                 and all(value is True for value in metadata.values()))
     if method == "session/list":
         return params.get("cwd", workspace) == workspace
@@ -304,6 +307,10 @@ def admitted(packet, workspace, pending, session_settings=None):
         admission = params.get("admissionId")
         return (isinstance(text, str) and bool(text.strip()) and len(text) <= 65_536
                 and ("admissionId" not in params or isinstance(admission, str) and 0 < len(admission) <= 256))
+    if method == READ_IMAGE:
+        ref, offset = params.get("imageId"), params.get("offset")
+        return (isinstance(ref, str) and bool(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", ref))
+                and type(offset) is int and 0 <= offset < 16 * 1024 * 1024 and offset % (512 * 1024) == 0)
     if method == "session/prompt":
         blocks = params.get("prompt")
         return isinstance(blocks, list) and bool(blocks) and all(map(prompt_block, blocks))

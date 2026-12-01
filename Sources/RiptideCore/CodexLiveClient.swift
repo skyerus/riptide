@@ -69,7 +69,7 @@ public struct CodexLocalEndpoint: Sendable {
     }
 
     public func makeClient() -> CodexLiveClient {
-        let transport = RemoteWebSocketTransport(url: url, bearer: bearer)
+        let transport = RemoteWebSocketTransport(url: url, bearer: bearer, maximumMessageSize: 24 * 1024 * 1024)
         return CodexLiveClient(transport: transport, workspace: CodexProject.validPath(workspace),
                                accountFingerprint: accountFingerprint, projectID: projectID)
     }
@@ -711,6 +711,23 @@ public actor CodexLiveClient {
         let result = try await call("fs/readFile", ["path": .string(path)])
         guard let encoded = result["dataBase64"]?.string, encoded.utf8.count <= ChatAttachment.codexByteLimit * 2,
               let data = Data(base64Encoded: encoded), data.count <= ChatAttachment.codexByteLimit else {
+            throw CodexLiveError.invalidResponse
+        }
+        return data
+    }
+
+    public func readGeneratedImage(at path: String) async throws -> Data {
+        guard let codexHome, codexHome.hasPrefix("/") else { throw CodexLiveError.invalidResponse }
+        let root = URL(fileURLWithPath: codexHome).standardizedFileURL.appending(path: "generated_images")
+        let photo = URL(fileURLWithPath: path)
+        let parent = photo.deletingLastPathComponent()
+        guard photo.path == photo.standardizedFileURL.path,
+              parent.deletingLastPathComponent().path == root.path,
+              ["png", "jpg", "jpeg", "webp"].contains(photo.pathExtension.lowercased()) else {
+            throw CodexLiveError.invalidResponse
+        }
+        let result = try await call("fs/readFile", ["path": .string(path)])
+        guard let data = TranscriptPhoto.imageData(result["dataBase64"]?.string) else {
             throw CodexLiveError.invalidResponse
         }
         return data
@@ -1433,8 +1450,7 @@ public actor CodexLiveClient {
                                                   timestamp: params[starting ? "startedAtMs" : "completedAtMs"]) {
                 return .contextCompaction(turnID: turnID, compaction)
             }
-            guard !starting, item["type"] == "agentMessage",
-                  let message = CodexChatMessage(item) else { return nil }
+            guard !starting, let message = CodexChatMessage(item), message.role == .assistant else { return nil }
             return .assistantCompleted(turnID: turnID, message: message)
         default:
             return nil
@@ -1636,13 +1652,14 @@ final class RemoteWebSocketTransport: JSONMessageTransport {
     private let socket: URLSessionWebSocketTask
     private let reader: Task<Void, Never>
 
-    init(url: URL, bearer: String? = nil) {
+    init(url: URL, bearer: String? = nil, maximumMessageSize: Int = 1024 * 1024) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 12
         let session = URLSession(configuration: config, delegate: NoRemoteRedirects(), delegateQueue: nil)
         var request = URLRequest(url: url)
         if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         let socket = session.webSocketTask(with: request)
+        socket.maximumMessageSize = maximumMessageSize
         self.session = session
         self.socket = socket
         let (incoming, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()

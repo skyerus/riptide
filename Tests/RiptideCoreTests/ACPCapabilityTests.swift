@@ -63,6 +63,70 @@ struct ACPCapabilityTests {
         await client.close()
     }
 
+    @Test func generatedImageIsRestoredAndDownloadedThroughACP() async throws {
+        let id = try #require(UUID(uuidString: "1a43efcf-369c-4a75-8613-f726903c6fd9"))
+        let first = Data(repeating: 42, count: 512 * 1024)
+        let last = Data([1, 2, 3])
+        let transport = ScriptedTransport { request in
+            let requestID = try #require(request["id"])
+            switch request["method"]?.string {
+            case "initialize":
+                #expect(request["params"]?["clientCapabilities"]?["_meta"]?["app.riptide.generatedImage"] == .boolean(true))
+                return [.reply(requestID, result: ["protocolVersion": .integer(1), "agentCapabilities": [
+                    "loadSession": .boolean(true)
+                ]])]
+            case "session/load":
+                return [
+                    .notification("session/update", params: ["sessionId": "saved", "update": [
+                        "sessionUpdate": "agent_message_chunk",
+                        "_meta": ["app.riptide.generatedImage": .string(id.uuidString.lowercased())],
+                        "content": ["type": "text", "text": "Image generated on the agent host."]
+                    ]]),
+                    .notification("session/update", params: ["sessionId": "saved", "update": [
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": ["type": "text", "text": "Here is the diagram."]
+                    ]]),
+                    .reply(requestID, result: [:])
+                ]
+            case "_riptide/image/read":
+                #expect(request["params"]?["sessionId"] == "saved")
+                #expect(request["params"]?["imageId"] == .string(id.uuidString.lowercased()))
+                let offset = request["params"]?["offset"]?.integer
+                #expect(offset == 0 || offset == first.count)
+                return [.reply(requestID, result: [
+                    "data": .string((offset == 0 ? first : last).base64EncodedString()),
+                    "done": .boolean(offset != 0)
+                ])]
+            default:
+                Issue.record("Unexpected ACP request \(request)")
+                return []
+            }
+        }
+        let client = ACPClient(transport: transport, restrictedSSH: true)
+        let opened = try await client.load(sessionID: "saved", cwd: "/disposable")
+        var transcript = Transcript()
+        for event in opened.events { transcript.apply(event) }
+        #expect(transcript.entries.map(\.content) == [
+            .message(.assistant, ""), .message(.assistant, "Here is the diagram.")
+        ])
+        #expect(transcript.entries.first?.photos == [.init(name: "Generated image", source: .agentImage(id))])
+        #expect(try await client.readGeneratedImage(id, sessionID: "saved") == first + last)
+        await client.close()
+    }
+
+    @Test func generatedCodexItemsCreatePhotoOnlyAssistantMessages() throws {
+        let image = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        let item: JSON = ["type": "imageGeneration", "id": "image1", "status": "completed",
+                          "result": .string(image.base64EncodedString())]
+        let message = try #require(CodexChatMessage(item))
+        #expect(message.role == .assistant)
+        #expect(message.text.isEmpty)
+        #expect(message.photos == [.init(name: "Generated image", source: .data(image))])
+        #expect(CodexChatMessage(item, starting: true) == nil)
+        #expect(CodexChatMessage(["type": "imageGeneration", "id": "image1", "status": "failed"]) == nil)
+        #expect(CodexChatMessage(["type": "imageView", "id": "image1", "path": "/tmp/screenshot.png"]) == nil)
+    }
+
     @Test func codexStagesFilesAndSendsPhotosAsVisionInput() async throws {
         let thread: JSON = ["id": "selected", "cwd": "/disposable"]
         let photo = ChatAttachment(name: "Photo.png", data: Data([1, 2, 3]), imageMIMEType: "image/png")

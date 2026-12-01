@@ -248,6 +248,20 @@ for line in sys.stdin:
         packet["params"]["prompt"] = [{**image, "uri": "file:///example"}]
         self.assertFalse(admitted(packet, "/agent/workspace", set()))
 
+    def test_generated_image_requests_accept_only_a_reference_and_chunk_offset(self):
+        params = {"sessionId": "main", "imageId": "1a43efcf-369c-4a75-8613-f726903c6fd9", "offset": 0}
+
+        def allows(values):
+            return admitted({"jsonrpc": "2.0", "id": 1, "method": "_riptide/image/read", "params": values},
+                            "/agent/workspace", set())
+
+        self.assertTrue(allows(params))
+        self.assertTrue(allows({**params, "offset": 512 * 1024}))
+        self.assertFalse(allows({**params, "offset": 1}))
+        self.assertFalse(allows({**params, "offset": 16 * 1024 * 1024}))
+        self.assertFalse(allows({**params, "imageId": "/agent/workspace/fixture.png"}))
+        self.assertFalse(allows({**params, "path": "/agent/workspace/fixture.png"}))
+
     def test_cannot_request_extra_capabilities_or_bypass_workspace(self):
         workspace = "/agent/workspace"
         for method, params in (

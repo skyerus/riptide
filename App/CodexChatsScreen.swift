@@ -761,8 +761,9 @@ private struct CodexTranscriptMessage: View {
     var body: some View {
         if message.role == .user {
             TranscriptUserMessage(text: message.text, photos: message.photos, receipt: receipt, photoClient: photoClient)
-        } else if !message.text.isEmpty {
-            ChatMarkdown(source: message.text, streaming: message.streaming)
+        } else if !message.text.isEmpty || !message.photos.isEmpty {
+            TranscriptAssistantMessage(text: message.text, photos: message.photos,
+                                       streaming: message.streaming, photoClient: photoClient)
         }
     }
 }

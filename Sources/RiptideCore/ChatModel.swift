@@ -51,6 +51,14 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
         let text: String
     }
 
+    fileprivate var assistantSummary: String? {
+        guard case .message(.assistant, let text) = content else { return nil }
+        if text.isEmpty, photos.contains(where: { if case .agentImage = $0.source { true } else { false } }) {
+            return "Image generated on the agent host."
+        }
+        return text
+    }
+
     fileprivate var messageKey: MessageKey? {
         guard !isAssistantProgress, case .message(let role, let text) = content else { return nil }
         return MessageKey(role: role, text: text)
@@ -99,14 +107,12 @@ public struct Transcript: Equatable, Sendable {
     }
 
     fileprivate var latestAssistantText: String? {
-        guard let entry = lastMessage(includingProgress: false),
-              case .message(.assistant, let text) = entry.content else { return nil }
-        return text
+        lastMessage(includingProgress: false)?.assistantSummary
     }
 
     fileprivate func containsReplyPreview(_ preview: String) -> Bool {
         entries.reversed().contains { entry in
-            guard !entry.isAssistantProgress, case .message(.assistant, let text) = entry.content else { return false }
+            guard !entry.isAssistantProgress, let text = entry.assistantSummary else { return false }
             return WorkspaceAttention.preview(text) == preview
         }
     }
@@ -114,12 +120,12 @@ public struct Transcript: Equatable, Sendable {
     fileprivate mutating func adoptReplyPreview(_ preview: ChatEntry, complete: Bool, keepFullText: Bool = false) -> Bool {
         guard case .message(.assistant, let excerpt) = preview.content,
               let index = entries.lastIndex(where: { $0.isConversationMessage }),
-              case .message(.assistant, let text) = entries[index].content else { return false }
+              let text = entries[index].assistantSummary else { return false }
         if complete {
             guard text == excerpt || (keepFullText && text.unicodeScalars.count == 8192 && excerpt.hasPrefix(text)) else {
                 return false
             }
-            if keepFullText { entries[index].content = preview.content }
+            if keepFullText && text != excerpt { entries[index].content = preview.content }
         } else if WorkspaceAttention.preview(text) != excerpt { return false }
         entries[index].id = preview.id
         return true
@@ -137,7 +143,7 @@ public struct Transcript: Equatable, Sendable {
         // Recent history is a bounded list of messages that can overlap the cached tail.
         let anchor = recent.entries.lastIndex { entry in
             if let id = entry.messageID, messageIndices[id] != nil { return true }
-            return entries.contains { $0.messageID == nil && $0.content == entry.content }
+            return entries.contains { $0.messageID == nil && $0.content == entry.content && $0.photos == entry.photos }
         }
         let afterAnchor = anchor.map { recent.entries.index(after: $0) } ?? recent.entries.startIndex
         let lastStoredRow = messageIndices.keys.compactMap(Int64.init).max()
@@ -148,7 +154,12 @@ public struct Transcript: Equatable, Sendable {
                 if let row = Int64(id), let lastStoredRow, row <= lastStoredRow { continue }
             }
             openMessage = nil
-            apply(.message(sessionID: sessionID, messageID: entry.messageID, role: role, text: text))
+            if !text.isEmpty || entry.photos.isEmpty {
+                apply(.message(sessionID: sessionID, messageID: entry.messageID, role: role, text: text))
+            }
+            for photo in entry.photos {
+                apply(.photo(sessionID: sessionID, messageID: entry.messageID, role: role, photo: photo))
+            }
         }
     }
 
@@ -293,6 +304,20 @@ public struct Transcript: Equatable, Sendable {
                let latestPromptIndex, messageIndex > latestPromptIndex {
                 markPromptSeen()
             }
+        case .photo(_, let messageID, let role, let photo):
+            if let messageID, let index = messageIndices[messageID],
+               case .message(let existingRole, _) = entries[index].content, existingRole == role {
+                if !entries[index].photos.contains(photo) { entries[index].photos.append(photo) }
+            } else {
+                let index = entries.count
+                if let messageID { messageIndices[messageID] = index }
+                if role == .user { latestPromptIndex = index }
+                entries.append(ChatEntry(messageID: messageID, content: .message(role, ""), photos: [photo],
+                                         receipt: role == .user ? .delivered : nil))
+            }
+            // ID-less images are complete blocks. The next text chunk starts its own message.
+            openMessage = nil
+            if role == .assistant { markPromptSeen() }
         case .assistantProgress(_, let messageID, let text):
             let index = messageIndices[messageID] ?? entries.endIndex
             let entry = ChatEntry(messageID: messageID, content: .message(.assistant, text), isAssistantProgress: true)
@@ -457,13 +482,14 @@ public final class AgentChatModel {
             case .replyTimedOut:
                 replyTimedOut = true
                 queuePaused = !queuedMessages.isEmpty
-            case .message(_, _, .user, _) where submittingPrompt:
+            case .message(_, _, .user, _) where submittingPrompt,
+                 .photo(_, _, .user, _) where submittingPrompt:
                 transcript.acknowledgePrompt()
             case .assistantProgress where !working:
                 break
             case .assistantProgress:
                 transcript.apply(event)
-            case .message, .tool, .agentActivity, .contextCompaction:
+            case .message, .photo, .tool, .agentActivity, .contextCompaction:
                 transcript.apply(event)
             case .plan(_, let steps):
                 transcript.apply(event)
@@ -1250,12 +1276,17 @@ public final class AgentChatModel {
         }
     }
 
+    public func readGeneratedImage(_ imageID: UUID, in sessionID: String) async throws -> Data {
+        guard let client, chats[sessionID]?.loaded == true else { throw ACPError.disconnected }
+        return try await client.readGeneratedImage(imageID, sessionID: sessionID)
+    }
+
     private func receiveLive(_ event: ACPEvent) {
         let sessionID = event.sessionID
         if case .agentActivity = event, chats[sessionID]?.transcript.hasUnseenPrompt != true { return }
         chats[sessionID, default: ChatState()].receive(event)
         switch event {
-        case .message, .assistantProgress:
+        case .message, .photo, .assistantProgress:
             attachmentDeliveries.removeValue(forKey: sessionID)?()
         case .turnActivity:
             recordWorkingState(sessionID)

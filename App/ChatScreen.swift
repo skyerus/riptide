@@ -416,10 +416,11 @@ struct ChatScreen: View {
                         TranscriptUserMessage(text: text, photos: entry.photos,
                                               receipt: entry.id == latestUserMessageID ? entry.receipt : nil)
                     case .message(.assistant, let text):
-                        ChatMarkdown(
-                            source: text,
+                        TranscriptAssistantMessage(
+                            text: text, photos: entry.photos,
                             streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
                                 chat.transcript.latestAssistantEntryID == entry.id,
+                            imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
                             openLink: { openURL($0) }
                         )
                     case .tool(let activity):

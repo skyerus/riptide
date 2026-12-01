@@ -52,6 +52,7 @@ public struct PermissionRequest: Identifiable, Sendable, Equatable {
 
 public enum ACPEvent: Sendable, Equatable {
     case message(sessionID: String, messageID: String?, role: ChatRole, text: String)
+    case photo(sessionID: String, messageID: String?, role: ChatRole, photo: TranscriptPhoto)
     case assistantProgress(sessionID: String, messageID: String, text: String)
     case agentActivity(sessionID: String)
     case turnActivity(sessionID: String, working: Bool, steerAdmissionID: String?)
@@ -66,7 +67,7 @@ public enum ACPEvent: Sendable, Equatable {
 
     var sessionID: String {
         switch self {
-        case .message(let sessionID, _, _, _), .assistantProgress(let sessionID, _, _),
+        case .message(let sessionID, _, _, _), .photo(let sessionID, _, _, _), .assistantProgress(let sessionID, _, _),
              .tool(let sessionID, _), .configOptions(let sessionID, _),
              .context(let sessionID, _), .permissionClosed(let sessionID, _), .plan(let sessionID, _),
              .agentActivity(let sessionID), .turnActivity(let sessionID, _, _), .replyTimedOut(let sessionID),
@@ -294,6 +295,27 @@ public actor ACPClient {
         updates.compactMap { event($0, sessionID: sessionID, replaying: true) }
     }
 
+    func readGeneratedImage(_ imageID: UUID, sessionID: String) async throws -> Data {
+        let chunkSize = 512 * 1024
+        var bytes = Data()
+        repeat {
+            try Task.checkCancellation()
+            let result = try await call("_riptide/image/read", [
+                "sessionId": .string(sessionID), "imageId": .string(imageID.uuidString.lowercased()),
+                "offset": .integer(bytes.count)
+            ])
+            guard let encoded = result["data"]?.string, encoded.utf8.count <= ((chunkSize + 2) / 3) * 4,
+                  let chunk = Data(base64Encoded: encoded), !chunk.isEmpty, chunk.count <= chunkSize,
+                  case .boolean(let done)? = result["done"], done || chunk.count == chunkSize,
+                  bytes.count <= TranscriptPhoto.generatedImageByteLimit - chunk.count else {
+                throw ACPError.malformedResponse
+            }
+            bytes.append(chunk)
+            if done { return bytes }
+        } while bytes.count < TranscriptPhoto.generatedImageByteLimit
+        throw ACPError.malformedResponse
+    }
+
     public func setConfigOption(sessionID: String, configID: String, value: String,
                                 isBoolean: Bool = false) async throws -> [SessionConfigOption] {
         _ = try await initialize()
@@ -482,13 +504,17 @@ public actor ACPClient {
                 guard reply["protocolVersion"] == .integer(1) else { throw ACPError.protocolVersion }
                 return reply["agentCapabilities"] ?? [:]
             }
-            let progress: [String: JSON] = ["_meta": ["app.riptide.assistantProgress": .boolean(true)]]
-            var preferred = usesLegacyRiptideExtensions ? progress : [:]
-            if usesLegacyRiptideExtensions && restrictedSSH && requestsFastResume {
-                preferred["_meta"] = ["app.riptide.assistantProgress": .boolean(true),
-                                      "app.riptide.fastResume": .boolean(true)]
+            var metadata: [String: JSON] = [:]
+            if usesLegacyRiptideExtensions {
+                metadata["app.riptide.assistantProgress"] = .boolean(true)
+                if restrictedSSH && requestsFastResume { metadata["app.riptide.fastResume"] = .boolean(true) }
             }
+            let preferred: [String: JSON] = metadata.isEmpty ? [:] : ["_meta": .object(metadata)]
             var modern = preferred
+            if usesLegacyRiptideExtensions {
+                metadata["app.riptide.generatedImage"] = .boolean(true)
+                modern["_meta"] = .object(metadata)
+            }
             modern["session"] = ["configOptions": ["boolean": [:]]]
             do {
                 return try await negotiate(capabilities: .object(modern))
@@ -503,7 +529,7 @@ public actor ACPClient {
                 catch ACPError.invalidParameters {}
             }
             do {
-                return try await negotiate(capabilities: .object(progress))
+                return try await negotiate(capabilities: ["_meta": ["app.riptide.assistantProgress": .boolean(true)]])
             } catch ACPError.invalidParameters {
                 return try await negotiate(capabilities: [:])
             }
@@ -634,9 +660,21 @@ public actor ACPClient {
             guard let steps = update["entries"]?.array else { return nil }
             return .plan(sessionID: sessionID, steps: steps.prefix(24).compactMap { TurnPlanStep($0) })
         case "agent_message_chunk", "user_message_chunk":
-            guard update["content"]?["type"] == "text", let text = update["content"]?["text"]?.string else { return nil }
             let role: ChatRole = update["sessionUpdate"] == "agent_message_chunk" ? .assistant : .user
             let messageID = update["messageId"]?.string
+            if role == .assistant,
+               let rawID = update["_meta"]?["app.riptide.generatedImage"]?.string, let id = UUID(uuidString: rawID) {
+                return .photo(sessionID: sessionID, messageID: "image-\(id.uuidString)", role: role,
+                              photo: TranscriptPhoto(name: "Generated image", source: .agentImage(id)))
+            }
+            let content = update["content"]
+            if content?["type"] == "image",
+               let mimeType = content?["mimeType"]?.string, mimeType.hasPrefix("image/"),
+               let bytes = TranscriptPhoto.imageData(content?["data"]?.string) {
+                return .photo(sessionID: sessionID, messageID: messageID, role: role,
+                              photo: TranscriptPhoto(name: role == .assistant ? "Generated image" : "Photo", source: .data(bytes)))
+            }
+            guard content?["type"] == "text", let text = content?["text"]?.string else { return nil }
             if replaying, role == .assistant, messageID == nil, let compaction = ContextCompaction(legacyRecord: text) {
                 return .contextCompaction(sessionID: sessionID, compaction)
             }

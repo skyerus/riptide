@@ -1,0 +1,532 @@
+diff --git a/acp_adapter/gateway_reply.py b/acp_adapter/gateway_reply.py
+index cf2e216..a212433 100644
+--- a/acp_adapter/gateway_reply.py
++++ b/acp_adapter/gateway_reply.py
+@@ -48,7 +48,12 @@ class GatewayReplyMixin:
+         call it left open (blocked by a guard, an approval denied) ends ``failed``, as the in-process agent
+         flushed them at turn end. Shared by ``message.complete`` and a retry's terminal receipt."""
+         self._codex_stream_messages.pop(aid, None)
++        from agent.riptide_generated_image import IMAGE_NOTICE
+         remainder = self._final_remainder(aid, payload)
++        if aid in self._image_admissions:
++            self._image_admissions.discard(aid)
++            if remainder == IMAGE_NOTICE:
++                remainder = ""
+         if remainder and self._conn:
+             await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, remainder))
+         self._end_message(sid)
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index aec662a..a1a7d11 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -21,6 +21,7 @@ from hermes_cli.gateway_client import GatewayClientError, connect_gateway
+ from hermes_constants import get_hermes_home
+ from acp_adapter.gateway_reply import GatewayReplyMixin, _text
+ from acp_adapter.session import _translate_acp_cwd, _normalize_cwd_for_compare
++from agent.riptide_generated_image import GENERATED_IMAGE, IMAGE_NOTICE, image_id, read_image_chunk, stored_image_id
+ from agent.transports.codex_event_projector import ASSISTANT_PROGRESS, legacy_image_generation_notice
+
+ logger = logging.getLogger(__name__)
+@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
+ _RIPTIDE_FAST_RESUME = "app.riptide.fastResume"
+
+
+-def _history_checkpoint(rows, checkpoint):
++def _history_checkpoint(rows, checkpoint, generated_images=False):
+     """Only append deltas after an exact stored prefix and at a turn boundary."""
+     digest = hashlib.sha256()
+     count = checkpoint.get("rows", -1)
+@@ -42,6 +43,8 @@ def _history_checkpoint(rows, checkpoint):
+             if notice := legacy_image_generation_notice(text):
+                 row = {**row, "content": notice}
+         digest.update(json.dumps(row, sort_keys=True, separators=(",", ":")).encode())
++        if generated_images and stored_image_id(row):
++            digest.update(b"\0generated-image")
+         digest.update(b"\n")
+     result = {"rows": len(rows), "digest": digest.hexdigest()}
+     reused = reused or (count == len(rows) and result["digest"] == expected)
+@@ -151,6 +154,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         self._riptide_client = False
+         self._riptide_turns = {}
+         self._assistant_progress = False
++        self._generated_images = False
++        self._image_admissions = set()
+         self._riptide_fast_resume = False
+         self._codex_stream_messages = {}
+         from hermes_cli.gateway_mutations import PreparedMutations
+@@ -183,6 +188,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             self._riptide_client = isinstance(client_info, dict) and client_info.get("name") == "riptide"
+             capabilities = params.get("clientCapabilities") if isinstance(params, dict) else None
+             metadata = capabilities.get("_meta") if isinstance(capabilities, dict) else None
++            self._generated_images = isinstance(metadata, dict) and metadata.get(GENERATED_IMAGE) is True
+             self._assistant_progress = isinstance(metadata, dict) and metadata.get(ASSISTANT_PROGRESS) is True
+             self._riptide_fast_resume = isinstance(metadata, dict) and metadata.get(_RIPTIDE_FAST_RESUME) is True
+
+@@ -199,6 +205,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             auth_methods=build_auth_methods())
+
+     async def ext_method(self, method, params):
++        if method == "riptide/image/read" and self._generated_images:
++            return await self._read_generated_image(params)
+         if self._riptide_fast_resume:
+             if method == "riptide/session/recent":
+                 return await self._riptide_recent_history(params)
+@@ -260,6 +268,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             raise acp.RequestError.invalid_params()
+         return info
+
++    async def _read_generated_image(self, params):
++        if set(params) != {"sessionId", "imageId", "offset"} or not isinstance(params["sessionId"], str):
++            raise acp.RequestError.invalid_params()
++        sid = self._held_session(params["sessionId"])
++        ref = image_id(params["imageId"])
++        if not ref or ref not in self._snapshots[sid].get("_image_refs", ()):
++            raise acp.RequestError.invalid_params()
++        try:
++            return await asyncio.to_thread(read_image_chunk, self._home, ref, params["offset"])
++        except (OSError, ValueError) as exc:
++            raise acp.RequestError.invalid_params() from exc
++
+     async def _riptide_recent_history(self, params):
+         from acp_adapter.catalog import logical_session_id
+         if (set(params) != {"sessionId", "cwd"} or not isinstance(params["sessionId"], str)
+@@ -275,8 +295,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             role, text = row.get("role"), row.get("text")
+             if row.get("row_kind") == "message" and role in ("user", "assistant") and isinstance(text, str):
+                 kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
+-                updates.append({"sessionUpdate": kind, "messageId": str(row["row_id"]),
+-                                "content": {"type": "text", "text": text[:8192]}})
++                update = {"sessionUpdate": kind, "messageId": str(row["row_id"]),
++                          "content": {"type": "text", "text": text[:8192]}}
++                if self._generated_images and role == "assistant" and (ref := stored_image_id(row)):
++                    update["_meta"] = {GENERATED_IMAGE: ref}
++                updates.append(update)
+         return {"updates": updates}
+
+     async def _riptide_resume(self, params):
+@@ -361,6 +384,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         enforces Accept Edits / Don't Ask (#141338 ACP-7)."""
+         async with self._changed:  # its pending rows and controls may settle or block a waiter
+             previous = self._snapshots.get(session_id, {})
++            if self._generated_images:
++                refs = {ref for row in snapshot.get("messages", ())
++                        if row.get("role") == "assistant" and (ref := stored_image_id(row))}
++                if previous.get("replay_epoch") == snapshot.get("replay_epoch"):
++                    refs.update(previous.get("_image_refs", ()))
++                snapshot["_image_refs"] = refs
+             self._snapshots[session_id] = snapshot
+             if resumes is not None:
+                 self._adopted[session_id] = resumes
+@@ -578,12 +607,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                         if not (isinstance(meta := message.get("display_metadata"), dict)
+                                 and meta.get(ASSISTANT_PROGRESS) is True)]
+             if riptide_checkpoint is None:
+-                for update in _history_replay_updates(live):
++                for update in _history_replay_updates(live, generated_images=self._generated_images):
+                     await self._conn.session_update(session_id=held_id, update=update)
+             else:
+-                checkpoint, reuse = await asyncio.to_thread(_history_checkpoint, live, riptide_checkpoint)
++                checkpoint, reuse = await asyncio.to_thread(_history_checkpoint, live, riptide_checkpoint, self._generated_images)
+                 start = riptide_checkpoint["rows"] if reuse else 0
+-                for update in _history_replay_updates(live[start:]):
++                for update in _history_replay_updates(live[start:], generated_images=self._generated_images):
+                     await self._conn.ext_notification("riptide/session/history", {
+                         "sessionId": held_id, "update": _riptide_history_update(update)})
+                 history = {"riptide_history": {"checkpoint": checkpoint, "reuseHistory": reuse}}
+@@ -1225,6 +1254,14 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         if kind in {"tool.start", "tool.complete"}:
+             await self._project_tool(kind, sid, editor_id, aid, payload)
+             return
++        if kind == "message.image":
++            if self._generated_images and self._conn and aid and (ref := image_id(payload.get("id"))):
++                self._snapshots[sid].setdefault("_image_refs", set()).add(ref)
++                self._image_admissions.add(aid)
++                update = acp.update_agent_message_text(IMAGE_NOTICE)
++                update.field_meta = {GENERATED_IMAGE: ref}
++                await self._conn.session_update(session_id=editor_id, update=update)
++            return
+         if kind == "message.delta":
+             text = _text(payload)
+             item_id = payload.get("codex_item_id") if self._assistant_progress else None
+@@ -1255,6 +1292,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         elif kind == "message.complete":
+             self._codex_stream_messages.pop(aid, None)
+             if aid in self._settling or aid in self._receipted:
++                self._image_admissions.discard(aid)
+                 # A retry's terminal receipt claimed this reply; it is shown once, from there.
+                 self._streamed.pop(aid, None)
+                 self._segments.pop(aid, None)
+diff --git a/acp_adapter/server.py b/acp_adapter/server.py
+index 3f546bc..6ea286b 100644
+--- a/acp_adapter/server.py
++++ b/acp_adapter/server.py
+@@ -40,6 +40,7 @@ from acp_adapter.session import SessionManager, SessionState, _expand_acp_enable
+ from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
+ from agent.context_compressor import (COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor)
+ from agent.transports.codex_event_projector import is_legacy_image_view_text, legacy_image_generation_notice
++from agent.riptide_generated_image import GENERATED_IMAGE, stored_image_id
+ from agent.turn_failure_copy import (
+     CONTENT_REFUSED_DISPLAY_KIND, CONTENT_REFUSED_METADATA_KEY, CONTENT_REFUSED_NOTICE)
+ from agent.interrupt_compat import request_hard_interrupt
+@@ -116,7 +117,7 @@ def _history_tool_call_name_args(tool_call: dict[str, Any]) -> tuple[str, dict[s
+     return name, coerce_tool_args(raw_args)
+
+
+-def _history_message_chunk(role: str, message: dict[str, Any]) -> UserMessageChunk | AgentMessageChunk | None:
++def _history_message_chunk(role: str, message: dict[str, Any], *, generated_images=False) -> UserMessageChunk | AgentMessageChunk | None:
+     text = _flatten_history_text(message.get("content"))
+     if not text or (role == "assistant" and is_legacy_image_view_text(text)):
+         return None
+@@ -125,7 +126,8 @@ def _history_message_chunk(role: str, message: dict[str, Any]) -> UserMessageChu
+     cls, session_update = _HISTORY_CHUNK_TYPES[role]
+     return cls(
+         session_update=session_update, content=TextContentBlock(type="text", text=text),
+-        field_meta=_history_summary_meta(message, text),
++        field_meta=({GENERATED_IMAGE: ref} if generated_images and role == "assistant" and (ref := stored_image_id(message))
++                    else _history_summary_meta(message, text)),
+     )
+
+
+@@ -166,7 +168,7 @@ def _user_history_updates(message: dict[str, Any]):
+         yield chunk
+
+
+-def _history_replay_updates(history: list[dict[str, Any]]):
++def _history_replay_updates(history: list[dict[str, Any]], *, generated_images=False):
+     """Yield ACP session updates that reconstruct a persisted transcript, in order: user/assistant
+     text (with compaction ``_meta``), assistant thoughts, and tool-call start/complete pairs
+     (``todo`` results also re-emit the plan)."""
+@@ -179,7 +181,7 @@ def _history_replay_updates(history: list[dict[str, Any]]):
+             thought = _history_reasoning_text(message)
+             if thought:
+                 yield acp.update_agent_thought_text(thought)
+-            if (chunk := _history_message_chunk(role, message)) is not None:
++            if (chunk := _history_message_chunk(role, message, generated_images=generated_images)) is not None:
+                 yield chunk
+             tool_calls = message.get("tool_calls")
+             for tool_call in tool_calls if isinstance(tool_calls, list) else ():
+diff --git a/agent/codex_runtime.py b/agent/codex_runtime.py
+index f1e2155..54618ac 100644
+--- a/agent/codex_runtime.py
++++ b/agent/codex_runtime.py
+@@ -500,6 +500,8 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
+     handlers: dict[str, Callable[[dict], None]] = {
+         method: functools.partial(_fire_delta, attr=attr) for method, attr in _CODEX_TEXT_DELTA_METHODS
+     }
++    handlers["riptide/image/generated"] = lambda p: agent_cb(
++        "codex_generated_image_callback", "Codex generated image callback raised", args=(p["id"],))
+     handlers["item/started"] = lambda p: _on_item(p, completed=False)
+     handlers["item/completed"] = lambda p: _on_item(p, completed=True)
+
+@@ -829,8 +831,9 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
+     final_row = next((m for m in reversed(rows) if m.get("content") == turn.final_text), None)
+     if transformed and final_row is not None:
+         final_row["content"] = final
++    from agent.riptide_generated_image import stored_image_id
+     for message in rows if held else ():
+-        if message is not final_row and not message.get("display_kind"):
++        if message is not final_row and not message.get("display_kind") and not stored_image_id(message):
+             message["display_kind"] = "hidden"
+     return {"final_response": final, "response_transformed": transformed,
+             "pre_transform_response": public_pre_transform(agent, pre_transform)}
+diff --git a/agent/riptide_generated_image.py b/agent/riptide_generated_image.py
+new file mode 100644
+index 0000000..c92657f
+--- /dev/null
++++ b/agent/riptide_generated_image.py
+@@ -0,0 +1,104 @@
++"""Private, bounded image results stored outside Hermes' text transcript."""
++import base64
++import binascii
++import os
++from pathlib import Path
++import re
++import stat
++import uuid
++
++from hermes_cli.gateway_runtime import gateway_profile_home
++from hermes_constants import get_hermes_home
++
++GENERATED_IMAGE = "app.riptide.generatedImage"
++IMAGE_NOTICE = "Image generated on the agent host."
++IMAGE_LIMIT = 16 * 1024 * 1024
++IMAGE_CHUNK_SIZE = 512 * 1024
++_ID_PATTERN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
++
++
++def image_id(value):
++    return value if isinstance(value, str) and _ID_PATTERN.fullmatch(value) else None
++
++
++def stored_image_id(row):
++    metadata = row.get("display_metadata")
++    return image_id(metadata.get(GENERATED_IMAGE)) if isinstance(metadata, dict) else None
++
++
++def _directory(home):
++    return Path(home) / "riptide-generated-images"
++
++
++def _is_image(data):
++    return (data.startswith((b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", b"\xff\xd8\xff"))
++            or data[:4] == b"RIFF" and data[8:12] == b"WEBP")
++
++
++def _open_file(path):
++    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
++    try:
++        if not stat.S_ISREG(os.fstat(fd).st_mode):
++            raise ValueError("Image is not a file")
++        return os.fdopen(fd, "rb")
++    except BaseException:
++        os.close(fd)
++        raise
++
++
++def _from_codex_file(saved_path, codex_home):
++    if not isinstance(saved_path, str) or not Path(saved_path).is_absolute():
++        return b""
++    home = codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex"
++    root = (Path(home).expanduser() / "generated_images").resolve()
++    path = Path(saved_path)
++    if path.parent.resolve().parent != root:
++        return b""
++    with _open_file(path) as file:
++        return file.read(IMAGE_LIMIT + 1)
++
++
++def stage_image(item, codex_home):
++    """Keep only completed raster output from the Codex runtime, scoped to this Hermes profile."""
++    encoded = item.get("result")
++    data = b""
++    if isinstance(encoded, str) and len(encoded) <= (IMAGE_LIMIT + 2) // 3 * 4:
++        try:
++            data = base64.b64decode(encoded, validate=True)
++        except (ValueError, binascii.Error):
++            pass
++    try:
++        if not _is_image(data):
++            data = _from_codex_file(item.get("savedPath"), codex_home)
++        if not _is_image(data) or len(data) > IMAGE_LIMIT:
++            return None
++        directory = _directory(gateway_profile_home(get_hermes_home()))
++        directory.mkdir(mode=0o700, exist_ok=True)
++        ref = str(uuid.uuid4())
++        path = directory / ref
++        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++        try:
++            with os.fdopen(fd, "wb") as file:
++                file.write(data)
++        except OSError:
++            path.unlink(missing_ok=True)
++            raise
++        return ref
++    except (OSError, ValueError, RuntimeError):
++        return None
++
++
++def read_image_chunk(home, ref, offset):
++    if (not image_id(ref) or type(offset) is not int or offset < 0
++            or offset >= IMAGE_LIMIT or offset % IMAGE_CHUNK_SIZE):
++        raise ValueError("Invalid image request")
++    with _open_file(_directory(home) / ref) as file:
++        size = os.fstat(file.fileno()).st_size
++        if not offset < size <= IMAGE_LIMIT:
++            raise ValueError("Image is unavailable")
++        file.seek(offset)
++        count = min(size - offset, IMAGE_CHUNK_SIZE)
++        data = file.read(count)
++        if len(data) != count:
++            raise ValueError("Image is unavailable")
++    return {"data": base64.b64encode(data).decode("ascii"), "done": offset + count == size}
+diff --git a/agent/transports/codex_app_server_session.py b/agent/transports/codex_app_server_session.py
+index 3566887..5f4525e 100644
+--- a/agent/transports/codex_app_server_session.py
++++ b/agent/transports/codex_app_server_session.py
+@@ -439,6 +439,11 @@ class CodexAppServerSession:
+         _apply_accounting_notification(result, note)
+         self._track_pending_file_change(note)
+         projection = projector.project(note)
++        if projection.generated_image and self._on_event is not None:
++            try:
++                self._on_event({"method": "riptide/image/generated", "params": {"id": projection.generated_image}})
++            except Exception:
++                logger.debug("generated image callback raised", exc_info=True)
+         if projection.messages:
+             result.projected_messages.extend(projection.messages)
+         if projection.is_tool_iteration:
+@@ -501,7 +506,7 @@ class CodexAppServerSession:
+         post_tool_quiet_timeout: float, max_turn_duration: float,
+     ) -> None:
+         """Drive an accepted ``turn/start`` to completion: quiet warning, approvals, projection."""
+-        projector = CodexEventProjector()
++        projector = CodexEventProjector(codex_home=self._codex_home, keep_images=True)
+         client = self._client
+         result.turn_id = (ts.get("turn") or {}).get("id")
+         with self._active_turn_lock:
+@@ -559,7 +564,8 @@ class CodexAppServerSession:
+             if (turn_status == "completed" and not result.interrupted and result.error is None
+                     and not result.final_text.strip() and projector.image_generation_notice):
+                 result.final_text = projector.image_generation_notice
+-                result.projected_messages.append({"role": "assistant", "content": result.final_text})
++                if not projector.has_generated_images:
++                    result.projected_messages.append({"role": "assistant", "content": result.final_text})
+             return True
+
+         try:
+diff --git a/agent/transports/codex_event_projector.py b/agent/transports/codex_event_projector.py
+index d1c091b..7964ab3 100644
+--- a/agent/transports/codex_event_projector.py
++++ b/agent/transports/codex_event_projector.py
+@@ -15,12 +15,14 @@ import re
+ from dataclasses import dataclass, field
+ from typing import Any, Callable, Optional
+
++from agent.riptide_generated_image import GENERATED_IMAGE, IMAGE_NOTICE, stage_image
++
+ ASSISTANT_PROGRESS = "app.riptide.assistantProgress"
+ _IMAGE_VIEW = "imageView"
+ _IMAGE_GENERATION = "imageGeneration"
+ _OPAQUE_PAYLOAD_LIMIT = 1500
+ _IMAGE_GENERATION_STATUSES = {
+-    "completed": "Image generated on the agent host.",
++    "completed": IMAGE_NOTICE,
+     "failed": "Image generation failed.",
+     "cancelled": "Image generation was cancelled.",
+     "canceled": "Image generation was cancelled.",
+@@ -91,16 +93,24 @@ class ProjectionResult:
+
+     messages: list[dict] = field(default_factory=list)
+     is_tool_iteration: bool = False
++    generated_image: str | None = None
+     final_text: Optional[str] = None  # Set when an agentMessage completes
+
+
+ class CodexEventProjector:
+     """Stateful projector; stashes codex's separate reasoning items onto the next assistant message."""
+
+-    def __init__(self) -> None:
++    def __init__(self, *, codex_home: str | None = None, keep_images: bool = False) -> None:
++        self._codex_home = codex_home
++        self._keep_images = keep_images
++        self._image_items: set[str] = set()
+         self._pending_reasoning: list[str] = []
+         self.image_generation_notice: str | None = None
+
++    @property
++    def has_generated_images(self) -> bool:
++        return bool(self._image_items)
++
+     def project(self, notification: dict) -> ProjectionResult:
+         """Project one notification; only ``item/completed`` materializes messages (deltas are display-only)."""
+         if notification.get("method", "") != "item/completed":
+@@ -118,6 +128,14 @@ class CodexEventProjector:
+             notice = _IMAGE_GENERATION_STATUSES.get(status) if isinstance(status, str) else None
+             if notice and (status == "completed" or self.image_generation_notice is None):
+                 self.image_generation_notice = notice
++            if (self._keep_images and status == "completed" and isinstance(item_id, str)
++                    and item_id and item_id not in self._image_items):
++                if ref := stage_image(item, self._codex_home):
++                    self._image_items.add(item_id)
++                    return ProjectionResult(generated_image=ref, messages=[{
++                        "role": "assistant", "content": IMAGE_NOTICE,
++                        "display_metadata": {GENERATED_IMAGE: ref},
++                    }])
+             return ProjectionResult()
+         if item_type == "agentMessage":
+             return self._project_agent_message(item)
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index 9b09851..f23be16 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -555,6 +555,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+         agent.stream_delta_callback = stream_delta_cb
+         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
+         agent.codex_commentary_callback = None
++        agent.codex_generated_image_callback = None
++        if ctx.source.platform == Platform.LOCAL:
++            def publish_generated_image(ref):
++                if ctx._run_still_current():
++                    self._publish_execution("message.image", {"id": ref})
++
++            agent.codex_generated_image_callback = publish_generated_image
+         agent.codex_compaction_callback = None
+         if ctx.source.platform == Platform.LOCAL:
+             def publish_codex_compaction(update):
+diff --git a/tests/acp_adapter/test_riptide_generated_images.py b/tests/acp_adapter/test_riptide_generated_images.py
+new file mode 100644
+index 0000000..4e555eb
+--- /dev/null
++++ b/tests/acp_adapter/test_riptide_generated_images.py
+@@ -0,0 +1,71 @@
++"""Generated images stay scoped to their paired chat on live and replay routes."""
++import base64
++from unittest.mock import AsyncMock
++
++import acp
++import pytest
++
++from acp_adapter.gateway_server import GatewayACPAgent, _history_checkpoint
++from acp_adapter.server import _history_replay_updates
++from agent.riptide_generated_image import GENERATED_IMAGE, IMAGE_CHUNK_SIZE, IMAGE_NOTICE, stage_image
++from agent.transports.codex_event_projector import CodexEventProjector
++
++PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + bytes(IMAGE_CHUNK_SIZE + 17)
++
++
++@pytest.mark.asyncio
++async def test_generated_image_replays_and_downloads_only_in_the_held_chat(tmp_path, monkeypatch):
++    monkeypatch.setattr("agent.riptide_generated_image.get_hermes_home", lambda: tmp_path)
++    projector = CodexEventProjector(keep_images=True)
++    item = {"type": "imageGeneration", "id": "image1", "status": "completed",
++            "result": base64.b64encode(PNG).decode()}
++    event = {"method": "item/completed", "params": {"item": item}}
++    result = projector.project(event)
++    ref = result.generated_image
++    assert projector.has_generated_images and ref
++    assert projector.project(event).generated_image is None
++    assert result.messages == [{
++        "role": "assistant", "content": IMAGE_NOTICE, "display_metadata": {GENERATED_IMAGE: ref},
++    }]
++    (history,) = _history_replay_updates(result.messages, generated_images=True)
++    assert history.field_meta == {GENERATED_IMAGE: ref}
++    (legacy,) = _history_replay_updates(result.messages)
++    assert legacy.field_meta is None and legacy.content.text == IMAGE_NOTICE
++    legacy_checkpoint, _ = _history_checkpoint(result.messages, {})
++    assert not _history_checkpoint(result.messages, legacy_checkpoint, True)[1]
++
++    viewer = GatewayACPAgent()
++    viewer._home = tmp_path
++    viewer._conn = AsyncMock()
++    viewer._generated_images = True
++    viewer._snapshots = {"main": {}, "other": {}}
++    await viewer._project({"session_id": "main", "type": "message.image",
++                           "admission_id": "active", "payload": {"id": ref}})
++    update = viewer._conn.session_update.await_args.kwargs["update"]
++    assert update.field_meta == {GENERATED_IMAGE: ref}
++    params = {"sessionId": "main", "imageId": ref, "offset": 0}
++    first = await viewer.ext_method("riptide/image/read", params)
++    last = await viewer.ext_method("riptide/image/read", {**params, "offset": IMAGE_CHUNK_SIZE})
++    assert not first["done"] and last["done"]
++    assert base64.b64decode(first["data"]) + base64.b64decode(last["data"]) == PNG
++    with pytest.raises(acp.RequestError):
++        await viewer.ext_method("riptide/image/read", {**params, "sessionId": "other"})
++    with pytest.raises(acp.RequestError):
++        await viewer.ext_method("riptide/image/read", {**params, "offset": 1})
++    await viewer._finish_reply("main", "main", "active", {"text": IMAGE_NOTICE})
++    assert viewer._conn.session_update.await_count == 1
++
++
++def test_saved_image_is_read_from_the_codex_output_root(tmp_path, monkeypatch):
++    monkeypatch.setattr("agent.riptide_generated_image.get_hermes_home", lambda: tmp_path)
++    folder = tmp_path / "generated_images" / "thread"
++    folder.mkdir(parents=True)
++    saved = folder / "picture.png"
++    saved.write_bytes(PNG)
++    assert stage_image({"savedPath": str(saved)}, str(tmp_path))
++    unrelated = tmp_path / "unrelated.png"
++    unrelated.write_bytes(PNG)
++    assert stage_image({"savedPath": str(unrelated)}, str(tmp_path)) is None
++    alias = folder / "alias.png"
++    alias.symlink_to(unrelated)
++    assert stage_image({"savedPath": str(alias)}, str(tmp_path)) is None

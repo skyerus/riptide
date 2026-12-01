@@ -135,6 +135,20 @@ public struct CodexChatMessage: Equatable, Identifiable, Sendable {
         case "agentMessage":
             role = .assistant
             text = item["text"]?.string ?? ""
+        case "imageGeneration", "extension":
+            guard !starting, item["status"] == "completed",
+                  item["type"] == "imageGeneration" || item["kind"] == "image_gen.generation" else { return nil }
+            role = .assistant
+            text = ""
+            let photoSource: TranscriptPhoto.Source
+            if let bytes = TranscriptPhoto.imageData(item["result"]?.string) {
+                photoSource = .data(bytes)
+            } else if let path = item["savedPath"]?.string, path.hasPrefix("/") {
+                photoSource = .codexGeneratedPath(path)
+            } else {
+                photoSource = .unavailable
+            }
+            photos = [TranscriptPhoto(name: "Generated image", source: photoSource)]
         default:
             return nil
         }
