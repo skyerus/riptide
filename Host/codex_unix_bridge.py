@@ -18,11 +18,13 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from codex_device_pairing import DeviceStore, PAIR_ROUTE, ROUTE, credential_hash, display_name
+from codex_dictation import MAX_REQUEST as MAX_DICTATION_REQUEST, reply as dictation_reply
 
 
 MAX_MESSAGE = 16 * 1024 * 1024  # Includes base64 and JSON overhead for an 8 MiB Riptide attachment.
 MAX_CLIENTS = 16
 MAX_PAIR_MESSAGE = 2048
+DICTATION_ROUTE = "/riptide-dictation"
 REVOCATION_INTERVAL = 0.5
 OPEN_TIMEOUT = 5
 WS_OPTIONS = dict(max_size=MAX_MESSAGE, max_queue=2, open_timeout=OPEN_TIMEOUT,
@@ -124,12 +126,18 @@ async def relay_to_app_server(phone, socket_path):
             await asyncio.gather(phone.close(code, reason), upstream.close(code, reason))
 
 
-async def relay_for_device(phone, socket_path, store, device_hash):
+async def serve_dictation(phone, auth_file):
+    frame = await asyncio.wait_for(phone.recv(), timeout=OPEN_TIMEOUT)
+    reply = await dictation_reply(frame, auth_file) if isinstance(frame, str) else {"error": "invalidAudio"}
+    await phone.send(json.dumps(reply))
+
+
+async def relay_for_device(phone, store, device_hash, action):
     if not store.active(device_hash):
         await phone.close(1008, "Device access revoked")
         return
     watcher = asyncio.create_task(monitor_device(store, device_hash))
-    relay = asyncio.create_task(relay_to_app_server(phone, socket_path))
+    relay = asyncio.create_task(action())
     try:
         done, _ = await asyncio.wait((watcher, relay), return_when=asyncio.FIRST_COMPLETED)
         if watcher in done:
@@ -144,7 +152,7 @@ async def relay_for_device(phone, socket_path, store, device_hash):
         await asyncio.gather(watcher, relay, return_exceptions=True)
 
 
-def bridge_server(port, token, socket_path, device_store=None):
+def bridge_server(port, token, socket_path, device_store=None, dictation_auth=None):
     if token is None and device_store is None:
         raise ValueError("Configure a token file or a device store.")
     socket_path = trusted_path(socket_path)
@@ -155,7 +163,8 @@ def bridge_server(port, token, socket_path, device_store=None):
 
     def authenticate(connection, request):
         is_pair = request.path == PAIR_ROUTE and device_store is not None
-        if request.path != ROUTE and not is_pair:
+        is_dictation = request.path == DICTATION_ROUTE and dictation_auth is not None
+        if request.path != ROUTE and not is_pair and not is_dictation:
             return connection.respond(HTTPStatus.NOT_FOUND, "Not found\n")
         if request.headers.get_all("Origin"):
             return connection.respond(HTTPStatus.FORBIDDEN, "Browser origins are not accepted\n")
@@ -176,6 +185,8 @@ def bridge_server(port, token, socket_path, device_store=None):
             return connection.respond(HTTPStatus.SERVICE_UNAVAILABLE, "Codex bridge is busy\n")
         if is_pair:
             connection.protocol.max_size = min(connection.protocol.max_size, MAX_PAIR_MESSAGE)
+        elif is_dictation:
+            connection.protocol.max_size = min(connection.protocol.max_size, MAX_DICTATION_REQUEST)
         connection.riptide_credential = None if legacy else digest
         return None
 
@@ -187,10 +198,16 @@ def bridge_server(port, token, socket_path, device_store=None):
         try:
             if phone.request.path == PAIR_ROUTE:
                 await pair_device(phone, device_store, phone.riptide_credential, legacy_hash)
-            elif phone.riptide_credential is None:
-                await relay_to_app_server(phone, socket_path)
             else:
-                await relay_for_device(phone, socket_path, device_store, phone.riptide_credential)
+                def action():
+                    if phone.request.path == DICTATION_ROUTE:
+                        return serve_dictation(phone, dictation_auth)
+                    return relay_to_app_server(phone, socket_path)
+
+                if phone.riptide_credential is None:
+                    await action()
+                else:
+                    await relay_for_device(phone, device_store, phone.riptide_credential, action)
         except ConnectionClosed:
             pass
         except sqlite3.Error:
@@ -203,10 +220,10 @@ def bridge_server(port, token, socket_path, device_store=None):
     return serve(handle, "127.0.0.1", port, process_request=authenticate, **WS_OPTIONS)
 
 
-async def run(port, token_file, socket_path, device_store_path=None):
+async def run(port, token_file, socket_path, device_store_path=None, dictation_auth=None):
     token = read_token(token_file) if token_file is not None else None
     device_store = DeviceStore(device_store_path) if device_store_path is not None else None
-    async with bridge_server(port, token, socket_path, device_store) as bridge:
+    async with bridge_server(port, token, socket_path, device_store, dictation_auth) as bridge:
         print(f"Codex bridge on 127.0.0.1:{bridge.sockets[0].getsockname()[1]}{ROUTE}", flush=True)
         await bridge.serve_forever()
 
@@ -217,13 +234,15 @@ if __name__ == "__main__":
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--device-store", type=Path)
     parser.add_argument("--socket", required=True, type=Path)
+    parser.add_argument("--dictation-auth", type=Path, help="Enable dictation using this host’s Codex auth file.")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("Choose a loopback port between 1 and 65535.")
     if args.token_file is None and args.device_store is None:
         parser.error("Configure --device-store, --token-file, or both.")
     try:
-        asyncio.run(run(args.port, args.token_file, args.socket, args.device_store))
+        dictation_auth = trusted_path(args.dictation_auth) if args.dictation_auth is not None else None
+        asyncio.run(run(args.port, args.token_file, args.socket, args.device_store, dictation_auth))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, sqlite3.Error) as error:

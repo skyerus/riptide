@@ -52,7 +52,8 @@ struct PairRemoteScreen: View {
     }
 
     private var usesACP: Bool { kind.chatProtocol == .acpV1 }
-    private var usesSSH: Bool { usesACP && transport == .ssh }
+    private var usesCodexSSH: Bool { kind == .codex && invitation != nil && !sshFingerprint.isEmpty }
+    private var usesSSH: Bool { (usesACP && transport == .ssh) || usesCodexSSH }
 
     var body: some View {
         NavigationStack {
@@ -108,6 +109,7 @@ struct PairRemoteScreen: View {
                     token = ""
                     importedCode = false
                     invitation = nil
+                    sshFingerprint = ""
                 }
                 showLegacyPath = false
                 legacyNotice = false
@@ -160,8 +162,13 @@ struct PairRemoteScreen: View {
                     .accessibilityIdentifier("pair-main-id")
             }
             if usesSSH {
-                TextField("SSH host fingerprint (SHA256:…)", text: $sshFingerprint)
-                    .accessibilityIdentifier("pair-ssh-fingerprint")
+                if usesCodexSSH {
+                    LabeledContent("SSH host fingerprint", value: sshFingerprint)
+                        .accessibilityIdentifier("pair-codex-ssh-fingerprint")
+                } else {
+                    TextField("SSH host fingerprint (SHA256:…)", text: $sshFingerprint)
+                        .accessibilityIdentifier("pair-ssh-fingerprint")
+                }
                 Button(copiedKey ? "Public key copied" : "Copy SSH public key", systemImage: "doc.on.doc") {
                     UIPasteboard.general.string = sshIdentity.publicKey
                     copiedKey = true
@@ -173,9 +180,11 @@ struct PairRemoteScreen: View {
                     .accessibilityIdentifier("pair-token")
             }
         } header: {
-            Text(usesSSH ? "ACP over SSH" : usesACP ? "Private ACP endpoint" : "Private App Server endpoint")
+            Text(usesCodexSSH ? "Codex over SSH" : usesSSH ? "ACP over SSH" : usesACP ? "Private ACP endpoint" : "Private App Server endpoint")
         } footer: {
-            if usesSSH {
+            if usesCodexSSH {
+                Text("Copy this iPhone’s public key and authorize it on the VPS before continuing. The private key stays on this iPhone.")
+            } else if usesSSH {
                 Text("On the server, authorize this public key for a forced ACP command. Verify the server’s host fingerprint separately. Your device key stays in Keychain.")
             } else if invitation == nil {
                 Text("Use a TLS endpoint you control over your private network. The host token goes in this device’s Keychain; it isn’t a model API key.")
@@ -232,14 +241,16 @@ struct PairRemoteScreen: View {
             token = ""
         }
         address = code.address
+        sshFingerprint = code.sshHostFingerprint ?? ""
         name = code.name ?? ""
         importedCode = true
         failure = nil
     }
 
     private var credential: String {
+        if let invitation { return invitation.redemption.connectionCredential(using: sshIdentity) }
         if usesSSH { return sshIdentity.privateCredential }
-        return invitation?.redemption.deviceCredential ?? token.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func finishProjectPairing(_ choice: ProjectPairingChoice, project: CodexProject?) {
@@ -257,7 +268,7 @@ struct PairRemoteScreen: View {
 
     private func redeemInvitation() async throws {
         if let invitation, !invitation.isRedeemed {
-            try await invitation.redemption.redeem(deviceName: UIDevice.current.model)
+            try await invitation.redemption.redeem(deviceName: UIDevice.current.model, sshIdentity: sshIdentity)
             try Task.checkCancellation()
             self.invitation?.isRedeemed = true
         }
@@ -289,8 +300,9 @@ struct PairRemoteScreen: View {
 
     private func discoverProjects(credential: String) {
         let hostName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Codex" : name
+        let fingerprint = usesCodexSSH ? sshFingerprint : nil
         guard let name = CodexProject.validName(hostName),
-              let endpoint = store.projectEndpoint(address: address, bearer: credential) else {
+              let endpoint = store.projectEndpoint(address: address, bearer: credential, sshHostFingerprint: fingerprint) else {
             failure = "Enter a secure Codex endpoint and its pairing token."
             return
         }
@@ -301,7 +313,8 @@ struct PairRemoteScreen: View {
                 try await redeemInvitation()
                 let catalog = try await endpoint.catalog()
                 try Task.checkCancellation()
-                guard let host = CodexRemoteHost(name: name, address: address, accountFingerprint: catalog.accountFingerprint) else {
+                guard let host = CodexRemoteHost(name: name, address: address, accountFingerprint: catalog.accountFingerprint,
+                                                 sshHostFingerprint: fingerprint) else {
                     throw PairingFailure.invalid
                 }
                 projectPairing = ProjectPairingChoice(host: host, projects: catalog.projects)

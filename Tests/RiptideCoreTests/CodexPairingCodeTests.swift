@@ -77,6 +77,27 @@ struct CodexPairingCodeTests {
         return "riptide-codex-pairing/2:" + String(decoding: encoded, as: UTF8.self)
     }
 
+    @Test func versionThreeBindsTheInvitationToPinnedSSH() throws {
+        let endpoint = "ssh://codex@example.invalid:2222"
+        let secret = CodexPairingCode.encodeDeviceSecret(Data(repeating: 0, count: 32))
+        let fingerprint = "SHA256:" + Data(repeating: 1, count: 32).base64EncodedString().dropLast()
+        func code(address: String, pin: String) -> String {
+            #"riptide-codex-pairing/3:{"endpoint":"\#(address)","sshHostFingerprint":"\#(pin)","invitation":"\#(secret)"}"#
+        }
+        let parsed = try #require(CodexPairingCode(code(address: endpoint, pin: fingerprint)))
+        #expect(parsed.sshHostFingerprint == fingerprint)
+        #expect(CodexPairingCode(try parsed.encoded())?.address == endpoint)
+        #expect(CodexPairingCode(code(address: endpoint, pin: "unknown")) == nil)
+        #expect(CodexPairingCode(code(address: endpoint + "/command", pin: fingerprint)) == nil)
+        #expect(CodexPairingCode(code(address: "wss://example.invalid/codex", pin: fingerprint)) == nil)
+        #expect(CodexPairingCode(code(address: endpoint, pin: fingerprint).replacingOccurrences(of: "/3:", with: "/2:")) == nil)
+        let attempt = try #require(CodexPairingRedemption(code: parsed))
+        let differentPin = "SHA256:" + Data(repeating: 0, count: 32).base64EncodedString().dropLast()
+        let other = try #require(CodexPairingCode(code(address: endpoint, pin: differentPin)))
+        #expect(!attempt.matches(other))
+        #expect(attempt.matches(parsed))
+    }
+
     private func code(version: String = "1", address: String? = nil, name: String = "Fixture Mac", token: String? = nil) -> String {
         let fields = ["endpoint": address ?? self.address, "name": name, "token": token ?? self.token]
         let encoded = (try? JSONSerialization.data(withJSONObject: fields)) ?? Data()

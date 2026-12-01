@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
-from codex_device_pairing import DeviceStore, QR_PREFIX, credential_hash
+from codex_device_pairing import DeviceStore, QR_PREFIX, SSH_QR_PREFIX, credential_hash
 
 
 ENDPOINT = "wss://mac.example.test:8443/codex"
@@ -68,6 +68,18 @@ class DeviceStoreTests(unittest.TestCase):
             self.assertNotIn(secret.encode("ascii"), self.path.read_bytes())
             self.assertNotIn(secret, json.dumps(self.store.list_devices()))
         self.assertEqual(set(self.store.list_devices()[0]), {"id", "name", "paired_at", "revoked_at"})
+
+    def test_issues_ssh_invitations_only_with_a_pinned_host_key(self):
+        endpoint = "ssh://codex@relay.example.test:2222"
+        pin = "SHA256:" + "A" * 43
+        fields = json.loads(self.store.issue(endpoint, ssh_host_fingerprint=pin).removeprefix(SSH_QR_PREFIX))
+        self.assertEqual(fields["endpoint"], endpoint)
+        self.assertEqual(fields["sshHostFingerprint"], pin)
+        self.assertTrue(self.store.accepts_invitation(credential_hash(fields["invitation"])))
+        for address, fingerprint in [(endpoint, "unknown"), (endpoint + "/command", pin), (ENDPOINT, pin),
+                                     (endpoint + "?password=secret", pin), ("ssh://relay.example.test", pin)]:
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                self.store.issue(address, ssh_host_fingerprint=fingerprint)
 
     def test_concurrent_redemption_can_only_bind_one_device(self):
         invitation_hash = credential_hash(self.invite())

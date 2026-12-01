@@ -47,7 +47,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
               !workspace.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               kind.chatProtocol == .codexAppServer || mainSessionID?.isEmpty == false else { return nil }
         if let sshHostFingerprint {
-            guard kind.chatProtocol == .acpV1, let endpoint = Self.sshEndpoint(address), let pin = SSHHostPin(sshHostFingerprint) else { return nil }
+            guard let endpoint = RemotePairingFields.sshEndpoint(address), let pin = SSHHostPin(sshHostFingerprint) else { return nil }
             self.address = endpoint.url.absoluteString
             self.sshHostFingerprint = pin.fingerprint
         } else {
@@ -71,7 +71,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         address = host.address
         workspace = project.roots.first ?? ""
         mainSessionID = nil
-        sshHostFingerprint = nil
+        sshHostFingerprint = host.sshHostFingerprint
         accountFingerprint = host.accountFingerprint
         codexHostID = host.id
         codexProjectID = project.id
@@ -96,15 +96,6 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
 
     public static func validBearer(_ value: String) -> Bool {
         RemotePairingFields.validBearer(value)
-    }
-
-    private static func sshEndpoint(_ address: String) -> (url: URL, host: String, port: Int, username: String)? {
-        guard let parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-              parts.scheme == "ssh", let host = parts.host, !host.isEmpty,
-              let username = parts.user, username.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"#, options: .regularExpression) != nil,
-              parts.password == nil, parts.query == nil, parts.fragment == nil, parts.path.isEmpty,
-              let url = parts.url, (1...65_535).contains(parts.port ?? 22) else { return nil }
-        return (url, host, parts.port ?? 22, username)
     }
 
     public func makeACPClient(credential: String,
@@ -272,14 +263,15 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func makePrivateFileTransfer(credential: String) -> PrivateFileTransfer? {
-        guard sshHostFingerprint != nil, SSHDeviceIdentity(privateCredential: credential) != nil else { return nil }
+        guard kind.chatProtocol == .acpV1, sshHostFingerprint != nil,
+              SSHDeviceIdentity(privateCredential: credential) != nil else { return nil }
         return PrivateFileTransfer(destination: name) {
             sshTransport(credential: credential, command: "riptide-private-file")
         }
     }
 
     private func sshTransport(credential: String, command: String) -> SSHACPTransport? {
-        guard let sshHostFingerprint, let endpoint = Self.sshEndpoint(address), let pin = SSHHostPin(sshHostFingerprint),
+        guard let sshHostFingerprint, let endpoint = RemotePairingFields.sshEndpoint(address), let pin = SSHHostPin(sshHostFingerprint),
               let identity = SSHDeviceIdentity(privateCredential: credential) else { return nil }
         return SSHACPTransport(host: endpoint.host, port: endpoint.port, username: endpoint.username,
                                identity: identity, pin: pin, command: command)

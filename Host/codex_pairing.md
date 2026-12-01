@@ -110,20 +110,56 @@ the endpoint and token file.
 
 Keep this legacy QR private because it contains the shared token.
 
-## Reach the Mac through an existing VPS
+## Reach the Mac through an existing VPS over pinned SSH
 
-The Mac can initiate an SSH reverse forward to a VPS with private TLS
-ingress. Give the tunnel account a dedicated key and restrict it to a remote
-forward on the chosen VPS loopback address and port.
+Riptide can connect to a VPS over SSH with a pinned host key and a device key.
+The VPS passes only Codex commands through a loopback reverse forward to the
+Mac. The existing Mac bridge still checks each iPhone’s Codex credential.
+
+On a Debian or Ubuntu VPS, stage `Host/` under
+`/usr/local/libexec/riptide/codex-relay/releases/<full-git-sha>/Host`.
+From the release directory, create a Python 3.11+ virtual environment and
+install the pinned dependencies for the relay.
 
 ```sh
-ssh -NT -o ExitOnForwardFailure=yes \
-  -R 127.0.0.1:18768:127.0.0.1:8768 codex-tunnel@your-vps
+python3 -m venv venv
+venv/bin/python -m pip install -r Host/requirements.txt
+bash Host/deploy/codex-vps-relay.sh stage-tunnel /path/to/mac-tunnel-key.pub
+bash Host/deploy/codex-vps-relay.sh stage-device
 ```
 
-On the VPS, route the same WebSocket paths to its loopback port 18768. The
-iPhone connects to the VPS's private TLS endpoint, so the Mac needs no
-inbound connection.
+Run the setup commands as root. The Mac tunnel uses a dedicated key. Pin the
+VPS host key on the Mac before starting the reverse forward.
+
+```sh
+ssh -NT -i /path/to/mac-tunnel-key -o IdentitiesOnly=yes -o BatchMode=yes \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/path/to/pinned-known-hosts \
+  -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:18768:127.0.0.1:8768 riptide-codex-tunnel@your-vps
+```
+
+Use `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the VPS to
+read its verified host fingerprint. Issue the Mac’s pairing invitation for
+the VPS SSH address, including that fingerprint.
+
+```sh
+python Host/codex_device_pairing.py --device-store "$riptide_device_store" \
+  issue 'ssh://riptide-codex-device@your-vps' \
+  --ssh-host-fingerprint 'SHA256:your-verified-host-fingerprint' --name 'My Mac' --ttl 900
+```
+
+Use the same QR helper as above. After reviewing the scanned code in Riptide,
+tap **Copy SSH public key**. Save that public key to a single-line file on
+the VPS. From the staged release directory run
+`bash Host/deploy/codex-vps-relay.sh authorize-device /path/to/iphone-key.pub`
+as root. Tap **Continue** on the iPhone. The phone keeps its private SSH key
+and the redeemed Codex credential in Keychain.
+
+Revoke a device in the Mac’s device store to cut off its Codex access and
+close active sessions. Remove its public key from
+`/etc/ssh/riptide-codex-device.authorized_keys` to remove its SSH access as well.
+For optional dictation, pass `--dictation-auth /absolute/path/to/.codex/auth.json`
+to the Mac bridge. It applies the same device authentication and revocation.
 
 Sharing live turns requires the socket of the App Server that owns them. A
 desktop app's stdio-owned App Server may have no supported socket. A separate

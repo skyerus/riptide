@@ -4,15 +4,15 @@ import Foundation
 public struct CodexLocalEndpoint: Sendable {
     public let workspace: String
     private let projectID: String?
-    private let url: URL
-    private let bearer: String
+    private let connection: CodexConnectionTransport
     private let accountFingerprint: String?
 
     public init?(remote: RemoteProfile, bearer: String) {
-        guard remote.kind.chatProtocol == .codexAppServer, let url = RemoteProfile.secureURL(remote.address),
-              RemoteProfile.validBearer(bearer),
+        guard remote.kind.chatProtocol == .codexAppServer,
+              let connection = CodexConnectionTransport(address: remote.address, sshHostFingerprint: remote.sshHostFingerprint,
+                                                         credential: bearer),
               remote.codexProjectID != nil || remote.workspace.hasPrefix("/") else { return nil }
-        self.init(url: url, bearer: bearer, workspace: remote.workspace, projectID: remote.codexProjectID,
+        self.init(connection: connection, workspace: remote.workspace, projectID: remote.codexProjectID,
                   accountFingerprint: remote.accountFingerprint)
     }
 
@@ -23,12 +23,11 @@ public struct CodexLocalEndpoint: Sendable {
               let token = environment["RIPTIDE_CODEX_BEARER"], token.count >= 32,
               token.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) }),
               let workspace = environment["RIPTIDE_CODEX_WORKSPACE"], workspace.hasPrefix("/") else { return nil }
-        self.init(url: url, bearer: token, workspace: workspace, projectID: nil, accountFingerprint: nil)
+        self.init(connection: .webSocket(url, token), workspace: workspace, projectID: nil, accountFingerprint: nil)
     }
 
-    private init(url: URL, bearer: String, workspace: String, projectID: String?, accountFingerprint: String?) {
-        self.url = url
-        self.bearer = bearer
+    private init(connection: CodexConnectionTransport, workspace: String, projectID: String?, accountFingerprint: String?) {
+        self.connection = connection
         self.workspace = workspace
         self.projectID = projectID
         self.accountFingerprint = accountFingerprint
@@ -38,7 +37,7 @@ public struct CodexLocalEndpoint: Sendable {
     public init?(projectFixture remote: RemoteProfile, bearer: String, environment: [String: String]) {
         guard let url = CodexProjectEndpoint.fixtureURL(address: remote.address, environment: environment),
               RemoteProfile.validBearer(bearer) else { return nil }
-        self.init(url: url, bearer: bearer, workspace: remote.workspace, projectID: remote.codexProjectID,
+        self.init(connection: .webSocket(url, bearer), workspace: remote.workspace, projectID: remote.codexProjectID,
                   accountFingerprint: remote.accountFingerprint)
     }
     #endif
@@ -47,13 +46,14 @@ public struct CodexLocalEndpoint: Sendable {
 
     #if DEBUG && targetEnvironment(simulator)
     public var isApprovalAuthenticationFixture: Bool {
-        url.scheme == "ws" && url.host == "127.0.0.1" && workspace == "/riptide-ux-fixture"
+        guard case .webSocket(let url, let bearer) = connection else { return false }
+        return url.scheme == "ws" && url.host == "127.0.0.1" && workspace == "/riptide-ux-fixture"
             && bearer == "fixture-" + String(repeating: "x", count: 40)
     }
     #endif
 
     public var dictation: CodexDictation {
-        .webSocket(at: url, bearer: bearer, accountFingerprint: accountFingerprint)
+        connection.dictation(accountFingerprint: accountFingerprint)
     }
 
     public func subscriptionVoices() async throws -> [String] {
@@ -69,7 +69,7 @@ public struct CodexLocalEndpoint: Sendable {
     }
 
     public func makeClient() -> CodexLiveClient {
-        let transport = RemoteWebSocketTransport(url: url, bearer: bearer, maximumMessageSize: 24 * 1024 * 1024)
+        let transport = connection.makeChatTransport(maximumMessageSize: 24 * 1024 * 1024)
         return CodexLiveClient(transport: transport, workspace: CodexProject.validPath(workspace),
                                accountFingerprint: accountFingerprint, projectID: projectID)
     }
