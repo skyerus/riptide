@@ -1,4 +1,5 @@
 from enum import StrEnum
+import json
 from pathlib import Path
 from types import SimpleNamespace as Object
 import unittest
@@ -38,7 +39,7 @@ class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
 
         self.gateway.target.return_value = "paired-chat"
         self.call.gateway_client = AsyncMock(return_value=Object(rpc=AsyncMock(side_effect=[
-            {"session_id": "paired-chat"}, {"session_id": "paired-chat"},
+            {"session_id": "paired-chat"}, {"session_id": "paired-chat", "rows": [], "next_cursor": None},
         ])))
         self.call.listen = AsyncMock()
         self.call.drain_gateway = AsyncMock()
@@ -60,6 +61,50 @@ class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TalkError, '^unavailable$'):
             await self.call.gateway_client()
         self.gateway.connect_gateway.assert_not_called()
+
+    async def test_call_starts_with_the_selected_chats_messages_in_order(self):
+        self.call.subscription = Mock()
+        self.gateway.target.return_value = "canonical-chat"
+        tool_rows = [{"row_kind": "message", "role": "tool", "text": "Internal tool data"}] * 63
+        rpc = AsyncMock(side_effect=[
+            {"session_id": "canonical-chat"},
+            {"session_id": "canonical-chat", "next_cursor": "previous-page", "rows": [
+                *tool_rows,
+                {"row_kind": "message", "role": "user", "text": "Keep planning the trip."},
+            ]},
+            {"session_id": "canonical-chat", "next_cursor": None, "rows": [
+                {"row_kind": "message", "role": "user", "text": "Which day did we choose?"},
+                {"row_kind": "message", "role": "assistant", "text": "We chose Friday."},
+                {"row_kind": "message", "role": "assistant", "text": "  ", "reasoning": "Private notes"},
+            ]},
+        ])
+        self.call.gateway_client = AsyncMock(return_value=Object(rpc=rpc))
+        self.call.listen = AsyncMock()
+        self.call.drain_gateway = AsyncMock()
+        self.transport.negotiate = AsyncMock(return_value=Object(
+            answer_sdp="v=0 answer", open_session=AsyncMock(), close=AsyncMock(),
+        ))
+        try:
+            await self.call.start("paired-chat", "v=0 offer")
+            first, older = rpc.await_args_list[1:]
+            self.assertEqual(first.args, ("session.transcript",))
+            self.assertEqual(older.args, first.args)
+            self.assertEqual(older.kwargs["cursor"], "previous-page")
+            self.assertEqual(older.kwargs["session_id"], "canonical-chat")
+            instructions = self.transport.events.SessionSetup.call_args.kwargs["instructions"]
+            self.assertEqual(json.loads(instructions.split("\n", 1)[1]), [
+                ["user", "Which day did we choose?"],
+                ["assistant", "We chose Friday."],
+                ["user", "Keep planning the trip."],
+            ])
+        finally:
+            await self.call.close()
+
+    async def test_rejects_transcript_from_another_chat(self):
+        self.call.target = "paired-chat"
+        self.call.client = Object(rpc=AsyncMock(return_value={"session_id": "other-chat", "rows": []}))
+        with self.assertRaisesRegex(TalkError, "^wrongChat$"):
+            await self.call.startup_history()
 
     async def test_delegation_uses_the_exact_chat_and_returns_the_durable_result(self):
         self.call.target = 'paired-chat'
