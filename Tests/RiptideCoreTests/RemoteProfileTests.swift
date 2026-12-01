@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import RiptideCore
 
@@ -18,6 +19,12 @@ struct RemoteProfileTests {
             #expect(RemoteProfile(kind: backend, name: "Remote", address: "wss://example.net", workspace: "/proj",
                                   mainSessionID: "existing")?.mainSessionID == "existing")
         }
+    }
+
+    @Test func legacyCodexRecordsDecodeForRetirementButCannotBePairedAgain() throws {
+        let retired = try JSONDecoder().decode(RemoteKind.self, from: Data("\"codex\"".utf8))
+        #expect(retired == .retiredCodex)
+        #expect(!RemoteKind.allCases.contains(.retiredCodex))
     }
 
     @Test(arguments: [RemoteKind.acp, .devinCLI, .grokBuild])

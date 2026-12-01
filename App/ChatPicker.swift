@@ -39,7 +39,7 @@ struct ChatPicker: View {
         attachedTo != nil || agent.id == WorkspaceState.localID || workspace.profile(agent.id)?.kind.chatProtocol == .codexAppServer
     }
     private var compactDetent: PresentationDetent { isCodex ? Self.codexDetent : Self.compactDetent }
-    private var usesMainChat: Bool { workspace.profile(agent.id)?.kind != .codex }
+    private var usesMainChat: Bool { workspace.profile(agent.id)?.kind != .retiredCodex }
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var showsArchive: Bool { isCodex && !isProjectPage }
     private var searchRequest: SearchRequest {

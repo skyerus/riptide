@@ -47,8 +47,7 @@ struct WorkspaceNavigation: View {
         .sheet(isPresented: $workspace.showingSwitcher, onDismiss: {
             if let route = switcherSelection {
                 switcherSelection = nil
-                if route.codexPage != nil { workspace.open(route) }
-                else if let chat = route.chat { workspace.open(route.workspace, chat: chat) }
+                if let chat = route.chat { workspace.open(route.workspace, chat: chat) }
                 else { workspace.openMainChat(route.workspace) }
             } else if let tab = workspace.sidebarRequested {
                 workspace.sidebarRequested = nil
@@ -114,7 +113,6 @@ struct WorkspaceNavigation: View {
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
-                notify(await workspace.pollCodex())
                 if let relayed = await alerts.relayInbox() { workspace.updateRelayInbox(relayed) }
                 else { workspace.expireRelayInbox() }
                 do { try await Task.sleep(for: .seconds(15)) }
@@ -143,8 +141,7 @@ private struct WorkspaceDestination: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if route.codexPage == nil, workspace.profile(route.workspace)?.kind != .codex,
-               route.hermesGroup == nil, !route.opensMainChat, route.chat != nil || route.startsNewChat,
+            if route.hermesGroup == nil, !route.opensMainChat, route.chat != nil || route.startsNewChat,
                let agent = workspace.agent(route.workspace) {
                 HStack {
                     Button("Main Chat", systemImage: "arrow.uturn.backward") { workspace.openMainChat(agent.id) }
@@ -164,27 +161,9 @@ private struct WorkspaceDestination: View {
         return { showSideChats(agent) }
     }
 
-    private var showCodexSideChats: (() -> Void)? {
-        guard let agent = workspace.agent(route.workspace) else { return nil }
-        return { showSideChats(agent) }
-    }
-
     @ViewBuilder
     private var destination: some View {
-        if let page = route.codexPage {
-            switch page {
-            case .connector, .host:
-                CodexProjectsScreen(hostID: page == .host ? UUID(uuidString: route.workspace) : nil)
-            case .project:
-                if let agent = workspace.agent(route.workspace) {
-                    ChatPicker(agent: agent, isProjectPage: true) { workspace.open($0) }
-                        .navigationTitle(agent.name)
-                        .navigationBarTitleDisplayMode(.inline)
-                } else {
-                    ContentUnavailableView("Project unavailable", systemImage: "folder")
-                }
-            }
-        } else if let id = route.hermesGroup {
+        if let id = route.hermesGroup {
             if let session = workspace.hermesGroupSession(roomID: id, workspaceID: route.workspace) {
                 HermesGroupScreen(workspaceName: workspace.agent(route.workspace)?.name ?? "Hermes",
                                   privateFileTransfer: workspace.privateFileTransfer(for: route.workspace), session: session)
@@ -197,23 +176,6 @@ private struct WorkspaceDestination: View {
             }
         } else if let model = workspace.roster.first(where: { $0.target.id == route.workspace }) {
             ChatScreen(model: model, initialChatID: route.chat, showSideChats: showMainSideChats)
-        } else if let endpoint = workspace.codexEndpoint(for: route.workspace) {
-            if route.opensMainChat {
-                CodexMainChatScreen(endpoint: endpoint, workspaceID: route.workspace, showSideChats: showMainSideChats)
-                    .id(workspace.mainChatID(for: route.workspace))
-            } else if route.startsNewChat {
-                if endpoint.supportsRunLocation {
-                    CodexNewChatScreen(endpoint: endpoint, workspaceID: route.workspace,
-                                       showSideChats: showCodexSideChats)
-                } else {
-                    CodexSavedChatScreen(endpoint: endpoint, initialChat: nil, workspaceID: route.workspace,
-                                         showSideChats: showCodexSideChats)
-                }
-            } else if let chat = route.chat {
-                focusedCodex(endpoint, chat: chat)
-            } else if route.workspace == WorkspaceState.localID, let agent = workspace.agent(route.workspace) {
-                CodexLiveScreen(endpoint: endpoint, showSavedChats: { showSideChats(agent) })
-            }
         } else if let profile = workspace.profile(route.workspace), profile.kind.chatProtocol == .acpV1,
                   workspace.remotes.bearer(for: profile) != nil,
                   let model = workspace.preparedRemoteModel(for: route.workspace) {
@@ -225,11 +187,6 @@ private struct WorkspaceDestination: View {
         }
     }
 
-    private func focusedCodex(_ endpoint: CodexLocalEndpoint, chat: String) -> some View {
-        let locator = WorkspaceChatID(workspace: route.workspace, chat: chat)
-        return CodexSavedChatScreen(endpoint: endpoint, initialChat: CodexChatSummary(id: chat, title: workspace.displayName(for: locator)),
-                                   workspaceID: route.workspace, showSideChats: showCodexSideChats)
-    }
 }
 
 struct WorkspaceSwitcherButton: View {
@@ -399,7 +356,7 @@ private struct WorkspaceSwitcher: View {
 
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searchesCodex: Bool {
-        query.count >= 2 && workspace.agents.contains { $0.connector == RemoteKind.codex.name }
+        query.count >= 2 && workspace.agents.contains { $0.connector == RemoteKind.retiredCodex.name }
     }
     private func agentMatches(_ search: WorkspaceSearch, in agents: [WorkspaceAgent]) -> [WorkspaceAgent] {
         if search.isEmpty { return agents }
@@ -727,7 +684,6 @@ struct WorkspaceInboxList: View {
         .background(ChatTheme.background)
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
-            _ = await workspace.pollCodex()
             if let entries = await alerts.relayInbox() { workspace.updateRelayInbox(entries) }
             else { workspace.expireRelayInbox() }
         }

@@ -6,10 +6,8 @@ struct RiptideApp: App {
     @UIApplicationDelegateAdaptor(RiptideNotificationDelegate.self) private var notificationDelegate
     private let roster: [AgentChatModel]
     private let preferences: UserDefaults
-    private let localCodex: CodexLocalEndpoint?
     private let remotes: RemoteStore
     @State private var workspace: WorkspaceState
-    @State private var showingCodexPairing = false
     #if DEBUG
     @State private var seededBusyInbox = false
     #endif
@@ -39,15 +37,13 @@ struct RiptideApp: App {
                 catalog: (1...24).map { "Incident \($0) review" })
         } : [])
         preferences = namespace.flatMap { UserDefaults(suiteName: "app.riptide.fixture.\($0.uuidString)") } ?? .standard
-        localCodex = CodexLocalEndpoint(environment: environment)
         #else
         let namespace: UUID? = nil
         roster = []
         preferences = .standard
-        localCodex = nil
         #endif
         remotes = RemoteStore(defaults: preferences)
-        let state = WorkspaceState(roster: roster, localCodex: localCodex, remotes: remotes,
+        let state = WorkspaceState(roster: roster, localCodex: nil, remotes: remotes,
                                    defaults: preferences, avatarNamespace: namespace)
         #if DEBUG
         if let namespace, showGroupFixture {
@@ -64,7 +60,7 @@ struct RiptideApp: App {
         WindowGroup {
             Group {
                 if workspace.needsFirstAgent {
-                    FirstAgentOnboarding(remotes: remotes, codexConnected: workspace.openCodexProjects)
+                    FirstAgentOnboarding(remotes: remotes)
                 } else {
                     WorkspaceNavigation(workspace: workspace)
                 }
@@ -72,24 +68,8 @@ struct RiptideApp: App {
             .defaultAppStorage(preferences)
             .preferredColorScheme(.dark)
             .tint(ChatTheme.accent)
-            .sheet(isPresented: $showingCodexPairing) {
-                PairRemoteScreen(store: remotes, initialKind: .codex, codexConnected: workspace.openCodexProjects)
-            }
-            .onChange(of: CodexShortcutRoute.shared.pending, initial: true) {
-                if CodexShortcutRoute.shared.consume() {
-                    showingCodexPairing = !workspace.openCodexFromShortcut()
-                }
-            }
             .task { await seedBusyInbox() }
-            #if DEBUG
-            .task {
-                if ProcessInfo.processInfo.environment["RIPTIDE_TEST_OPEN_CODEX_SHORTCUT"] == "1" {
-                    _ = try? await OpenCodexInRiptideIntent().perform()
-                }
-            }
-            #endif
         }
-        .commands { CodexKeyboardCommands() }
     }
 
     @MainActor

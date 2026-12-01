@@ -3,7 +3,6 @@ import SwiftUI
 
 struct FirstAgentOnboarding: View {
     let remotes: RemoteStore
-    let codexConnected: () -> Void
     @State private var selection: RemoteKind?
 
     var body: some View {
@@ -42,7 +41,7 @@ struct FirstAgentOnboarding: View {
         }
         .background(ChatTheme.background.ignoresSafeArea())
         .sheet(item: $selection) { kind in
-            PairRemoteScreen(store: remotes, initialKind: kind, codexConnected: codexConnected)
+            PairRemoteScreen(store: remotes, initialKind: kind)
         }
     }
 
@@ -84,7 +83,7 @@ extension RemoteKind {
         switch self {
         case .hermes: "waveform"
         case .openClaw: "terminal"
-        case .codex: "chevron.left.forwardslash.chevron.right"
+        case .retiredCodex: "chevron.left.forwardslash.chevron.right"
         case .devinCLI: "laptopcomputer"
         case .grokBuild: "hammer"
         case .acp: "link"
@@ -94,7 +93,7 @@ extension RemoteKind {
     var connectionDescription: String {
         switch self {
         case .hermes, .openClaw: "SSH or private ACP endpoint"
-        case .codex: "Private Codex App Server"
+        case .retiredCodex: "Unavailable"
         case .devinCLI, .grokBuild: "ACP on your host"
         case .acp: "Connect any compatible ACP v1 runtime"
         }

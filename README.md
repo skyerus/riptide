@@ -1,6 +1,6 @@
 # Riptide
 
-A native iPhone client for the agents you already run. Pair Codex App Server, Hermes, OpenClaw, Devin CLI, Grok Build, or another compatible ACP v1 runtime. Open an agent’s Main Chat, switch to a side chat, or catch up across agents in Inbox. [Connector setup and compatibility](docs/agent-connectors.md)
+A native iPhone client for agents you already run: Hermes, OpenClaw, Devin CLI, Grok Build, or another compatible ACP v1 runtime. Open an agent’s Main Chat, switch to a side chat, or catch up across agents in Inbox. [Connector setup and compatibility](docs/agent-connectors.md)
 
 <img src="docs/screenshots/agent-connectors.png" alt="Riptide first-run connector choices on iPhone" width="235">
 <img src="docs/screenshots/pair-acp.png" alt="Riptide’s private ACP pairing form on iPhone" width="235">
@@ -30,10 +30,10 @@ The composer’s model picker and context ring show session-specific settings an
 ## Switch and triage
 
 - **Inbox**, **Agents**, and **Groups** are the top-level tabs. Tap an agent to open its workspace, or touch and hold its avatar to choose a profile photo stored on this device. In a chat, **Switch** (or **⌘K**) finds live, recent and saved chats across workspaces. Search reads a bounded catalog, not message text. Drafts stay in memory when switching; they aren’t written to the host.
-- **Inbox** separates approvals and input from missed replies and chats marked **Save to Inbox**. A chat appears once under its highest-priority item; its saved follow-up stays saved after an approval clears. Tap an item to open that exact chat. In a busy Inbox, search by workspace, chat title, or attention reason. Here, a connector is a paired Codex or ACP workspace, not an automatically integrated Slack or email account. The private relay can also supply attention events.
-- Follow streamed text, plans, tool activity, and approval state without leaving the chat. Codex shows App Server commentary, command output, tool updates, changes, and supported structured questions. The transcript follows incoming text, pauses while you hold it, and stays in place if you scroll back. Switch workspaces without losing your place, or tap **Latest** to return to the live edge.
+- **Inbox** separates approvals and input from missed replies and chats marked **Save to Inbox**. A chat appears once under its highest-priority item; its saved follow-up stays saved after an approval clears. Tap an item to open that exact chat. In a busy Inbox, search by workspace, chat title, or attention reason. A connector is a paired ACP workspace, not an automatically integrated Slack or email account. The private relay can also supply attention events.
+- Follow streamed text, plans, tool activity, and approval state without leaving the chat. The transcript follows incoming text, pauses while you hold it, and stays in place if you scroll back. Switch workspaces without losing your place, or tap **Latest** to return to the live edge.
 - During a reply, **Steer** sends a follow-up to the active turn on a compatible backend. **Queue** sends it after the current reply and is the default on standard ACP connections. You can also choose Queue by holding Send when steering is available. Tap the queue count to review or remove a follow-up. The queue pauses on Stop or disconnect. Hermes and OpenClaw hosts need the [ACP steering adapter](Host/compat/acp-steering.md) for live steering.
-- Riptide retains opened Codex chat connections while you switch, so the same turn can keep streaming and ask for approval. It retires older idle connections, not active turns or unanswered requests. Codex attention also uses account-scoped App Server status and verifies completed replies before adding them. ACP approvals are shown only when Riptide observes the owning connection. A host can publish its own attention events; ACP does not itself guarantee a cross-session or background event feed.
+- ACP approvals are shown only when Riptide observes the owning connection. A host can publish its own attention events; ACP does not itself guarantee a cross-session or background event feed.
 
 ## Desktop-aware notifications
 
@@ -56,21 +56,20 @@ The service's `HERMES_HOME` points to the default Hermes home, which contains `p
 1. On a trusted host make two distinct random token files (mode `0600`): a client pairing token and a publisher token. Run `python Host/attention_relay.py --client-token-file <client-file> --publisher-token-file <publisher-file>`. It binds to loopback on port `8766`. Put a certificate-validated HTTPS origin on your own private network in front of it. Enter the client token in Riptide’s notification settings; it goes into Keychain.
 2. On the Mac, build the helper with `swiftc -parse-as-library Host/desktop_presence.swift -o desktop-presence`. Run `./desktop-presence https://<private-relay> <publisher-token-file> <workspace-id> <desktop-app-bundle-id>` in the desktop user’s session. Copy the workspace ID from the paired agent’s context menu. Use one reporter per workspace and supply additional bundle IDs only for apps that work on that same workspace. The reporter does not infer the account or open conversation from the frontmost app. Stop the helper to stop reporting presence.
 3. To enable suspended delivery, install `Host/attention-requirements.txt` and run the relay with `--apns-key-file`, `--apns-key-id`, `--apns-team`, `--apns-topic` (the app bundle identifier), and `--device-file` (inside a mode-`0700` directory). Sign the iPhone build with a push-enabled Apple profile and set `RIPTIDE_PUSH_ENTITLEMENTS=App/RiptidePush.entitlements` and `RIPTIDE_PUSH_ENVIRONMENT=development` (or `production` to match signing). Test on a real device before relying on suspended delivery.
-4. `Host/codex_attention.py --help` documents the optional read-only Codex publisher. Set `--project-id` to Codex’s native ID from `project/list` to monitor the project across its folders and worktrees. For a path-scoped pairing, set `--cwd` to its workspace path. Set `--agent` to the Riptide workspace ID from the paired agent’s context menu. Other connectors may authenticate with the publisher token and POST `workspace`, `chat`, `eventID`, `reason` (`approval`, `input`, or `reply`), and `state` (`active` or `resolved`) to `/v1/events`. Use the existing paired workspace ID and backend chat ID. For an active reply event, send the first non-empty line as the optional `preview` field. The relay caps it at 180 characters.
 
 The relay holds alerts while the desktop is active and gives brief app switches a 12-second grace period. Run the relay on an always-on host if you want alerts when the Mac sleeps. Publishers must reuse the same event ID when resolving a request. This prevents late or retried updates from clearing a replacement request or re-alerting for one you already answered. The relay stores private device registration and policy on disk. Its event queue and presence are temporary. APNs receives the alert text and opaque routing identifiers. Reply alerts use the first non-empty line when available and display “Reply ready” as a fallback. Never use a shared public relay or put pairing tokens or signing keys in the repository.
 
-For local UX testing, the simulator suite can seed 14 workspaces, 288 extra chats, and 12 concurrently waiting approvals. For the live-turn switching test, run `Host/ux_codex_fixture.py` with the bridge dependencies and a temporary `--port-file`, then pass the port to `xcodebuild` as `TEST_RUNNER_RIPTIDE_UX_FIXTURE_PORT`. That fixture is loopback-only and needs no real account.
+For local UX testing, the simulator suite can seed 14 workspaces, 288 extra chats, and 12 concurrently waiting approvals.
 
-To test successful first pairing, run the same fixture with `--tls-cert` and `--tls-key` for `127.0.0.1`, trust its development CA on a test simulator, and pass the port as `TEST_RUNNER_RIPTIDE_PAIR_FIXTURE_PORT`. Use a signed simulator build with Keychain access; the test exercises normal authenticated pairing.
+To exercise authenticated pairing and session replay, use the loopback ACP fixtures described in the [connector guide](docs/agent-connectors.md).
 
 The agent rename UI test uses `python Host/test_agent_profile.py --cert <localhost-cert> --key <localhost-key> --port-file <file>`. Use a certificate for `127.0.0.1` trusted by the simulator and pass the port as `TEST_RUNNER_RIPTIDE_PROFILE_FIXTURE_PORT`. Start a fresh fixture for each run.
 
 ## Rich replies
 
-Send `formatting demo` to a fixture agent for streamed Markdown, a Mermaid diagram, syntax-highlighted code, and a numbered diff. The live Codex screen uses the same renderer and displays native turn diffs under **Changes**.
+Send `formatting demo` to a fixture agent for streamed Markdown, a Mermaid diagram, syntax-highlighted code, and a numbered diff.
 
-The formatting follows [Codex’s open-source streaming](https://github.com/openai/codex/blob/573bc548464aeef750d464e7cc33c15ddf5907fe/codex-rs/tui/src/markdown_stream.rs) and [fence rules](https://github.com/openai/codex/blob/573bc548464aeef750d464e7cc33c15ddf5907fe/codex-rs/tui/src/markdown_render/mermaid.rs): format complete lines and wait for a real closing fence before rendering a diagram. Riptide uses SwiftUI, Mermaid, and Highlight.js rather than embedding Codex’s terminal UI. Both renderer libraries ship in the app and work offline; diagram config overrides are disabled, external navigation is blocked, and invalid diagrams retain their copyable source. ChatGPT’s interactive Visualizations artifacts are a separate feature and are not supported.
+Riptide uses SwiftUI, Mermaid, and Highlight.js for rich replies. Both renderer libraries ship in the app and work offline; diagram config overrides are disabled, external navigation is blocked, and invalid diagrams retain their copyable source.
 
 ## Backend boundary
 
@@ -80,42 +79,15 @@ Agent targets explicitly map to an existing main session. Hermes and OpenClaw pa
 
 ## Pair private remotes
 
-On first launch, choose your agent type and connect it to open Inbox. To add another agent later, use **pencil → Pair remote**. For WebSocket connections, provide a private `wss://` endpoint and its capability token. ACP backends also require the absolute workspace on the host and an existing main session ID. Riptide stores the capability token in this device’s Keychain. Codex pairing binds the endpoint to the signed-in ChatGPT account and workspace. Pair again after changing that identity.
+On first launch, choose your agent type and connect it to open Inbox. To add another agent later, use **pencil → Pair remote**. For WebSocket connections, provide a private `wss://` endpoint and its capability token. ACP backends also require the absolute workspace on the host and an existing main session ID. Riptide stores the capability token in this device’s Keychain.
 
-- **Codex** uses an authenticated App Server connection. Pair it over private TLS or use [pinned SSH through your VPS](Host/codex_pairing.md#reach-the-mac-through-an-existing-vps-over-pinned-ssh). The Riptide bridge supports revocable device credentials and existing shared-token pairings. Riptide rejoins saved chats by ID, loads recent turns first, and shows earlier turns on demand.
 - **ACP:** Run the runtime’s ACP stdio command on your own host, then use pinned SSH or the private WebSocket bridge. The [connector guide](docs/agent-connectors.md) lists launcher commands, session requirements, and the steps for adding a new runtime.
-
-On a Codex App Server that supports the native project API, pair the host once. Open **Codex** in Agents to browse or search projects and open the chats in a project. The project list also lets you register an existing folder, rename a project, or remove its registration. Riptide reads the host’s native project catalog. To see projects registered on a desktop, point the paired App Server at the same Codex home and account.
-
-To steer a running turn, pair with the App Server process that owns it. The [Unix-socket bridge](Host/codex_pairing.md) can connect Riptide and the Codex terminal UI to the same daemon. A separate server using the same Codex home can reopen saved chats from disk.
-
-Older App Servers support **Pair a workspace path instead**. Existing path pairings keep their workspace and chat history under the Codex connector. When that host gains the project API, open **Codex** to browse projects with the existing credential.
-
-On a Mac with a private Codex endpoint, [generate a one-time pairing QR code](Host/codex_pairing.md#issue-a-single-use-invitation). After you confirm the host, the iPhone receives its own credential and lets you select a project. The Mac can revoke that credential individually.
-
-In a Codex project, choose **Chats → New chat** to select a registered folder or create a detached worktree from a branch on the host. Worktree creation uses the host’s existing Git permissions and reports a denial from its sandbox.
-
-When the host reports its supported approval policies, choose **Approval requests** before starting a project chat. **Host default** inherits the existing configuration. The selection applies to the new chat.
-
-Open **Chats** to rename, pin, fork, archive, or restore a chat. A linked chat keeps its connection to the parent conversation on supported servers. **Switch** can find text inside Codex conversations across your opened projects. **Chat tools** includes status, Plan Mode, goals, compaction, and review. Approval cards show the scope of each supported command, network, or file request.
-
-Choose **Ask in linked chat** below a completed reply to select an excerpt and open an unsent draft in a linked chat. **Follow-up settings** sets the device default for Queue or Steer. Use the menu next to the composer while a turn is running to choose the other action for that message.
-
-Ordinary Codex tool approvals show the tool name and its arguments when provided. Permission requests show the network or concrete paths they grant and let you choose the supported turn or chat scope.
-
-Under **Approvals** in **Codex settings**, enable **Require device authentication** to confirm Riptide-supported grants with Face ID, Touch ID, or your passcode.
-
-The **Open Codex** App Shortcut opens your recent Codex chat or starts pairing. With a hardware keyboard in a Codex chat, use Command-N for a new chat. Command-Shift-K, R, P, A, and G open the chat list, rename, toggle pinning, ask to archive, and open review, respectively.
-
-From a changed file, open its current source on the host, add a file reference to the draft, or comment on a changed line. Source preview uses Python 3 in the paired App Server’s local environment. It opens UTF-8 text files up to 96 KiB inside the chat’s working directory under the host’s existing sandbox policy.
-
-In the composer, **+ → Skills and plugins** lists tools available in the chat’s working directory. **Revise as follow-up** on the latest eligible text prompt adds the revision to the current chat’s draft. The original prompt stays in the transcript and the follow-up waits for you to send it.
 
 ### Chat attachments
 
-Tap **+** in a chat to take a photo, pick from Photos, or browse Files. Use the editor’s Paste action or Command-V to attach copied files and images. Review or remove the attachments in the draft, then send them with optional text. Each message accepts up to four attachments. Attachments can steer an active Codex turn or queue for the next turn. In ACP chats, follow-ups containing attachments queue for the next turn. Hermes group attachments are staged on the paired host for the group’s agents to read by path.
+Tap **+** in a chat to take a photo, pick from Photos, or browse Files. Use the editor’s Paste action or Command-V to attach copied files and images. Review or remove the attachments in the draft, then send them with optional text. Each message accepts up to four attachments. In ACP chats, follow-ups containing attachments queue for the next turn. Hermes group attachments are staged on the paired host for the group’s agents to read by path.
 
-Codex uses its App Server to stage attachments in the host's Codex home and sends images as vision input. The limit is 8 MB per message. ACP uses the agent's advertised image capability and a 1 MB limit. Update the Riptide SSH launcher or WebSocket bridge on the paired host to send arbitrary files. The bridge stages them in private temporary directories on that host, where the agent can read them by path until the host clears its temporary files. Older ACP connections can still attach small UTF-8 text files.
+ACP uses the agent's advertised image capability and a 1 MB limit. Update the Riptide SSH launcher or WebSocket bridge on the paired host to send arbitrary files. The bridge stages them in private temporary directories on that host, where the agent can read them by path until the host clears its temporary files. Older ACP connections can still attach small UTF-8 text files.
 
 ### Direct ACP over SSH
 
@@ -292,14 +264,6 @@ handback. To revoke a profile's shared desktop access, remove it from all
 configured membership sources and reconnect the affected chats. Remove
 `pairing_manifest` to return to explicit membership for all pairings.
 
-## Local Codex handoff proof
-
-The debug build can also talk directly to a native Codex App Server on the same Mac. This proof path requires an explicit loopback WebSocket URL, a bearer token, and an absolute disposable workspace, supplied at launch as `RIPTIDE_CODEX_URL`, `RIPTIDE_CODEX_BEARER`, and `RIPTIDE_CODEX_WORKSPACE`. Use the `SIMCTL_CHILD_` prefix with `simctl launch`. Keep the listener on `127.0.0.1`, require capability-token authentication, and never put the token in the repo.
-
-Start a read-only test turn in the official Codex terminal UI connected to that server with `codex --remote`. While it is running, choose **Codex on this Mac → Watch desktop turn** in Riptide. The app joins the one active chat in that exact workspace, displays live output, and sends **Steer** against the existing turn ID. It does not create turns or answer approvals. This is a local simulator proof, not ChatGPT Remote pairing or a general network connection feature.
-
-The opt-in `CodexLiveUITests` flow expects a private directory containing the token file `bearer` and the disposable workspace `proof`. Set `TEST_RUNNER_RIPTIDE_CODEX_PROOF_DIR` to that directory and `TEST_RUNNER_RIPTIDE_CODEX_URL` to the loopback URL when running the test via `xcodebuild`. Start a terminal turn that emits progress for about two minutes and follows any later steering instruction. The test waits for fresh output, sends a marker, and verifies that the same turn returns it. Without the opt-in settings, the test is skipped.
-
 ## Composer dictation
 
 Tap the microphone in a chat with a dictation relay. Tap **Stop Dictation** to add the transcript to your editable draft, or tap **Send** to transcribe and send it in one step. Recording stops after two minutes. The paired host forwards confirmed recordings to ChatGPT transcription using its existing Codex sign-in.
@@ -308,17 +272,8 @@ Enable the dictation relay on the host with Python 3.11+, curl, and the signed-i
 
 - **ACP over SSH.** Install `Host/codex_dictation.py` alongside the updated `Host/ssh_acp.py`. Add `--codex-dictation-auth /absolute/path/to/.codex/auth.json` to the device’s forced command before `--`. New Hermes profiles paired through **Connect agent** inherit this setting from the trusted pairing that approved them. For a previously paired profile, pass the same option to `Host/update_ssh_release.py` with its fingerprint. The dictation channel uses its existing SSH key and pinned host.
 - **ACP over WebSocket.** Install `Host/codex_dictation.py` alongside the updated `Host/acp_bridge.py`. Add `--codex-dictation-auth /absolute/path/to/.codex/auth.json` before `--` in the bridge command. Route `/riptide-dictation` to the same loopback bridge as `/acp`, on the same private TLS origin, with the Authorization header.
-- **Codex over WebSocket:** Run the same Python bridge as a standalone dictation relay with `--port 8767 --token-file /absolute/path/to/capability-token --codex-dictation-auth /absolute/path/to/.codex/auth.json`. Use the same bearer token Riptide uses for App Server. On the existing private TLS origin, route only `/riptide-dictation` to the relay’s loopback port and forward the Authorization header. The App Server route continues to handle chats.
 
 The host rereads the Codex sign-in for each request. Renew an expired sign-in through Codex. ChatGPT receives the recording when you confirm it and applies its service retention. The paired host relays the recording in memory and returns only the transcription to the phone.
-
-## Codex subscription voice
-
-Riptide uses the host's existing ChatGPT sign-in and refuses API-key accounts. It negotiates the experimental Codex App Server WebRTC route; media goes directly between the phone and the voice service. Use **Call Codex directly** from a Codex tab's menu for a separate, ephemeral, read-only call. Tap the phone icon inside a saved chat to speak with that exact thread and its context without replacing the chat connection or changing host permissions. Calls are outgoing and use iOS system call controls. The call stays connected when you lock your iPhone or switch apps.
-
-Tap the down chevron to minimize a call and keep using Riptide. Tap the call bar to return to the controls. In a saved chat, **Call ended** shows the duration and expands to show the captured transcript, which stays on this iPhone. Open **Voice settings** to choose the agent’s voice for its next call.
-
-Use an App Server build with realtime v3 WebRTC support and a ChatGPT account with Codex voice access. The opt-in simulator test above also checks that WebRTC connects and closes with microphone access disabled. Test actual capture and playback on an iPhone before relying on the call.
 
 ## Hermes and OpenClaw voice
 

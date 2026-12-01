@@ -275,28 +275,6 @@ struct CodexSavedChatScreen: View {
         return WorkspaceVisit(id: chatKey, title: savedTitle, attachedTo: summary?.attachedToThreadID)
     }
 
-    private var keyboardActions: CodexKeyboardActions {
-        guard workflowSheet == nil, linkedParent == nil, linkedReply == nil, promptEdit == nil,
-              !showVoiceSettings, !showFollowUpSettings, chatActions.renameChat == nil, !chatActions.archivePresented,
-              !workspace.showingSwitcher, !workspace.showingAlerts,
-              workspace.calls.presentation == nil else { return .init() }
-        var keys = CodexKeyboardActions(switchChat: showSideChats)
-        guard let visit = savedChatVisit else { return keys }
-        keys.newChat = newChat
-        guard ready, !workspace.isCodexArchived(visit.id) else { return keys }
-        if session?.canStartWorkflow == true { keys.review = { showWorkflow(.review) } }
-        if !managingChat {
-            keys.rename = { chatActions.rename(visit) }
-            if visit.attachedTo == nil, let pinned = workspace.pinnedCodexChatIDs(for: workspaceID) {
-                keys.togglePin = {
-                    chatActions.perform(.pin(!pinned.contains(visit.id.chat)), chat: visit.id, workspace: workspace) { _ in }
-                }
-            }
-            if workspace.canArchiveCodexChat(visit.id) { keys.archive = { chatActions.archive(visit) } }
-        }
-        return keys
-    }
-
     private func newChat() {
         workspace.open(.newCodexChat(in: workspaceID))
     }
@@ -340,7 +318,6 @@ struct CodexSavedChatScreen: View {
         .modifier(ChatModelPicker(settings: composerSettings, composerHeight: composerHeight,
                                   chatID: chatKey?.chat, isExpanded: $showModelPicker))
         .background(ChatTheme.background)
-        .focusedSceneValue(\.codexKeyboardActions, keyboardActions)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
