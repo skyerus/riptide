@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import base64
 from functools import partial
 import json
 import ssl
@@ -15,6 +16,8 @@ WORKSPACE = "/riptide-ux-fixture"
 CHAT = "busy-fixture-thread"
 TURN = "busy-fixture-turn"
 TOKEN = "fixture-" + "x" * 40
+PINNED_SECTION = "01984de2-8f74-7c91-a3b2-5c5e937cf318"
+SEARCH_TEXT = "The mangrove budget belongs to the November plan."
 
 MODELS = [
     {"model": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "defaultReasoningEffort": "xhigh",
@@ -25,7 +28,104 @@ MODELS = [
 ]
 
 
-async def fixture(socket, live=False, watch_progress=False, compaction=False, voice=False, side_chats=False):
+REVIEW_SOURCE = """// Greeting used by the workspace onboarding flow.
+
+import Foundation
+let greeting = "Hello, and welcome to the release preview of our workspace tools."
+
+func personalizedGreeting(for name: String) -> String {
+    return greeting + " " + name
+}
+"""
+
+REVIEW_HISTORY = {
+    "id": "fixture-review-turn", "status": "completed", "items": [
+        {"id": "fixture-review-request", "type": "userMessage",
+         "content": [{"type": "text", "text": "Update the welcome message."}]},
+        {"id": "fixture-review-changes", "type": "fileChange", "status": "completed", "changes": [
+            {"path": "Sources/Welcome.swift", "kind": {"type": "update", "move_path": "Sources/Greeting.swift"},
+             "diff": '@@ -3,2 +3,2 @@\n import Foundation\n-let greeting = "Welcome"\n'
+                     '+let greeting = "Hello, and welcome to the release preview of our workspace tools."\n'},
+            {"path": "README.md", "kind": {"type": "update"},
+             "diff": "@@ -1 +1 @@\n-Release draft\n+Release preview\n"},
+            {"path": "Sources/Legacy.swift", "kind": {"type": "delete"}, "diff": "let legacyGreeting = true\n"},
+        ]},
+        {"id": "fixture-review-result", "type": "agentMessage", "phase": "final_answer",
+         "text": "Updated the welcome message and release notes."},
+    ],
+}
+
+
+class ChatManagementFixture:
+    def __init__(self):
+        self.threads = {
+            CHAT: self.thread(CHAT, "Fixture planning"),
+            "fixture-side-thread": self.thread("fixture-side-thread", "Fixture side chat"),
+        }
+        self.archived = {"fixture-archived-thread"}
+        self.threads["fixture-archived-thread"] = self.thread("fixture-archived-thread", "Older fixture notes")
+        self.pinned = []
+        self.forks = 0
+
+    @staticmethod
+    def thread(id, name, attached_to=None):
+        return {"id": id, "name": name, "cwd": WORKSPACE, "status": {"type": "idle"},
+                "attachedToThreadId": attached_to, "historyMode": "paginated"}
+
+    def dispatch(self, method, params, settings):
+        id = params.get("threadId")
+        if method in ("thread/list", "thread/search"):
+            rows = [row for key, row in self.threads.items()
+                    if (key in self.archived) == params.get("archived", False)
+                    and row["attachedToThreadId"] == params.get("attachedToThreadId")]
+            if params.get("sectionId") == PINNED_SECTION:
+                rows = [self.threads[key] for key in self.pinned if key not in self.archived]
+            if method == "thread/search":
+                term = params["searchTerm"].casefold()
+                rows = [
+                    {"thread": row, "snippet": SEARCH_TEXT if row["id"] == "fixture-side-thread" else ""}
+                    for row in rows if term in row["name"].casefold()
+                    or row["id"] == "fixture-side-thread" and term in SEARCH_TEXT.casefold()
+                ]
+            return {"data": rows, "nextCursor": None}
+        if method == "threadSection/list":
+            return {"data": [{"id": PINNED_SECTION, "name": "Pinned", "appearance": None}], "nextCursor": None}
+        if id not in self.threads:
+            return None
+        thread = self.threads[id]
+        if method == "thread/read" or method == "thread/resume" and id not in self.archived:
+            return {"thread": thread, **settings}
+        if method == "thread/turns/list":
+            text = SEARCH_TEXT if id.startswith(("fixture-side", "fixture-fork")) else "Planning is ready."
+            return {"data": [{"id": "management-turn", "status": "completed", "items": [
+                {"id": "management-reply", "type": "agentMessage", "phase": "final_answer", "text": text},
+            ]}], "nextCursor": None}
+        if method == "thread/name/set":
+            thread["name"] = params["name"]
+            return {}
+        if method == "thread/fork":
+            self.forks += 1
+            attached_to = id if params.get("attachToSource") else None
+            prefix = "Linked to" if attached_to else "Fork of"
+            fork = self.thread(f"fixture-fork-{self.forks}", f"{prefix} {thread['name']}", attached_to)
+            self.threads[fork["id"]] = fork
+            return {"thread": fork, **settings}
+        if method == "thread/archive":
+            self.archived.add(id)
+            return {}
+        if method == "thread/unarchive":
+            self.archived.discard(id)
+            return {"thread": thread}
+        if method == "thread/section/move":
+            if id in self.pinned:
+                self.pinned.remove(id)
+            if params.get("sectionId") == PINNED_SECTION:
+                self.pinned.append(id)
+            return {}
+        return None
+
+
+async def fixture(socket, live=False, watch_progress=False, compaction=False, voice=False, side_chats=False, management=None, review=False, approval_parity=False):
     async def send(body):
         await socket.send(json.dumps(body))
 
@@ -52,10 +152,22 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
         started = False
         await notify("turn/completed", {"turn": {"id": turn_id, "status": "completed"}})
 
+    async def send_approval(request_id, method, details):
+        await send({"id": request_id, "method": method, "params": {
+            "threadId": CHAT, "turnId": turn_id, **details,
+        }})
+
     async def continue_turn(needs_approval):
         try:
             await asyncio.sleep(6)
-            if needs_approval:
+            if approval_parity:
+                await send_approval("fixture-network", "item/commandExecution/requestApproval", {
+                    "itemId": "fixture-network-item", "kind": "command",
+                    "networkApprovalContext": {"host": "packages.example.test", "protocol": "https"},
+                    "reason": "Fetch the read-only project index.",
+                    "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"],
+                })
+            elif needs_approval:
                 await send({"id": "fixture-approval", "method": "item/commandExecution/requestApproval", "params": {
                     "threadId": CHAT, "turnId": turn_id, "itemId": "fixture-tool", "command": "echo fixture",
                     "availableDecisions": ["accept", "decline"],
@@ -117,6 +229,61 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
             params = packet.get("params", {})
             if method == "initialized":
                 continue
+            if approval_parity and method is None and request == "fixture-network" and started:
+                decision = packet.get("result", {}).get("decision")
+                if decision in ("decline", "cancel", "accept"):
+                    await notify("serverRequest/resolved", {"requestId": request})
+                    await conclude(f"Fixture received network decision: {decision}.")
+                    continue
+                if decision != "acceptForSession":
+                    continue
+                await notify("serverRequest/resolved", {"requestId": request})
+                await send_approval("fixture-files", "item/fileChange/requestApproval", {
+                    "itemId": "fixture-file-edit", "reason": "Update the release notes.",
+                })
+                await notify("item/started", {"turnId": turn_id, "item": {
+                    "id": "fixture-file-edit", "type": "fileChange", "status": "inProgress",
+                    "changes": [{
+                        "path": "/riptide-ux-fixture/release-notes.md", "kind": {"type": "update", "move_path": None},
+                        "diff": "@@ -1 +1 @@\n-Draft release notes\n+Reviewed release notes\n",
+                    }],
+                }})
+                continue
+            if approval_parity and method is None and request == "fixture-files" and started:
+                if packet.get("result", {}).get("decision") != "cancel":
+                    continue
+                await notify("serverRequest/resolved", {"requestId": request})
+                await send_approval("fixture-mcp-tool", "mcpServer/elicitation/request", {
+                    "serverName": "fixture_drafts",
+                    "mode": "form",
+                    "message": "Export the reviewed release notes.",
+                    "requestedSchema": {"type": "object", "properties": {}},
+                    "_meta": {
+                        "codex_approval_kind": "mcp_tool_call", "tool_name": "export_draft",
+                        "connector_name": "Release Drafts", "tool_params": {"title": "November notes"},
+                        "persist": ["session", "always"],
+                    },
+                })
+                continue
+            if approval_parity and method is None and request == "fixture-mcp-tool" and started:
+                if packet.get("result") != {"action": "accept", "content": None, "_meta": {"persist": "session"}}:
+                    continue
+                await notify("serverRequest/resolved", {"requestId": request})
+                await send_approval("fixture-permissions", "item/permissions/requestApproval", {
+                    "itemId": "fixture-grant-item", "environmentId": "fixture-host", "cwd": WORKSPACE,
+                    "reason": "Read the reference notes and write the reviewed export.",
+                    "permissions": {"fileSystem": {"read": [f"{WORKSPACE}/reference"], "write": [f"{WORKSPACE}/drafts"]}},
+                })
+                continue
+            if approval_parity and method is None and request == "fixture-permissions" and started:
+                if packet.get("result") != {
+                    "permissions": {"fileSystem": {"read": [f"{WORKSPACE}/reference"], "write": [f"{WORKSPACE}/drafts"]}},
+                    "scope": "turn",
+                }:
+                    continue
+                await notify("serverRequest/resolved", {"requestId": request})
+                await conclude("Fixture received the scoped tool and permission grants.")
+                continue
             if method is None and request == "fixture-approval" and started:
                 if packet.get("result", {}).get("decision") != "decline":
                     continue
@@ -138,6 +305,15 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
                 result = {}
             elif method == "fs/readFile" and params.get("path") in files:
                 result = {"dataBase64": files[params["path"]]}
+            elif review and method == "command/exec":
+                command = params.get("command", [])
+                if (len(command) != 9 or command[:5] != ["/usr/bin/env", "python3", "-I", "-S", "-c"]
+                        or command[6:] != [WORKSPACE, "Sources/Greeting.swift", "98304"]
+                        or params.get("cwd") != WORKSPACE or params.get("timeoutMs") != 5000
+                        or params.get("outputBytesCap") != 131328 or "sandboxPolicy" in params):
+                    await send({"id": request, "error": {"code": -32602, "message": "Unexpected source read."}})
+                    continue
+                result = {"exitCode": 0, "stdout": base64.b64encode(REVIEW_SOURCE.encode()).decode(), "stderr": ""}
             elif method == "account/read":
                 result = {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "fixture-identity"}}
             elif voice and method == "thread/realtime/listVoices":
@@ -160,12 +336,24 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
                 if started:
                     approval = asyncio.create_task(continue_turn(False))
                 result = {}
+            elif management is not None and method in {
+                "thread/list", "thread/search", "threadSection/list", "thread/read", "thread/resume", "thread/turns/list",
+                "thread/name/set", "thread/fork", "thread/archive", "thread/unarchive", "thread/section/move",
+            }:
+                result = management.dispatch(method, params, thread_settings)
+                if result is None:
+                    await send({"id": request, "error": {"code": -32602, "message": "Fixture chat is unavailable."}})
+                    continue
             elif method == "thread/list":
-                result = {"data": [thread, side_thread] if side_chats else [thread]}
+                data = [] if params.get("archived") else [thread, side_thread] if side_chats else [thread]
+                result = {"data": data}
             elif method == "thread/start":
                 result = {"thread": {**thread, "id": "new-fixture-thread", "name": "New Codex fixture"}, **thread_settings}
             elif method == "thread/read":
-                result = {"thread": side_thread if side_chats and params.get("threadId") == side_thread["id"] else thread}
+                current = side_thread if side_chats and params.get("threadId") == side_thread["id"] else thread
+                if review:
+                    current = {**current, "environments": [{"environmentId": "local", "cwd": WORKSPACE}]}
+                result = {"thread": current}
             elif method == "thread/resume":
                 result = {"thread": side_thread if side_chats and params.get("threadId") == side_thread["id"] else thread,
                           **thread_settings}
@@ -195,6 +383,8 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
                         {"id": "fixture-earlier-reply", "type": "agentMessage", "phase": "final_answer",
                          "text": "I finished reviewing the draft."},
                     ]})
+                if review:
+                    history.append(REVIEW_HISTORY)
                 result = {"data": history}
                 if live:
                     await notify_usage()
@@ -211,7 +401,16 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
                 await user_message(inputs, "fixture-user-message")
                 feedback = any("show live feedback" in item.get("text", "") for item in inputs)
                 needs_approval = not any("finish without approval" in item.get("text", "") for item in inputs)
-                if compaction:
+                if review:
+                    draft = " ".join(item.get("text", "") for item in inputs)
+                    reference = "Could you check the full greeting?" in draft
+                    expected = (('File reference: "Sources/Greeting.swift"', "Could you check the full greeting?")
+                                if reference else ('"Sources/Greeting.swift" (new line 4)', "Restore the shorter greeting.",
+                                                   "Please keep the heading."))
+                    confirmed = params.get("threadId") == CHAT and all(text in draft for text in expected)
+                    reply = "Source reference received in this chat." if reference else "Review received in this chat."
+                    await conclude(reply if confirmed else "Unexpected review message.")
+                elif compaction:
                     approval = asyncio.create_task(compact_context())
                 elif not voice:
                     approval = asyncio.create_task(show_live_feedback() if feedback else continue_turn(needs_approval))
@@ -230,13 +429,15 @@ async def fixture(socket, live=False, watch_progress=False, compaction=False, vo
             approval.cancel()
 
 
-async def run(port_file, tls=None, live=False, watch_progress=False, compaction=False, voice=False, side_chats=False):
+async def run(port_file, tls=None, live=False, watch_progress=False, compaction=False, voice=False, side_chats=False,
+              chat_management=False, review=False, approval_parity=False):
     def authenticate(connection, request):
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             return connection.respond(HTTPStatus.UNAUTHORIZED, "Fixture credential required.\n")
 
     handler = partial(fixture, live=live, watch_progress=watch_progress, compaction=compaction, voice=voice,
-                      side_chats=side_chats)
+                      side_chats=side_chats, management=ChatManagementFixture() if chat_management else None, review=review,
+                      approval_parity=approval_parity)
     async with serve(handler, "127.0.0.1", 0, process_request=authenticate, ssl=tls) as service:
         port_file.write_text(str(service.sockets[0].getsockname()[1]), encoding="utf-8")
         await service.serve_forever()
@@ -252,6 +453,9 @@ if __name__ == "__main__":
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--voice", action="store_true")
     parser.add_argument("--side-chats", action="store_true")
+    parser.add_argument("--chat-management", action="store_true")
+    parser.add_argument("--review", action="store_true")
+    parser.add_argument("--approval-parity", action="store_true")
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error("--tls-cert and --tls-key must be used together")
@@ -259,4 +463,5 @@ if __name__ == "__main__":
     if args.tls_cert:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(args.tls_cert, args.tls_key)
-    asyncio.run(run(args.port_file, tls, args.live, args.watch_progress, args.compaction, args.voice, args.side_chats))
+    asyncio.run(run(args.port_file, tls, args.live, args.watch_progress, args.compaction, args.voice, args.side_chats,
+                    args.chat_management, args.review, args.approval_parity))

@@ -22,6 +22,8 @@ struct CodexLiveScreen: View {
     @State private var context: ContextUsage?
     @State private var viewport = TranscriptViewport()
     @State private var editorFocused = false
+    @State private var showFollowUpSettings = false
+    @AppStorage(CodexFollowUpPreference.key) private var followUpPreference = CodexFollowUpPreference.steer
 
     private var workingSince: Date? {
         if active { return watchedTurnStartedAt }
@@ -76,6 +78,8 @@ struct CodexLiveScreen: View {
                                 .accessibilityIdentifier("codex-assistant-reply")
                         case .contextCompaction(let compaction):
                             ContextCompactionLine(compaction: compaction)
+                        case .artifact(let artifact):
+                            CodexTranscriptArtifact(artifact: artifact)
                         }
                     }
                     if let turn, let session {
@@ -101,16 +105,21 @@ struct CodexLiveScreen: View {
                                     if followUp.id != turn.turnID {
                                         ContextCompactionLine(compaction: compaction)
                                     }
+                                case .artifact(let artifact):
+                                    CodexTranscriptArtifact(artifact: artifact)
                                 }
                             }
                         }
                     }
                     if let patch, !patch.isEmpty {
-                        DisclosureGroup("Changes") {
-                            DiffPreview(source: patch, title: "Turn diff")
-                                .padding(.top, 8)
-                        }
-                        .font(.subheadline)
+                        CodeReviewButton(
+                            source: .turn(patch), attach: { draft = CodeReviewDiff.Comment.append($0, to: draft) },
+                            readSource: { file in
+                                guard let client = session?.client, let turn else { throw CodexLiveError.connectionClosed }
+                                return try await client.readChangedFile(file, in: turn.threadID)
+                            },
+                            attachSource: { draft = $0.appendingReference(to: draft) }
+                        )
                     }
                     if let receipt {
                         Text(receipt).font(.footnote).foregroundStyle(ChatTheme.accent)
@@ -144,10 +153,13 @@ struct CodexLiveScreen: View {
             }
         }
         .background(ChatTheme.background.ignoresSafeArea())
-        .navigationTitle("Codex on this Mac")
+        .navigationTitle("Live Codex")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Codex settings", systemImage: "gearshape") { showFollowUpSettings = true }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("codex-follow-up-settings")
                 Button("Saved chats", systemImage: "bubble.left.and.bubble.right", action: showSavedChats)
                 .labelStyle(.iconOnly)
                 .accessibilityIdentifier("saved-codex-chats")
@@ -160,20 +172,35 @@ struct CodexLiveScreen: View {
                     .accessibilityIdentifier("call-codex")
             }
         }
+        .sheet(isPresented: $showFollowUpSettings) { CodexFollowUpSettings() }
         .task(id: attempt) { await watch() }
     }
 
+    private func composerTools(_ session: CodexWorkspaceSession) -> CodexComposerTools? {
+        guard let chatKey = session.locator, let cwd = session.workingDirectory, !cwd.isEmpty else { return nil }
+        return CodexComposerTools(selected: Binding(
+            get: { workspace.drafts[codexTools: chatKey] },
+            set: { workspace.drafts[codexTools: chatKey] = $0 }
+        ), load: session.composerTools)
+    }
+
     private func composer(_ session: CodexWorkspaceSession) -> some View {
-        let canSubmit = !session.sending && !session.stopping && !session.configuring
+        let canSubmit = session.canManageWorkflow
+        let delivery = followUpPreference.delivery(activeTurnID: session.activeTurnID, queueOnly: session.queuesDuringTurn)
+        let submission = delivery.primary.submission
         return ChatComposer(
-            prompt: session.working ? "Follow up" : "Message Codex",
-            chatID: turn?.threadID, fieldID: "codex-steer-input", sendID: "codex-steer-send", draft: $draft, attachments: $attachments,
+            prompt: submission == .queue ? "Queue a follow-up" : session.working ? "Follow up" : "Message Codex",
+            chatID: turn?.threadID, fieldID: "codex-steer-input",
+            sendID: submission == .queue ? "codex-queue-send" : "codex-steer-send", draft: $draft, attachments: $attachments,
             modelPickerVisible: .constant(false), editorFocus: $editorFocused, context: session.context ?? context,
             canDictate: canSubmit, canSubmit: canSubmit,
             transcribe: DictationFixture.transcribe ?? endpoint.dictation.transcribe,
-            submission: session.working ? .steer : .send,
-            enqueue: session.working ? { submitDraft(queue: true) } : nil,
-            submit: { submitDraft(queue: false) }
+            submission: submission,
+            followUpAlternative: delivery.alternate.map { alternate in
+                .init(submission: alternate.submission, action: { submitDraft(alternate) })
+            },
+            identifiesDictationSubmission: true, codexTools: composerTools(session),
+            submit: { submitDraft(delivery.primary) }
         )
     }
 
@@ -239,16 +266,18 @@ struct CodexLiveScreen: View {
         await peer.close()
     }
 
-    private func submitDraft(queue: Bool) {
-        let message = ComposerDraft(text: $draft, files: $attachments)
-        guard let session, session.ready, !session.sending, !session.stopping, !session.configuring, message.hasContent else { return }
+    private func submitDraft(_ delivery: CodexPromptDelivery) {
+        guard let session, session.canManageWorkflow else { return }
+        let message = ComposerDraft(text: $draft, files: $attachments, tools: composerTools(session)?.$selected)
+        guard message.hasContent else { return }
         editorFocused = false
-        if queue {
-            session.enqueue(message.text, attachments: message.attachments)
+        if case .queue = delivery {
+            session.enqueue(message.text, attachments: message.attachments, tools: message.tools)
             message.clear()
         } else {
             Task {
-                guard let delivery = await session.send(message.text, attachments: message.attachments) else { return }
+                guard let delivery = await session.send(message.text, attachments: message.attachments, tools: message.tools,
+                                                        expectedSteeringTurnID: delivery.steeringTurnID) else { return }
                 if case .steered(let id) = delivery { receipt = "Steering accepted · Turn \(id.suffix(8))" }
                 message.clear()
             }

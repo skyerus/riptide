@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 
 struct WorkspaceSidebar: View {
+    let showCodexProjects: () -> Void
     @Environment(WorkspaceState.self) private var workspace
     @State private var editing = false
     @State private var creatingGroup = false
@@ -62,6 +63,10 @@ struct WorkspaceSidebar: View {
                         .accessibilityIdentifier("new-hermes-group")
                 }
             } else {
+                if workspace.sidebarTab == .agents && !workspace.remotes.codexConnections.isEmpty {
+                    sidebarAction("Codex projects", symbol: "folder", action: showCodexProjects)
+                        .accessibilityIdentifier("open-codex-projects")
+                }
                 sidebarAction("Manage agents", symbol: "pencil") { editing = true }
                     .accessibilityIdentifier("edit-roster")
             }
@@ -153,7 +158,8 @@ private struct WorkspaceEditor: View {
                                 Button("Copy workspace ID", systemImage: "doc.on.doc") {
                                     UIPasteboard.general.string = id
                                 }
-                                Button("Forget remote", systemImage: "trash", role: .destructive) { forgetting = profile }
+                                Button(profile.codexProjectID == nil ? "Forget remote" : "Remove shortcut",
+                                       systemImage: "trash", role: .destructive) { forgetting = profile }
                             } label: {
                                 WorkspaceRow(title: profile.name, subtitle: profile.kind.name,
                                              symbol: pinned ? "pin" : "server.rack")
@@ -183,7 +189,7 @@ private struct WorkspaceEditor: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .sheet(isPresented: $pairing) { PairRemoteScreen(store: workspace.remotes) }
-            .confirmationDialog("Forget this remote?", isPresented: Binding(
+            .confirmationDialog(forgetting?.codexProjectID == nil ? "Forget this remote?" : "Remove this shortcut?", isPresented: Binding(
                 get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }
             ), titleVisibility: .visible, presenting: forgetting) { profile in
                 Button("Forget", role: .destructive) {
@@ -194,8 +200,12 @@ private struct WorkspaceEditor: View {
                     } catch { issue = error.localizedDescription }
                     forgetting = nil
                 }
-            } message: { _ in
-                Text("Riptide removes the connection and its token from this device. Chats on the host stay in place.")
+            } message: { profile in
+                if profile.codexProjectID != nil || workspace.remotes.codexHosts.contains(where: { $0.id == profile.id }) {
+                    Text("Riptide removes this shortcut from your agents. The project and its chats stay on the host.")
+                } else {
+                    Text("Riptide removes the connection and its token from this device. Chats on the host stay in place.")
+                }
             }
         }
     }

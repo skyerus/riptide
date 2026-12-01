@@ -55,5 +55,25 @@ class CodexAttentionTests(unittest.IsolatedAsyncioTestCase):
         server = FakeAppServer(None)
         server.calls = []
         with self.assertRaises(RuntimeError):
-            await server.list_status("/workspace", "expected")
+            await server.list_status("expected", scope=("cwd", "/workspace"))
         self.assertEqual(server.calls, ["account/read"])
+
+    async def test_native_project_status_includes_worktrees_and_excludes_other_projects(self):
+        class FakeAppServer(AppServer):
+            async def call(self, method, params):
+                if method == "account/read":
+                    return {"account": {"type": "chatgpt"}, "workspaceRouting": {"chatgptAccountId": "account"}}
+                self.thread_list = params
+                return {"data": [
+                    {"id": "worktree", "projectId": "studio", "cwd": "/worktrees/release",
+                     "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}, "updatedAt": 4},
+                    {"id": "different", "projectId": "research", "cwd": "/worktrees/other"},
+                    {"id": "unknown", "cwd": "/worktrees/release"},
+                ]}
+
+        server = FakeAppServer(None)
+        statuses = await server.list_status("account", scope=("projectId", "studio"))
+        self.assertEqual(statuses, {"worktree": ("approval", 4)})
+        self.assertEqual(server.thread_list, {
+            "projectId": "studio", "currentAccountOnly": True, "limit": 50, "sortKey": "updated_at",
+        })

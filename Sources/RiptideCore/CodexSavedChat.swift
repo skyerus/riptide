@@ -5,12 +5,33 @@ public struct CodexChatSummary: Hashable, Identifiable, Sendable {
     public let title: String
     public let status: CodexChatStatus
     public let updatedAt: Date?
+    public let workingDirectory: String?
+    public let attachedToThreadID: String?
+    public let canHaveAttachedChats: Bool
+    public let hasPaginatedHistory: Bool
 
     public init(id: String, title: String) {
+        self.init(id: id, title: title, status: .unknown, updatedAt: nil, workingDirectory: nil,
+                  attachedToThreadID: nil, canHaveAttachedChats: false, hasPaginatedHistory: false)
+    }
+
+    private init(id: String, title: String, status: CodexChatStatus, updatedAt: Date?,
+                 workingDirectory: String?, attachedToThreadID: String?, canHaveAttachedChats: Bool,
+                 hasPaginatedHistory: Bool) {
         self.id = id
         self.title = title
-        status = .unknown
-        updatedAt = nil
+        self.status = status
+        self.updatedAt = updatedAt
+        self.workingDirectory = workingDirectory
+        self.attachedToThreadID = attachedToThreadID
+        self.canHaveAttachedChats = canHaveAttachedChats
+        self.hasPaginatedHistory = hasPaginatedHistory
+    }
+
+    func renamed(to title: String) -> Self {
+        .init(id: id, title: String(title.prefix(100)), status: status, updatedAt: updatedAt,
+              workingDirectory: workingDirectory, attachedToThreadID: attachedToThreadID,
+              canHaveAttachedChats: canHaveAttachedChats, hasPaginatedHistory: hasPaginatedHistory)
     }
 
     init?(_ thread: JSON) {
@@ -20,11 +41,23 @@ public struct CodexChatSummary: Hashable, Identifiable, Sendable {
             .first { !$0.isEmpty }.map { String($0.prefix(100)) } ?? "Untitled chat"
         status = CodexChatStatus(thread["status"])
         updatedAt = thread["updatedAt"]?.integer.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        workingDirectory = thread["cwd"]?.string
+        attachedToThreadID = thread["attachedToThreadId"]?.string
+        hasPaginatedHistory = thread["historyMode"] == "paginated"
+        canHaveAttachedChats = thread["attachedToThreadId"] != nil && hasPaginatedHistory
     }
+}
+
+public struct CodexChatSearchResult: Identifiable, Sendable {
+    public let chat: CodexChatSummary
+    public let snippet: String?
+    public var id: String { chat.id }
 }
 
 public enum CodexChatStatus: Hashable, Sendable {
     case unknown, idle, active, approval, input
+
+    public var hasActiveTurn: Bool { self == .active || self == .approval || self == .input }
 
     init(_ status: JSON?) {
         switch status?["type"]?.string {
@@ -50,6 +83,7 @@ public struct CodexChatMessage: Equatable, Identifiable, Sendable {
     public let role: ChatRole
     public var text: String
     public private(set) var photos: [TranscriptPhoto] = []
+    public private(set) var isPlainTextPrompt = false
     public var streaming: Bool
     public var phase: Phase?
     public fileprivate(set) var receipt: MessageReceipt?
@@ -60,7 +94,13 @@ public struct CodexChatMessage: Equatable, Identifiable, Sendable {
         case "userMessage":
             role = .user
             var paragraphs: [String] = []
-            for block in item["content"]?.array ?? [] {
+            let content = item["content"]?.array ?? []
+            if content.count == 1, let block = content.first, block["type"] == "text",
+               let prompt = block["text"]?.string, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isPlainTextPrompt = (block["text_elements"] == nil || block["text_elements"] == .array([]))
+                    && (block["textElements"] == nil || block["textElements"] == .array([]))
+            }
+            for block in content {
                 switch block["type"]?.string {
                 case "localImage":
                     guard let path = block["path"]?.string, path.hasPrefix("/") else {
@@ -83,6 +123,10 @@ public struct CodexChatMessage: Equatable, Identifiable, Sendable {
                         && pieces[0].hasSuffix(";base64") && pieces[1].utf8.count <= ChatAttachment.codexByteLimit * 2
                         ? Data(base64Encoded: String(pieces[1])) : nil
                     photos.append(.init(name: "Photo", source: bytes.map(TranscriptPhoto.Source.data) ?? .unavailable))
+                case "skill":
+                    if let name = block["name"]?.string, !name.isEmpty { paragraphs.append("$" + name) }
+                case "mention" where block["path"]?.string?.hasPrefix("plugin://") == true:
+                    if let name = block["name"]?.string, !name.isEmpty { paragraphs.append("@" + name) }
                 default:
                     if let text = block["text"]?.string { paragraphs.append(text) }
                 }
@@ -129,15 +173,18 @@ public enum CodexTranscriptEntry: Identifiable, Sendable {
     public enum ID: Hashable, Sendable {
         case message(String)
         case contextCompaction(String)
+        case artifact(CodexTurnArtifact.Kind, String)
     }
 
     case message(CodexChatMessage)
     case contextCompaction(ContextCompaction)
+    case artifact(CodexTurnArtifact)
 
     public var id: ID {
         switch self {
         case .message(let message): .message(message.id)
         case .contextCompaction(let compaction): .contextCompaction(compaction.id)
+        case .artifact(let artifact): .artifact(artifact.kind, artifact.id)
         }
     }
 
@@ -151,11 +198,45 @@ public struct CodexTranscriptTurn: Identifiable, Sendable {
     public let id: String
     public private(set) var entries: [CodexTranscriptEntry] = []
     public private(set) var progress = CodexTurnProgress()
+    public private(set) var turnDiff: String?
+    public private(set) var fileChanges: [CodexFileChange] = []
 
     public init(id: String) { self.id = id }
 
+    init?(history: JSON, readOnly: Bool = false) {
+        guard let id = history["id"]?.string, !id.isEmpty else { return nil }
+        self.id = id
+        let inProgress = !readOnly && history["status"] == "inProgress"
+        for item in history["items"]?.array ?? [] {
+            if var message = CodexChatMessage(item) {
+                message.streaming = inProgress && message.role == .assistant
+                upsert(message)
+            } else if let compaction = ContextCompaction(historicalItem: item, turnInProgress: inProgress) {
+                upsert(compaction)
+            } else if let artifact = CodexTurnArtifact(item, starting: inProgress && item["completedAtMs"]?.integer == nil) {
+                upsert(artifact)
+            } else if let work = CodexWorkItem(item, completed: !inProgress) {
+                apply(.item(work))
+            }
+            if let change = CodexFileChange(item) { upsert(change) }
+        }
+    }
+
     public var messages: [CodexChatMessage] { entries.compactMap(\.message) }
-    public var replyText: String? { Self.replyText(in: messages) }
+    public var replyText: String? {
+        Self.replyText(in: messages) ?? entries.reversed().lazy.compactMap { entry in
+            guard case .artifact(let artifact) = entry, artifact.kind != .reviewTarget,
+                  !artifact.text.isEmpty else { return nil }
+            return artifact.text
+        }.first
+    }
+
+    public var isReviewing: Bool {
+        entries.contains { entry in
+            guard case .artifact(let artifact) = entry else { return false }
+            return artifact.kind == .reviewTarget
+        }
+    }
 
     public var isCompactingContext: Bool {
         entries.contains {
@@ -174,6 +255,7 @@ public struct CodexTranscriptTurn: Identifiable, Sendable {
             switch $0 {
             case .message(let message): message.phase != .commentary
             case .contextCompaction(let compaction): !compaction.isRunning
+            case .artifact(let artifact): !artifact.text.isEmpty
             }
         }
     }
@@ -193,11 +275,15 @@ public struct CodexTranscriptTurn: Identifiable, Sendable {
             entries[index] = .message(message)
         }
         if message.role == .assistant, !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            for index in entries.indices.prefix(index) {
-                guard var prompt = entries[index].message, prompt.receipt == .delivered else { continue }
-                prompt.receipt = .seen
-                entries[index] = .message(prompt)
-            }
+            markPromptsSeen(before: index)
+        }
+    }
+
+    private mutating func markPromptsSeen(before endIndex: Int) {
+        for index in entries.indices.prefix(endIndex) {
+            guard var prompt = entries[index].message, prompt.receipt == .delivered else { continue }
+            prompt.receipt = .seen
+            entries[index] = .message(prompt)
         }
     }
 
@@ -218,37 +304,70 @@ public struct CodexTranscriptTurn: Identifiable, Sendable {
         upsert(message)
     }
 
+    public mutating func upsert(_ artifact: CodexTurnArtifact) {
+        let entry = CodexTranscriptEntry.artifact(artifact)
+        let index = entries.firstIndex(where: { $0.id == entry.id }) ?? entries.endIndex
+        if index == entries.endIndex {
+            entries.append(entry)
+        } else if case .artifact(let previous) = entries[index] {
+            if artifact.streaming && (!previous.streaming || artifact.text.isEmpty) { return }
+            entries[index] = entry
+        }
+        if artifact.kind != .reviewTarget, !artifact.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            markPromptsSeen(before: index)
+        }
+    }
+
+    public mutating func appendPlan(_ text: String, id: String) {
+        if let index = entries.firstIndex(where: { $0.id == .artifact(.plan, id) }),
+           case .artifact(var plan) = entries[index] {
+            guard plan.streaming else { return }
+            plan.text += text
+            upsert(plan)
+        } else {
+            upsert(CodexTurnArtifact(id: id, kind: .plan, text: text, streaming: true))
+        }
+    }
+
     public mutating func finishStreaming() {
         for index in entries.indices {
-            guard var message = entries[index].message, message.streaming else { continue }
-            message.streaming = false
-            entries[index] = .message(message)
+            switch entries[index] {
+            case .message(var message) where message.streaming:
+                message.streaming = false
+                entries[index] = .message(message)
+            case .artifact(var artifact) where artifact.streaming:
+                artifact.streaming = false
+                entries[index] = .artifact(artifact)
+            default:
+                break
+            }
         }
     }
 
     public mutating func apply(_ update: CodexWorkUpdate) { progress.apply(update) }
+
+    public mutating func updateDiff(_ source: String) { turnDiff = source }
+
+    public mutating func upsert(_ change: CodexFileChange) {
+        if let index = fileChanges.firstIndex(where: { $0.id == change.id }) {
+            fileChanges[index] = change
+        } else {
+            fileChanges.append(change)
+        }
+    }
 }
 
 public struct CodexChatSnapshot: Sendable {
+    public let chat: CodexChatSummary
     public let turns: [CodexTranscriptTurn]
     public let activeTurnID: String?
     public let activeTurnStartedAt: Date?
-    public let hasOlderTurns: Bool
+    public let olderTurnsCursor: String?
 
+    public var hasOlderTurns: Bool { olderTurnsCursor != nil }
     public var messages: [CodexChatMessage] { turns.flatMap(\.messages) }
     public var working: Bool { activeTurnID != nil }
     public var progress: CodexTurnProgress { turns.first { $0.id == activeTurnID }?.progress ?? .init() }
-}
-
-public struct CodexChatApproval: Equatable, Identifiable, Sendable {
-    public let id: UUID
-    public let command: String?
-    public let cwd: String?
-    public let reason: String?
-    public let canAllow: Bool
-    public let canDecline: Bool
-    public let isInput: Bool
-    public let questions: [CodexInputQuestion]?
 }
 
 public struct CodexInputQuestion: Equatable, Identifiable, Sendable {
@@ -289,6 +408,7 @@ public struct CodexInputQuestion: Equatable, Identifiable, Sendable {
 
 public enum CodexChatEvent: Sendable {
     case message(CodexChatMessage, turnID: String?)
+    case fileChange(CodexFileChange, turnID: String)
     case turnStarted(String, startedAt: Date?)
     case live(CodexLiveEvent)
     case approval(CodexChatApproval)
@@ -296,5 +416,10 @@ public enum CodexChatEvent: Sendable {
     case progress(CodexWorkUpdate)
     case configOptions([SessionConfigOption])
     case context(ContextUsage?)
+    case collaborationMode(CodexCollaborationMode, planAvailable: Bool)
+    case goal(CodexChatGoal?)
+    case artifact(CodexTurnArtifact, turnID: String)
+    case planDelta(turnID: String, itemID: String, text: String)
+    case workflowTurn(String)
     case issue(String)
 }

@@ -197,7 +197,7 @@ final class WorkspaceUXUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Camera"].waitForExistence(timeout: 4))
         XCTAssertTrue(app.buttons["Photos"].exists)
         XCTAssertTrue(app.buttons["Files"].exists)
-        captureAttachmentMenu(as: "Riptide attachment menu")
+        captureMenu(as: "Riptide attachment menu")
 
         app.buttons["Files"].tap()
         let browse = app.buttons["Browse"]
@@ -252,7 +252,7 @@ final class WorkspaceUXUITests: XCTestCase {
             XCTAssertTrue(app.buttons["Camera"].waitForExistence(timeout: 4))
             XCTAssertTrue(app.buttons["Photos"].exists)
             XCTAssertTrue(app.buttons["Files"].exists)
-            captureAttachmentMenu(as: name)
+            captureMenu(as: name)
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.2)).tap()
             XCTAssertTrue(app.buttons["Camera"].waitForNonExistence(timeout: 4))
         }
@@ -289,7 +289,7 @@ final class WorkspaceUXUITests: XCTestCase {
         let main = app.buttons["sidebar-chat-busy-fixture-thread"]
         let side = app.buttons["sidebar-chat-fixture-side-thread"]
         XCTAssertTrue(side.waitForExistence(timeout: 8))
-        XCTAssertFalse(main.exists)
+        XCTAssertTrue(main.exists)
         capture(app, as: "riptide-codex-side-chats")
         side.tap()
         XCTAssertTrue(app.buttons["return-to-main-chat"].waitForExistence(timeout: 8))
@@ -302,7 +302,123 @@ final class WorkspaceUXUITests: XCTestCase {
         XCTAssertEqual(app.chatHeading.label, "Main Chat")
         app.openSideChats()
         XCTAssertTrue(side.waitForExistence(timeout: 8))
+        XCTAssertTrue(main.exists)
+    }
+
+    @MainActor
+    func testCodexChatManagementSearchesForksAndRestoresArchivedMain() throws {
+        continueAfterFailure = false
+        let (app, _) = try openCodexFixture(portKey: "RIPTIDE_UX_CHAT_MANAGEMENT_PORT")
+        let mainReply = app.staticTexts["Planning is ready."]
+        XCTAssertTrue(mainReply.waitForExistence(timeout: 8))
+        app.openSideChats()
+
+        let main = app.buttons["sidebar-chat-busy-fixture-thread"]
+        let side = app.buttons["sidebar-chat-fixture-side-thread"]
+        XCTAssertTrue(main.waitForExistence(timeout: 8))
+        app.buttons["Archived"].tap()
+        let oldArchive = app.buttons["archived-codex-chat-fixture-archived-thread"]
+        XCTAssertTrue(oldArchive.waitForExistence(timeout: 8))
+        oldArchive.tap()
+        let archivedTranscript = app.scrollViews["codex-archived-transcript"]
+        XCTAssertTrue(archivedTranscript.waitForExistence(timeout: 8))
+        XCTAssertFalse(archivedTranscript.textViews["codex-composer"].exists)
+        XCTAssertFalse(app.textViews["codex-composer"].isHittable)
+        capture(app, as: "Codex archived chat read-only")
+        app.buttons["close-archived-codex-chat"].tap()
+        app.buttons["Current"].tap()
+
+        let search = app.textFields["chat-picker-search"]
+        search.tap()
+        search.typeText("mangrove")
+        XCTAssertTrue(side.waitForExistence(timeout: 8))
+        XCTAssertTrue(side.label.contains("The mangrove budget"))
         XCTAssertFalse(main.exists)
+        capture(app, as: "Codex transcript search")
+        side.tap()
+        let sideReply = app.staticTexts["The mangrove budget belongs to the November plan."]
+        XCTAssertTrue(sideReply.waitForExistence(timeout: 8))
+
+        let rename = app.buttons["rename-codex-chat"]
+        app.chatActions.tap()
+        XCTAssertTrue(rename.waitForExistence(timeout: 5))
+        rename.tap()
+        let renameSheet = app.navigationBars["Rename chat"]
+        XCTAssertTrue(renameSheet.waitForExistence(timeout: 5))
+        let name = app.textFields["codex-chat-new-name"]
+        name.tap()
+        let oldName = try XCTUnwrap(name.value as? String)
+        name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: oldName.count) + "Release notes")
+        renameSheet.buttons["Save"].tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "Release notes"), object: app.chatHeading
+        )], timeout: 8), .completed)
+
+        app.chatActions.tap()
+        let pin = app.buttons["pin-codex-chat"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        pin.tap()
+        app.openSideChats()
+        XCTAssertTrue(app.staticTexts["Pinned"].waitForExistence(timeout: 8))
+        capture(app, as: "Codex pinned chats")
+        let rowActions = app.buttons["codex-chat-row-actions-fixture-side-thread"]
+        rowActions.tap()
+        let fork = app.buttons["fork-codex-chat"]
+        XCTAssertTrue(fork.waitForExistence(timeout: 5))
+        fork.tap()
+        XCTAssertTrue(sideReply.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.chatHeading.label, "Fork of Release notes")
+        app.returnToMainChat()
+        XCTAssertTrue(mainReply.waitForExistence(timeout: 8))
+
+        app.chatActions.tap()
+        let archive = app.buttons["archive-codex-chat"]
+        XCTAssertTrue(archive.waitForExistence(timeout: 5))
+        archive.tap()
+        app.alerts["Archive chat?"].buttons["Archive"].tap()
+        XCTAssertTrue(sideReply.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.chatHeading.label, "Main Chat")
+        app.openSideChats()
+        XCTAssertFalse(main.exists)
+        app.buttons["Archived"].tap()
+        let archivedMain = app.buttons["archived-codex-chat-busy-fixture-thread"]
+        XCTAssertTrue(archivedMain.waitForExistence(timeout: 8))
+        capture(app, as: "Codex archived chats")
+        app.buttons["restore-codex-chat-busy-fixture-thread"].tap()
+        XCTAssertTrue(archivedMain.waitForNonExistence(timeout: 8))
+        app.buttons["Current"].tap()
+        XCTAssertTrue(main.waitForExistence(timeout: 8))
+        main.tap()
+        XCTAssertTrue(mainReply.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.chatHeading.label, "Fixture planning")
+    }
+
+    @MainActor
+    func testCodexLinkedChatIsInItsParentsCatalog() throws {
+        continueAfterFailure = false
+        let (app, _) = try openCodexFixture(portKey: "RIPTIDE_UX_CHAT_MANAGEMENT_PORT")
+        let planning = app.staticTexts["Planning is ready."]
+        XCTAssertTrue(planning.waitForExistence(timeout: 8))
+        app.chatActions.tap()
+        let linkedChats = app.buttons["open-linked-codex-chats"]
+        XCTAssertTrue(linkedChats.waitForExistence(timeout: 8))
+        linkedChats.tap()
+        let newChat = app.buttons["new-chat"]
+        XCTAssertTrue(newChat.waitForExistence(timeout: 8))
+        newChat.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "Linked to Fixture planning"), object: app.chatHeading
+        )], timeout: 8), .completed)
+        app.openSideChats()
+        let linked = NSPredicate(format: "label CONTAINS %@", "Linked to Fixture planning")
+        XCTAssertFalse(app.buttons.matching(linked).firstMatch.exists)
+        app.buttons["close-chats"].tap()
+        app.returnToMainChat()
+        XCTAssertTrue(planning.waitForExistence(timeout: 8))
+        app.chatActions.tap()
+        linkedChats.tap()
+        XCTAssertTrue(app.buttons.matching(linked).firstMatch.waitForExistence(timeout: 8))
+        capture(app, as: "Codex linked chats")
     }
 
     @MainActor
@@ -780,6 +896,59 @@ final class WorkspaceUXUITests: XCTestCase {
     }
 
     @MainActor
+    func testCodexCanSetQueueAsDefaultAndSteerOneFollowUp() throws {
+        continueAfterFailure = false
+        let (app, editor) = try openCodexFixture()
+        app.buttons["codex-chat-actions"].tap()
+        app.buttons["codex-follow-up-settings"].tap()
+        let queuePreference = app.buttons["Queue"]
+        XCTAssertTrue(queuePreference.waitForExistence(timeout: 5))
+        queuePreference.tap()
+        capture(app, as: "Codex default follow-up settings")
+        app.buttons["Done"].tap()
+
+        app.terminate()
+        app.launch()
+        app.openAgentMainChat("local-codex")
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        editor.typeText("Review the draft")
+        app.buttons["Send"].tap()
+        XCTAssertTrue(app.buttons["stop-codex-turn"].waitForExistence(timeout: 8))
+
+        let queuedPrompt = "finish without approval and check the conclusion"
+        let transcript = app.scrollViews["codex-saved-transcript"]
+        let primary = app.buttons["codex-queue-send"]
+        let options = app.buttons["codex-follow-up-options"]
+        editor.tap()
+        editor.typeText(queuedPrompt)
+        XCTAssertTrue(primary.exists)
+        XCTAssertEqual(primary.label, "Queue")
+        XCTAssertTrue(options.isEnabled)
+        primary.tap()
+        let queued = app.buttons["queued-messages"]
+        XCTAssertTrue(queued.waitForExistence(timeout: 5))
+        XCTAssertFalse(transcript.staticTexts[queuedPrompt].exists)
+
+        let steeredPrompt = "Focus on the opening paragraph"
+        editor.tap()
+        editor.typeText(steeredPrompt)
+        capture(app, as: "Queue is primary with one follow-up waiting")
+        options.tap()
+        let override = app.buttons["steer-follow-up"]
+        XCTAssertTrue(override.waitForExistence(timeout: 5))
+        captureMenu(as: "Steer this follow-up from the composer")
+        override.tap()
+        XCTAssertTrue(transcript.staticTexts[steeredPrompt].waitForExistence(timeout: 8))
+        XCTAssertTrue(queued.exists)
+        XCTAssertFalse(transcript.staticTexts[queuedPrompt].exists)
+
+        app.buttons["Decline"].tap()
+        XCTAssertTrue(transcript.staticTexts[queuedPrompt].waitForExistence(timeout: 8))
+        XCTAssertTrue(queued.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
     func testHermesTapSteersAndDictationCanQueue() {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
@@ -909,6 +1078,70 @@ final class WorkspaceUXUITests: XCTestCase {
         XCTAssertFalse(followUp.exists)
         deny.tap()
         XCTAssertTrue(followUp.waitForExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testCodexApprovalsShowTheirNetworkAndFileScope() throws {
+        continueAfterFailure = false
+        let (app, editor) = try openCodexFixture(portKey: "RIPTIDE_UX_APPROVAL_FIXTURE_PORT")
+        editor.tap()
+        editor.typeText("Review the release notes.")
+        app.buttons["Send"].tap()
+
+        let networkHost = app.descendants(matching: .any)["codex-approval-network-host"].firstMatch
+        let allowChat = app.buttons["codex-approval-acceptForSession"]
+        let allowOnce = app.buttons["codex-approval-accept"]
+        XCTAssertTrue(networkHost.waitForExistence(timeout: 12))
+        XCTAssertEqual(networkHost.value as? String, "packages.example.test")
+        let transport = app.descendants(matching: .any)["codex-approval-network-protocol"].firstMatch
+        XCTAssertEqual(transport.value as? String, "HTTPS")
+        XCTAssertTrue(allowOnce.exists && allowChat.exists)
+        capture(app, as: "Codex network approval with explicit scope")
+        allowChat.tap()
+        let confirmation = app.alerts["Allow for this chat?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        confirmation.buttons["Confirm chat access"].tap()
+        XCTAssertTrue(networkHost.waitForNonExistence(timeout: 5))
+
+        let review = app.buttons["codex-approval-review-files"]
+        XCTAssertTrue(review.waitForExistence(timeout: 8))
+        XCTAssertTrue(allowOnce.exists)
+        capture(app, as: "Codex file approval")
+        review.tap()
+        let file = app.staticTexts["/riptide-ux-fixture/release-notes.md"]
+        XCTAssertTrue(file.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "+Reviewed release notes"))
+            .firstMatch.exists)
+        capture(app, as: "Codex proposed file changes")
+        app.buttons["Done"].tap()
+        let cancel = app.buttons["codex-approval-cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        let reviewArguments = app.buttons["codex-approval-tool-arguments"]
+        XCTAssertTrue(reviewArguments.waitForExistence(timeout: 8))
+        let toolName = app.descendants(matching: .any)["codex-approval-tool-name"].firstMatch
+        XCTAssertEqual(toolName.value as? String, "export_draft")
+        XCTAssertFalse(app.buttons["Always allow"].exists)
+        capture(app, as: "Codex tool approval with chat scope")
+        reviewArguments.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "November notes"))
+            .firstMatch.waitForExistence(timeout: 5))
+        capture(app, as: "Codex tool arguments")
+        app.buttons["Done"].tap()
+        XCTAssertTrue(allowChat.waitForExistence(timeout: 5))
+        allowChat.tap()
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        confirmation.buttons["Confirm chat access"].tap()
+
+        XCTAssertTrue(app.staticTexts["Additional permissions"].waitForExistence(timeout: 8))
+        let read = app.descendants(matching: .any)["codex-approval-permission-read"].firstMatch
+        let write = app.descendants(matching: .any)["codex-approval-permission-write"].firstMatch
+        XCTAssertEqual(read.value as? String, "/riptide-ux-fixture/reference")
+        XCTAssertEqual(write.value as? String, "/riptide-ux-fixture/drafts")
+        XCTAssertEqual(allowOnce.label, "Allow for this turn")
+        capture(app, as: "Codex requested read and write permissions")
+        allowOnce.tap()
+        XCTAssertTrue(app.staticTexts["Fixture received the scoped tool and permission grants."].waitForExistence(timeout: 8))
     }
 
     @MainActor
@@ -1202,7 +1435,7 @@ final class WorkspaceUXUITests: XCTestCase {
     }
 
     @MainActor
-    private func captureAttachmentMenu(as name: String) {
+    private func captureMenu(as name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways

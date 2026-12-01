@@ -34,6 +34,8 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public let mainSessionID: String?
     public let sshHostFingerprint: String?
     public private(set) var accountFingerprint: String?
+    public let codexHostID: UUID?
+    public let codexProjectID: String?
 
     public init?(kind: RemoteKind, name: String, address: String, workspace: String, mainSessionID: String?,
                  sshHostFingerprint: String? = nil) {
@@ -58,6 +60,21 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         self.name = name
         self.workspace = workspace
         self.mainSessionID = kind.chatProtocol == .acpV1 ? mainSessionID : nil
+        codexHostID = nil
+        codexProjectID = nil
+    }
+
+    public init(id: UUID = UUID(), host: CodexRemoteHost, project: CodexProject) {
+        self.id = id
+        kind = .codex
+        name = project.name
+        address = host.address
+        workspace = project.roots.first ?? ""
+        mainSessionID = nil
+        sshHostFingerprint = nil
+        accountFingerprint = host.accountFingerprint
+        codexHostID = host.id
+        codexProjectID = project.id
     }
 
     public mutating func updateDisplayName(_ proposed: String) {
@@ -65,11 +82,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     }
 
     static func validDisplayName(_ proposed: String) -> String? {
-        guard !proposed.unicodeScalars.contains(where: {
-            [.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
-        }) else { return nil }
-        let name = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (1...80).contains(name.unicodeScalars.count) ? name : nil
+        RemotePairingFields.validDisplayName(proposed)
     }
 
     public mutating func bindCodexAccount(_ fingerprint: String) {
@@ -78,17 +91,11 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     }
 
     public static func secureURL(_ address: String) -> URL? {
-        let normalized = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parts = URLComponents(string: normalized), parts.scheme == "wss",
-              let host = parts.host, !host.isEmpty,
-              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              let url = parts.url else { return nil }
-        return url
+        RemotePairingFields.secureURL(address)
     }
 
     public static func validBearer(_ value: String) -> Bool {
-        (32...4_096).contains(value.utf8.count) &&
-            value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.~+/=".contains($0)) }
+        RemotePairingFields.validBearer(value)
     }
 
     private static func sshEndpoint(_ address: String) -> (url: URL, host: String, port: Int, username: String)? {

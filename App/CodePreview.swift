@@ -6,6 +6,8 @@ struct CodePreview: View {
     let source: String
     let language: String
     var streaming = false
+    var wrapLines = false
+    var highlightByteLimit = 24_000
 
     @State private var highlighted: HighlightResult?
     @State private var copied = false
@@ -30,14 +32,10 @@ struct CodePreview: View {
             }
             .padding(.horizontal, 12)
             Divider()
-            ScrollView(.horizontal) {
-                Text(highlighted?.source == source && highlighted?.language == language
-                     ? highlighted?.text ?? AttributedString(source) : AttributedString(source))
-                    .font(.system(.footnote, design: .monospaced))
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(12)
-                    .textSelection(.enabled)
+            if wrapLines {
+                code.frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal) { code }
             }
         }
         .contentPanel()
@@ -45,8 +43,35 @@ struct CodePreview: View {
             copied = false
             if streaming { try? await Task.sleep(for: .milliseconds(100)) }
             guard !Task.isCancelled else { return }
-            highlighted = NativeHighlighter.highlight(source, language: language)
+            highlighted = NativeHighlighter.highlight(source, language: language, byteLimit: highlightByteLimit)
                 .map { HighlightResult(source: source, language: language, text: $0) }
+        }
+    }
+
+    private var code: some View {
+        Text(highlighted?.source == source && highlighted?.language == language
+             ? highlighted?.text ?? AttributedString(source) : AttributedString(source))
+            .font(.system(.footnote, design: .monospaced))
+            .lineSpacing(4)
+            .fixedSize(horizontal: !wrapLines, vertical: true)
+            .padding(12)
+            .textSelection(.enabled)
+    }
+
+    static func language(for filename: String) -> String {
+        let name = filename.lowercased()
+        if ["dockerfile", "makefile", "cmakelists.txt"].contains(name) {
+            return name == "cmakelists.txt" ? "cmake" : name
+        }
+        let suffix = (name as NSString).pathExtension
+        switch suffix {
+        case "c", "cc", "cpp", "h", "hpp": return "cpp"
+        case "kt", "kts": return "kotlin"
+        case "m", "mm": return "objectivec"
+        case "mjs", "cjs", "jsx": return "javascript"
+        case "tsx": return "typescript"
+        case "toml": return "ini"
+        default: return suffix
         }
     }
 
@@ -75,8 +100,8 @@ struct DiffPreview: View {
                 Image(systemName: "plus.forwardslash.minus").accessibilityHidden(true)
                 Text(title).font(.caption.weight(.semibold))
                 Spacer()
-                Text("+\(diff.additions)").foregroundStyle(foreground(.addition))
-                Text("−\(diff.deletions)").foregroundStyle(foreground(.deletion))
+                Text("+\(diff.additions)").foregroundStyle(DiffLineStyle.foreground(.addition))
+                Text("−\(diff.deletions)").foregroundStyle(DiffLineStyle.foreground(.deletion))
                 Button {
                     UIPasteboard.general.string = source
                     copied = true
@@ -103,8 +128,8 @@ struct DiffPreview: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 3)
-                            .foregroundStyle(foreground(line.kind))
-                            .background(background(line.kind))
+                            .foregroundStyle(DiffLineStyle.foreground(line.kind))
+                            .background(DiffLineStyle.background(line.kind))
                         }
                     }
                     .font(.system(.caption, design: .monospaced))
@@ -136,7 +161,10 @@ struct DiffPreview: View {
             .accessibilityHidden(true)
     }
 
-    private func foreground(_ kind: UnifiedDiff.Kind) -> Color {
+}
+
+enum DiffLineStyle {
+    static func foreground(_ kind: UnifiedDiff.Kind) -> Color {
         switch kind {
         case .addition: Color(red: 0.73, green: 0.83, blue: 0.69)
         case .deletion: ChatTheme.warning
@@ -146,7 +174,7 @@ struct DiffPreview: View {
         }
     }
 
-    private func background(_ kind: UnifiedDiff.Kind) -> Color {
+    static func background(_ kind: UnifiedDiff.Kind) -> Color {
         switch kind {
         case .addition: Color.green.opacity(0.12)
         case .deletion: Color.red.opacity(0.15)
@@ -175,8 +203,8 @@ private enum NativeHighlighter {
         return context
     }()
 
-    static func highlight(_ text: String, language: String) -> AttributedString? {
-        guard !language.isEmpty, text.utf8.count <= 24_000,
+    static func highlight(_ text: String, language: String, byteLimit: Int) -> AttributedString? {
+        guard !language.isEmpty, text.utf8.count <= byteLimit,
               let value = context?.objectForKeyedSubscript("highlightCode")?.call(withArguments: [text, language]),
               !value.isNull, !value.isUndefined, let html = value.toString() else { return nil }
         let delegate = HighlightSpans()

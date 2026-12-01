@@ -19,7 +19,7 @@ final class FirstAgentOnboardingUITests: XCTestCase {
         app.buttons["connect-codex"].tap()
         XCTAssertTrue(form.waitForExistence(timeout: 5))
         XCTAssertTrue(app.secureTextFields["pair-token"].exists)
-        form.buttons["Pair"].tap()
+        app.buttons["pair-submit"].tap()
         XCTAssertTrue(app.staticTexts["pair-error"].waitForExistence(timeout: 5))
         XCTAssertTrue(form.exists)
         XCTAssertFalse(app.buttons["sidebar-inbox"].exists)
@@ -39,11 +39,12 @@ final class FirstAgentOnboardingUITests: XCTestCase {
             field.tap()
             field.typeText(value)
         }
-        fill(app.textFields["Name"], "My Codex")
+        app.buttons["Pair a workspace path instead"].tap()
+        fill(app.textFields["pair-name"], "My Codex")
         fill(app.textFields["pair-address"], "wss://127.0.0.1:\(port)")
-        fill(app.textFields["Absolute workspace path"], "/riptide-ux-fixture")
+        fill(app.textFields["pair-workspace"], "/riptide-ux-fixture")
         fill(app.secureTextFields["pair-token"], "fixture-" + String(repeating: "x", count: 40))
-        form.buttons["Pair"].tap()
+        app.buttons["pair-submit"].tap()
 
         let inbox = app.buttons["sidebar-inbox"]
         let agent = app.scrollViews["agent-grid"].buttons["My Codex"]
