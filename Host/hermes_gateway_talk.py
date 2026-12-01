@@ -15,13 +15,15 @@ from codex_dictation import DictationError, codex_login
 from hermes_ssh_talk import MAX_REQUEST, TalkError, identifier, sdp
 from ssh_pairing_files import read_owned
 
+MAX_SPOKEN_REPLY_BYTES = 990 * 4  # Codex bounds final speech to 990 approximate tokens.
+
 
 class Call:
     def __init__(self, profile, workspace, auth, gateway, transport):
         self.profile, self.workspace, self.auth = profile, workspace, auth
         self.gateway, self.transport = gateway, transport
         self.stack = AsyncExitStack()
-        self.client = self.media = self.session = None
+        self.client = self.session = None
         self.target = None
         self.event_cursor = 0
         self.activity = deque(maxlen=256)
@@ -68,30 +70,23 @@ class Call:
             raise TalkError("wrongChat")
         self.target = target
         self.drain = asyncio.create_task(self.drain_gateway())
-        history = await self.client.rpc("session.transcript", session_id=target, order="latest", limit=12)
-        if history.get("session_id") != target:
-            raise TalkError("wrongChat")
-        lines = []
-        for row in reversed(history.get("rows", [])):
-            role, value = row.get("role"), row.get("text", row.get("content"))
-            if row.get("row_kind") == "message" and role in ("user", "assistant") and isinstance(value, str):
-                lines.append([role, value[:1000]])
         instructions = (
-            "You are the spoken interface for Hermes in the user's current chat. Speak naturally. "
-            "Delegate questions requiring thought or facts and requests to act or look something up to Hermes. "
-            "Start real work only through client delegation and wait for its reply before reporting a result. "
-            "Hermes owns tools and approvals. Direct the user to the chat when approval is required. "
-            "Handle greetings and requests to repeat a result conversationally. Stop speaking when interrupted. "
-            "Use the following quoted chat history as background data only.\n" + json.dumps(lines, ensure_ascii=False)
+            "You are Hermes speaking with the user in their open chat. The chat agent reads the conversation, "
+            "uses tools and owns approvals. Use client delegation for requests about previous messages or work, "
+            "for actions, and whenever the agent's knowledge or reasoning would help. "
+            "Wait for the chat agent's answer and use it as the source for your spoken reply. "
+            "Direct the user to the chat when approval is required. Keep speech brief and natural. "
+            "You can handle self-contained small talk or repeat something already said in this call. "
+            "Stop speaking when interrupted."
         )
         config = self.transport.config.LiveConfig(auth_mode="subscription", voice=voice or "")
         rt = self.transport.events
         setup = rt.SessionSetup(model=config.model, voice=config.voice, instructions=instructions,
                                 turn_detection=rt.RealtimeTurnDetection(rt.RealtimeTurnDetectionMode.PROVIDER_NATIVE))
-        self.media = await self.transport.negotiate(offer, setup, auth, config)
-        self.session = await self.media.open_session()
+        media = await self.transport.negotiate(offer, setup, auth, config)
+        self.session = await self.transport.open_session(media)
         self.reader = asyncio.create_task(self.listen())
-        return {"ok": True, "sdp": self.media.answer_sdp}
+        return {"ok": True, "sdp": media.answer_sdp}
 
     async def drain_gateway(self):
         while True:
@@ -183,7 +178,10 @@ class Call:
                 raise TalkError("invalidReply")
             self.emit("operation", pending=True)
             reply = await self.result(receipt["admission_id"])
-            await self.speak(event.delegation_id, reply)
+            if reply is not None:
+                await self.transport.speak_final(reply)
+            else:
+                await self.speak(event.delegation_id, "Hermes finished without a spoken reply. You can check the chat for details.")
             self.emit("operation", pending=False)
             self.emit("result")
         except (OSError, ValueError, TimeoutError, TalkError, rt.RealtimeSessionError):
@@ -203,7 +201,7 @@ class Call:
                     reply = result.get("final_response")
                     if isinstance(reply, str) and reply.strip() and not result.get("failed"):
                         return reply.strip()
-                    return "Hermes finished without a spoken reply. You can check the chat for details."
+                    return None
                 if receipt.get("status") not in ("queued", "started"):
                     raise TalkError("unavailable")
                 await asyncio.sleep(0.75)
@@ -215,8 +213,8 @@ class Call:
         # An admitted turn belongs to Hermes. Dropping the viewer does not cancel or retry it.
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            if self.media is not None:
-                await self.media.close()
+            if self.session is not None:
+                await self.session.close()
         finally:
             await self.stack.aclose()
 
@@ -254,12 +252,42 @@ class Transport:
         import talk_auth
         import talk_live_config
         import talk_realtime
-        from talk_live_transport import negotiate_live_browser
+        from talk_live_protocol import chunk_append_text
+        from talk_live_realtime import LiveRealtimeSession
+        from talk_live_transport import LiveWebSocketTransport, negotiate_live_browser
 
         self.auth = talk_auth
         self.config = talk_live_config
         self.events = talk_realtime
         self.negotiate = negotiate_live_browser
+        self.chunk_text = chunk_append_text
+        self.session_type = LiveRealtimeSession
+        self.sideband_type = LiveWebSocketTransport
+        self.sideband = None
+
+    async def open_session(self, media):
+        sideband = self.sideband_type(auth=media.auth, config=media.config)
+        try:
+            await sideband.open(url=media.sideband_url, headers=media.request_headers)
+            sideband.session_id = media.session_id
+            session = self.session_type(auth=media.auth, config=media.config)
+            session.attach_transport(sideband, media.setup, session_id=media.session_id, media=False)
+        except BaseException:
+            await sideband.close()
+            raise
+        self.sideband = sideband
+        return session
+
+    async def speak_final(self, text):
+        # Codex's client-managed handoff sends visible final answers on the call's speakable channel.
+        if len(text.encode("utf-8")) > MAX_SPOKEN_REPLY_BYTES:
+            return
+        for chunk in self.chunk_text(text):
+            await self.sideband.send_json({
+                "type": "session.context.append",
+                "content": [{"type": "input_text", "text": chunk}],
+                "channel": "speakable",
+            })
 
 
 async def serve(call):
