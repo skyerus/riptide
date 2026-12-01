@@ -234,8 +234,8 @@ public actor CodexLiveClient {
         return thread?["cwd"] == .string(workspace)
     }
 
-    private func loadProjectRoots() async throws {
-        guard let projectID, projectRoots == nil else { return }
+    private func loadProjectRoots(refresh: Bool = false) async throws {
+        guard let projectID, refresh || projectRoots == nil else { return }
         projectRoots = Set(try await readProject(projectID).roots)
     }
 
@@ -537,8 +537,12 @@ public actor CodexLiveClient {
             Task {
                 try await Task.sleep(for: .milliseconds(350))
                 let page = try await firstSavedChatPage(id)
+                // The indexed lookup runs independently of the pending writer request.
+                let canShow = await canPreviewSavedChat(id)
                 try Task.checkCancellation()
-                await showHistory(page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: true) })
+                if canShow && !closed {
+                    await showHistory(page.turns.reversed().compactMap { CodexTranscriptTurn(history: $0, readOnly: true) })
+                }
                 return page
             }
         }
@@ -548,7 +552,9 @@ public actor CodexLiveClient {
             resume = try await resumeSavedThreadWithFirstPage(id)
         } catch CodexLiveError.rejected(let message) where message == "thread \(id) already has an active writer" {
             savedChat = false
+            if preview == nil { try await confirmReadOnlyHistoryScope(id) }
             let page = if let preview { try await preview.value } else { try await firstSavedChatPage(id) }
+            try await confirmReadOnlyHistoryScope(id)
             try Task.checkCancellation()
             guard !closed else { throw CodexLiveError.connectionClosed }
             readOnlyHistory = true
@@ -595,6 +601,25 @@ public actor CodexLiveClient {
                                  olderTurnsCursor: olderTurnsCursor)
     }
 
+    private func canPreviewSavedChat(_ id: String) async -> Bool {
+        let response = try? await call("thread/list", ["includedThreadIds": .array([.string(id)]),
+            "limit": .integer(1), "currentAccountOnly": .boolean(true)])
+        guard let thread = response?["data"]?.array?.first(where: { $0["id"] == .string(id) }) else { return false }
+        if Self.isUnassigned(thread) {
+            do { try await loadProjectRoots(refresh: true) }
+            catch { return false }
+        }
+        return matchesWorkspace(thread)
+    }
+
+    private func confirmReadOnlyHistoryScope(_ id: String) async throws {
+        do { _ = try await checkedSavedThread(id, refreshProjectRoots: true) }
+        catch CodexLiveError.wrongWorkspace {
+            close(CodexLiveError.wrongWorkspace)
+            throw CodexLiveError.wrongWorkspace
+        }
+    }
+
     private func setInitialHistoryCursor(_ cursor: String?) {
         olderTurnsCursor = cursor
         if let cursor { seenHistoryCursors.insert(cursor) }
@@ -616,7 +641,9 @@ public actor CodexLiveClient {
         guard let cursor = olderTurnsCursor else { return ([], false) }
         fetchingHistory = true
         defer { fetchingHistory = false }
+        if readOnlyHistory { try await confirmReadOnlyHistoryScope(threadID) }
         let page = try await savedChatTurnPage(threadID, cursor: cursor)
+        if readOnlyHistory { try await confirmReadOnlyHistoryScope(threadID) }
         if let next = page.cursor, !seenHistoryCursors.insert(next).inserted {
             olderTurnsCursor = nil
             throw CodexLiveError.invalidResponse
@@ -1206,10 +1233,10 @@ public actor CodexLiveClient {
         return lines
     }
 
-    private func checkedSavedThread(_ id: String) async throws -> CodexChatSummary {
+    private func checkedSavedThread(_ id: String, refreshProjectRoots: Bool = false) async throws -> CodexChatSummary {
         let params: JSON = ["threadId": .string(id), "includeTurns": .boolean(false)]
         let read = try await call("thread/read", params)
-        if Self.isUnassigned(read["thread"]) { try await loadProjectRoots() }
+        if Self.isUnassigned(read["thread"]) { try await loadProjectRoots(refresh: refreshProjectRoots) }
         guard let thread = read["thread"], let chat = scopedChat(thread), chat.id == id else {
             throw CodexLiveError.wrongWorkspace
         }

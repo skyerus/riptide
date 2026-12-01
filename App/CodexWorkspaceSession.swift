@@ -118,8 +118,13 @@ final class CodexWorkspaceSession {
                 }
                 self?.finished(peer, message: Task.isCancelled ? nil : "Connection closed.")
             } catch {
-                if (error as? CodexLiveError) == .initialApprovalPolicyMismatch {
+                let codexError = error as? CodexLiveError
+                if codexError == .initialApprovalPolicyMismatch {
                     self?.requiresOpeningCreatedChat = true
+                }
+                if codexError == .wrongWorkspace || codexError == .accountChanged, let self, self.client === peer {
+                    self.turns = []
+                    self.hasOlderTurns = false
                 }
                 self?.finished(peer, message: Task.isCancelled ? nil : error.localizedDescription)
             }

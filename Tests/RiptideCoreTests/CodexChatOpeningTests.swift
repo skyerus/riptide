@@ -18,6 +18,9 @@ struct CodexChatOpeningTests {
             case "thread/read":
                 #expect(request["params"]?["includeTurns"] == .boolean(false))
                 return .reply(id, result: ["thread": Self.thread])
+            case "thread/list":
+                #expect(request["params"]?["includedThreadIds"] == .array(["selected"]))
+                return .reply(id, result: ["data": .array([Self.thread])])
             case "thread/resume":
                 var iterator = shown.makeAsyncIterator()
                 #expect(await iterator.next() == ["The saved reply."])
@@ -45,6 +48,33 @@ struct CodexChatOpeningTests {
         #expect(older.turns.map(\.id) == ["earlier"])
         #expect(!older.hasOlderTurns)
         await #expect(throws: CodexLiveError.connectionClosed) { try await client.sendToSavedChat("New message") }
+        await client.close()
+    }
+
+    @Test func readOnlyPaginationRechecksProjectAfterReadingEachPage() async throws {
+        let project = ChatProject()
+        let transport = OpeningTransport { request in
+            let id = try #require(request["id"])
+            switch request["method"]?.string {
+            case "initialize": return .reply(id, result: [:])
+            case "thread/read":
+                return .reply(id, result: ["thread": ["id": "selected", "projectId": await project.id]])
+            case "thread/resume":
+                return .failure(id, code: -32600, message: "thread selected already has an active writer")
+            case "thread/turns/list":
+                if request["params"]?["cursor"] == "older" {
+                    await project.move()
+                    return .reply(id, result: ["data": .array([["id": "earlier", "status": "completed"]])])
+                }
+                return .reply(id, result: ["data": .array([Self.recent]), "nextCursor": "older"])
+            default:
+                Issue.record("Unexpected request: \(request)")
+                return .failure(id, code: -32601, message: "Method not found")
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: nil, projectID: "first-project")
+        #expect(try await client.openSavedChat("selected").isReadOnly)
+        await #expect(throws: CodexLiveError.wrongWorkspace) { try await client.loadOlderSavedChatTurns() }
         await client.close()
     }
 
@@ -94,6 +124,11 @@ struct CodexChatOpeningTests {
         #expect(snapshot.activeTurnID == "latest")
         await client.close()
     }
+}
+
+private actor ChatProject {
+    private(set) var id: JSON = "first-project"
+    func move() { id = "second-project" }
 }
 
 private struct OpeningTransport: JSONMessageTransport {
