@@ -176,19 +176,21 @@ private struct AssistantPhoto: View {
     var body: some View {
         Group {
             if let image {
+                let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
                 Button {
                     showingPreview = true
                 } label: {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxHeight: 340)
-                        .clipShape(.rect(cornerRadius: 14))
+                        .clipShape(shape)
+                        .contentShape(shape)
                         .accessibilityHidden(true)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Enlarge \(photo.name.lowercased())")
                 .accessibilityIdentifier("generated-image")
+                .frame(maxHeight: 340, alignment: .leading)
                 .sheet(isPresented: $showingPreview) {
                     TranscriptPhotoPreview(photos: [photo], client: client, selection: 0, loadedImage: image)
                         .presentationDetents([.large])
