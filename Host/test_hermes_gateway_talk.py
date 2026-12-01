@@ -1,17 +1,25 @@
+import asyncio
+from dataclasses import dataclass
 from enum import StrEnum
-import json
 from pathlib import Path
 from types import SimpleNamespace as Object
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 
-from hermes_gateway_talk import Call
+from hermes_gateway_talk import Call, MAX_SPOKEN_REPLY_BYTES, Transport
 from hermes_ssh_talk import TalkError
 
 
 class Role(StrEnum):
     USER = 'user'
     ASSISTANT = 'assistant'
+
+
+@dataclass
+class Delegation:
+    delegation_id: str
+    prompt: str
+    offset_ms: int | None = None
 
 
 class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
@@ -21,6 +29,7 @@ class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
         self.transport.events.RealtimeSessionError = RuntimeError
         self.transport.events.TranscriptRole = Role
         self.transport.config.SUBSCRIPTION_VOICES = ("cove", "juniper")
+        self.transport.speak_final = AsyncMock()
         self.call = Call(Path('/profile'), Path('/workspace'), Path('/auth'), self.gateway, self.transport)
 
     async def test_refuses_an_unknown_chat_before_calling_the_provider(self):
@@ -38,14 +47,11 @@ class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
         self.call.subscription.assert_not_called()
 
         self.gateway.target.return_value = "paired-chat"
-        self.call.gateway_client = AsyncMock(return_value=Object(rpc=AsyncMock(side_effect=[
-            {"session_id": "paired-chat"}, {"session_id": "paired-chat", "rows": [], "next_cursor": None},
-        ])))
+        self.call.gateway_client = AsyncMock(return_value=Object(rpc=AsyncMock(return_value={"session_id": "paired-chat"})))
         self.call.listen = AsyncMock()
         self.call.drain_gateway = AsyncMock()
-        self.transport.negotiate = AsyncMock(return_value=Object(
-            answer_sdp="v=0 answer", open_session=AsyncMock(), close=AsyncMock(),
-        ))
+        self.transport.negotiate = AsyncMock(return_value=Object(answer_sdp="v=0 answer"))
+        self.transport.open_session = AsyncMock(return_value=Object(close=AsyncMock()))
         config = Object(model="gpt-live-1-codex", voice="juniper")
         self.transport.config.LiveConfig.return_value = config
         try:
@@ -62,49 +68,57 @@ class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
             await self.call.gateway_client()
         self.gateway.connect_gateway.assert_not_called()
 
-    async def test_call_starts_with_the_selected_chats_messages_in_order(self):
+    async def test_first_spoken_request_uses_the_existing_chat_without_replaying_its_history(self):
         self.call.subscription = Mock()
         self.gateway.target.return_value = "canonical-chat"
-        tool_rows = [{"row_kind": "message", "role": "tool", "text": "Internal tool data"}] * 63
+        typed_history = {"canonical-chat": "We chose Friday.", "unrelated-chat": "We chose Monday."}
         rpc = AsyncMock(side_effect=[
-            {"session_id": "canonical-chat"},
-            {"session_id": "canonical-chat", "next_cursor": "previous-page", "rows": [
-                *tool_rows,
-                {"row_kind": "message", "role": "user", "text": "Keep planning the trip."},
-            ]},
-            {"session_id": "canonical-chat", "next_cursor": None, "rows": [
-                {"row_kind": "message", "role": "user", "text": "Which day did we choose?"},
-                {"row_kind": "message", "role": "assistant", "text": "We chose Friday."},
-                {"row_kind": "message", "role": "assistant", "text": "  ", "reasoning": "Private notes"},
-            ]},
+            {"session_id": "canonical-chat", "messages_omitted": True},
+            {"ref": {"session_id": "canonical-chat"}, "admission_id": "work-id"},
+            {"ref": {"session_id": "canonical-chat"}, "admission_id": "work-id", "status": "terminal",
+             "result": {"final_response": typed_history["canonical-chat"]}},
         ])
         self.call.gateway_client = AsyncMock(return_value=Object(rpc=rpc))
-        self.call.listen = AsyncMock()
         self.call.drain_gateway = AsyncMock()
-        self.transport.negotiate = AsyncMock(return_value=Object(
-            answer_sdp="v=0 answer", open_session=AsyncMock(), close=AsyncMock(),
-        ))
+        self.transport.negotiate = AsyncMock(return_value=Object(answer_sdp="v=0 answer"))
+        self.transport.events.DelegationRequested = Delegation
+        self.transport.events.Transcript = type("Transcript", (), {})
+        self.transport.open_session = AsyncMock()
+        session = MagicMock(session_id="audio-id", close=AsyncMock())
+        gate = asyncio.Event()
+
+        async def events():
+            yield Delegation("first-question", "What day did we choose earlier?")
+            await gate.wait()
+
+        session.__aiter__.side_effect = events
+        self.transport.open_session.return_value = session
+        final = asyncio.Event()
+        self.transport.speak_final.side_effect = lambda _: final.set()
         try:
-            await self.call.start("paired-chat", "v=0 offer")
-            first, older = rpc.await_args_list[1:]
-            self.assertEqual(first.args, ("session.transcript",))
-            self.assertEqual(older.args, first.args)
-            self.assertEqual(older.kwargs["cursor"], "previous-page")
-            self.assertEqual(older.kwargs["session_id"], "canonical-chat")
+            self.assertEqual(await self.call.start("paired-chat", "v=0 offer"), {"ok": True, "sdp": "v=0 answer"})
+            await asyncio.wait_for(final.wait(), timeout=2)
+            resume, submit, receipt = rpc.await_args_list
+            self.assertEqual(resume, call("session.resume", session_id="canonical-chat", omit_messages=True))
+            self.assertEqual(submit.args, ("prompt.submit",))
+            self.assertEqual(submit.kwargs["session_id"], "canonical-chat")
+            self.assertEqual(submit.kwargs["text"], "What day did we choose earlier?")
+            self.assertEqual(receipt, call("prompt.receipt", session_id="canonical-chat", admission_id="work-id", include_result=True))
             instructions = self.transport.events.SessionSetup.call_args.kwargs["instructions"]
-            self.assertEqual(json.loads(instructions.split("\n", 1)[1]), [
-                ["user", "Which day did we choose?"],
-                ["assistant", "We chose Friday."],
-                ["user", "Keep planning the trip."],
-            ])
+            self.assertNotIn("Friday", instructions)
+            self.assertNotIn("Monday", instructions)
+            self.transport.speak_final.assert_awaited_once_with("We chose Friday.")
         finally:
             await self.call.close()
+        session.close.assert_awaited_once()
 
-    async def test_rejects_transcript_from_another_chat(self):
-        self.call.target = "paired-chat"
-        self.call.client = Object(rpc=AsyncMock(return_value={"session_id": "other-chat", "rows": []}))
+    async def test_refuses_to_attach_the_call_to_another_chat(self):
+        self.call.subscription = Mock()
+        self.gateway.target.return_value = "paired-chat"
+        self.call.gateway_client = AsyncMock(return_value=Object(rpc=AsyncMock(return_value={"session_id": "other-chat"})))
         with self.assertRaisesRegex(TalkError, "^wrongChat$"):
-            await self.call.startup_history()
+            await self.call.start("paired-chat", "v=0 offer")
+        self.transport.negotiate.assert_not_called()
 
     async def test_delegation_uses_the_exact_chat_and_returns_the_durable_result(self):
         self.call.target = 'paired-chat'
@@ -127,7 +141,7 @@ class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(submit.kwargs['input_id'].startswith('riptide-voice-'))
         self.assertEqual(receipt.args, ('prompt.receipt',))
         self.assertEqual(receipt.kwargs['admission_id'], 'work-id')
-        self.call.speak.assert_awaited_once_with('delegation-id', 'We chose Friday.')
+        self.transport.speak_final.assert_awaited_once_with('We chose Friday.')
         self.assertEqual(self.call.events(0)['events'], [
             {'type': 'operation', 'sequence': 1, 'pending': True},
             {'type': 'operation', 'sequence': 2, 'pending': False},
@@ -156,3 +170,25 @@ class HermesGatewayTalkTests(unittest.IsolatedAsyncioTestCase):
         }))
         with self.assertRaisesRegex(TalkError, '^invalidReply$'):
             await self.call.result('work-id')
+
+    async def test_final_reply_uses_the_codex_speakable_channel_on_the_existing_call(self):
+        transport = Transport.__new__(Transport)
+        transport.sideband_type = Mock(return_value=Object(open=AsyncMock(), close=AsyncMock(), send_json=AsyncMock()))
+        transport.session_type = Mock(return_value=Object(attach_transport=Mock()))
+        transport.chunk_text = lambda text: (text,)
+        media = Object(auth="fixture-auth", config="fixture-config", sideband_url="wss://example.test/call",
+                       request_headers={"fixture": "header"}, session_id="audio-id", setup="fixture-setup")
+
+        session = await transport.open_session(media)
+        sideband = transport.sideband_type.return_value
+        sideband.open.assert_awaited_once_with(url=media.sideband_url, headers=media.request_headers)
+        session.attach_transport.assert_called_once_with(sideband, media.setup, session_id="audio-id", media=False)
+        await transport.speak_final("We chose Friday.")
+        sideband.send_json.assert_awaited_once_with({
+            "type": "session.context.append",
+            "content": [{"type": "input_text", "text": "We chose Friday."}],
+            "channel": "speakable",
+        })
+        sideband.send_json.reset_mock()
+        await transport.speak_final("é" * (MAX_SPOKEN_REPLY_BYTES // 2 + 1))
+        sideband.send_json.assert_not_called()
