@@ -222,10 +222,10 @@ final class WorkspaceState {
     }
 
     var connectorAgents: [WorkspaceAgent] {
-        let visible = agents.filter { profile($0.id)?.kind != .codex }
+        let visible = agents.filter { profile($0.id)?.kind != .retiredCodex }
         guard !remotes.codexConnections.isEmpty else { return visible }
         let codex = WorkspaceAgent(id: WorkspaceRoute.codexConnector.workspace, name: "Codex",
-                                   connector: "Codex", symbol: RemoteKind.codex.connectorSymbol)
+                                   connector: "Codex", symbol: RemoteKind.retiredCodex.connectorSymbol)
         return visible + [codex]
     }
 
@@ -604,14 +604,14 @@ final class WorkspaceState {
 
     func open(_ workspaceID: String, chat: String) {
         guard agent(workspaceID) != nil else { return }
-        if profile(workspaceID)?.kind != .codex, isMainChat(.init(workspace: workspaceID, chat: chat)) {
+        if profile(workspaceID)?.kind != .retiredCodex, isMainChat(.init(workspace: workspaceID, chat: chat)) {
             openMainChat(workspaceID)
         }
         else { open(WorkspaceRoute(workspace: workspaceID, chat: chat)) }
     }
 
     func openMainChat(_ workspaceID: String) {
-        if profile(workspaceID)?.kind == .codex {
+        if profile(workspaceID)?.kind == .retiredCodex {
             open(.codexProject(workspaceID))
             return
         }
@@ -691,7 +691,7 @@ final class WorkspaceState {
             destination = [.codexConnector, route]
         case .project, nil:
             guard agent(route.workspace) != nil else { return }
-            if let profile = profile(route.workspace), profile.kind == .codex {
+            if let profile = profile(route.workspace), profile.kind == .retiredCodex {
                 let hostID = profile.codexHostID ?? profile.id
                 var stack: [WorkspaceRoute] = [.codexConnector]
                 if remotes.codexConnections.count > 1 { stack.append(.codexHost(hostID)) }

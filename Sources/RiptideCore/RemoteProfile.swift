@@ -1,7 +1,7 @@
 import Foundation
 
 public enum RemoteKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case hermes, openClaw, codex, devinCLI, grokBuild, acp
+    case hermes, openClaw, retiredCodex, devinCLI, grokBuild, acp
 
     public enum ChatProtocol: Sendable {
         case codexAppServer, acpV1
@@ -11,7 +11,7 @@ public enum RemoteKind: String, Codable, CaseIterable, Identifiable, Sendable {
 
     public var name: String {
         switch self {
-        case .codex: "Codex"
+        case .retiredCodex: "Retired Codex"
         case .openClaw: "OpenClaw"
         case .hermes: "Hermes"
         case .devinCLI: "Devin CLI"
@@ -20,9 +20,28 @@ public enum RemoteKind: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    public var chatProtocol: ChatProtocol { self == .codex ? .codexAppServer : .acpV1 }
+    public var chatProtocol: ChatProtocol { self == .retiredCodex ? .codexAppServer : .acpV1 }
     public var usesGenericACP: Bool { chatProtocol == .acpV1 && self != .hermes && self != .openClaw }
     public var supportsNativeVoicePairing: Bool { self == .hermes || self == .openClaw }
+
+    /// Compatibility sentinel for persisted pairings and source clients built before direct Codex retirement.
+    public static let codex: RemoteKind = .retiredCodex
+
+    public static var allCases: [RemoteKind] { [.hermes, .openClaw, .devinCLI, .grokBuild, .acp] }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let kind = raw == "codex" ? .retiredCodex : RemoteKind(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown remote kind")
+        }
+        self = kind
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
@@ -66,7 +85,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
 
     public init(id: UUID = UUID(), host: CodexRemoteHost, project: CodexProject) {
         self.id = id
-        kind = .codex
+        kind = .retiredCodex
         name = project.name
         address = host.address
         workspace = project.roots.first ?? ""

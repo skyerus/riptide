@@ -121,7 +121,6 @@ private struct WorkspaceEditor: View {
     @Environment(WorkspaceState.self) private var workspace
     @Environment(\.dismiss) private var dismiss
     @State private var pairing = false
-    @State private var codexConnected = false
     @State private var forgetting: RemoteProfile?
     @State private var issue: String?
 
@@ -130,13 +129,13 @@ private struct WorkspaceEditor: View {
     }
 
     var body: some View {
-        let agents = workspace.orderedProfiles.filter { $0.kind != .codex }
+        let agents = workspace.orderedProfiles.filter { $0.kind != .retiredCodex }
         NavigationStack {
             List {
                 Section {
                     Button("Pair remote", systemImage: "plus") { pairing = true }
                         .accessibilityIdentifier("pair-remote")
-                    if !workspace.roster.isEmpty && (!agents.isEmpty || !workspace.remotes.codexConnections.isEmpty) {
+                    if !workspace.roster.isEmpty && !agents.isEmpty {
                         Toggle("Show demo agents", isOn: Binding(
                             get: { workspace.showDemoAgents }, set: { workspace.setShowDemoAgents($0) }
                         ))
@@ -163,7 +162,7 @@ private struct WorkspaceEditor: View {
                         }
                     }
                 }
-                if !workspace.roster.isEmpty && ((agents.isEmpty && workspace.remotes.codexConnections.isEmpty) || workspace.showDemoAgents) {
+                if !workspace.roster.isEmpty && (agents.isEmpty || workspace.showDemoAgents) {
                     Section {
                         ForEach(pins.wrappedValue, id: \.self) { id in
                             if let agent = workspace.roster.first(where: { $0.target.id == id }) {
@@ -184,11 +183,7 @@ private struct WorkspaceEditor: View {
             .navigationTitle("Manage agents")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .sheet(isPresented: $pairing, onDismiss: {
-                guard codexConnected else { return }
-                workspace.openCodexProjects()
-                dismiss()
-            }) { PairRemoteScreen(store: workspace.remotes, codexConnected: { codexConnected = true }) }
+            .sheet(isPresented: $pairing) { PairRemoteScreen(store: workspace.remotes) }
             .confirmationDialog("Forget this remote?", isPresented: Binding(
                 get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }
             ), titleVisibility: .visible, presenting: forgetting) { profile in

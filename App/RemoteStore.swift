@@ -22,49 +22,40 @@ final class RemoteStore {
         self.defaults = defaults
         let stored = defaults.data(forKey: metadataKey)
             .flatMap { try? JSONDecoder().decode(Pairings.self, from: $0) }
-        profiles = stored?.profiles ?? defaults.data(forKey: legacyMetadataKey)
+        let loadedProfiles = stored?.profiles ?? defaults.data(forKey: legacyMetadataKey)
             .flatMap { try? JSONDecoder().decode([RemoteProfile].self, from: $0) } ?? []
-        codexHosts = stored?.codexHosts ?? []
+        profiles = loadedProfiles.filter { $0.kind != .retiredCodex }
+        codexHosts = []
         voices = defaults.data(forKey: voiceKey)
             .flatMap { try? JSONDecoder().decode([UUID: NativeVoiceProfile].self, from: $0) } ?? [:]
+        if profiles.count != loadedProfiles.count || !(stored?.codexHosts ?? []).isEmpty {
+            try? savePairings(profiles, [])
+        }
     }
 
     func pair(_ profile: RemoteProfile, credential: String) async throws {
-        var paired = profile
-        if let endpoint = codexEndpoint(for: profile, credential: credential) {
-            let client = endpoint.makeClient()
-            do {
-                _ = try await client.listSavedChats()
-                paired.bindCodexAccount(try await client.pairingFingerprint())
-                await client.close()
-            } catch {
-                await client.close()
-                throw error
-            }
-        } else if let mainSessionID = profile.mainSessionID, let client = profile.makeACPClient(credential: credential) {
-            do {
-                if profile.kind.usesGenericACP {
-                    try await client.validatePairing(sessionID: mainSessionID, cwd: profile.workspace)
-                } else {
-                    let chats = try await client.sessions()
-                    guard chats.contains(where: { $0.id == mainSessionID && $0.cwd == profile.workspace }) else {
-                        throw PairingFailure.mainNotFound
-                    }
-                    guard try await client.canLoadSessions() else { throw ACPError.historyUnavailable }
+        guard let mainSessionID = profile.mainSessionID,
+              let client = profile.makeACPClient(credential: credential) else { throw PairingFailure.invalid }
+        do {
+            if profile.kind.usesGenericACP {
+                try await client.validatePairing(sessionID: mainSessionID, cwd: profile.workspace)
+            } else {
+                let chats = try await client.sessions()
+                guard chats.contains(where: { $0.id == mainSessionID && $0.cwd == profile.workspace }) else {
+                    throw PairingFailure.mainNotFound
                 }
-                await client.close()
-            } catch {
-                await client.close()
-                throw error
+                guard try await client.canLoadSessions() else { throw ACPError.historyUnavailable }
             }
-        } else {
-            throw PairingFailure.invalid
+            await client.close()
+        } catch {
+            await client.close()
+            throw error
         }
         try Task.checkCancellation()
-        let metadata = try encodePairings(profiles + [paired], codexHosts)
+        let metadata = try encodePairings(profiles + [profile], codexHosts)
         try KeychainToken.save(credential, for: profile.id)
         defaults.set(metadata, forKey: metadataKey)
-        profiles.append(paired)
+        profiles.append(profile)
     }
 
     func updateDisplayName(_ name: String, for id: UUID) {
@@ -76,12 +67,15 @@ final class RemoteStore {
         profiles = updated
     }
 
-    func bearer(for profile: RemoteProfile) -> String? { KeychainToken.read(profile.codexHostID ?? profile.id) }
+    func bearer(for profile: RemoteProfile) -> String? {
+        guard profile.kind != .retiredCodex else { return nil }
+        return KeychainToken.read(profile.id)
+    }
 
     var codexConnections: [CodexProjectConnection] {
         let hostIDs = Set(codexHosts.map(\.id))
         return codexHosts.map(CodexProjectConnection.paired) + profiles.filter {
-            $0.kind == .codex && $0.codexHostID == nil && !hostIDs.contains($0.id)
+            $0.kind == .retiredCodex && $0.codexHostID == nil && !hostIDs.contains($0.id)
         }.map(CodexProjectConnection.legacy)
     }
 
@@ -114,18 +108,6 @@ final class RemoteStore {
                                             environment: ProcessInfo.processInfo.environment) { return fixture }
         #endif
         return CodexLocalEndpoint(remote: profile, bearer: credential)
-    }
-
-    func pairCodexHost(_ host: CodexRemoteHost, credential: String) throws {
-        let existing = codexHosts.first {
-            $0.address == host.address && $0.sshHostFingerprint == host.sshHostFingerprint &&
-                $0.accountFingerprint == host.accountFingerprint
-        }
-        let hosts = existing == nil ? codexHosts + [host] : codexHosts
-        let metadata = try encodePairings(profiles, hosts)
-        try KeychainToken.save(credential, for: existing?.id ?? host.id)
-        defaults.set(metadata, forKey: metadataKey)
-        codexHosts = hosts
     }
 
     func openCodexProject(_ project: CodexProject, on connection: CodexProjectConnection,
@@ -219,7 +201,7 @@ final class RemoteStore {
                 throw PairingFailure.invalid
             }
             admittedToken = try await client.pair()
-        case .codex, .devinCLI, .grokBuild, .acp:
+        case .retiredCodex, .devinCLI, .grokBuild, .acp:
             throw PairingFailure.invalid
         }
         try Task.checkCancellation()
