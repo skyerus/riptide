@@ -67,6 +67,35 @@ final class UniversalAgentUITests: XCTestCase {
     }
 
     @MainActor
+    func testExecutionRuntimeSwitchRetainsTheExistingChat() throws {
+        guard let port = ProcessInfo.processInfo.environment["RIPTIDE_EXECUTION_RUNTIME_PORT"] else {
+            throw XCTSkip("Start the loopback fixture with --execution-runtime.")
+        }
+        continueAfterFailure = false
+        let app = freshApp()
+        pair(app, connect: "connect-acp", name: "Hermes QA", port: port, first: true)
+        open(app, agent: "Hermes QA")
+        let history = app.staticTexts["A reply from the original Codex turn."]
+        XCTAssertTrue(history.waitForExistence(timeout: 12))
+        let settings = app.buttons["model-options"]
+        XCTAssertTrue(waitForValue("Codex", in: settings))
+
+        for (id, name) in [("antigravity_acp", "Google Antigravity"), ("codex_app_server", "Codex")] {
+            settings.tap()
+            app.buttons["advanced-model-controls"].tap()
+            app.buttons["config-picker-execution_runtime"].tap()
+            let choice = app.buttons["config-execution_runtime-\(id)"]
+            XCTAssertTrue(choice.waitForExistence(timeout: 5))
+            if id == "antigravity_acp" { capture(app, named: "hermes-execution-runtime-picker") }
+            choice.tap()
+            app.buttons["Done"].tap()
+            XCTAssertTrue(waitForValue(name, in: settings))
+            XCTAssertTrue(history.exists)
+            capture(app, named: "hermes-execution-\(id)")
+        }
+    }
+
+    @MainActor
     func testDevinCLISharesNativeFastModeAndDictation() throws {
         guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UNIVERSAL_AGENT_DEVIN_PORT"] else {
             throw XCTSkip("Start the trusted loopback ACP fixture for the Devin CLI preset.")

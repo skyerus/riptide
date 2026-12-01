@@ -209,7 +209,7 @@ def advertised_settings(options):
         option_id = option["id"]
         category = option.get("category")
         if not (isinstance(category, str) and (category in CHAT_SETTING_CATEGORIES
-                or (category, option_id) == ("other", "service_tier"))):
+                or category == "other" and option_id in {"service_tier", "execution_runtime"})):
             continue
         if category == "speed" and option.get("type") == "boolean":
             settings[option_id] = (bool, (False, True))

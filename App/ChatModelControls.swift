@@ -122,7 +122,8 @@ private struct ModelSelectionSummary {
 
     init(settings: ChatComposerSettings) {
         let effort = settings.options.first { $0.category == .thoughtLevel }?.currentName
-        title = settings.modelName ?? effort ?? "Model options"
+        let runtime = settings.options.first { $0.category == .executionRuntime }?.currentName
+        title = settings.modelName ?? runtime ?? effort ?? "Model options"
         intelligence = settings.modelName == nil ? nil : effort
     }
 }
@@ -407,6 +408,7 @@ private extension SessionConfigOption {
     var pickerTitle: String {
         switch category {
         case .thoughtLevel: "Intelligence"
+        case .executionRuntime: "Execution runtime"
         case .speed, .serviceTier: "Speed"
         case .model, .modelConfig: name
         }

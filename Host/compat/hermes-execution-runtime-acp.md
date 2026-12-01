@@ -1,0 +1,15 @@
+# Switch the execution runtime inside a Hermes chat
+
+Hermes owns the paired session ID, its saved transcript and its workspace. On an enabled workspace, Riptide shows **Model and intelligence → Advanced → Execution runtime**. The gateway stores the choice for that idle chat and rejects a change while a turn is active, queued, or awaiting recovery. Other clients can use the session's advertised ACP config option `execution_runtime`.
+
+Codex runs through Hermes's native App Server adapter. Antigravity runs the complete turn in Google's authenticated `agy acp --sandbox` under its dedicated Linux account. The adapter reads the Gemini reply, tool activity and permission requests from ACP. It asks for explicit, one-use consent through the original Hermes chat and sends the decision back on the same Antigravity call. Hermes records the reply and tool activity in its canonical transcript. Google’s CLI owns its sign-in, inference, and tool execution. [Google's permitted interfaces](https://antigravity.google/terms) · [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp)
+
+The ACP runtime receives the current Hermes instructions and a bounded text seed from the saved transcript. Returning to Codex reseeds a fresh model-side thread with the combined history. The full Hermes chat remains available in its original session. Provider-native tool schemas and approval features differ. Use native workspace tools on each runtime and configure the same MCP servers explicitly for any tools both should offer. Codex-only integrations, native automatic review and tool-internal state have no ACP migration path.
+
+## Stage and test
+
+1. Sign the dedicated `riptide-antigravity` account into Google's official CLI on the VPS. The workspace must be accessible to that account. Use a disposable workspace with a saved Hermes chat for the first test.
+2. Run `python3 Host/deploy/stage-hermes-execution-runtime.py --hermes-source <pinned-checkout> --releases <absolute-versioned-release-dir>` from the committed Riptide revision. Try a disposable Hermes checkout before applying this to a serving gateway. The install checks the pinned Hermes revision and patch context.
+3. Enable the intended profile home and workspace with `--enable <profile-home> <workspace>`. This creates the owner-only runtime manifest. Use `--mcp-config <private-json-file>` to supply official ACP stdio descriptors for tools that the Antigravity account may run. Configure the same tools in the Codex runtime separately. The manifest selects one personal account and workspace.
+4. Use the versioned SSH wrapper for the corresponding phone key and a Riptide build with the runtime picker. Reload the gateway through its normal drain/restart path.
+5. Open the same saved chat under Codex, send a harmless prompt and verify an expected tool. Switch to Antigravity, send a prompt referring to the first reply, and exercise an allow-once and deny approval. Switch back to Codex, reopen the chat and compare the session ID, workspace, transcript, and the tool results. Confirm no other chat switched.

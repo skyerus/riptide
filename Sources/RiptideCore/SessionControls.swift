@@ -7,6 +7,7 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
         case thoughtLevel = "thought_level"
         case speed
         case serviceTier = "service_tier"
+        case executionRuntime = "execution_runtime"
     }
 
     public struct Choice: Identifiable, Equatable, Sendable {
@@ -51,7 +52,7 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
         options.compactMap { option in
             guard let id = option["id"]?.string,
                   let name = option["name"]?.string, let kind = option["category"]?.string,
-                  let category = Category(rawValue: id == "service_tier" && kind == "other" ? id : kind) else { return nil }
+                  let category = Category(rawValue: kind == "other" && ["service_tier", "execution_runtime"].contains(id) ? id : kind) else { return nil }
             if category == .speed, option["type"] == "boolean", case .boolean(let enabled)? = option["currentValue"] {
                 return Self(id: id, name: name, category: category, currentValue: enabled ? "true" : "false",
                             choices: [
@@ -113,7 +114,7 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
             case "none", "minimal", "low", "medium", "high", "max", "ultra": return (name.capitalized, nil)
             default: return (name, nil)
             }
-        case .modelConfig, .speed, .serviceTier:
+        case .modelConfig, .speed, .serviceTier, .executionRuntime:
             return (name, nil)
         }
     }

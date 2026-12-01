@@ -23,10 +23,12 @@ TOKEN = "fixture-" + "x" * 40
 
 
 class Fixture:
-    def __init__(self, omit_list: bool, history_text: str, composer_controls: bool):
+    def __init__(self, omit_list: bool, history_text: str, composer_controls: bool, execution_runtime: bool = False):
         self.omit_list = omit_list
         self.composer_controls = composer_controls
         self.fast = False
+        self.execution_runtime = execution_runtime
+        self.runtime = "codex_app_server"
         self.history = [
             self.chunk("fixture-history", history_text),
         ]
@@ -53,6 +55,14 @@ class Fixture:
                 params.get("cwd") == WORKSPACE)
 
     def config_options(self):
+        if self.execution_runtime:
+            return [
+                {"id": "execution_runtime", "type": "select", "category": "other", "name": "Execution runtime",
+                 "currentValue": self.runtime, "options": [
+                     {"value": "codex_app_server", "name": "Codex"},
+                     {"value": "antigravity_acp", "name": "Google Antigravity"},
+                 ]},
+            ]
         if not self.composer_controls:
             return []
         return [
@@ -115,6 +125,14 @@ class Fixture:
                     for item in self.history:
                         await update(item)
                     await send(self.result(request_id, {"configOptions": self.config_options()}))
+                elif method == "session/set_config_option" and self.execution_runtime:
+                    value = params.get("value")
+                    if (params.get("sessionId") != MAIN_SESSION or params.get("configId") != "execution_runtime"
+                            or value not in {"codex_app_server", "antigravity_acp"}):
+                        await send(self.error(request_id, "Expected the same session and a supported execution runtime."))
+                        continue
+                    self.runtime = value
+                    await send(self.result(request_id, {"configOptions": self.config_options()}))
                 elif method == "session/set_config_option" and self.composer_controls:
                     if (params.get("sessionId") != MAIN_SESSION or params.get("configId") != "fixture_fast"
                             or params.get("type") != "boolean" or type(params.get("value")) is not bool):
@@ -149,8 +167,8 @@ class Fixture:
             pass
 
 
-async def run(port_file, tls, omit_list, history_text, composer_controls):
-    fixture = Fixture(omit_list, history_text, composer_controls)
+async def run(port_file, tls, omit_list, history_text, composer_controls, execution_runtime):
+    fixture = Fixture(omit_list, history_text, composer_controls, execution_runtime)
 
     def authenticate(connection, request):
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
@@ -173,7 +191,8 @@ if __name__ == "__main__":
     parser.add_argument("--history", default="Previously saved ACP history.",
                         help="Sanitized replay text used to distinguish independent fixture hosts.")
     parser.add_argument("--composer-controls", action="store_true", help="Advertise boolean speed and the dictation relay.")
+    parser.add_argument("--execution-runtime", action="store_true", help="Advertise both execution runtimes on the same saved chat.")
     args = parser.parse_args()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(args.tls_cert, args.tls_key)
-    asyncio.run(run(args.port_file, context, args.omit_session_list, args.history, args.composer_controls))
+    asyncio.run(run(args.port_file, context, args.omit_session_list, args.history, args.composer_controls, args.execution_runtime))
