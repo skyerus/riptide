@@ -85,11 +85,11 @@ On first launch, choose your agent type and connect it to open Inbox. To add ano
 - **Codex** uses an authenticated App Server connection. Pair it over private TLS or use [pinned SSH through your VPS](Host/codex_pairing.md#reach-the-mac-through-an-existing-vps-over-pinned-ssh). The Riptide bridge supports revocable device credentials and existing shared-token pairings. Riptide rejoins saved chats by ID, loads recent turns first, and shows earlier turns on demand.
 - **ACP:** Run the runtime’s ACP stdio command on your own host, then use pinned SSH or the private WebSocket bridge. The [connector guide](docs/agent-connectors.md) lists launcher commands, session requirements, and the steps for adding a new runtime.
 
-On a Codex App Server that supports the native project API, pair the host once and select a project. Open **Codex projects** from Agents or the workspace switcher to open another project, register an existing folder, rename a project, or remove its registration. Riptide reads the host’s native project catalog. To see projects registered on a desktop, point the paired App Server at the same Codex home and account. Browse subfolders by entering a starting folder explicitly.
+On a Codex App Server that supports the native project API, pair the host once. Open **Codex** in Agents to browse or search projects and open the chats in a project. The project list also lets you register an existing folder, rename a project, or remove its registration. Riptide reads the host’s native project catalog. To see projects registered on a desktop, point the paired App Server at the same Codex home and account.
 
 To steer a running turn, pair with the App Server process that owns it. The [Unix-socket bridge](Host/codex_pairing.md) can connect Riptide and the Codex terminal UI to the same daemon. A separate server using the same Codex home can reopen saved chats from disk.
 
-Older App Servers support **Pair a workspace path instead**. Existing path pairings keep their workspace and chat history. When that host gains the project API, open **Codex projects** to select projects with the existing credential.
+Older App Servers support **Pair a workspace path instead**. Existing path pairings keep their workspace and chat history under the Codex connector. When that host gains the project API, open **Codex** to browse projects with the existing credential.
 
 On a Mac with a private Codex endpoint, [generate a one-time pairing QR code](Host/codex_pairing.md#issue-a-single-use-invitation). After you confirm the host, the iPhone receives its own credential and lets you select a project. The Mac can revoke that credential individually.
 

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct FirstAgentOnboarding: View {
     let remotes: RemoteStore
+    let codexConnected: () -> Void
     @State private var selection: RemoteKind?
 
     var body: some View {
@@ -41,7 +42,7 @@ struct FirstAgentOnboarding: View {
         }
         .background(ChatTheme.background.ignoresSafeArea())
         .sheet(item: $selection) { kind in
-            PairRemoteScreen(store: remotes, initialKind: kind)
+            PairRemoteScreen(store: remotes, initialKind: kind, codexConnected: codexConnected)
         }
     }
 

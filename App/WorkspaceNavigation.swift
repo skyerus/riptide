@@ -8,8 +8,6 @@ struct WorkspaceNavigation: View {
     @State private var sideChatsAgent: WorkspaceAgent?
     @State private var drawerSelection: WorkspaceRoute?
     @State private var switcherSelection: WorkspaceRoute?
-    @State private var codexProjectsRequested = false
-    @State private var selectedProject: UUID?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -17,7 +15,7 @@ struct WorkspaceNavigation: View {
                 VoiceCallBar(call: call, resume: workspace.calls.resume)
             }
             NavigationStack(path: $workspace.path) {
-                WorkspaceSidebar(showCodexProjects: { workspace.showingCodexProjects = true })
+                WorkspaceSidebar()
                     .navigationDestination(for: WorkspaceRoute.self) { route in
                         WorkspaceDestination(route: route, showSideChats: { sideChatsAgent = $0 })
                             .id(route)
@@ -49,11 +47,9 @@ struct WorkspaceNavigation: View {
         .sheet(isPresented: $workspace.showingSwitcher, onDismiss: {
             if let route = switcherSelection {
                 switcherSelection = nil
-                if let chat = route.chat { workspace.open(route.workspace, chat: chat) }
+                if route.codexPage != nil { workspace.open(route) }
+                else if let chat = route.chat { workspace.open(route.workspace, chat: chat) }
                 else { workspace.openMainChat(route.workspace) }
-            } else if codexProjectsRequested {
-                codexProjectsRequested = false
-                workspace.showingCodexProjects = true
             } else if let tab = workspace.sidebarRequested {
                 workspace.sidebarRequested = nil
                 workspace.showSidebar(tab)
@@ -63,24 +59,7 @@ struct WorkspaceNavigation: View {
             WorkspaceSwitcher(select: { route in
                 switcherSelection = route
                 workspace.showingSwitcher = false
-            }, showCodexProjects: {
-                codexProjectsRequested = true
-                workspace.showingSwitcher = false
             })
-            .environment(workspace)
-        }
-        .sheet(isPresented: $workspace.showingCodexProjects, onDismiss: {
-            if let project = selectedProject {
-                selectedProject = nil
-                workspace.openMainChat(project.uuidString)
-            }
-        }) {
-            let host = workspace.path.last.flatMap { workspace.profile($0.workspace) }
-                .flatMap { workspace.remotes.projectConnection(for: $0) }
-            CodexProjectsScreen(initialHostID: host?.id) { project in
-                selectedProject = project
-                workspace.showingCodexProjects = false
-            }
             .environment(workspace)
         }
         .sheet(item: $sideChatsAgent, onDismiss: {
@@ -164,7 +143,8 @@ private struct WorkspaceDestination: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if route.hermesGroup == nil, !route.opensMainChat, route.chat != nil || route.startsNewChat,
+            if route.codexPage == nil, workspace.profile(route.workspace)?.kind != .codex,
+               route.hermesGroup == nil, !route.opensMainChat, route.chat != nil || route.startsNewChat,
                let agent = workspace.agent(route.workspace) {
                 HStack {
                     Button("Main Chat", systemImage: "arrow.uturn.backward") { workspace.openMainChat(agent.id) }
@@ -191,7 +171,20 @@ private struct WorkspaceDestination: View {
 
     @ViewBuilder
     private var destination: some View {
-        if let id = route.hermesGroup {
+        if let page = route.codexPage {
+            switch page {
+            case .connector, .host:
+                CodexProjectsScreen(hostID: page == .host ? UUID(uuidString: route.workspace) : nil)
+            case .project:
+                if let agent = workspace.agent(route.workspace) {
+                    ChatPicker(agent: agent, isProjectPage: true) { workspace.open($0) }
+                        .navigationTitle(agent.name)
+                        .navigationBarTitleDisplayMode(.inline)
+                } else {
+                    ContentUnavailableView("Project unavailable", systemImage: "folder")
+                }
+            }
+        } else if let id = route.hermesGroup {
             if let session = workspace.hermesGroupSession(roomID: id, workspaceID: route.workspace) {
                 HermesGroupScreen(workspaceName: workspace.agent(route.workspace)?.name ?? "Hermes",
                                   privateFileTransfer: workspace.privateFileTransfer(for: route.workspace), session: session)
@@ -398,7 +391,6 @@ struct WorkspaceTabBar: View {
 
 private struct WorkspaceSwitcher: View {
     let select: (WorkspaceRoute) -> Void
-    let showCodexProjects: () -> Void
     @Environment(WorkspaceState.self) private var workspace
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
@@ -442,7 +434,9 @@ private struct WorkspaceSwitcher: View {
         let parsed = WorkspaceSearch(query)
         let agents = workspace.agents
         let names = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0.name) })
-        let matchingAgents = agentMatches(parsed, in: agents)
+        let matchingAgents = agentMatches(parsed, in: workspace.connectorAgents.filter {
+            !parsed.isEmpty || $0.id != WorkspaceRoute.codexConnector.workspace
+        })
         let matchingChats = chatMatches(parsed, names: names)
         let currentSearch = conversationSearch.flatMap { $0.query == query ? $0 : nil }
         let matchingIDs = Set(matchingChats.map(\.id))
@@ -454,7 +448,7 @@ private struct WorkspaceSwitcher: View {
             List {
                 if query.isEmpty {
                     if !workspace.remotes.codexConnections.isEmpty {
-                        Button("Codex projects", systemImage: "folder", action: showCodexProjects)
+                        Button("Codex projects", systemImage: "folder") { select(.codexConnector) }
                             .accessibilityIdentifier("switcher-codex-projects")
                     }
                     Button {
@@ -484,7 +478,11 @@ private struct WorkspaceSwitcher: View {
                 if !matchingAgents.isEmpty {
                     Section("Workspaces") {
                         ForEach(matchingAgents) { agent in
-                            Button { select(.init(workspace: agent.id, opensMainChat: true)) } label: {
+                            Button {
+                                let route: WorkspaceRoute = agent.id == WorkspaceRoute.codexConnector.workspace
+                                    ? .codexConnector : .init(workspace: agent.id, opensMainChat: true)
+                                select(route)
+                            } label: {
                                 WorkspaceRow(title: agent.name, subtitle: agent.connector, symbol: agent.symbol)
                             }
                             .accessibilityIdentifier("switch-\(agent.id)")

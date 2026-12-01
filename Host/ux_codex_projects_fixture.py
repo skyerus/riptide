@@ -26,7 +26,10 @@ class ProjectsFixture:
         self.worktrees = set()
         self.chats = {
             "studio-main": self.chat("studio-main", "Studio briefing", "studio", "/fixtures/studio"),
+            "studio-legacy": self.chat("studio-legacy", "Earlier studio notes", None, "/fixtures/studio/docs"),
             "research-main": self.chat("research-main", "Research briefing", "research", "/fixtures/research"),
+            "research-shared-folder": self.chat("research-shared-folder", "Assigned research notes", "research", "/fixtures/studio"),
+            "unassigned-other": self.chat("unassigned-other", "Unassigned notes", None, "/fixtures/other"),
         }
 
     @staticmethod
@@ -107,9 +110,14 @@ class ProjectsFixture:
             return {"exitCode": 0, "stdout": stdout, "stderr": ""}
         if method == "thread/list":
             assert params["currentAccountOnly"]
-            assert "cwd" not in params
-            return {"data": [chat for chat in self.chats.values() if chat["projectId"] == params["projectId"]],
-                    "nextCursor": None}
+            directories = params.get("cwd")
+            if isinstance(directories, str):
+                directories = [directories]
+            return {"data": [
+                chat for chat in self.chats.values()
+                if ("projectId" not in params or chat["projectId"] == params["projectId"])
+                and (directories is None or chat["cwd"] in directories)
+            ], "nextCursor": None}
         if method in ("thread/read", "thread/resume"):
             return {"thread": self.chats[params["threadId"]], "model": "gpt-6.2-sol", "effort": "medium"}
         if method == "thread/start":
@@ -123,10 +131,12 @@ class ProjectsFixture:
                     "approvalPolicy": params.get("approvalPolicy", "on-request")}
         if method == "thread/turns/list":
             chat = self.chats[params["threadId"]]
+            reply = ("Reply from the earlier studio chat." if chat["id"] == "studio-legacy"
+                     else f"Reply from {self.projects[chat['projectId']]['name']}.")
             return {"data": [] if chat["id"].endswith("-new") else [{
                 "id": "briefing", "status": "completed",
                 "items": [{"id": "reply", "type": "agentMessage", "phase": "final_answer",
-                           "text": f"Reply from {self.projects[chat['projectId']]['name']}."}],
+                           "text": reply}],
             }], "nextCursor": None}
         if method == "model/list":
             return {"data": MODELS, "nextCursor": None}
@@ -136,6 +146,11 @@ class ProjectsFixture:
         try:
             async for raw in socket:
                 packet = json.loads(raw)
+                if packet.get("method") == "initialized":
+                    await socket.send(json.dumps({
+                        "method": "account/updated",
+                        "params": {"authMode": "chatgpt", "planType": "plus", "reason": "workspaceRoutingReady"},
+                    }))
                 if "id" not in packet:
                     continue
                 try:

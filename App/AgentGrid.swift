@@ -14,10 +14,12 @@ struct AgentGrid: View {
     var body: some View {
         let agents = workspace.rosterAgents()
         let urgent = Set(workspace.approvalIDs.map(\.chat.workspace))
+        let codexNeedsAttention = urgent.contains { workspace.profile($0)?.kind == .codex }
         ScrollView {
             LazyVGrid(columns: columns, alignment: .center, spacing: 24) {
                 ForEach(agents) { agent in
-                    item(agent, needsAttention: urgent.contains(agent.id))
+                    item(agent, needsAttention: agent.id == WorkspaceRoute.codexConnector.workspace
+                        ? codexNeedsAttention : urgent.contains(agent.id))
                 }
             }
             .padding(.horizontal, ChatTheme.gutter)
@@ -31,8 +33,10 @@ struct AgentGrid: View {
     }
 
     private func item(_ agent: WorkspaceAgent, needsAttention: Bool) -> some View {
-        Button {
-            workspace.openMainChat(agent.id)
+        let isCodexConnector = agent.id == WorkspaceRoute.codexConnector.workspace
+        return Button {
+            if isCodexConnector { workspace.openCodexProjects() }
+            else { workspace.openMainChat(agent.id) }
         } label: {
             VStack(spacing: 9) {
                 AgentAvatar(agent: agent, size: min(avatarSize, 90))
@@ -58,13 +62,13 @@ struct AgentGrid: View {
         .buttonStyle(.plain)
         .accessibilityLabel(agent.name)
         .accessibilityValue(needsAttention ? "Needs attention" : "")
-        .accessibilityHint("Opens Main Chat")
-        .accessibilityIdentifier("sidebar-agent-\(agent.id)")
+        .accessibilityHint(isCodexConnector ? "Opens Codex projects" : "Opens Main Chat")
+        .accessibilityIdentifier(isCodexConnector ? "open-codex-projects" : "sidebar-agent-\(agent.id)")
         .contextMenu {
-            Button("Edit profile photo", systemImage: "person.crop.circle") {
-                editingPhoto = agent
+            if !isCodexConnector {
+                Button("Edit profile photo", systemImage: "person.crop.circle") { editingPhoto = agent }
+                    .accessibilityIdentifier("edit-agent-photo")
             }
-            .accessibilityIdentifier("edit-agent-photo")
         }
     }
 }

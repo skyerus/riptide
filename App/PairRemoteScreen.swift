@@ -15,6 +15,7 @@ private enum PairTransport: String, CaseIterable, Identifiable {
 
 struct PairRemoteScreen: View {
     let store: RemoteStore
+    let codexConnected: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var kind: RemoteKind
     @State private var transport: PairTransport
@@ -28,7 +29,6 @@ struct PairRemoteScreen: View {
     @State private var copiedKey = false
     @State private var failure: String?
     @State private var pairing: Task<Void, Never>?
-    @State private var projectPairing: ProjectPairingChoice?
     @State private var showLegacyPath = false
     @State private var legacyNotice = false
     @State private var codeInput: CodexPairingCodeInput?
@@ -40,13 +40,9 @@ struct PairRemoteScreen: View {
         var isRedeemed = false
     }
 
-    private struct ProjectPairingChoice {
-        let host: CodexRemoteHost
-        let projects: [CodexProject]
-    }
-
-    init(store: RemoteStore, initialKind: RemoteKind? = nil) {
+    init(store: RemoteStore, initialKind: RemoteKind? = nil, codexConnected: @escaping () -> Void = {}) {
         self.store = store
+        self.codexConnected = codexConnected
         _kind = State(initialValue: initialKind ?? .codex)
         _transport = State(initialValue: PairTransport.preferred(for: initialKind ?? .codex))
     }
@@ -58,11 +54,7 @@ struct PairRemoteScreen: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let projectPairing {
-                    projectChoices(projectPairing)
-                } else {
-                    credentials
-                }
+                credentials
                 if let failure {
                     Text(failure)
                         .foregroundStyle(ChatTheme.warning)
@@ -72,18 +64,16 @@ struct PairRemoteScreen: View {
             .disabled(pairing != nil)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
-            .navigationTitle(projectPairing == nil ? "Pair remote" : "Choose a project")
+            .navigationTitle("Pair remote")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { pairing?.cancel(); dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if projectPairing == nil {
-                        Button(pairing == nil ? (usesACP || showLegacyPath ? "Pair" : "Continue") : "Connecting…") { pair() }
-                            .disabled(pairing != nil)
-                            .accessibilityIdentifier("pair-submit")
-                    }
+                    Button(pairing == nil ? (usesACP || showLegacyPath ? "Pair" : "Continue") : "Connecting…") { pair() }
+                        .disabled(pairing != nil)
+                        .accessibilityIdentifier("pair-submit")
                 }
             }
             .sheet(item: $codeInput) { input in
@@ -203,28 +193,6 @@ struct PairRemoteScreen: View {
         }
     }
 
-    @ViewBuilder
-    private func projectChoices(_ choice: ProjectPairingChoice) -> some View {
-        Section {
-            ForEach(choice.projects) { project in
-                Button { finishProjectPairing(choice, project: project) } label: { CodexProjectRow(project: project) }
-                    .accessibilityIdentifier("pair-project-\(project.id)")
-            }
-            if choice.projects.isEmpty {
-                Text("There are no projects on this host yet.").foregroundStyle(.secondary)
-            }
-        } header: { Text(choice.host.name) }
-        Section {
-            Button("Pair host", systemImage: "desktopcomputer") { finishProjectPairing(choice, project: nil) }
-                .accessibilityIdentifier("pair-project-host-only")
-            Button("Pair a workspace path instead", systemImage: "folder") {
-                projectPairing = nil
-                showLegacyPath = true
-                failure = nil
-            }
-        }
-    }
-
     private func importCode(_ code: CodexPairingCode) {
         switch code.credential {
         case .legacyBearer(let bearer):
@@ -253,17 +221,11 @@ struct PairRemoteScreen: View {
         return token.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func finishProjectPairing(_ choice: ProjectPairingChoice, project: CodexProject?) {
-        do {
-            try store.pairCodexHost(choice.host, credential: credential, project: project)
-            finishPairing()
-        } catch { failure = error.localizedDescription }
-    }
-
     private func finishPairing() {
         token = ""
         invitation = nil
         dismiss()
+        if kind == .codex { codexConnected() }
     }
 
     private func redeemInvitation() async throws {
@@ -317,7 +279,8 @@ struct PairRemoteScreen: View {
                                                  sshHostFingerprint: fingerprint) else {
                     throw PairingFailure.invalid
                 }
-                projectPairing = ProjectPairingChoice(host: host, projects: catalog.projects)
+                try store.pairCodexHost(host, credential: credential)
+                finishPairing()
             } catch CodexLiveError.projectCatalogUnavailable {
                 guard !Task.isCancelled else { return }
                 showLegacyPath = true
