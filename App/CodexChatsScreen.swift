@@ -459,13 +459,14 @@ struct CodexSavedChatScreen: View {
                                                            initialApprovalPolicy: initialApprovalPolicy)
             session = active
             workspace.retain(active)
-            active.start()
+            active.showSavedHistory()
             visitIfReady()
         }
         .onChange(of: ready) { visitIfReady() }
         .onChange(of: chat?.id) { visitIfReady() }
         .onChange(of: activeTurnID) { showsCompletedToolCalls = false }
         .onDisappear {
+            session?.hideSavedHistory()
             if let chatKey { workspace.leave(chatKey) }
         }
     }
@@ -526,6 +527,12 @@ struct CodexSavedChatScreen: View {
             LazyVStack(alignment: .leading, spacing: 18) {
                 if let session, session.hasOlderTurns, ready || session.isReadOnly && session.client != nil {
                     olderTurnsButton(session)
+                }
+                if let session, session.historyDetailsFailed {
+                    Button("Retry Loading Chat Details", systemImage: "arrow.clockwise") {
+                        session.loadHistoryDetails()
+                    }
+                    .buttonStyle(.bordered)
                 }
                 ForEach(calls.filter {
                     if case .codexMessage(let id, _) = $0.anchor { return id.map { !turnIDs.contains($0) } ?? true }

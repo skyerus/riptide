@@ -17,7 +17,7 @@ MODELS = [{
 
 
 class ProjectsFixture:
-    def __init__(self, writer_lock=False):
+    def __init__(self, writer_lock=False, slow_details=False):
         self.projects = {
             "studio": self.project("studio", "Studio", "/fixtures/studio"),
             "research": self.project("research", "Research", "/fixtures/research"),
@@ -34,6 +34,7 @@ class ProjectsFixture:
             "studio-checklist": self.chat("studio-checklist", "Retired checklist", "studio", "/fixtures/studio"),
         }
         self.writer_lock = writer_lock
+        self.slow_details = slow_details
 
     @staticmethod
     def project(identifier, name, folder):
@@ -58,9 +59,17 @@ class ProjectsFixture:
                 reply, turn_id = "The earlier Studio reply.", "earlier-briefing"
             else:
                 cursor = "earlier"
+        items = [{"id": turn_id + "-reply", "type": "agentMessage", "phase": "final_answer", "text": reply}]
+        if self.slow_details and turn_id == "briefing" and chat["id"] == "studio-main":
+            items.insert(0, {"id": turn_id + "-request", "type": "userMessage",
+                             "content": [{"type": "text", "text": "Prepare the Studio briefing."}]})
+            if params.get("itemsView") == "full":
+                items.insert(1, {"id": turn_id + "-patch", "type": "fileChange", "status": "completed",
+                                 "changes": [{"path": "/fixtures/studio/briefing.md", "kind": {"type": "update"},
+                                              "diff": "@@ -1 +1 @@\n-Draft\n+Ready\n"}]})
         return {"data": [] if chat["id"].endswith("-new") else [{
             "id": turn_id, "status": "completed",
-            "items": [{"id": turn_id + "-reply", "type": "agentMessage", "phase": "final_answer", "text": reply}],
+            "items": items,
         }], "nextCursor": cursor}
 
     def dispatch(self, method, params):
@@ -154,7 +163,7 @@ class ProjectsFixture:
         if method in ("thread/read", "thread/resume"):
             result = {"thread": self.chats[params["threadId"]], "model": "gpt-6.2-sol", "effort": "medium"}
             if method == "thread/resume" and params.get("initialTurnsPage"):
-                result["initialTurnsPage"] = self.turn_page(params)
+                result["initialTurnsPage"] = self.turn_page({**params, **params["initialTurnsPage"]})
             return result
         if method == "thread/start":
             project = self.projects[params["projectId"]]
@@ -172,40 +181,57 @@ class ProjectsFixture:
         raise LookupError(method)
 
     async def connection(self, socket):
-        delayed_resume = None
+        pending = set()
 
-        async def reject_resume(request_id):
-            await asyncio.sleep(4)
-            self.writer_lock = False
-            await socket.send(json.dumps({"id": request_id, "error": {
-                "code": -32600, "message": "thread studio-main already has an active writer",
-            }}))
+        async def respond(packet, delay=0, reject=False):
+            method = packet["method"]
+            params = packet.get("params", {})
+            if delay:
+                await asyncio.sleep(delay)
+            if reject:
+                self.writer_lock = False
+                reply = {"error": {"code": -32600, "message": "thread studio-main already has an active writer"}}
+            else:
+                try:
+                    reply = {"result": self.dispatch(method, params)}
+                except (AssertionError, KeyError, LookupError) as error:
+                    reply = {"error": {"code": -32602, "message": f"Unsupported fixture request: {error}"}}
+            try:
+                await socket.send(json.dumps({"id": packet["id"], **reply}))
+            except ConnectionClosed:
+                pass
 
         try:
             async for raw in socket:
                 packet = json.loads(raw)
-                if packet.get("method") == "initialized":
+                method = packet.get("method")
+                if method == "initialized":
                     await socket.send(json.dumps({
                         "method": "account/updated",
                         "params": {"authMode": "chatgpt", "planType": "plus", "reason": "workspaceRoutingReady"},
                     }))
                 if "id" not in packet:
                     continue
-                if (self.writer_lock and packet["method"] == "thread/resume"
-                        and packet.get("params", {}).get("threadId") == "studio-main"):
-                    delayed_resume = asyncio.create_task(reject_resume(packet["id"]))
-                    continue
-                try:
-                    reply = {"result": self.dispatch(packet["method"], packet.get("params", {}))}
-                except (AssertionError, KeyError, LookupError) as error:
-                    reply = {"error": {"code": -32602, "message": f"Unsupported fixture request: {error}"}}
-                await socket.send(json.dumps({"id": packet["id"], **reply}))
+                params = packet.get("params", {})
+                studio_main = params.get("threadId") == "studio-main"
+                reject = self.writer_lock and studio_main and method == "thread/resume"
+                slow_details = self.slow_details and studio_main and (
+                    (method == "thread/turns/list" and not params.get("cursor")
+                     and params.get("limit") != 1 and params.get("itemsView") == "full")
+                    or (method == "thread/resume" and (params.get("initialTurnsPage") or {}).get("itemsView") == "full")
+                )
+                if reject or slow_details:
+                    task = asyncio.create_task(respond(packet, delay=4, reject=reject))
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
+                else:
+                    await respond(packet)
         except ConnectionClosed:
             pass
         finally:
-            if delayed_resume:
-                delayed_resume.cancel()
-                await asyncio.gather(delayed_resume, return_exceptions=True)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 def authenticate(connection, request):
@@ -214,8 +240,8 @@ def authenticate(connection, request):
     return None
 
 
-async def run(port_file, writer_lock):
-    fixture = ProjectsFixture(writer_lock)
+async def run(port_file, writer_lock, slow_details):
+    fixture = ProjectsFixture(writer_lock, slow_details)
     async with serve(fixture.connection, "127.0.0.1", 0, process_request=authenticate) as server:
         port_file.write_text(str(server.sockets[0].getsockname()[1]))
         await server.serve_forever()
@@ -225,5 +251,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port-file", required=True, type=Path)
     parser.add_argument("--writer-lock", action="store_true")
+    parser.add_argument("--slow-details", action="store_true")
     args = parser.parse_args()
-    asyncio.run(run(args.port_file, args.writer_lock))
+    asyncio.run(run(args.port_file, args.writer_lock, args.slow_details))

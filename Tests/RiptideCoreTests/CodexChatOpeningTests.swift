@@ -8,6 +8,125 @@ struct CodexChatOpeningTests {
         ["type": "agentMessage", "id": "reply", "text": "The saved reply."]
     ])]
 
+    @Test func compactOpeningEnablesSendingWithoutFetchingCompletedToolHistory() async throws {
+        let transport = ScriptedTransport { request in
+            if request["method"] == "initialized" { return [] }
+            let id = try #require(request["id"])
+            let params = request["params"]
+            switch request["method"]?.string {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read": return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/resume":
+                #expect(params?["initialTurnsPage"]?["itemsView"] == "summary")
+                return [.reply(id, result: ["thread": Self.thread, "initialTurnsPage": [
+                    "data": .array([["id": "earlier", "status": "completed", "items": .array([
+                        ["type": "agentMessage", "id": "reply", "text": "Recent reply."]
+                    ])]])
+                ]])]
+            case "turn/start": return [.reply(id, result: ["turn": ["id": "new-turn"]])]
+            default:
+                Issue.record("Unexpected request before the chat opened: \(request["method"]?.string ?? "none")")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/project")
+        let snapshot = try await client.openSavedChat("selected", preferCompactHistory: true)
+        #expect(snapshot.hasDeferredHistoryDetails)
+        #expect(snapshot.messages.map(\.text) == ["Recent reply."])
+        #expect(try await client.sendToSavedChat("Follow up") == .started(turnID: "new-turn"))
+        await client.close()
+    }
+
+    @Test func compactOpeningKeepsTheExistingLiveWorkflowGuard() async throws {
+        let activeThread: JSON = ["id": "selected", "cwd": "/project", "status": ["type": "active"]]
+        let transport = ScriptedTransport { request in
+            if request["method"] == "initialized" { return [] }
+            let id = try #require(request["id"])
+            let params = request["params"]
+            switch request["method"]?.string {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read": return [.reply(id, result: ["thread": activeThread])]
+            case "thread/resume":
+                #expect(params?["initialTurnsPage"]?["itemsView"] == "full")
+                #expect(params?["initialTurnsPage"]?["limit"] == .integer(1))
+                return [.reply(id, result: ["thread": activeThread, "initialTurnsPage": [
+                    "data": .array([["id": "latest", "status": "inProgress", "items": .array([
+                        ["id": "review", "type": "enteredReviewMode", "review": "Current changes"]
+                    ])]])
+                ]])]
+            default:
+                Issue.record("Unexpected request during the active review: \(request["method"]?.string ?? "none")")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/project")
+        let snapshot = try await client.openSavedChat("selected", preferCompactHistory: true)
+        #expect(!snapshot.hasDeferredHistoryDetails)
+        #expect(snapshot.activeTurnID == "latest")
+        #expect(snapshot.turns.first?.isReviewing == true)
+        await #expect(throws: CodexLiveError.rejected("Codex is already working on this chat.")) {
+            try await client.sendToSavedChat("Hold this until the review completes.")
+        }
+        await client.close()
+    }
+
+    @Test func compactOpeningQueuesSteersWhenATurnStartsDuringAttachment() async throws {
+        let transport = ScriptedTransport { request in
+            if request["method"] == "initialized" { return [] }
+            let id = try #require(request["id"])
+            switch request["method"]?.string {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read": return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/resume":
+                #expect(request["params"]?["initialTurnsPage"]?["itemsView"] == "summary")
+                return [.reply(id, result: ["thread": Self.thread,
+                                            "initialTurnsPage": ["data": .array([Self.recent])]])]
+            default:
+                Issue.record("The compact snapshot should not fetch a second, overlapping active transcript.")
+                return []
+            }
+        }
+        let client = CodexLiveClient(transport: transport, workspace: "/project")
+        let snapshot = try await client.openSavedChat("selected", preferCompactHistory: true)
+        #expect(snapshot.activeTurnID == "latest")
+        #expect(snapshot.compactActiveTurnID == "latest")
+        await #expect(throws: CodexLiveError.rejected("Codex is already working on this chat.")) {
+            try await client.sendToSavedChat("Queue until live state is known.")
+        }
+        await client.close()
+    }
+
+    @Test func historyDetailsReadOnlyTheOpeningTurnIDsAcrossPages() async throws {
+        let transport = ScriptedTransport { request in
+            if request["method"] == "initialized" { return [] }
+            let id = try #require(request["id"])
+            let params = request["params"]
+            switch request["method"]?.string {
+            case "initialize": return [.reply(id, result: [:])]
+            case "thread/read":
+                #expect(params?["includeTurns"] == .boolean(false))
+                return [.reply(id, result: ["thread": Self.thread])]
+            case "thread/turns/list":
+                #expect(params?["itemsView"] == "full")
+                #expect(params?["limit"] == .integer(3))
+                if params?["cursor"] == nil {
+                    return [.reply(id, result: ["data": .array([
+                        ["id": "new-after-open", "status": "inProgress"],
+                        ["id": "recent-completed", "status": "completed"]
+                    ]), "nextCursor": "previous-page"])]
+                }
+                #expect(params?["cursor"] == "previous-page")
+                return [.reply(id, result: ["data": .array([["id": "earlier", "status": "completed"]])])]
+            default:
+                Issue.record("The detail connection must not resume or write to the chat.")
+                return []
+            }
+        }
+        let details = CodexLiveClient(transport: transport, workspace: "/project")
+        #expect(try await details.readSavedChatOpeningDetails("selected", turnIDs: ["recent-completed", "earlier"],
+                                                             readOnly: false).map(\.id) == ["earlier", "recent-completed"])
+    }
+
     @Test func historyAppearsBeforeTheWriterRespondsAndRemainsReadableWhenLocked() async throws {
         let (shown, show) = AsyncStream<[String]>.makeStream()
         let transport = OpeningTransport { request in

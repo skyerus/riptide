@@ -9,6 +9,10 @@ final class CodexWorkspaceSession {
     private let initialApprovalPolicy: CodexInitialApprovalPolicy?
     let workspaceID: String
     @ObservationIgnored private var listener: Task<Void, Never>?
+    @ObservationIgnored private var historyDetailsTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredHistoryTurnIDs = Set<String>()
+    @ObservationIgnored private var compactActiveTurnID: String?
+    @ObservationIgnored private var showingSavedHistory = false
     @ObservationIgnored private weak var workspace: WorkspaceState?
     private(set) var chat: CodexChatSummary?
     private(set) var workingDirectory: String?
@@ -35,6 +39,7 @@ final class CodexWorkspaceSession {
     private(set) var hasOlderTurns = false
     private(set) var loadingOlderTurns = false
     private(set) var historyIssue: String?
+    private(set) var historyDetailsFailed = false
     private(set) var collaborationMode: CodexCollaborationMode = .standard
     private(set) var planAvailable = false
     private(set) var goal: CodexChatGoal?
@@ -71,7 +76,21 @@ final class CodexWorkspaceSession {
         self.workspace = workspace
     }
 
-    deinit { listener?.cancel() }
+    deinit {
+        listener?.cancel()
+        historyDetailsTask?.cancel()
+    }
+
+    func showSavedHistory() {
+        showingSavedHistory = true
+        start()
+        loadHistoryDetails()
+    }
+
+    func hideSavedHistory() {
+        showingSavedHistory = false
+        cancelHistoryDetails()
+    }
 
     func updateChatSummary(_ summary: CodexChatSummary) {
         if chat?.id == summary.id {
@@ -84,6 +103,7 @@ final class CodexWorkspaceSession {
         guard listener == nil, !requiresOpeningCreatedChat else { return }
         let peer = endpoint.makeClient()
         let existing = chat
+        let preferCompactHistory = showingSavedHistory
         let revision = workspace?.codexCatalogRevision(for: workspaceID)
         let startLocation = startLocation
         let initialApprovalPolicy = initialApprovalPolicy
@@ -94,7 +114,7 @@ final class CodexWorkspaceSession {
             do {
                 var canWrite = true
                 if let existing {
-                    let snapshot = try await peer.openSavedChat(existing.id) { [weak self] history in
+                    let snapshot = try await peer.openSavedChat(existing.id, preferCompactHistory: preferCompactHistory) { [weak self] history in
                         await self?.showHistory(history, peer: peer)
                     }
                     try Task.checkCancellation()
@@ -106,6 +126,7 @@ final class CodexWorkspaceSession {
                     self?.setChat(created, peer: peer, revision: revision)
                 }
                 if canWrite { self?.connected(peer) }
+                self?.loadHistoryDetails()
                 let discovery = canWrite ? Task { await peer.discoverSavedChatConfiguration() } : nil
                 let workflowDiscovery = canWrite ? Task { await peer.discoverSavedChatWorkflow() } : nil
                 defer {
@@ -139,6 +160,7 @@ final class CodexWorkspaceSession {
 
     func detach() {
         let old = client
+        clearHistoryDetails()
         listener?.cancel()
         listener = nil
         client = nil
@@ -265,6 +287,61 @@ final class CodexWorkspaceSession {
             if self.client === client { configError = error.localizedDescription }
             return false
         }
+    }
+
+    func loadHistoryDetails() {
+        guard showingSavedHistory, let peer = client, let chatID = chat?.id, ready || isReadOnly,
+              !deferredHistoryTurnIDs.isEmpty, historyDetailsTask == nil else { return }
+        let detailClient = endpoint.makeClient()
+        let turnIDs = deferredHistoryTurnIDs
+        let readOnly = isReadOnly
+        historyDetailsFailed = false
+        historyDetailsTask = Task { [weak self] in
+            do {
+                let details = try await detailClient.readSavedChatOpeningDetails(chatID, turnIDs: turnIDs, readOnly: readOnly)
+                guard let self, !Task.isCancelled,
+                      self.client === peer, self.chat?.id == chatID else { return }
+                self.mergeHistoryDetails(details)
+                self.historyDetailsTask = nil
+                self.historyDetailsFailed = !self.deferredHistoryTurnIDs.isDisjoint(with: turnIDs)
+                if !self.historyDetailsFailed { self.loadHistoryDetails() }
+            } catch {
+                guard let self, !Task.isCancelled,
+                      self.client === peer, self.chat?.id == chatID else { return }
+                if let scopeError = error as? CodexLiveError, scopeError == .wrongWorkspace || scopeError == .accountChanged {
+                    self.turns = []
+                    self.hasOlderTurns = false
+                    self.finished(peer, message: scopeError.localizedDescription)
+                    await peer.close()
+                    return
+                }
+                self.historyDetailsTask = nil
+                self.historyDetailsFailed = !self.deferredHistoryTurnIDs.isEmpty
+            }
+        }
+    }
+
+    private func mergeHistoryDetails(_ details: [CodexTranscriptTurn]) {
+        let indexed = Dictionary(details.map { ($0.id, $0) }, uniquingKeysWith: { existing, _ in existing })
+        // Only replace untouched opening turns. Pagination and live turns may have changed the array since opening.
+        turns = turns.map { turn in
+            guard deferredHistoryTurnIDs.contains(turn.id), var detail = indexed[turn.id] else { return turn }
+            if let diff = turn.turnDiff { detail.updateDiff(diff) }
+            deferredHistoryTurnIDs.remove(turn.id)
+            return detail
+        }
+    }
+
+    private func cancelHistoryDetails() {
+        historyDetailsTask?.cancel()
+        historyDetailsTask = nil
+    }
+
+    private func clearHistoryDetails() {
+        cancelHistoryDetails()
+        deferredHistoryTurnIDs.removeAll()
+        compactActiveTurnID = nil
+        historyDetailsFailed = false
     }
 
     func loadOlderTurns() async {
@@ -435,6 +512,10 @@ final class CodexWorkspaceSession {
         setActiveTurn(snapshot.activeTurnID, startedAt: snapshot.activeTurnStartedAt)
         unscopedTurnID = nil
         hasOlderTurns = snapshot.hasOlderTurns
+        compactActiveTurnID = snapshot.compactActiveTurnID
+        if snapshot.hasDeferredHistoryDetails {
+            deferredHistoryTurnIDs = Set(snapshot.turns.lazy.filter { $0.id != snapshot.activeTurnID }.map(\.id))
+        }
         if let active = snapshot.turns.last(where: { $0.id == snapshot.activeTurnID }),
            active.isCompactingContext || active.isReviewing {
             workflowTurnID = active.id
@@ -457,6 +538,7 @@ final class CodexWorkspaceSession {
 
     private func finished(_ peer: CodexLiveClient, message: String?) {
         guard client === peer else { return }
+        clearHistoryDetails()
         listener = nil
         client = nil
         ready = false
@@ -513,6 +595,7 @@ final class CodexWorkspaceSession {
         case .fileChange(let change, let turnID):
             turns[turnIndex(for: turnID)].upsert(change)
         case .turnStarted(let id, let startedAt):
+            deferredHistoryTurnIDs.remove(id)
             let alreadyActive = activeTurnID == id
             setActiveTurn(id, startedAt: startedAt)
             guard !alreadyActive else { return }
@@ -566,6 +649,13 @@ final class CodexWorkspaceSession {
             case .contextCompaction(let turn, let compaction):
                 turns[turnIndex(for: turn)].upsert(compaction)
             case .completed(let turn, let status):
+                if compactActiveTurnID == turn {
+                    compactActiveTurnID = nil
+                    deferredHistoryTurnIDs.insert(turn)
+                    loadHistoryDetails()
+                } else {
+                    deferredHistoryTurnIDs.remove(turn)
+                }
                 lastCompletedTurnID = turn
                 setActiveTurn(nil)
                 workflowTurnID = nil
@@ -602,6 +692,7 @@ final class CodexWorkspaceSession {
             id = UUID().uuidString
             unscopedTurnID = id
         }
+        deferredHistoryTurnIDs.remove(id)
         if let index = turns.lastIndex(where: { $0.id == id }) { return index }
         turns.append(CodexTranscriptTurn(id: id))
         return turns.index(before: turns.endIndex)

@@ -2,6 +2,33 @@ import XCTest
 
 final class CodexProjectsUITests: XCTestCase {
     @MainActor
+    func testOpensRecentReplyAndComposerBeforeDetailedHistory() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["RIPTIDE_CODEX_SLOW_DETAILS_FIXTURE"] == "1")
+        continueAfterFailure = false
+        let app = try pairHost()
+        app.buttons["codex-project-studio"].tap()
+        let briefing = app.buttons["sidebar-chat-studio-main"]
+        XCTAssertTrue(briefing.waitForExistence(timeout: 8))
+
+        let openedAt = ProcessInfo.processInfo.systemUptime
+        briefing.tap()
+        let reply = app.staticTexts["Reply from Studio."]
+        let composer = app.descendants(matching: .any)["codex-composer"].firstMatch
+        let review = app.buttons["open-code-review"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 2))
+        XCTAssertTrue(reply.exists)
+        XCTAssertFalse(review.exists)
+        print("Recent reply and composer visible after \(ProcessInfo.processInfo.systemUptime - openedAt) seconds")
+        capture(app, "Recent reply and composer while detailed history loads")
+
+        XCTAssertTrue(review.waitForExistence(timeout: 7))
+        XCTAssertTrue(reply.exists)
+        XCTAssertTrue(composer.exists)
+        print("Detailed history visible after \(ProcessInfo.processInfo.systemUptime - openedAt) seconds")
+        capture(app, "Recent reply and composer with review changes")
+    }
+
+    @MainActor
     func testShowsRecentHistoryWhileTheWriterConnectsThenCanRetry() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["RIPTIDE_CODEX_WRITER_LOCK_FIXTURE"] == "1")
         continueAfterFailure = false
