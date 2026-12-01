@@ -70,8 +70,10 @@ struct CodexProjectsScreen: View {
 private struct CodexProjectList: View {
     let connection: CodexProjectConnection
     @Environment(WorkspaceState.self) private var workspace
+    @Environment(\.scenePhase) private var scenePhase
     @State private var catalog: CodexProjectCatalog?
     @State private var loading = true
+    @State private var loadGeneration = 0
     @State private var updating = false
     @State private var unavailable = false
     @State private var failure: String?
@@ -137,7 +139,9 @@ private struct CodexProjectList: View {
             }
         }
         .disabled(updating)
-        .task { await load() }
+        .task(id: scenePhase) {
+            if scenePhase == .active { await load() }
+        }
         .refreshable { await load() }
         .sheet(item: $editing) { edit in
             if let catalog, let endpoint = try? workspace.remotes.projectEndpoint(
@@ -167,20 +171,27 @@ private struct CodexProjectList: View {
     }
 
     private func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         loading = catalog == nil
         failure = nil
-        defer { loading = false }
+        defer {
+            if loadGeneration == generation { loading = false }
+        }
         do {
             let catalog = try await workspace.remotes.projectEndpoint(for: connection).catalog()
             try Task.checkCancellation()
+            guard loadGeneration == generation else { return }
             self.catalog = catalog
             unavailable = false
             workspace.remotes.refreshSavedCodexProjects(catalog.projects, on: connection.id)
         } catch CodexLiveError.projectCatalogUnavailable {
+            guard loadGeneration == generation, !Task.isCancelled else { return }
             catalog = nil
             unavailable = true
         } catch is CancellationError {
         } catch {
+            guard loadGeneration == generation, !Task.isCancelled else { return }
             catalog = nil
             unavailable = false
             failure = error.localizedDescription

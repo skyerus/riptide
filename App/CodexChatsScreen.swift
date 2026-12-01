@@ -524,7 +524,7 @@ struct CodexSavedChatScreen: View {
                                   startedAt: Date?, calls: [ChatCallRecord], turnIDs: Set<String>) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
-                if let session, session.hasOlderTurns {
+                if let session, session.hasOlderTurns, ready || session.isReadOnly && session.client != nil {
                     olderTurnsButton(session)
                 }
                 ForEach(calls.filter {
@@ -552,9 +552,16 @@ struct CodexSavedChatScreen: View {
                 }
                 if let issue = session?.issue {
                     Text(issue).font(.footnote).foregroundStyle(.secondary)
-                    if !ready, session?.requiresOpeningCreatedChat != true { Button("Reconnect") { session?.start() } }
+                    if !ready, session?.requiresOpeningCreatedChat != true { Button("Reconnect") { session?.reconnect() } }
+                } else if session?.isReadOnly == true {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("This chat is open for editing in another Codex session.", systemImage: "eye")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("Try connecting for editing") { session?.reconnect() }
+                    }
+                    .accessibilityIdentifier("codex-chat-read-only")
                 } else if !ready {
-                    ProgressView("Opening chat…")
+                    ProgressView(turns.isEmpty ? "Opening chat…" : "Connecting to Codex…")
                 } else if calls.isEmpty && turns.allSatisfy({ $0.visibleEntries(isActive: false).isEmpty }) && !working {
                     Text("Start a conversation").foregroundStyle(.secondary)
                 }

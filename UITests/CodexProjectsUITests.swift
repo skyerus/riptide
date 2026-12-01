@@ -2,6 +2,72 @@ import XCTest
 
 final class CodexProjectsUITests: XCTestCase {
     @MainActor
+    func testShowsRecentHistoryWhileTheWriterConnectsThenCanRetry() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["RIPTIDE_CODEX_WRITER_LOCK_FIXTURE"] == "1")
+        continueAfterFailure = false
+        let app = try pairHost()
+        app.buttons["codex-project-studio"].tap()
+        let briefing = app.buttons["sidebar-chat-studio-main"]
+        XCTAssertTrue(briefing.waitForExistence(timeout: 8))
+        briefing.tap()
+
+        let reply = app.staticTexts["Reply from Studio."]
+        let retry = app.buttons["Try connecting for editing"]
+        let composer = app.descendants(matching: .any)["codex-composer"].firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 2))
+        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(composer.exists)
+        XCTAssertTrue(retry.waitForExistence(timeout: 6))
+        XCTAssertTrue(reply.exists)
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "active writer")).firstMatch.exists)
+        capture(app, "Saved chat while another Codex session is editing")
+
+        app.buttons["codex-load-older-turns"].tap()
+        XCTAssertTrue(app.staticTexts["The earlier Studio reply."].waitForExistence(timeout: 5))
+        retry.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.exists)
+        XCTAssertFalse(retry.exists)
+    }
+
+    @MainActor
+    func testProjectChatListSearchesActiveChatsAndArchivesFromRowMenu() throws {
+        continueAfterFailure = false
+        let app = try pairHost()
+        app.buttons["codex-project-studio"].tap()
+
+        let briefing = app.buttons["sidebar-chat-studio-main"]
+        let checklist = app.buttons["sidebar-chat-studio-checklist"]
+        let search = app.textFields["chat-picker-search"]
+        XCTAssertTrue(briefing.waitForExistence(timeout: 8))
+        XCTAssertTrue(checklist.exists)
+        XCTAssertTrue(app.buttons["new-chat"].exists)
+        XCTAssertFalse(app.segmentedControls["codex-chat-catalog"].exists)
+        capture(app, "Active chats in a Codex project")
+
+        search.tap()
+        search.typeText("briefing")
+        XCTAssertTrue(briefing.exists)
+        XCTAssertTrue(checklist.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["sidebar-chat-research-main"].exists)
+        capture(app, "Searching active project chats")
+
+        app.buttons["Clear chat search"].tap()
+        let actions = app.buttons["codex-chat-row-actions-studio-checklist"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 5))
+        actions.tap()
+        app.buttons["Archive chat"].tap()
+        app.alerts["Archive chat?"].buttons["Archive"].tap()
+        XCTAssertTrue(checklist.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(briefing.exists)
+
+        search.tap()
+        search.typeText("Retired checklist")
+        XCTAssertTrue(app.descendants(matching: .any)["chat-picker-no-results"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(checklist.exists)
+    }
+
+    @MainActor
     func testPairsOnceSwitchesProjectsAndAddsFolder() throws {
         continueAfterFailure = false
         let app = try pairHost()

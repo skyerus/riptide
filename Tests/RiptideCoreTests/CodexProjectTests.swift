@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import RiptideCore
 
@@ -6,26 +7,58 @@ struct CodexProjectTests {
     private static let account: JSON = ["account": ["type": "chatgpt"],
                                        "workspaceRouting": ["chatgptAccountId": "fixture-account"]]
 
-    @Test func listsNativeProjectNamesAcrossPages() async throws {
+    @Test func preservesNativeProjectPositionAcrossPages() async throws {
         let endpoint = CodexProjectEndpoint(accountFingerprint: nil) {
             ProjectScript { method, params in
                 switch method {
-                case "account/read": Self.account
+                case "account/read": return Self.account
                 case "project/list":
-                    if params["cursor"] == "second" {
-                        ["data": .array([Self.project("r2", name: "Folderless", roots: [])])]
+                    #expect(params["sortKey"] == "position")
+                    #expect(params["sortDirection"] == "asc")
+                    if params["cursor"] == "1|r9" {
+                        return ["data": .array([Self.project("r1", name: "Folderless", roots: []),
+                                                Self.project("r2", name: "Another folderless project", roots: [])])]
                     } else {
-                        ["data": .array([Self.project("r1", name: "Workspace in Codex", roots: ["/studio"])]),
-                         "nextCursor": "second"]
+                        return ["data": .array([Self.project("r9", name: "Workspace in Codex", roots: ["/studio"])]),
+                                "nextCursor": "1|r9"]
                     }
-                default: nil
+                default: return nil
                 }
             }
         }
         let catalog = try await endpoint.catalog()
-        #expect(catalog.projects.map(\.name) == ["Workspace in Codex", "Folderless"])
-        #expect(catalog.projects.map(\.roots) == [["/studio"], []])
+        #expect(catalog.projects.map(\.id) == ["r9", "r1", "r2"])
+        #expect(catalog.projects.map(\.name) == ["Workspace in Codex", "Folderless", "Another folderless project"])
+        #expect(catalog.projects.map(\.roots) == [["/studio"], [], []])
         #expect(!catalog.accountFingerprint.isEmpty)
+    }
+
+    @Test func restartsPaginationWhenCodexReportsAProjectChange() async throws {
+        let requests = Mutex(0)
+        let before = Self.project("before", name: "First", roots: ["/first"])
+        let after = Self.project("after", name: "Second", roots: ["/second"])
+        let endpoint = CodexProjectEndpoint(accountFingerprint: nil) {
+            ProjectScript(projectChangeBeforeCursor: "stale-page") { method, params in
+                if method == "account/read" { return Self.account }
+                #expect(method == "project/list")
+                let request = requests.withLock { count in
+                    count += 1
+                    return count
+                }
+                switch request {
+                case 1: return ["data": .array([before]), "nextCursor": "stale-page"]
+                case 2:
+                    #expect(params["cursor"] == "stale-page")
+                    return ["data": .array([before])]
+                default:
+                    #expect(params["cursor"] == nil)
+                    return ["data": .array([after, before])]
+                }
+            }
+        }
+        let catalog = try await endpoint.catalog()
+        #expect(catalog.projects.map(\.id) == ["after", "before"])
+        #expect(requests.withLock { $0 } == 3)
     }
 
     @Test func distinguishesTheOlderProtocolFromAccountErrors() async throws {
@@ -326,11 +359,14 @@ private struct ProjectScript: JSONMessageTransport {
     let incoming: AsyncThrowingStream<Data, any Error>
     private let output: AsyncThrowingStream<Data, any Error>.Continuation
     private let notifyBefore: [String: String]
+    private let projectChangeBeforeCursor: String?
     private let script: @Sendable (String, JSON) throws -> JSON?
 
-    init(notifyBefore: [String: String] = [:], _ script: @escaping @Sendable (String, JSON) throws -> JSON?) {
+    init(notifyBefore: [String: String] = [:], projectChangeBeforeCursor: String? = nil,
+         _ script: @escaping @Sendable (String, JSON) throws -> JSON?) {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.notifyBefore = notifyBefore
+        self.projectChangeBeforeCursor = projectChangeBeforeCursor
         self.script = script
     }
 
@@ -352,6 +388,12 @@ private struct ProjectScript: JSONMessageTransport {
         if let reason = notifyBefore[method] {
             let notification: JSON = ["method": "account/updated",
                                       "params": ["authMode": "chatgpt", "planType": "plus", "reason": .string(reason)]]
+            output.yield(try JSONEncoder().encode(notification))
+        }
+        if method == "project/list", let projectChangeBeforeCursor,
+           request["params"]?["cursor"]?.string == projectChangeBeforeCursor {
+            let notification: JSON = ["method": "project/changed",
+                                      "params": ["projectId": "before", "changeType": "updated"]]
             output.yield(try JSONEncoder().encode(notification))
         }
         output.yield(try JSONEncoder().encode(response))
