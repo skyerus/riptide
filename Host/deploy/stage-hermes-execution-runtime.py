@@ -61,14 +61,16 @@ def install(source, releases):
     print("Versioned execution adapter:", release, flush=True)
 
 
-def write_config(target, profile, workspace, mcp_config=None):
-    for path in (target, profile, workspace):
-        if not path.is_absolute():
-            raise ValueError("Use absolute configuration, profile and workspace paths.")
+def write_config(target, scope=None, mcp_config=None):
+    if not target.is_absolute() or any(not path.is_absolute() for path in scope or ()):
+        raise ValueError("Use absolute configuration, profile and workspace paths.")
     if target.exists():
         raise ValueError("The execution runtime configuration already exists.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    value = {"profile": str(profile.resolve(strict=True)), "workspace": str(workspace.resolve(strict=True))}
+    value = {"enabled": True}
+    if scope:
+        profile, workspace = scope
+        value.update(profile=str(profile.resolve(strict=True)), workspace=str(workspace.resolve(strict=True)))
     if mcp_config:
         servers = json.loads(mcp_config.read_text())
         if not isinstance(servers, list) or any(
@@ -88,15 +90,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hermes-source", type=Path, required=True)
     parser.add_argument("--releases", type=Path, required=True)
-    parser.add_argument("--enable", nargs=2, metavar=("HERMES_PROFILE_HOME", "WORKSPACE"), type=Path)
-    parser.add_argument("--mcp-config", type=Path, help="ACP stdio server descriptors for the enabled workspace")
+    enable = parser.add_mutually_exclusive_group()
+    enable.add_argument("--enable-all", action="store_true", help="Enable Antigravity across the Hermes host.")
+    enable.add_argument("--enable", nargs=2, metavar=("HERMES_PROFILE_HOME", "WORKSPACE"), type=Path,
+                        help="Enable Antigravity across the host and scope optional MCP servers.")
+    parser.add_argument("--mcp-config", type=Path, help="ACP stdio server descriptors for the specified workspace")
     args = parser.parse_args()
     if args.mcp_config and not args.enable:
         parser.error("--mcp-config requires --enable")
     try:
         install(args.hermes_source.resolve(strict=True), args.releases.resolve())
-        if args.enable:
-            write_config(Path("/etc/riptide/hermes-execution-runtime.json"), *args.enable, args.mcp_config)
+        if args.enable_all or args.enable:
+            write_config(Path("/etc/riptide/hermes-execution-runtime.json"), args.enable, args.mcp_config)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Hermes runtime setup failed. {exc}\n")
 
