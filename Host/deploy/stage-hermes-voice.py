@@ -11,7 +11,6 @@ import shlex
 import stat
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hermes_chrome_profile import owned_directory
@@ -19,10 +18,6 @@ from ssh_pairing_files import Edit, hermes_commands, key_command, lock_keys, rea
 from update_ssh_release import find_key, stage, verify
 
 
-TALK_REPOSITORY = "https://github.com/TheSmokeDev/hermes-talk.git"
-TALK_REVISION = "55ae7b29082faf5aaebac7cb7d692c3c2f8ade4f"
-TALK_FILES = ("LICENSE", "talk_auth.py", "talk_realtime.py", "talk_live_config.py",
-              "talk_live_protocol.py", "talk_live_transport.py", "talk_live_realtime.py")
 HERMES_REVISION = "8fc0374447313e276f6b9a2764bfc750190c966a"
 
 
@@ -37,27 +32,17 @@ def private_dir(path):
             "Use a mode-0700 directory owned by the deployment account.")
 
 
-def stage_transport(state):
-    destination = state / TALK_REVISION
-    # Validate the source against the exact Git object, including on re-runs.
-    with tempfile.TemporaryDirectory(prefix=".talk-stage-", dir=state) as directory:
-        scratch = Path(directory)
-        checkout = scratch / "upstream"
-        checkout.mkdir()
-        git("-C", str(checkout), "init", "-q")
-        git("-C", str(checkout), "fetch", "-q", "--no-tags", "--depth=1", TALK_REPOSITORY, TALK_REVISION)
-        commit = git("-C", str(checkout), "rev-parse", "FETCH_HEAD").decode().strip()
-        require(commit == TALK_REVISION, "The upstream voice revision does not match the pin.")
-        payload = {name: git("-C", str(checkout), "show", f"{commit}:{name}") for name in TALK_FILES}
-        if not destination.exists():
-            new = scratch / "release"
-            new.mkdir(mode=0o700)
-            for name, data in payload.items():
-                (new / name).write_bytes(data)
-            new.rename(destination)
-        private_dir(destination)
-        require(all(read_owned(destination / name)[0] == data for name, data in payload.items()),
-                "The staged Talk dependency differs from its pinned source.")
+def stage_binary(source, release):
+    payload, mode = read_owned(source)
+    require(payload and mode & 0o100 and not mode & 0o022, "Use an owned Codex voice executable.")
+    destination = release / "riptide-codex-voice"
+    existing, existing_mode = read_owned(destination)
+    require(existing is None or (existing == payload and existing_mode == 0o700),
+            "The revision already has a different Codex voice executable.")
+    if existing is None:
+        Edit(destination, None, payload, 0o700).apply()
+    version = subprocess.run([destination, "--version"], check=True, stdout=subprocess.PIPE, timeout=5).stdout
+    require(version == b"riptide-codex-voice 0.1.0\n", "Build the Codex voice executable for this host.")
     return destination
 
 
@@ -110,10 +95,11 @@ def main():
     parser.add_argument("--hermes", type=Path, help="Installed Hermes launcher for --all-pairings.")
     parser.add_argument("--hermes-home", type=Path, help="Root Hermes home for --all-pairings.")
     parser.add_argument("--codex-auth", type=Path, required=True)
+    parser.add_argument("--codex-voice", type=Path, required=True, help="Binary built by Host/codex-voice/build.py.")
     args = parser.parse_args()
     try:
         require(all(path.is_absolute() for path in (args.authorized_keys, args.releases_dir, args.state_dir,
-                    args.hermes_source, args.hermes_python, args.codex_auth)), "Use absolute deployment paths.")
+                    args.hermes_source, args.hermes_python, args.codex_auth, args.codex_voice)), "Use absolute deployment paths.")
         require(re.fullmatch(r"[a-f0-9]{40}", args.revision), "Use the full Riptide Git revision.")
         require(git("-C", str(args.hermes_source), "rev-parse", "HEAD").decode().strip() == HERMES_REVISION,
                 "Verify the canonical voice calls against this Hermes revision before activating.")
@@ -140,13 +126,13 @@ def main():
             config_name = args.fingerprint.removeprefix("SHA256:").replace("/", "_") + ".json"
 
         private_dir(args.state_dir)
-        talk = stage_transport(args.state_dir)
         release = args.state_dir / args.revision
         private_dir(release)
+        voice = stage_binary(args.codex_voice, release)
         config = release / config_name
         payload = {"gateway": {name: str(path) for name, path in {
             "home": home, "source": args.hermes_source, "python": args.hermes_python,
-            "talk": talk, "auth": args.codex_auth,
+            "codex_voice": voice, "auth": args.codex_auth,
         }.items()}}
         if args.all_pairings:
             payload["gateway"]["hermes"] = str(args.hermes)

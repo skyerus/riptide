@@ -47,10 +47,12 @@ def gateway_config(path):
         raise TalkError("disabled")
     if "gateway" not in config:
         return None
-    names = {"home", "source", "python", "talk", "auth"}
+    names = {"home", "source", "python", "auth"}
+    layouts = [names | {media} | scope for media in ("talk", "codex_voice")
+               for scope in (set(), {"hermes"})]
     gateway = config["gateway"]
     if (set(config) != {"gateway"} or not isinstance(gateway, dict)
-            or set(gateway) not in (names, names | {"hermes"})):
+            or set(gateway) not in layouts):
         raise TalkError("disabled")
     paths = {name: Path(value) for name, value in gateway.items()}
     if not all(path.is_absolute() for path in paths.values()):
@@ -233,9 +235,14 @@ def serve(path, *, home=None, workspace=None, command=()):
                 python = gateway["python"]
                 if workspace is None or not Path(workspace).is_absolute() or not os.access(python, os.X_OK):
                     raise TalkError("disabled")
-                adapter = Path(__file__).resolve().with_name("hermes_gateway_talk.py")
+                if "codex_voice" in gateway:
+                    adapter = Path(__file__).resolve().with_name("hermes_codex_voice.py")
+                    media = gateway["codex_voice"]
+                else:
+                    adapter = Path(__file__).resolve().with_name("hermes_gateway_talk.py")
+                    media = gateway["talk"]
                 os.execv(str(python), [str(python), "-IB", str(adapter), str(profile), str(gateway["source"]),
-                                      str(gateway["talk"]), str(gateway["auth"]), workspace])
+                                      str(media), str(gateway["auth"]), workspace])
         except (OSError, ValueError, TypeError) as error:
             raise TalkError("disabled") from error
         call = TalkCall(path)
