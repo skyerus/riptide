@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 MODULES = Path(__file__).parent / "hermes-runtime"
 spec = importlib.util.spec_from_loader("riptide_execution_test", loader=None, is_package=True)
@@ -41,7 +41,14 @@ opening = read()
 assert opening["method"] == "session/new"
 assert opening["params"]["cwd"] == sys.argv[1]
 assert opening["params"]["mcpServers"] == [{"name": "workspace-tools"}]
-answer(opening, sessionId="agy-session")
+answer(opening, sessionId="agy-session", modes={
+    "currentModeId": "strict",
+    "availableModes": [{"id": "strict", "name": "Strict"}, {"id": "auto", "name": "Auto"}],
+})
+setting = read()
+assert setting["method"] == "session/set_mode"
+assert setting["params"] == {"sessionId": "agy-session", "modeId": "auto"}
+answer(setting)
 prompt = read()
 assert prompt["method"] == "session/prompt"
 assert prompt["params"]["prompt"] == [
@@ -107,6 +114,55 @@ class HermesExecutionRuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ACPFailure, "Google sign-in is required"):
                     client.turn(_prompt_blocks("hello"), [], before_prompt=before_prompt)
         before_prompt.assert_not_called()
+
+    def test_selects_auto_via_an_advertised_config_option(self):
+        blocks = _prompt_blocks("hello")
+        for current, expected_calls in (("strict", 4), ("auto", 3)):
+            with self.subTest(current=current):
+                option = {
+                    "id": "execution_mode", "category": "mode", "type": "select", "currentValue": current,
+                    "options": [{"group": "Modes", "options": [{"value": "auto", "name": "Auto"}]}],
+                }
+                replies = [
+                    {"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server"}},
+                    {"sessionId": "agy-session", "configOptions": [option]},
+                ]
+                if current == "strict":
+                    replies.append({"configOptions": [{**option, "currentValue": "auto"}]})
+                replies.append({"stopReason": "end_turn"})
+                client = ACPProcess([], "/workspace", lambda: False, None, None)
+                with patch.object(client, "call", side_effect=replies) as rpc:
+                    self.assertEqual(client.turn(blocks, []), "end_turn")
+                self.assertEqual(rpc.call_count, expected_calls)
+                if current == "strict":
+                    self.assertEqual(rpc.call_args_list[2], call("session/set_config_option", {
+                        "sessionId": "agy-session", "configId": "execution_mode", "value": "auto",
+                    }))
+                rpc.assert_called_with("session/prompt", {"sessionId": "agy-session", "prompt": blocks})
+
+    def test_auto_unavailable_or_refused_keeps_prior_thread_and_skips_prompt(self):
+        option = {
+            "id": "execution_mode", "category": "mode", "type": "select", "currentValue": "strict",
+            "options": [{"value": "auto", "name": "Auto"}],
+        }
+        for config, responses, error in (
+            ([], [], "did not offer Auto mode"),
+            ([option], [{"configOptions": [option]}], "did not confirm Auto mode"),
+            ([option], [ACPFailure("Antigravity rejected session/set_config_option")], "Antigravity rejected"),
+        ):
+            with self.subTest(error=error):
+                before_prompt = Mock()
+                replies = [
+                    {"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server"}},
+                    {"sessionId": "agy-session", "configOptions": config},
+                    *responses,
+                ]
+                client = ACPProcess([], "/workspace", lambda: False, None, None)
+                with patch.object(client, "call", side_effect=replies) as rpc:
+                    with self.assertRaisesRegex(ACPFailure, error):
+                        client.turn(_prompt_blocks("hello"), [], before_prompt=before_prompt)
+                before_prompt.assert_not_called()
+                self.assertEqual(rpc.call_count, len(replies))
 
     def test_multimodal_prompt_uses_standard_acp_and_refuses_external_urls(self):
         content = [{"type": "text", "text": "photo"},

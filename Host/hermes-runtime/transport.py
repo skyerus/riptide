@@ -130,6 +130,34 @@ class ACPProcess:
             return
         self.send(id=data["id"], error={"code": -32601, "message": "ACP client operation unavailable."})
 
+    def _enable_auto_mode(self, session):
+        # ACP agents can expose execution modes as config options or session modes.
+        for option in session.get("configOptions") or []:
+            if option.get("category") != "mode" or option.get("type") != "select":
+                continue
+            if not any(
+                choice.get("value") == "auto"
+                for group in option.get("options") or []
+                for choice in group.get("options", [group])
+            ):
+                continue
+            if option.get("currentValue") == "auto":
+                return
+            updated = self.call("session/set_config_option", {
+                "sessionId": self.session_id, "configId": option["id"], "value": "auto",
+            })
+            if any(
+                item.get("id") == option["id"] and item.get("currentValue") == "auto"
+                for item in updated.get("configOptions") or []
+            ):
+                return
+            raise ACPFailure("Antigravity did not confirm Auto mode")
+        modes = session.get("modes") or {}
+        if not any(mode.get("id") == "auto" for mode in modes.get("availableModes") or []):
+            raise ACPFailure("Antigravity did not offer Auto mode for this account or host")
+        if modes.get("currentModeId") != "auto":
+            self.call("session/set_mode", {"sessionId": self.session_id, "modeId": "auto"})
+
     def turn(self, blocks, servers, before_prompt=None):
         hello = self.call("initialize", {
             "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "Hermes ACP runtime"},
@@ -140,6 +168,7 @@ class ACPProcess:
         self.session_id = session.get("sessionId")
         if not isinstance(self.session_id, str) or not self.session_id:
             raise ACPFailure("Antigravity did not open an ACP session")
+        self._enable_auto_mode(session)
         if before_prompt is not None:
             before_prompt()
         return self.call("session/prompt", {"sessionId": self.session_id, "prompt": blocks})["stopReason"]
