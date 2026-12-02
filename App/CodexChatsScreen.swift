@@ -219,6 +219,7 @@ struct CodexSavedChatScreen: View {
     @State private var draftAttachments: [ChatAttachment] = []
     @State private var showVoiceSettings = false
     @State private var showFollowUpSettings = false
+    @State private var showUsage = false
     @AppStorage(CodexFollowUpPreference.key) private var followUpPreference = CodexFollowUpPreference.steer
     @State private var workflowSheet: CodexWorkflowSheet?
     @State private var historyAnchor: String?
@@ -255,6 +256,18 @@ struct CodexSavedChatScreen: View {
     private var lastReportedUsage: ContextUsage? {
         let model = session?.configOptions.first { $0.category == .model }?.currentValue
         return chatKey.flatMap { workspace.lastReportedContext(for: $0, model: model) }
+    }
+    private var activeModelID: String? {
+        session?.configOptions.first { $0.category == .model }?.currentValue
+    }
+    private var usageRoute: ChatUsageRoute? {
+        guard let session, ready else { return nil }
+        return ChatUsageRoute(
+            executorName: "Codex",
+            activeModelID: activeModelID,
+            cachedSnapshot: session.subscriptionUsage,
+            load: { try await session.loadSubscriptionUsage() }
+        )
     }
     private var managingChat: Bool { chatKey.map { workspace.managingCodexChats.contains($0) } ?? false }
     private var composerSettings: ChatComposerSettings {
@@ -349,6 +362,12 @@ struct CodexSavedChatScreen: View {
                         FollowUpButton(chat: chatKey, title: title)
                     }
                     if let session, ready {
+                        Button("Usage", systemImage: "gauge.with.dots.needle.67percent") {
+                            showModelPicker = false
+                            composerFocused = false
+                            showUsage = true
+                        }
+                        .accessibilityIdentifier("chat-usage")
                         CodexWorkflowMenu(session: session, open: showWorkflow) {
                             viewport.jumpToLatest()
                             Task { await session.compactContext() }
@@ -381,6 +400,12 @@ struct CodexSavedChatScreen: View {
             }
         }
         .sheet(isPresented: $showFollowUpSettings) { CodexFollowUpSettings() }
+        .sheet(isPresented: $showUsage) {
+            if let usageRoute {
+                SubscriptionUsageSheet(route: usageRoute, context: session?.context ?? lastReportedUsage,
+                                       contextIsLastReported: session?.context == nil)
+            }
+        }
         .sheet(isPresented: $showVoiceSettings) {
             AgentVoiceSettings(workspaceID: workspaceID, availableVoices: { try await endpoint.subscriptionVoices() })
         }
@@ -705,6 +730,12 @@ struct CodexSavedChatScreen: View {
             stopID: "stop-codex-turn", stopTitle: "Stop turn", draft: editor, attachments: attachments,
             modelPickerVisible: $showModelPicker, editorFocus: $composerFocused,
             settings: composerSettings, context: session?.context, contextChat: chatKey,
+            usageRoute: usageRoute,
+            onOpenUsage: usageRoute == nil ? nil : {
+                showModelPicker = false
+                composerFocused = false
+                showUsage = true
+            },
             canDictate: canSubmit, canSubmit: canSubmit,
             transcribe: DictationFixture.transcribe ?? endpoint.dictation.transcribe,
             submission: submission, stopping: stopping,

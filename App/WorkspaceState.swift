@@ -198,6 +198,12 @@ final class WorkspaceState {
         persistReportedContexts()
     }
 
+    func clearReportedContext(for chat: WorkspaceChatID) {
+        let count = reportedContexts.count
+        reportedContexts.removeAll { $0.chat == chat }
+        if reportedContexts.count != count { persistReportedContexts() }
+    }
+
     private func persistReportedContexts() {
         defaults.set(try? JSONEncoder().encode(reportedContexts), forKey: "workspace.context-usage")
     }

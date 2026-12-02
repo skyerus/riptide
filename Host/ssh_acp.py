@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from agent_profile import PROFILE_UPDATE, connector as profile_connector, publish_changes
+from agent_usage import USAGE_READ, UsageConfig, read_usage, validate_config as validate_usage_config
 
 MAX_FRAME = 2 * 1024 * 1024
 MAX_ATTACHMENT_BYTES = 1024 * 1024
@@ -33,6 +34,7 @@ REQUESTS = {
     "_riptide/session/steer": {"sessionId", "text", "admissionId"},
     "session/cancel": {"sessionId"},
     "session/set_config_option": {"sessionId", "configId", "type", "value"},
+    USAGE_READ: {"sessionId", "runtime"},
 }
 BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
 CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
@@ -43,7 +45,7 @@ def rpc_id(value):
 
 
 def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                                antigravity_call_enabled=False):
+                                antigravity_call_enabled=False, usage_enabled=False):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -61,6 +63,8 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
             metadata[key] = 1
         else:
             metadata.pop(key, None)
+    if usage_enabled:
+        metadata["riptide.app/usage"] = 1
     return True
 
 
@@ -305,6 +309,9 @@ def admitted(packet, workspace, pending, session_settings=None):
                 and all(value is True for value in metadata.values()))
     if method == "session/list":
         return params.get("cwd", workspace) == workspace
+    if method == USAGE_READ:
+        return (("sessionId" not in params or isinstance(params.get("sessionId"), str))
+                and ("runtime" not in params or isinstance(params.get("runtime"), str)))
     if method in SESSION_OPENINGS:
         if params.get("cwd") != workspace or params.get("mcpServers") != []:
             return False
@@ -357,7 +364,7 @@ def admitted(packet, workspace, pending, session_settings=None):
 
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
                 profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                antigravity_call_enabled=False):
+                antigravity_call_enabled=False, usage_config=None):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
@@ -402,6 +409,12 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             if method == STAGE_ATTACHMENTS and initialized.is_set() and packet.get("jsonrpc") == "2.0":
                 reply = stage_attachments(packet)
                 write(json.dumps(reply).encode() + b"\n")
+            elif (method == USAGE_READ and usage_config is not None and usage_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
+                result = await read_usage(usage_config, runtime=runtime)
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
             elif admitted(packet, workspace, pending, session_settings):
                 if method == "initialize":
                     initialize_id = packet["id"]
@@ -439,7 +452,8 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             if rpc_id(request_id) and "method" not in packet and request_id == initialize_id:
                 if advertise_host_capabilities(packet, dictation_enabled=dictation_enabled,
                                                antigravity_dictation_enabled=antigravity_dictation_enabled,
-                                               antigravity_call_enabled=antigravity_call_enabled):
+                                               antigravity_call_enabled=antigravity_call_enabled,
+                                               usage_enabled=bool(usage_config and usage_config.enabled)):
                     initialized.set()
                 line = json.dumps(packet).encode() + b"\n"
             if rpc_id(request_id) and "method" not in packet and request_id in config_requests:
@@ -511,6 +525,12 @@ if __name__ == "__main__":
     parser.add_argument("--notification-device")
     parser.add_argument("--pairing-config", type=Path)
     parser.add_argument("--agent-profile-state", type=Path)
+    parser.add_argument("--usage-provider", choices=("antigravity", "codex", "http"))
+    parser.add_argument("--usage-source")
+    parser.add_argument("--usage-token-file", type=Path)
+    parser.add_argument("--usage-account")
+    parser.add_argument("--usage-command")
+    parser.add_argument("--usage-name")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -635,10 +655,24 @@ if __name__ == "__main__":
             args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command
         )
         antigravity_dictation_enabled, antigravity_call_enabled = antigravity_audio_capabilities(route)
+        usage_config = UsageConfig(
+            provider=args.usage_provider,
+            source_url=args.usage_source,
+            token_file=args.usage_token_file,
+            account_id=args.usage_account,
+            command=args.usage_command,
+            provider_name=args.usage_name,
+            codex_auth_file=args.codex_dictation_auth,
+            antigravity_enabled=route is not None or Path("/etc/riptide/hermes-execution-runtime.json").is_file(),
+            workspace=args.workspace,
+        )
+        if usage_config.enabled:
+            validate_usage_config(usage_config)
         asyncio.run(serve(args.workspace, command, browser_mcp, args.attention_socket,
                           args.pairing_config, args.agent_profile_state, attention_scope,
                           dictation_enabled=bool(args.codex_dictation_auth),
                           antigravity_dictation_enabled=antigravity_dictation_enabled,
-                          antigravity_call_enabled=antigravity_call_enabled))
+                          antigravity_call_enabled=antigravity_call_enabled,
+                          usage_config=usage_config if usage_config.enabled else None))
     except (OSError, ValueError):
         parser.exit(1, "The ACP transport closed.\n")

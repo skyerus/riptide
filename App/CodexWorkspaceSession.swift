@@ -29,6 +29,7 @@ final class CodexWorkspaceSession {
     private(set) var sending = false
     private(set) var configOptions: [SessionConfigOption] = []
     private(set) var context: ContextUsage?
+    private(set) var subscriptionUsage: SubscriptionUsageSnapshot?
     private(set) var configuring = false
     private(set) var configError: String?
     private(set) var queuedMessages: [QueuedChatMessage] = []
@@ -391,6 +392,14 @@ final class CodexWorkspaceSession {
         let limits = try await client.savedChatRateLimits()
         guard self.client === client else { throw CodexLiveError.connectionClosed }
         return limits
+    }
+
+    func loadSubscriptionUsage() async throws -> SubscriptionUsageSnapshot {
+        guard ready, let client else { throw CodexLiveError.connectionClosed }
+        let snapshot = try await client.savedChatSubscriptionUsage()
+        guard self.client === client else { throw CodexLiveError.connectionClosed }
+        subscriptionUsage = snapshot
+        return snapshot
     }
 
     func dismissWorkflowIssue() { workflowIssue = nil }

@@ -20,6 +20,10 @@ struct RiptideApp: App {
         let historyDelay: Duration = environment["RIPTIDE_DELAYED_CHAT_HISTORY"] == "1" ? .seconds(14) : .zero
         let showGroupFixture = demos && namespace != nil && environment["RIPTIDE_HERMES_GROUP_FIXTURE"] == "1"
         var targets = AgentTarget.demos
+        let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
+        if showAntigravityDemo {
+            targets.insert(AgentTarget(id: "antigravity", name: "Hermes", mainSessionID: "demo-antigravity-main", cwd: "/demo"), at: 0)
+        }
         if showGroupFixture {
             targets.removeAll { $0.id == "hermes" }
             targets += [
@@ -98,14 +102,16 @@ struct RiptideApp: App {
             let progressDemo = ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_ASSISTANT_PROGRESS"] == "1"
             let observedTurnDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_OBSERVED_TURN"] == "1"
-            let compactionDemo = target.id == "hermes"
+            let compactionDemo = (target.id == "hermes" || target.id == "antigravity")
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_CONTEXT_COMPACTION"] == "1"
+            let antigravityDemo = target.id == "antigravity"
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
                                                 historyDelay: historyDelay,
                                                 catalogDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_CATALOG"] == "1" ? .seconds(5) : .zero,
                                                 pairingDemo: pairingDemo,
                                                 progressDemo: progressDemo, observedTurnDemo: observedTurnDemo,
                                                 compactionDemo: compactionDemo,
+                                                antigravityDemo: antigravityDemo,
                                                 timeoutOnSteer: target.id == "hermes"
                                                     && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1",
                                                 reportsContextOnLoad:

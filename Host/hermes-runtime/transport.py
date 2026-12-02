@@ -235,13 +235,30 @@ class ACPProcess:
 class TurnOutput:
     """Translate events to Hermes's ordinary streaming and transcript surfaces."""
 
-    def __init__(self, stream, started, finished, turn_id):
+    def __init__(self, stream, started, finished, turn_id, compaction=None):
         self.stream = stream
         self.started = started
         self.finished = finished
         self.turn_id = turn_id
+        self.compaction = compaction
         self.text = []
         self.tools = {}
+        self.compactions = {}
+
+    def _emit_compaction(self, compaction_id, *, running, started_at_ms=None, completed_at_ms=None,
+                         status=None, error=None):
+        if not callable(self.compaction):
+            return
+        payload = {"type": "contextCompaction", "id": compaction_id, "running": running}
+        if isinstance(started_at_ms, int) and started_at_ms > 0:
+            payload["startedAtMs"] = started_at_ms
+        if isinstance(completed_at_ms, int) and completed_at_ms > 0:
+            payload["completedAtMs"] = completed_at_ms
+        if status in {"failed", "cancelled"}:
+            payload["status"] = status
+        if isinstance(error, str) and error.strip():
+            payload["error"] = error.strip()
+        self.compaction(payload)
 
     def update(self, event):
         kind = event.get("sessionUpdate")
@@ -249,6 +266,35 @@ class TurnOutput:
             text = event["content"]["text"]
             self.text.append(text)
             self.stream(text)
+        if kind == "compaction_update":
+            compaction_id = event.get("compactionId") or event.get("id")
+            status = event.get("status")
+            if isinstance(compaction_id, str) and compaction_id.strip():
+                compaction_id = compaction_id.strip()
+                meta = event.get("_meta") if isinstance(event.get("_meta"), dict) else {}
+                now_ms = int(time.time() * 1000)
+                if status == "in_progress":
+                    start_ms = meta.get("startedAtMs") if type(meta.get("startedAtMs")) is int and meta["startedAtMs"] > 0 else now_ms
+                    self.compactions.setdefault(compaction_id, start_ms)
+                    self._emit_compaction(compaction_id, running=True, started_at_ms=self.compactions[compaction_id])
+                elif status == "completed":
+                    start_ms = self.compactions.pop(compaction_id, None) or (
+                        meta.get("startedAtMs") if type(meta.get("startedAtMs")) is int and meta["startedAtMs"] > 0 else None
+                    )
+                    end_ms = meta.get("completedAtMs") if type(meta.get("completedAtMs")) is int and meta["completedAtMs"] > 0 else now_ms
+                    self._emit_compaction(compaction_id, running=False, started_at_ms=start_ms, completed_at_ms=end_ms)
+                elif status in {"failed", "cancelled"}:
+                    start_ms = self.compactions.pop(compaction_id, None)
+                    self._emit_compaction(compaction_id, running=False, started_at_ms=start_ms,
+                                          status=status, error=event.get("error"))
+        elif kind == "compaction_summary_chunk":
+            compaction_id = event.get("compactionId") or event.get("id")
+            if isinstance(compaction_id, str) and compaction_id.strip():
+                compaction_id = compaction_id.strip()
+                if compaction_id not in self.compactions:
+                    start_ms = int(time.time() * 1000)
+                    self.compactions[compaction_id] = start_ms
+                    self._emit_compaction(compaction_id, running=True, started_at_ms=start_ms)
         if kind in {"tool_call", "tool_call_update"} and (wire_id := event.get("toolCallId")):
             tool = self.tools.get(wire_id)
             if tool is None:

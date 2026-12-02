@@ -23,6 +23,7 @@ struct CodexLiveScreen: View {
     @State private var viewport = TranscriptViewport()
     @State private var editorFocused = false
     @State private var showFollowUpSettings = false
+    @State private var showUsage = false
     @AppStorage(CodexFollowUpPreference.key) private var followUpPreference = CodexFollowUpPreference.steer
 
     private var workingSince: Date? {
@@ -157,6 +158,14 @@ struct CodexLiveScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if session?.ready == true {
+                    Button("Usage", systemImage: "gauge.with.dots.needle.67percent") {
+                        editorFocused = false
+                        showUsage = true
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("chat-usage")
+                }
                 Button("Codex settings", systemImage: "gearshape") { showFollowUpSettings = true }
                     .labelStyle(.iconOnly)
                     .accessibilityIdentifier("codex-follow-up-settings")
@@ -173,6 +182,20 @@ struct CodexLiveScreen: View {
             }
         }
         .sheet(isPresented: $showFollowUpSettings) { CodexFollowUpSettings() }
+        .sheet(isPresented: $showUsage) {
+            if let session, session.ready {
+                SubscriptionUsageSheet(
+                    route: ChatUsageRoute(
+                        executorName: "Codex",
+                        activeModelID: session.configOptions.first { $0.category == .model }?.currentValue ?? turn?.model,
+                        cachedSnapshot: session.subscriptionUsage,
+                        load: { try await session.loadSubscriptionUsage() }
+                    ),
+                    context: session.context ?? context,
+                    contextIsLastReported: false
+                )
+            }
+        }
         .task(id: attempt) { await watch() }
     }
 
@@ -193,6 +216,16 @@ struct CodexLiveScreen: View {
             chatID: turn?.threadID, fieldID: "codex-steer-input",
             sendID: submission == .queue ? "codex-queue-send" : "codex-steer-send", draft: $draft, attachments: $attachments,
             modelPickerVisible: .constant(false), editorFocus: $editorFocused, context: session.context ?? context,
+            usageRoute: ChatUsageRoute(
+                executorName: "Codex",
+                activeModelID: session.configOptions.first { $0.category == .model }?.currentValue ?? turn?.model,
+                cachedSnapshot: session.subscriptionUsage,
+                load: { try await session.loadSubscriptionUsage() }
+            ),
+            onOpenUsage: {
+                editorFocused = false
+                showUsage = true
+            },
             canDictate: canSubmit, canSubmit: canSubmit,
             transcribe: DictationFixture.transcribe ?? endpoint.dictation.transcribe,
             submission: submission,

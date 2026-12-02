@@ -334,9 +334,11 @@ public struct Transcript: Equatable, Sendable {
         case .contextCompaction(_, let compaction):
             guard !completedCompactionIDs.contains(compaction.id) else { return }
             openMessage = nil
-            if compaction.isRunning {
+            switch compaction.state {
+            case .running:
+                markPromptSeen()
                 if activeCompaction?.id != compaction.id { activeCompaction = compaction }
-            } else {
+            case .completed:
                 let completed: ContextCompaction
                 if let activeCompaction, activeCompaction.id == compaction.id {
                     completed = activeCompaction.merging(compaction)
@@ -346,6 +348,12 @@ public struct Transcript: Equatable, Sendable {
                 }
                 completedCompactionIDs.insert(compaction.id)
                 entries.append(ChatEntry(content: .contextCompaction(completed)))
+            case .failed:
+                if activeCompaction?.id == compaction.id { activeCompaction = nil }
+                completedCompactionIDs.insert(compaction.id)
+                entries.append(ChatEntry(content: .contextCompaction(compaction)))
+            case .cancelled:
+                if activeCompaction?.id == compaction.id { activeCompaction = nil }
             }
         case .tool(_, let activity):
             let toolIndex: Int
@@ -364,7 +372,7 @@ public struct Transcript: Equatable, Sendable {
             markPromptSeen()
         case .plan(_, let steps):
             if !steps.isEmpty { markPromptSeen() }
-        case .permissionClosed, .configOptions, .context, .turnActivity, .replyTimedOut:
+        case .permissionClosed, .configOptions, .context, .subscriptionUsage, .turnActivity, .replyTimedOut:
             break
         }
     }
@@ -419,8 +427,15 @@ public final class AgentChatModel {
         public fileprivate(set) var supportsAntigravityDictation = false
         public fileprivate(set) var supportsAntigravityCall = false
         fileprivate var supportsSteering = false
+        public fileprivate(set) var supportsUsage = false
         public fileprivate(set) var context: ContextUsage?
+        fileprivate var subscriptionUsageByExecutor: [String: SubscriptionUsageSnapshot] = [:]
         fileprivate var contextRevision = 0
+        public fileprivate(set) var compactionRevision = 0
+
+        public func subscriptionUsage(forRuntime runtimeID: String? = nil) -> SubscriptionUsageSnapshot? {
+            subscriptionUsageByExecutor[runtimeID ?? ""]
+        }
         public fileprivate(set) var configuring = false
         public fileprivate(set) var configError: String?
         public fileprivate(set) var loading = false
@@ -491,7 +506,14 @@ public final class AgentChatModel {
                 break
             case .assistantProgress:
                 transcript.apply(event)
-            case .message, .photo, .tool, .agentActivity, .contextCompaction:
+            case .contextCompaction(_, let compaction):
+                transcript.apply(event)
+                if !replaying && compaction.isCompleted {
+                    context = nil
+                    contextRevision += 1
+                    compactionRevision += 1
+                }
+            case .message, .photo, .tool, .agentActivity:
                 transcript.apply(event)
             case .plan(_, let steps):
                 transcript.apply(event)
@@ -501,6 +523,8 @@ public final class AgentChatModel {
             case .context(_, let usage):
                 context = usage
                 contextRevision += 1
+            case .subscriptionUsage(_, let runtimeID, let snapshot):
+                subscriptionUsageByExecutor[runtimeID ?? ""] = snapshot
             case .permission(let request):
                 transcript.apply(event)
                 permissions.append(request)
@@ -594,6 +618,18 @@ public final class AgentChatModel {
     public func setVoiceConnectionInUse(_ inUse: Bool) {
         voiceConnectionInUse = inUse
         scheduleIdleExpiration()
+    }
+
+    public func loadSubscriptionUsage(sessionID: String? = nil, runtimeID: String? = nil) async throws -> SubscriptionUsageSnapshot {
+        let targetSession = sessionID ?? selectedID
+        guard let client = connectIfNeeded() else {
+            throw ACPError.disconnected
+        }
+        let snapshot = try await client.subscriptionUsage(sessionID: targetSession, runtimeID: runtimeID)
+        if self.client === client {
+            chats[targetSession]?.subscriptionUsageByExecutor[runtimeID ?? ""] = snapshot
+        }
+        return snapshot
     }
 
     public func preloadMain() async {
@@ -1332,6 +1368,7 @@ public final class AgentChatModel {
         chat.supportsAntigravityDictation = opened.supportsAntigravityDictation
         chat.supportsAntigravityCall = opened.supportsAntigravityCall
         chat.supportsSteering = opened.supportsSteering
+        chat.supportsUsage = opened.supportsUsage
         chat.loaded = true
         chat.connectionLost = false
         chats[opened.id] = chat

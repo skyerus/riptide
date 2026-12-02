@@ -62,6 +62,17 @@ struct ContextCompactionLine: View {
             }
         case .completed(let elapsed):
             line("Context compacted", elapsed: elapsed, running: false)
+        case .failed(let message):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
+                Text(message.map { "Context compaction failed · \($0)" } ?? "Context compaction failed")
+                    .lineLimit(2)
+                    .accessibilityIdentifier("context-compaction-failed")
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ChatTheme.warning)
+        case .cancelled:
+            EmptyView()
         }
     }
 

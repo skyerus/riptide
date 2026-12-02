@@ -33,6 +33,8 @@ struct ChatComposer: View {
     var settings = ChatComposerSettings()
     var context: ContextUsage? = nil
     var contextChat: WorkspaceChatID? = nil
+    var usageRoute: ChatUsageRoute? = nil
+    var onOpenUsage: (() -> Void)? = nil
     var ready = true
     let canDictate: Bool
     let canSubmit: Bool
@@ -52,6 +54,7 @@ struct ChatComposer: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(WorkspaceState.self) private var workspace
     @State private var showContext = false
+    @State private var openUsageAfterContextDismiss = false
 
     private var contextModel: String? { settings.options.first { $0.category == .model }?.currentValue ?? settings.reportedModelName }
     private var displayedContext: ContextUsage? {
@@ -110,10 +113,22 @@ struct ChatComposer: View {
         }
         .onChange(of: chatID) {
             showContext = false
+            openUsageAfterContextDismiss = false
             editorFocus = false
         }
         .onChange(of: modelPickerVisible) {
             if modelPickerVisible { showContext = false }
+        }
+        .onChange(of: showContext) { _, presented in
+            if !presented, openUsageAfterContextDismiss {
+                openUsageAfterContextDismiss = false
+                if let onOpenUsage {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        onOpenUsage()
+                    }
+                }
+            }
         }
         .onChange(of: context, initial: true) { recordContext() }
         .onChange(of: contextChat) { recordContext() }
@@ -170,6 +185,37 @@ struct ChatComposer: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("context-unavailable")
+                }
+                if let onOpenUsage {
+                    Divider()
+                    Button {
+                        openUsageAfterContextDismiss = true
+                        showContext = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "gauge.with.dots.needle.67percent")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                                .accessibilityHidden(true)
+                            Text(usageRoute.map { "\($0.executorName) usage" } ?? "Subscription usage")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ChatTheme.ink)
+                            Spacer(minLength: 8)
+                            if let summary = usageRoute?.primaryRemainingSummary {
+                                Text(summary)
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(ChatTheme.muted)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ChatTheme.muted)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.top, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("context-open-usage")
                 }
             }
             .padding(16)

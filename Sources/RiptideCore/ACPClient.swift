@@ -62,6 +62,7 @@ public enum ACPEvent: Sendable, Equatable {
     case plan(sessionID: String, steps: [TurnPlanStep])
     case configOptions(sessionID: String, options: [SessionConfigOption])
     case context(sessionID: String, usage: ContextUsage)
+    case subscriptionUsage(sessionID: String, runtimeID: String?, snapshot: SubscriptionUsageSnapshot)
     case permission(PermissionRequest)
     case permissionClosed(sessionID: String, id: UUID)
 
@@ -69,7 +70,7 @@ public enum ACPEvent: Sendable, Equatable {
         switch self {
         case .message(let sessionID, _, _, _), .photo(let sessionID, _, _, _), .assistantProgress(let sessionID, _, _),
              .tool(let sessionID, _), .configOptions(let sessionID, _),
-             .context(let sessionID, _), .permissionClosed(let sessionID, _), .plan(let sessionID, _),
+             .context(let sessionID, _), .subscriptionUsage(let sessionID, _, _), .permissionClosed(let sessionID, _), .plan(let sessionID, _),
              .agentActivity(let sessionID), .turnActivity(let sessionID, _, _), .replyTimedOut(let sessionID),
              .contextCompaction(let sessionID, _):
             sessionID
@@ -290,6 +291,7 @@ public actor ACPClient {
                              supportsAntigravityDictation: metadata?["riptide.app/antigravity-dictation"] == .integer(1),
                              supportsAntigravityCall: metadata?["riptide.app/antigravity-call"] == .integer(1),
                              supportsSteering: usesLegacyRiptideExtensions || metadata?["riptide.app/steering"] == .integer(1),
+                             supportsUsage: metadata?["riptide.app/usage"] == .integer(1),
                              historySnapshot: historySnapshot)
     }
 
@@ -332,6 +334,29 @@ public actor ACPClient {
         let result = try await call("session/set_config_option", .object(params))
         guard let options = result["configOptions"]?.array else { throw ACPError.malformedResponse }
         return SessionConfigOption.parse(options)
+    }
+
+    public func subscriptionUsage(sessionID: String? = nil, runtimeID: String? = nil) async throws -> SubscriptionUsageSnapshot {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/usage"] == .integer(1) else {
+            return .unavailable(reason: .unsupported, message: "This agent does not report subscription usage.")
+        }
+        var params: [String: JSON] = [:]
+        if let sessionID, !sessionID.isEmpty {
+            params["sessionId"] = .string(sessionID)
+        }
+        if let runtimeID, !runtimeID.isEmpty {
+            params["runtime"] = .string(runtimeID)
+        }
+        do {
+            let result = try await call("_riptide/usage/read", .object(params))
+            guard let snapshot = SubscriptionUsageSnapshot(wire: result) else {
+                throw ACPError.malformedResponse
+            }
+            return snapshot
+        } catch ACPError.methodUnavailable {
+            return .unavailable(reason: .unsupported, message: "This agent does not report subscription usage.")
+        }
     }
 
     public func prompt(_ text: String, sessionID: String, attachments: [ChatAttachment] = []) async throws -> String {
@@ -645,15 +670,25 @@ public actor ACPClient {
         case "session_info_update":
             let metadata = update["_meta"]
             if metadata?["app.riptide.turnFailure"]?.string == "timeout" { return .replyTimedOut(sessionID: sessionID) }
+            if let usage = metadata?["app.riptide.usageLimits"],
+               let snapshot = SubscriptionUsageSnapshot(wire: usage) {
+                return .subscriptionUsage(sessionID: sessionID, runtimeID: usage["runtime"]?.string, snapshot: snapshot)
+            }
             if let item = metadata?["app.riptide.contextCompaction"],
                case .boolean(let running)? = item["running"],
-               let compaction = ContextCompaction(item, running: running) {
+               let compaction = ContextCompaction(item, running: running, replaying: replaying) {
                 return .contextCompaction(sessionID: sessionID, compaction)
             }
             guard case .boolean(let working)? = metadata?["app.riptide.turnWorking"] else { return nil }
             let admissionID = metadata?["app.riptide.steerAdmissionId"]?.string
                 .flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil }
             return .turnActivity(sessionID: sessionID, working: working, steerAdmissionID: working ? admissionID : nil)
+        case "compaction_update":
+            guard let compaction = ContextCompaction(acpCompactionUpdate: update, replaying: replaying) else { return nil }
+            return .contextCompaction(sessionID: sessionID, compaction)
+        case "compaction_summary_chunk":
+            guard let compaction = ContextCompaction(acpSummaryChunk: update, replaying: replaying) else { return nil }
+            return .contextCompaction(sessionID: sessionID, compaction)
         case "agent_thought_chunk":
             guard update["content"]?["type"] == "text", let text = update["content"]?["text"]?.string,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }

@@ -44,7 +44,13 @@ def install(source, releases):
         git(source, "apply", "--check", staged_patch)
     target = source / "agent" / module.name
     if target.is_symlink() and target.resolve() != module:
-        raise ValueError("A different Hermes execution module is already connected.")
+        existing = target.resolve()
+        if existing.is_relative_to(releases) and existing.name == module.name:
+            staged_link = target.with_name(f".{module.name}.tmp.{os.getpid()}")
+            staged_link.symlink_to(module, target_is_directory=True)
+            os.replace(staged_link, target)
+        else:
+            raise ValueError("A different Hermes execution module is already connected.")
     if not target.exists():
         target.symlink_to(module, target_is_directory=True)
     if not target.is_symlink() or target.resolve() != module:

@@ -4,6 +4,8 @@ public struct ContextCompaction: Equatable, Identifiable, Sendable {
     public enum State: Equatable, Sendable {
         case running(since: Date)
         case completed(elapsed: TimeInterval?)
+        case failed(message: String?)
+        case cancelled
     }
 
     public let id: String
@@ -11,6 +13,11 @@ public struct ContextCompaction: Equatable, Identifiable, Sendable {
 
     var isRunning: Bool {
         if case .running = state { return true }
+        return false
+    }
+
+    var isCompleted: Bool {
+        if case .completed = state { return true }
         return false
     }
 
@@ -22,11 +29,62 @@ public struct ContextCompaction: Equatable, Identifiable, Sendable {
         self.id = id
         if running {
             state = .running(since: start ?? .now)
+        } else if item["status"]?.string == "cancelled" {
+            guard !replaying else { return nil }
+            state = .cancelled
+        } else if item["status"]?.string == "failed" {
+            guard !replaying else { return nil }
+            let message = item["error"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+            state = .failed(message: message?.isEmpty == false ? message : nil)
         } else if !replaying, let start, let end, end >= start {
             state = .completed(elapsed: end.timeIntervalSince(start))
         } else {
             state = .completed(elapsed: nil)
         }
+    }
+
+    /// Standard ACP `compaction_update` emitted by Antigravity and other ACP agents
+    /// during both automatic and manual context compaction.
+    init?(acpCompactionUpdate update: JSON, replaying: Bool) {
+        guard update["sessionUpdate"] == "compaction_update",
+              let rawID = update["compactionId"]?.string ?? update["id"]?.string,
+              !rawID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let status = update["status"]?.string else { return nil }
+        let meta = update["_meta"]
+        let start = Self.date(meta?["startedAtMs"])
+        let end = Self.date(meta?["completedAtMs"])
+        id = rawID
+        switch status {
+        case "in_progress":
+            guard !replaying else { return nil }
+            state = .running(since: start ?? .now)
+        case "completed":
+            if !replaying, let start, let end, end >= start {
+                state = .completed(elapsed: end.timeIntervalSince(start))
+            } else {
+                state = .completed(elapsed: nil)
+            }
+        case "failed":
+            guard !replaying else { return nil }
+            let message = update["error"]?.string?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            state = .failed(message: message?.isEmpty == false ? message : nil)
+        case "cancelled":
+            guard !replaying else { return nil }
+            state = .cancelled
+        default:
+            return nil
+        }
+    }
+
+    /// Standard ACP `compaction_summary_chunk` streamed while compaction is in progress.
+    init?(acpSummaryChunk update: JSON, replaying: Bool) {
+        guard !replaying,
+              update["sessionUpdate"] == "compaction_summary_chunk",
+              let rawID = update["compactionId"]?.string ?? update["id"]?.string,
+              !rawID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        id = rawID
+        state = .running(since: .now)
     }
 
     init?(historicalItem item: JSON, turnInProgress: Bool) {

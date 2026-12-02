@@ -1858,20 +1858,44 @@ extension CodexLiveClient {
     }
 
     public func savedChatRateLimits() async throws -> [CodexRateLimit] {
+        try await savedChatRateLimitReport().limits
+    }
+
+    public func savedChatSubscriptionUsage() async throws -> SubscriptionUsageSnapshot {
+        let report = try await savedChatRateLimitReport()
+        return SubscriptionUsageSnapshot(codexRateLimits: report.limits, planLabel: report.planLabel)
+    }
+
+    private func savedChatRateLimitReport() async throws -> (limits: [CodexRateLimit], planLabel: String?) {
         guard verifiedChat else { throw CodexLiveError.connectionClosed }
         let result = try await call("account/rateLimits/read", [:], timeout: .seconds(6))
         guard let fallback = result["rateLimits"], fallback.isObject else { throw CodexLiveError.invalidResponse }
+        let rawPlan = fallback["planType"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let planLabel: String? = rawPlan.flatMap { value in
+            guard !value.isEmpty else { return nil }
+            switch value.lowercased() {
+            case "plus": return "ChatGPT Plus"
+            case "pro": return "ChatGPT Pro"
+            case "team": return "ChatGPT Team"
+            case "enterprise": return "ChatGPT Enterprise"
+            case "edu": return "ChatGPT Edu"
+            case "go": return "ChatGPT Go"
+            case "free": return "ChatGPT Free"
+            default: return value.capitalized
+            }
+        }
         let snapshots: [String: JSON]
         if case .object(let buckets) = result["rateLimitsByLimitId"], !buckets.isEmpty {
             snapshots = buckets
         } else {
             snapshots = [fallback["limitId"]?.string ?? "codex": fallback]
         }
-        return snapshots.keys.sorted().flatMap { key in
+        let limits = snapshots.keys.sorted().flatMap { key in
             ["primary", "secondary"].compactMap { window in
                 snapshots[key].flatMap { CodexRateLimit(bucketID: key, window: window, snapshot: $0) }
             }
         }
+        return (limits, planLabel)
     }
 }
 

@@ -23,6 +23,7 @@ struct ChatScreen: View {
     @State private var connectingHermes: UUID?
     @State private var hermesPairingAttempt: HermesPairingAttempt?
     @State private var composerFocused = false
+    @State private var showUsage = false
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -42,8 +43,34 @@ struct ChatScreen: View {
     }
     private var chatState: AgentChatModel.ChatState { model.state(for: chatKey.chat) }
     private var isSelected: Bool { model.selectedID == chatKey.chat }
+    private var activeRuntimeID: String? {
+        chatState.configOptions.first { $0.category == .executionRuntime }?.currentValue
+    }
     private var usesAntigravity: Bool {
-        chatState.configOptions.first { $0.category == .executionRuntime }?.currentValue == "antigravity_acp"
+        activeRuntimeID == "antigravity_acp"
+    }
+    private var usageExecutorName: String {
+        switch activeRuntimeID {
+        case "antigravity_acp": "Antigravity"
+        case "codex_app_server": "Codex"
+        default: agentName
+        }
+    }
+    private var activeModelID: String? {
+        chatState.configOptions.first { $0.category == .model }?.currentValue ?? chatState.modelName
+    }
+    private var displayedContext: ContextUsage? {
+        chatState.context ?? workspace.lastReportedContext(for: chatKey, model: activeModelID)
+    }
+    private var usageRoute: ChatUsageRoute {
+        let chatID = chatKey.chat
+        let runtimeID = activeRuntimeID
+        return ChatUsageRoute(
+            executorName: usageExecutorName,
+            activeModelID: activeModelID,
+            cachedSnapshot: chatState.subscriptionUsage(forRuntime: runtimeID),
+            load: { try await model.loadSubscriptionUsage(sessionID: chatID, runtimeID: runtimeID) }
+        )
     }
     private var dictationTranscriber: DictationTranscriber? {
         if usesAntigravity {
@@ -122,6 +149,12 @@ struct ChatScreen: View {
                         SideChatsButton(action: showSideChats)
                     }
                     if chatActionsAvailable {
+                        Button("Usage", systemImage: "gauge.with.dots.needle.67percent") {
+                            showModelPicker = false
+                            composerFocused = false
+                            showUsage = true
+                        }
+                        .accessibilityIdentifier("chat-usage")
                         if chatState.transcript.hasCompletedToolCalls {
                             ToolCallsMenuButton(showsCompletedCalls: $showsCompletedToolCalls)
                         }
@@ -171,6 +204,10 @@ struct ChatScreen: View {
         }
         .sheet(isPresented: $pairingVoice) {
             if let voiceRemote, let remoteStore { PairNativeVoiceScreen(remote: voiceRemote, store: remoteStore) }
+        }
+        .sheet(isPresented: $showUsage) {
+            SubscriptionUsageSheet(route: usageRoute, context: displayedContext,
+                                   contextIsLastReported: chatState.context == nil)
         }
         .fullScreenCover(item: $browserHandoff, onDismiss: {
             if focusAfterHandback == model.selectedID { composerFocused = true }
@@ -229,6 +266,11 @@ struct ChatScreen: View {
         }
         .onChange(of: title) { visit() }
         .onChange(of: chatState.loaded) { visit() }
+        .onChange(of: chatState.compactionRevision) {
+            if chatState.compactionRevision > 0, chatState.context == nil {
+                workspace.clearReportedContext(for: chatKey)
+            }
+        }
         .task(id: disconnectedChat) {
             if let disconnectedChat { await model.open(disconnectedChat.chat) }
         }
@@ -335,6 +377,12 @@ struct ChatScreen: View {
                     settings: settings,
                     context: selected.context,
                     contextChat: chatKey,
+                    usageRoute: usageRoute,
+                    onOpenUsage: chatActionsAvailable ? {
+                        showModelPicker = false
+                        composerFocused = false
+                        showUsage = true
+                    } : nil,
                     ready: selected.loaded || selected.hasDisplayHistory || model.canQueueWhileConnecting(in: chatKey.chat),
                     canDictate: isSelected && selected.loaded,
                     canSubmit: canSubmit(in: chatKey.chat),
@@ -481,21 +529,19 @@ struct ChatScreen: View {
                 if !chat.plan.isEmpty {
                     TurnPlanCard(steps: chat.plan)
                 }
-                if chat.working && !hasVisiblePairingRequest {
-                    if let compaction = chat.transcript.activeCompaction {
-                        ContextCompactionLine(compaction: compaction)
-                    } else {
-                        let calls = chat.transcript.activeToolCalls
-                        let current = calls.last { $0.status == nil || $0.status == "in_progress" || $0.status == "pending" }
-                        LiveTurnActivity(
-                            currentTool: current.map { $0.title ?? "Tool call" },
-                            hasActivity: !calls.isEmpty
-                        ) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(calls, id: \.id) { toolRow($0) }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                if let compaction = chat.transcript.activeCompaction, !hasVisiblePairingRequest {
+                    ContextCompactionLine(compaction: compaction)
+                } else if chat.working && !hasVisiblePairingRequest {
+                    let calls = chat.transcript.activeToolCalls
+                    let current = calls.last { $0.status == nil || $0.status == "in_progress" || $0.status == "pending" }
+                    LiveTurnActivity(
+                        currentTool: current.map { $0.title ?? "Tool call" },
+                        hasActivity: !calls.isEmpty
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(calls, id: \.id) { toolRow($0) }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }

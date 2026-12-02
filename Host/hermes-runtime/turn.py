@@ -75,7 +75,8 @@ def run_selected_turn(agent, state):
     output = TurnOutput(agent._fire_stream_delta,
                         getattr(agent, "tool_start_callback", None) or (lambda *_: None),
                         getattr(agent, "tool_complete_callback", None) or (lambda *_: None),
-                        state.turn_id)
+                        state.turn_id,
+                        compaction=getattr(agent, "codex_compaction_callback", None))
     stop_reason, error, attempted = None, None, False
     try:
         if not config:

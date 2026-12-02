@@ -29,6 +29,7 @@ public actor FixtureTransport: ACPTransport {
     private let pairingDemo: Bool
     private let progressDemo: Bool
     private let compactionDemo: Bool
+    private let antigravityDemo: Bool
     private let reportsContextOnLoad: Bool
     private var timeoutOnSteer: Bool
     private var startObservedTurn: Bool
@@ -47,6 +48,7 @@ public actor FixtureTransport: ACPTransport {
         var model: String?
         var effort: String?
         var serviceTier: String?
+        var runtime: String?
     }
 
     private struct Turn {
@@ -60,6 +62,7 @@ public actor FixtureTransport: ACPTransport {
     public init(target: AgentTarget, file: URL? = nil, pace: Duration = .milliseconds(280),
                 catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
+                antigravityDemo: Bool = false,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.file = file
@@ -69,6 +72,7 @@ public actor FixtureTransport: ACPTransport {
         self.pairingDemo = pairingDemo
         self.progressDemo = progressDemo
         self.compactionDemo = compactionDemo
+        self.antigravityDemo = antigravityDemo
         self.timeoutOnSteer = timeoutOnSteer
         self.reportsContextOnLoad = reportsContextOnLoad
         startObservedTurn = observedTurnDemo
@@ -128,8 +132,12 @@ public actor FixtureTransport: ACPTransport {
                     "protocolVersion": .integer(1),
                     "agentCapabilities": ["loadSession": .boolean(true), "sessionCapabilities": ["list": [:]],
                                           "promptCapabilities": ["image": .boolean(true)],
-                                          "_meta": ["riptide.app/attachments": .integer(1)]]
+                                          "_meta": ["riptide.app/attachments": .integer(1),
+                                                    "riptide.app/usage": .integer(1)]]
                 ]))
+            case "_riptide/usage/read":
+                let runtime = params["runtime"]?.string
+                emit(.reply(id, result: subscriptionUsagePayload(runtime: runtime)))
             case "session/list":
                 if catalogDelay > .zero { try await Task.sleep(for: catalogDelay) }
                 emit(.reply(id, result: ["sessions": .array(sessions.map { session in
@@ -171,7 +179,9 @@ public actor FixtureTransport: ACPTransport {
                     return
                 }
                 let previous = sessions[index]
-                if option == "model" {
+                if option == "execution_runtime" {
+                    sessions[index].runtime = value
+                } else if option == "model" || option == "antigravity_model" {
                     sessions[index].model = value
                     if value == "atlas-mini", previous.effort == "high" { sessions[index].effort = "medium" }
                 } else if option == "service_tier" {
@@ -434,6 +444,19 @@ public actor FixtureTransport: ACPTransport {
     }
 
     private func reportCompaction(_ id: String, start: Int, end: Int?, in sessionID: String) {
+        if antigravityDemo {
+            var meta: [String: JSON] = ["startedAtMs": .integer(start)]
+            if let end { meta["completedAtMs"] = .integer(end) }
+            let update: JSON = [
+                "sessionUpdate": "compaction_update",
+                "compactionId": .string(id),
+                "status": .string(end == nil ? "in_progress" : "completed"),
+                "_meta": .object(meta)
+            ]
+            if end != nil { try? record(update, in: sessionID, live: false) }
+            stream(update, in: sessionID)
+            return
+        }
         var item: [String: JSON] = [
             "type": "contextCompaction", "id": .string(id), "running": .boolean(end == nil), "startedAtMs": .integer(start)
         ]
@@ -443,6 +466,96 @@ public actor FixtureTransport: ACPTransport {
         }
         stream(["sessionUpdate": "session_info_update", "_meta": ["app.riptide.contextCompaction": .object(item)]],
                in: sessionID)
+    }
+
+    private func subscriptionUsagePayload(runtime: String?) -> JSON {
+        let now = Date.now
+        let formatter = ISO8601DateFormatter()
+        let checkedAt = formatter.string(from: now)
+        let isAntigravity = runtime == "antigravity_acp" || (runtime == nil && antigravityDemo)
+        if isAntigravity {
+            return [
+                "providerName": "Antigravity",
+                "planLabel": "Google AI Ultra",
+                "checkedAt": .string(checkedAt),
+                "windows": .array([
+                    [
+                        "id": "gemini-pro-5h",
+                        "kind": "session",
+                        "label": "Gemini Pro · 5h",
+                        "group": "Gemini Pro",
+                        "usedPercent": .number(28),
+                        "windowDurationMins": .integer(300),
+                        "resetsAt": .string(formatter.string(from: now.addingTimeInterval(2 * 3_600 + 18 * 60))),
+                        "modelIds": .array(["gemini-4-neon", "gemini-3.1-pro"])
+                    ],
+                    [
+                        "id": "gemini-pro-7d",
+                        "kind": "weekly",
+                        "label": "Gemini Pro · Weekly",
+                        "group": "Gemini Pro",
+                        "usedPercent": .number(41),
+                        "windowDurationMins": .integer(10_080),
+                        "resetsAt": .string(formatter.string(from: now.addingTimeInterval(4 * 86_400 + 5 * 3_600))),
+                        "modelIds": .array(["gemini-4-neon", "gemini-3.1-pro"])
+                    ],
+                    [
+                        "id": "gemini-flash-5h",
+                        "kind": "session",
+                        "label": "Gemini Flash · 5h",
+                        "group": "Gemini Flash",
+                        "usedPercent": .number(12),
+                        "windowDurationMins": .integer(300),
+                        "resetsAt": .string(formatter.string(from: now.addingTimeInterval(3 * 3_600 + 42 * 60))),
+                        "modelIds": .array(["gemini-3-flash-preview", "gemini-3.6-flash"])
+                    ],
+                    [
+                        "id": "claude-3p-5h",
+                        "kind": "session",
+                        "label": "Claude & GPT · 5h",
+                        "group": "Partner Models",
+                        "usedPercent": .number(82),
+                        "windowDurationMins": .integer(300),
+                        "resetsAt": .string(formatter.string(from: now.addingTimeInterval(48 * 60))),
+                        "modelIds": .array(["claude-opus-4-6", "claude-sonnet-4-6"])
+                    ],
+                    [
+                        "id": "claude-3p-7d",
+                        "kind": "weekly",
+                        "label": "Claude & GPT · Weekly",
+                        "group": "Partner Models",
+                        "usedPercent": .number(64),
+                        "windowDurationMins": .integer(10_080),
+                        "resetsAt": .string(formatter.string(from: now.addingTimeInterval(2 * 86_400 + 11 * 3_600))),
+                        "modelIds": .array(["claude-opus-4-6", "claude-sonnet-4-6"])
+                    ]
+                ])
+            ]
+        }
+        let isCodex = runtime == "codex_app_server" || mainSessionID == "demo-hermes-main"
+        return [
+            "providerName": .string(isCodex ? "Codex" : "OpenClaw"),
+            "planLabel": .string(isCodex ? "ChatGPT Plus" : "Workspace Plan"),
+            "checkedAt": .string(checkedAt),
+            "windows": .array([
+                [
+                    "id": "codex:primary",
+                    "kind": "session",
+                    "label": "Session",
+                    "usedPercent": .number(isCodex ? 32 : 22),
+                    "windowDurationMins": .integer(300),
+                    "resetsAt": .string(formatter.string(from: now.addingTimeInterval(2 * 3_600 + 25 * 60)))
+                ],
+                [
+                    "id": "codex:secondary",
+                    "kind": "weekly",
+                    "label": "Weekly",
+                    "usedPercent": .number(isCodex ? 12 : 9),
+                    "windowDurationMins": .integer(10_080),
+                    "resetsAt": .string(formatter.string(from: now.addingTimeInterval(4 * 86_400 + 9 * 3_600)))
+                ]
+            ])
+        ]
     }
 
     private static func legacyCompaction(id: String) -> JSON {
@@ -488,6 +601,46 @@ public actor FixtureTransport: ACPTransport {
     }
 
     private func configuration(_ session: SavedSession) -> JSON {
+        if antigravityDemo {
+            let activeRuntime = session.runtime ?? "antigravity_acp"
+            let runtimeOption: JSON = [
+                "id": "execution_runtime", "name": "Execution runtime", "category": "other", "type": "select",
+                "currentValue": .string(activeRuntime),
+                "options": .array([
+                    ["value": "codex_app_server", "name": "Codex"],
+                    ["value": "antigravity_acp", "name": "Google Antigravity"]
+                ])
+            ]
+            if activeRuntime == "antigravity_acp" {
+                let models: [JSON] = [
+                    ["value": "gemini-4-neon", "name": "Gemini 4 Neon"],
+                    ["value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro"],
+                    ["value": "gemini-3-flash-preview", "name": "Gemini 3 Flash"],
+                    ["value": "claude-opus-4-6", "name": "Claude Opus 4.6"]
+                ]
+                let model = models.first { $0["value"]?.string == session.model }?["value"]?.string ?? "gemini-4-neon"
+                let efforts: [JSON] = ["low", "medium", "high"].map { ["value": .string($0), "name": .string($0)] }
+                return .array([
+                    runtimeOption,
+                    ["id": "antigravity_model", "name": "Model", "category": "model", "type": "select",
+                     "currentValue": .string(model), "options": .array(models)],
+                    ["id": "antigravity_thought_level", "name": "Reasoning effort", "category": "thought_level", "type": "select",
+                     "currentValue": .string(session.effort ?? "high"), "options": .array(efforts)]
+                ])
+            }
+            let models: [JSON] = ["gpt-6.2-sol", "gpt-6.2-astra"].map { model in
+                ["value": .string("openai-codex:\(model)"), "name": .string("ChatGPT or Codex Subscription · \(model)")]
+            }
+            let model = models.first { $0["value"]?.string == session.model }?["value"]?.string ?? "openai-codex:gpt-6.2-sol"
+            let efforts: [JSON] = ["low", "medium", "high", "xhigh"].map { ["value": .string($0), "name": .string($0)] }
+            return .array([
+                runtimeOption,
+                ["id": "model", "name": "Model", "category": "model", "type": "select",
+                 "currentValue": .string(model), "options": .array(models)],
+                ["id": "effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
+                 "currentValue": .string(session.effort ?? "xhigh"), "options": .array(efforts)]
+            ])
+        }
         let hermes = mainSessionID == "demo-hermes-main"
         let models: [JSON] = hermes ? ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-sol-900k"].map { model in
             ["value": .string("openai-codex:\(model)"), "name": .string("ChatGPT or Codex Subscription · \(model)")]

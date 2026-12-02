@@ -12,6 +12,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from agent_profile import PROFILE_UPDATE, connector as profile_connector, publish_changes, validate_state
+from agent_usage import USAGE_READ, UsageConfig, read_usage, validate_config as validate_usage_config
 from ssh_acp import STAGE_ATTACHMENTS, advertise_host_capabilities, rpc_id, stage_attachments
 
 MAX_FRAME = 2 * 1024 * 1024
@@ -35,7 +36,8 @@ def rpc_packet(text):
     return packet
 
 
-def bridge_server(port, token, command, dictation_auth=None, profile_state=None, profile_workspace=None):
+def bridge_server(port, token, command, dictation_auth=None, profile_state=None, profile_workspace=None,
+                  usage_config=None):
     active = set()
     connector = profile_connector(profile_state, profile_workspace) if profile_state is not None else None
 
@@ -86,6 +88,14 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
                     if method == STAGE_ATTACHMENTS and initialized.is_set():
                         await socket.send(json.dumps(stage_attachments(packet)))
                         continue
+                    if (method == USAGE_READ and usage_config is not None and usage_config.enabled
+                            and initialized.is_set() and rpc_id(packet.get("id"))):
+                        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                        runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
+                        result = await read_usage(usage_config, runtime=runtime)
+                        await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
+                                                     ensure_ascii=False, separators=(",", ":")))
+                        continue
                     if method == "initialize" and rpc_id(packet.get("id")):
                         initialize_id = packet["id"]
                     if connector and method in ("session/new", "session/load"):
@@ -101,7 +111,8 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
                     if packet.get("method") == PROFILE_UPDATE:
                         continue
                     if rpc_id(packet.get("id")) and packet["id"] == initialize_id and "method" not in packet:
-                        if advertise_host_capabilities(packet, dictation_enabled=bool(dictation_auth)):
+                        if advertise_host_capabilities(packet, dictation_enabled=bool(dictation_auth),
+                                                       usage_enabled=bool(usage_config and usage_config.enabled)):
                             initialized.set()
                     await socket.send(json.dumps(packet, ensure_ascii=False, separators=(",", ":")))
 
@@ -140,8 +151,18 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
 
 
 async def run(args):
+    usage_config = UsageConfig(
+        provider=args.usage_provider,
+        source_url=args.usage_source,
+        token_file=args.usage_token_file,
+        account_id=args.usage_account,
+        command=args.usage_command,
+        provider_name=args.usage_name,
+        codex_auth_file=args.codex_dictation_auth,
+    )
     async with bridge_server(args.port, read_token(args.token_file), args.command, args.codex_dictation_auth,
-                             args.agent_profile_state, args.agent_profile_workspace) as bridge:
+                             args.agent_profile_state, args.agent_profile_workspace,
+                             usage_config=usage_config if usage_config.enabled else None) as bridge:
         name = "ACP bridge" if args.command else "Dictation relay"
         print(f"{name} on 127.0.0.1:{bridge.sockets[0].getsockname()[1]}", flush=True)
         await bridge.serve_forever()
@@ -155,6 +176,12 @@ if __name__ == "__main__":
     parser.add_argument("--agent-profile-state", type=Path)
     parser.add_argument("--agent-profile-workspace", type=Path,
                         help="Absolute trusted workspace for images used by the agent profile tools.")
+    parser.add_argument("--usage-provider", choices=("antigravity", "codex", "http"))
+    parser.add_argument("--usage-source")
+    parser.add_argument("--usage-token-file", type=Path)
+    parser.add_argument("--usage-account")
+    parser.add_argument("--usage-command")
+    parser.add_argument("--usage-name")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.command[:1] == ["--"]:
@@ -170,6 +197,20 @@ if __name__ == "__main__":
             parser.error(str(error))
     if args.agent_profile_workspace and (not args.agent_profile_state or not args.agent_profile_workspace.is_absolute()):
         parser.error("An absolute agent profile workspace requires --agent-profile-state.")
+    usage_config = UsageConfig(
+        provider=args.usage_provider,
+        source_url=args.usage_source,
+        token_file=args.usage_token_file,
+        account_id=args.usage_account,
+        command=args.usage_command,
+        provider_name=args.usage_name,
+        codex_auth_file=args.codex_dictation_auth,
+    )
+    if usage_config.enabled:
+        try:
+            validate_usage_config(usage_config)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     try:
         asyncio.run(run(args))
     except KeyboardInterrupt:
