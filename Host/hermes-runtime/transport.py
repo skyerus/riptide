@@ -12,7 +12,9 @@ import time
 
 
 class ACPFailure(RuntimeError):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 def approval_reply(options, decision):
@@ -107,8 +109,8 @@ class ACPProcess:
             if "error" in data:
                 code = data["error"].get("code")
                 if code == -32000:
-                    raise ACPFailure("Google sign-in is required on the Antigravity host")
-                raise ACPFailure(f"Antigravity rejected {method} (ACP error {code})")
+                    raise ACPFailure("Google sign-in is required on the Antigravity host", code)
+                raise ACPFailure(f"Antigravity rejected {method} (ACP error {code})", code)
             if not isinstance(data.get("result"), dict):
                 raise ACPFailure("Antigravity returned an invalid ACP result")
             return data["result"]

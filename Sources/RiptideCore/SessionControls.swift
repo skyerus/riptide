@@ -158,6 +158,7 @@ public struct OpenedSession: Sendable {
     var acceptsImages = false
     var supportsDictation = false
     var supportsAntigravityDictation = false
+    var supportsAntigravityCall = false
     var supportsSteering = false
     var historySnapshot: ChatHistorySnapshot? = nil
 }

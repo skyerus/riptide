@@ -42,7 +42,8 @@ def rpc_id(value):
     return type(value) in (int, str)
 
 
-def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False):
+def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False,
+                                antigravity_call_enabled=False):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -54,7 +55,8 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
         metadata = capabilities["_meta"] = {}
     metadata["riptide.app/attachments"] = 1
     for key, enabled in (("riptide.app/dictation", dictation_enabled),
-                         ("riptide.app/antigravity-dictation", antigravity_dictation_enabled)):
+                         ("riptide.app/antigravity-dictation", antigravity_dictation_enabled),
+                         ("riptide.app/antigravity-call", antigravity_call_enabled)):
         if enabled:
             metadata[key] = 1
         else:
@@ -62,11 +64,10 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
     return True
 
 
-def dictation_gateway(path, home, command):
-    from antigravity_dictation import audio_tools_available
+def antigravity_gateway(path, home, command):
     from hermes_ssh_talk import TalkError, gateway_config, gateway_home
 
-    if path is None or not audio_tools_available():
+    if path is None:
         return None
     try:
         gateway = gateway_config(path)
@@ -75,6 +76,26 @@ def dictation_gateway(path, home, command):
     except (OSError, ValueError, TalkError):
         pass
     return None
+
+
+def antigravity_audio_capabilities(route):
+    if route is None:
+        return False, False
+    from antigravity_call_media import available as call_audio_available
+    from antigravity_dictation import AGY, audio_tools_available
+
+    dictation = audio_tools_available()
+    if not os.access(AGY, os.X_OK) or not call_audio_available():
+        return dictation, False
+    import subprocess
+    try:
+        gateway, _ = route
+        libraries = subprocess.run([str(gateway["python"]), "-IB", "-c",
+                                    "from importlib.util import find_spec; raise SystemExit(not (find_spec('aiortc') and find_spec('av')))"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        return dictation, libraries.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return dictation, False
 
 
 def stage_attachments(packet):
@@ -335,7 +356,8 @@ def admitted(packet, workspace, pending, session_settings=None):
 
 
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
-                profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False):
+                profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
+                antigravity_call_enabled=False):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
@@ -416,7 +438,8 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             request_id = packet.get("id")
             if rpc_id(request_id) and "method" not in packet and request_id == initialize_id:
                 if advertise_host_capabilities(packet, dictation_enabled=dictation_enabled,
-                                               antigravity_dictation_enabled=antigravity_dictation_enabled):
+                                               antigravity_dictation_enabled=antigravity_dictation_enabled,
+                                               antigravity_call_enabled=antigravity_call_enabled):
                     initialized.set()
                 line = json.dumps(packet).encode() + b"\n"
             if rpc_id(request_id) and "method" not in packet and request_id in config_requests:
@@ -539,15 +562,21 @@ if __name__ == "__main__":
         from codex_dictation import serve_ssh
         asyncio.run(serve_ssh(args.codex_dictation_auth))
         sys.exit(0)
-    if requested == "riptide-antigravity-dictation":
+    if requested in ("riptide-antigravity-dictation", "riptide-antigravity-talk"):
         try:
-            route = dictation_gateway(args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command)
-            if route is None or not Path(args.workspace).is_absolute():
+            route = antigravity_gateway(args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command)
+            dictation, call = antigravity_audio_capabilities(route)
+            is_call = requested == "riptide-antigravity-talk"
+            if route is None or not (call if is_call else dictation) or not Path(args.workspace).is_absolute():
                 raise ValueError
             gateway, profile = route
-            adapter = Path(__file__).resolve().with_name("antigravity_dictation.py")
-            os.execv(str(gateway["python"]), [str(gateway["python"]), "-IB", str(adapter), str(profile),
-                                             str(gateway["source"]), args.workspace])
+            root = Path(__file__).resolve().parent
+            adapter = root / ("antigravity_call.py" if is_call else "antigravity_dictation.py")
+            env = os.environ.copy()
+            if is_call:
+                env["OPENSSL_CONF"] = str(root / "antigravity-call-openssl.cnf")
+            os.execve(str(gateway["python"]), [str(gateway["python"]), "-IB", str(adapter), str(profile),
+                                              str(gateway["source"]), args.workspace], env)
         except (OSError, ValueError):
             print(json.dumps({"error": "disabled"}))
             sys.exit(0)
@@ -602,12 +631,14 @@ if __name__ == "__main__":
         from hermes_browser_mcp import connector
         browser_mcp = connector(python, source, home.resolve())
     try:
-        antigravity_dictation_enabled = dictation_gateway(
+        route = antigravity_gateway(
             args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command
-        ) is not None
+        )
+        antigravity_dictation_enabled, antigravity_call_enabled = antigravity_audio_capabilities(route)
         asyncio.run(serve(args.workspace, command, browser_mcp, args.attention_socket,
                           args.pairing_config, args.agent_profile_state, attention_scope,
                           dictation_enabled=bool(args.codex_dictation_auth),
-                          antigravity_dictation_enabled=antigravity_dictation_enabled))
+                          antigravity_dictation_enabled=antigravity_dictation_enabled,
+                          antigravity_call_enabled=antigravity_call_enabled))
     except (OSError, ValueError):
         parser.exit(1, "The ACP transport closed.\n")

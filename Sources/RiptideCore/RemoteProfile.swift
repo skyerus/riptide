@@ -175,6 +175,13 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    public func makeAntigravitySSHTalk(credential: String) -> (any HermesTalkCalling)? {
+        guard canUseSSHTalk, SSHDeviceIdentity(privateCredential: credential) != nil else { return nil }
+        return HermesSSHTalk {
+            sshTransport(credential: credential, command: "riptide-antigravity-talk")
+        }
+    }
+
     public var canOpenHermesGroups: Bool { kind == .hermes && sshHostFingerprint != nil }
 
     public func makeHermesGroups(credential: String) -> HermesGroupsClient? {

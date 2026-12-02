@@ -1,0 +1,11 @@
+# Scoped to the call relay. Keep DTLS hello datagrams within aiortc's BIO read limit.
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_config
+
+[ssl_config]
+system_default = media_default
+
+[media_default]
+Groups = X25519:P-256:P-384

@@ -417,6 +417,7 @@ public final class AgentChatModel {
         public fileprivate(set) var acceptsImages = false
         public fileprivate(set) var supportsDictation = false
         public fileprivate(set) var supportsAntigravityDictation = false
+        public fileprivate(set) var supportsAntigravityCall = false
         fileprivate var supportsSteering = false
         public fileprivate(set) var context: ContextUsage?
         fileprivate var contextRevision = 0
@@ -1329,6 +1330,7 @@ public final class AgentChatModel {
         chat.acceptsImages = opened.acceptsImages
         chat.supportsDictation = opened.supportsDictation
         chat.supportsAntigravityDictation = opened.supportsAntigravityDictation
+        chat.supportsAntigravityCall = opened.supportsAntigravityCall
         chat.supportsSteering = opened.supportsSteering
         chat.loaded = true
         chat.connectionLost = false
