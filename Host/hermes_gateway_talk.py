@@ -55,6 +55,15 @@ class Call:
     def voices(self):
         return self.transport.config.SUBSCRIPTION_VOICES
 
+    async def status(self):
+        self.subscription()
+        client = await self.gateway_client()
+        await client.rpc("runtime.describe", _timeout=4)
+        return {"ok": True, "voices": self.voices()}
+
+    async def poll_events(self, after):
+        return self.events(after)
+
     async def bind(self, held):
         target = await asyncio.to_thread(self.gateway.target, self.profile, self.workspace, held)
         if target is None:
@@ -306,11 +315,8 @@ async def serve(call):
                 raise TalkError("invalidRequest")
             operation = request.get("operation")
             if operation == "status" and request.keys() == {"operation"} and call.client is None:
-                call.subscription()
-                client = await call.gateway_client()
-                await client.rpc("runtime.describe", _timeout=4)
+                reply = await call.status()
                 await call.stack.aclose()
-                reply = {"ok": True, "voices": call.voices()}
             elif operation == "start" and request.keys() in (
                 {"operation", "sessionID", "sdp"}, {"operation", "sessionID", "sdp", "voice"}
             ):
@@ -318,7 +324,7 @@ async def serve(call):
                 async with asyncio.timeout(38):
                     reply = await call.start(request["sessionID"], request["sdp"], request.get("voice"))
             elif operation == "events" and request.keys() == {"operation", "after"}:
-                reply = call.events(request["after"])
+                reply = await call.poll_events(request["after"])
             else:
                 raise TalkError("invalidRequest")
             print(json.dumps(reply), flush=True)

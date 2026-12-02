@@ -19,6 +19,7 @@ from hermes_ssh_talk import TalkError, identifier, sdp
 
 SUBSCRIPTION_VOICES = ("arbor", "breeze", "cove", "ember", "juniper", "maple", "sol", "spruce", "vale")
 MAX_BRIDGE_FRAME = 512 * 1024
+OWNED_CALL = "riptide.codexVoice"
 
 
 class CodexMedia:
@@ -162,12 +163,63 @@ class CodexCall(Call):
                 await self.say("Check the Hermes chat for the status of that request.")
 
 
+class OwnedCodexCall(Call):
+    """Forward call control to the gateway that holds the paired chat's native writer."""
+
+    async def rpc(self, client, operation, **params):
+        from hermes_cli.gateway_client import GatewayRPCError
+
+        try:
+            return await client.rpc(OWNED_CALL, operation=operation, **params)
+        except GatewayRPCError as error:
+            reason = str(error)
+            if reason == "voice_subscription_required":
+                raise TalkError("subscription") from None
+            if reason == "session_busy":
+                raise TalkError("wrongChat") from None
+            raise TalkError("unavailable") from None
+
+    async def status(self):
+        client = await self.gateway_client()
+        reply = await self.rpc(client, "status", _timeout=4)
+        return {"ok": True, "voices": reply["voices"]}
+
+    async def start(self, held, offer, voice=None):
+        if self.client is not None or not identifier(held) or not sdp(offer):
+            raise TalkError("invalidRequest")
+        await self.bind(held)
+        reply = await self.rpc(self.client, "start", session_id=self.target, sdp=offer, voice=voice, _timeout=36)
+        if not sdp(reply.get("sdp")):
+            raise TalkError("invalidReply")
+        return {"ok": True, "sdp": reply["sdp"]}
+
+    async def poll_events(self, after):
+        if self.target is None or type(after) is not int or after < 0:
+            raise TalkError("invalidRequest")
+        reply = await self.rpc(self.client, "events", session_id=self.target, after=after, _timeout=4)
+        return {"ok": True, "cursor": reply["cursor"], "events": reply["events"]}
+
+    async def close(self):
+        try:
+            if self.target is not None:
+                with suppress(TalkError, OSError, TimeoutError):
+                    await self.rpc(self.client, "stop", session_id=self.target, _timeout=5)
+        finally:
+            await super().close()
+
+
 def main():
-    profile, source, binary, auth, workspace = map(Path, sys.argv[1:])
+    owned = sys.argv[1:2] == ["--owner-app-server"]
+    if owned:
+        profile, source, workspace = map(Path, sys.argv[2:])
+    else:
+        profile, source, binary, auth, workspace = map(Path, sys.argv[1:])
     os.environ["HERMES_HOME"] = str(profile)
     sys.path.insert(1, str(source))
     try:
-        asyncio.run(serve(CodexCall(profile, workspace, auth, Gateway(), binary)))
+        call = (OwnedCodexCall(profile, workspace, None, Gateway(), None) if owned
+                else CodexCall(profile, workspace, auth, Gateway(), binary))
+        asyncio.run(serve(call))
     except BrokenPipeError:
         pass
     except TalkError as error:

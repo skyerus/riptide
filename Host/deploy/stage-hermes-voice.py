@@ -94,19 +94,25 @@ def main():
     parser.add_argument("--hermes-python", type=Path, required=True)
     parser.add_argument("--hermes", type=Path, help="Installed Hermes launcher for --all-pairings.")
     parser.add_argument("--hermes-home", type=Path, help="Root Hermes home for --all-pairings.")
-    parser.add_argument("--codex-auth", type=Path, required=True)
-    parser.add_argument("--codex-voice", type=Path, required=True, help="Binary built by Host/codex-voice/build.py.")
+    parser.add_argument("--codex-auth", type=Path)
+    call = parser.add_mutually_exclusive_group(required=True)
+    call.add_argument("--codex-voice", type=Path, help="Binary built by Host/codex-voice/build.py.")
+    call.add_argument("--owner-app-server", action="store_true", help="Use the selected Hermes chat's Codex app-server.")
     args = parser.parse_args()
     try:
-        require(all(path.is_absolute() for path in (args.authorized_keys, args.releases_dir, args.state_dir,
-                    args.hermes_source, args.hermes_python, args.codex_auth, args.codex_voice)), "Use absolute deployment paths.")
+        paths = [args.authorized_keys, args.releases_dir, args.state_dir, args.hermes_source, args.hermes_python]
+        if not args.owner_app_server:
+            require(args.codex_auth is not None, "Use --codex-auth with --codex-voice.")
+            paths += [args.codex_auth, args.codex_voice]
+        require(all(path.is_absolute() for path in paths), "Use absolute deployment paths.")
         require(re.fullmatch(r"[a-f0-9]{40}", args.revision), "Use the full Riptide Git revision.")
         require(git("-C", str(args.hermes_source), "rev-parse", "HEAD").decode().strip() == HERMES_REVISION,
                 "Verify the canonical voice calls against this Hermes revision before activating.")
         require(os.access(args.hermes_python, os.X_OK), "Use the existing Hermes managed Python executable.")
-        data, auth_mode = read_owned(args.codex_auth)
-        require(data and auth_mode == 0o600 and json.loads(data).get("auth_mode") == "chatgpt",
-                "Use the existing mode-0600 Codex subscription credential file.")
+        if not args.owner_app_server:
+            data, auth_mode = read_owned(args.codex_auth)
+            require(data and auth_mode == 0o600 and json.loads(data).get("auth_mode") == "chatgpt",
+                    "Use the existing mode-0600 Codex subscription credential file.")
         if args.all_pairings:
             require(args.hermes is not None and args.hermes.is_absolute() and os.access(args.hermes, os.X_OK)
                     and args.hermes_home is not None and args.hermes_home.is_absolute(),
@@ -128,12 +134,15 @@ def main():
         private_dir(args.state_dir)
         release = args.state_dir / args.revision
         private_dir(release)
-        voice = stage_binary(args.codex_voice, release)
         config = release / config_name
         payload = {"gateway": {name: str(path) for name, path in {
             "home": home, "source": args.hermes_source, "python": args.hermes_python,
-            "codex_voice": voice, "auth": args.codex_auth,
         }.items()}}
+        if args.owner_app_server:
+            payload["gateway"]["owner_app_server"] = True
+        else:
+            voice = stage_binary(args.codex_voice, release)
+            payload["gateway"].update(codex_voice=str(voice), auth=str(args.codex_auth))
         if args.all_pairings:
             payload["gateway"]["hermes"] = str(args.hermes)
         content = (json.dumps(payload, sort_keys=True) + "\n").encode()

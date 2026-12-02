@@ -47,16 +47,21 @@ def gateway_config(path):
         raise TalkError("disabled")
     if "gateway" not in config:
         return None
-    names = {"home", "source", "python", "auth"}
-    layouts = [names | {media} | scope for media in ("talk", "codex_voice")
+    names = {"home", "source", "python"}
+    layouts = [names | {media, "auth"} | scope for media in ("talk", "codex_voice")
                for scope in (set(), {"hermes"})]
     gateway = config["gateway"]
-    if (set(config) != {"gateway"} or not isinstance(gateway, dict)
-            or set(gateway) not in layouts):
+    if set(config) != {"gateway"} or not isinstance(gateway, dict):
         raise TalkError("disabled")
-    paths = {name: Path(value) for name, value in gateway.items()}
+    owned = gateway.get("owner_app_server") is True
+    path_names = set(gateway) - {"owner_app_server"} if owned else set(gateway)
+    if path_names not in ([names, names | {"hermes"}] if owned else layouts):
+        raise TalkError("disabled")
+    paths = {name: Path(gateway[name]) for name in path_names}
     if not all(path.is_absolute() for path in paths.values()):
         raise TalkError("disabled")
+    if owned:
+        paths["owner_app_server"] = True
     return paths
 
 
@@ -235,6 +240,10 @@ def serve(path, *, home=None, workspace=None, command=()):
                 python = gateway["python"]
                 if workspace is None or not Path(workspace).is_absolute() or not os.access(python, os.X_OK):
                     raise TalkError("disabled")
+                if gateway.get("owner_app_server"):
+                    adapter = Path(__file__).resolve().with_name("hermes_codex_voice.py")
+                    os.execv(str(python), [str(python), "-IB", str(adapter), "--owner-app-server",
+                                          str(profile), str(gateway["source"]), workspace])
                 if "codex_voice" in gateway:
                     adapter = Path(__file__).resolve().with_name("hermes_codex_voice.py")
                     media = gateway["codex_voice"]
