@@ -6,6 +6,7 @@ actor HermesSSHTalk: HermesTalkCalling {
     private var started = false
     private var polling = false
     private var closed = false
+    private var chatReplyPlayback = false
     private var events = HermesTalkEvents()
 
     init(connect: @escaping @Sendable () -> SSHACPTransport?) {
@@ -26,6 +27,7 @@ actor HermesSSHTalk: HermesTalkCalling {
             let reply = try await Self.exchange(.object(params), over: transport, timeout: .seconds(44))
             guard !closed else { throw NativeVoiceError.expired }
             let answer = try NativeVoiceHTTP.checkedSDP(reply["sdp"]?.string)
+            chatReplyPlayback = reply["playback"] == "chatReplies"
             started = true
             return answer
         } catch {
@@ -33,6 +35,8 @@ actor HermesSSHTalk: HermesTalkCalling {
             throw error
         }
     }
+
+    func playsOnlyChatReplies() async -> Bool { chatReplyPlayback }
 
     func poll() async throws -> HermesTalkVoice.Activity? {
         guard !closed, started, !polling, let transport else { throw NativeVoiceError.expired }

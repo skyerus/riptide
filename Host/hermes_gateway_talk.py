@@ -28,10 +28,8 @@ class Call:
         self.event_cursor = 0
         self.activity = deque(maxlen=256)
         self.recent = deque(maxlen=12)
-        self.user_delta = ""
-        self.user_end = None
-        self.last_submitted = None
-        self.submitted_through = None
+        self.open_turns = {}
+        self.finished_turns = deque(maxlen=256)
         self.work = None
         self.reader = self.drain = None
 
@@ -71,13 +69,10 @@ class Call:
         self.target = target
         self.drain = asyncio.create_task(self.drain_gateway())
         instructions = (
-            "You are Hermes speaking with the user in their open chat. The chat agent reads the conversation, "
-            "uses tools and owns approvals. Use client delegation for requests about previous messages or work, "
-            "for actions, and whenever the agent's knowledge or reasoning would help. "
-            "Wait for the chat agent's answer and use it as the source for your spoken reply. "
-            "Direct the user to the chat when approval is required. Keep speech brief and natural. "
-            "You can handle self-contained small talk or repeat something already said in this call. "
-            "Stop speaking when interrupted."
+            "You are the voice of the Hermes agent in the user's open chat. The client sends each "
+            "completed utterance to that chat, where Hermes can read earlier messages and use tools. "
+            "Wait silently for a message on the speakable channel and speak that reply. "
+            "Stop speaking when the user interrupts."
         )
         config = self.transport.config.LiveConfig(auth_mode="subscription", voice=voice or "")
         rt = self.transport.events
@@ -86,7 +81,7 @@ class Call:
         media = await self.transport.negotiate(offer, setup, auth, config)
         self.session = await self.transport.open_session(media)
         self.reader = asyncio.create_task(self.listen())
-        return {"ok": True, "sdp": media.answer_sdp}
+        return {"ok": True, "sdp": media.answer_sdp, "playback": "chatReplies"}
 
     async def drain_gateway(self):
         while True:
@@ -112,82 +107,67 @@ class Call:
                 "events": [event for event in self.activity if event["sequence"] > after]}
 
     def transcript(self, event):
-        rt = self.transport.events
+        role = str(event.role)
+        if event.final and event.item_id is not None:
+            identity = (role, event.item_id)
+            if identity in self.finished_turns:
+                return None
+            self.finished_turns.append(identity)
+        text = event.text.strip() if event.final else event.text
+        # Frameless transcript items each have their own IDs. The final turn has a
+        # different ID and can arrive after the other speaker has already started.
+        if text:
+            turn = self.open_turns.setdefault(role, f"voice-turn-{self.event_cursor + 1}")
+            self.emit("transcript", role=role, text=text[:4000], final=event.final, item_id=turn)
         if event.final:
-            self.recent.append((str(event.role), event.text[-1500:]))
-        if event.role is rt.TranscriptRole.ASSISTANT:
-            return
-        if (event.end_ms is not None and self.submitted_through is not None
-                and event.end_ms <= self.submitted_through):
-            return
-        if event.start_ms is not None and self.user_end is not None and event.start_ms > self.user_end + 1800:
-            self.user_delta = ""
-        self.user_end = event.end_ms if event.end_ms is not None else self.user_end
-        if not event.final:
-            # The subscription wire emits input transcript items as successive text chunks.
-            # An assistant backchannel can arrive between chunks of the same user utterance.
-            self.user_delta = (self.user_delta + event.text)[-4000:]
-        elif not self.user_delta and event.text.strip() != self.last_submitted:
-            self.user_delta = event.text[-4000:]
-        elif self.user_delta and event.text.strip().startswith(self.user_delta.strip()):
-            self.user_delta = event.text[-4000:]
+            turn = self.open_turns.pop(role, None)
+            if text:
+                return event.item_id or turn, text[:4000]
+        return None
 
     async def listen(self):
         rt = self.transport.events
         try:
             async for event in self.session:
                 if isinstance(event, rt.Transcript):
-                    self.transcript(event)
-                    if event.text:
-                        self.emit("transcript", role=str(event.role), text=event.text[:4000],
-                                  final=event.final, item_id=event.item_id)
-                elif isinstance(event, rt.DelegationRequested):
-                    if self.work is not None and not self.work.done():
-                        await self.speak(event.delegation_id, "Hermes is already working in this chat. Wait for the result, or send a follow-up in the chat.")
-                    else:
-                        self.work = asyncio.create_task(self.delegate(event))
+                    completed = self.transcript(event)
+                    if completed is None:
+                        continue
+                    turn, text = completed
+                    if event.role is rt.TranscriptRole.USER:
+                        # A completed user turn is the input. Delegation is optional on the
+                        # provider wire and must never cause the same utterance to run twice.
+                        if self.work is None or self.work.done():
+                            context = "\n".join(f"{role}: {value}" for role, value in self.recent)[-5500:]
+                            self.work = asyncio.create_task(self.submit_utterance(turn, text, context))
+                        else:
+                            await self.transport.speak_final("I'm still working on your previous request. You can follow up in chat.")
+                    self.recent.append((str(event.role), text[-1500:]))
                 elif isinstance(event, (rt.ProviderFailure, rt.SessionTerminated)):
                     break
         except (OSError, ValueError, rt.RealtimeSessionError):
             pass
         self.emit("error")
 
-    async def speak(self, delegation, text):
-        rt = self.transport.events
-        await self.session.send([rt.SubmitDelegationResult(delegation, text[:4800], kind="commentary")])
-
-    async def delegate(self, event):
+    async def submit_utterance(self, turn, text, context):
         rt = self.transport.events
         try:
-            spoken = (event.prompt or "").strip()
-            if not spoken and not self.user_delta.strip():
-                await asyncio.sleep(0.35)  # The provider can announce delegation before the transcript item.
-            # Frameless subscription delegation can carry the provider's full user transcript.
-            text = (spoken or self.user_delta.strip())[:4000]
-            self.user_delta = ""
-            if not text:
-                await self.speak(event.delegation_id, "I missed the request. Could you say it again?")
-                return
-            self.last_submitted = text
-            self.submitted_through = event.offset_ms if event.offset_ms is not None else self.user_end
-            context = "\n".join(f"{role}: {value}" for role, value in self.recent)[-5500:]
-            key = sha256(f"{self.session.session_id}\0{event.delegation_id}".encode()).hexdigest()
+            key = sha256(f"{self.session.session_id}\0{turn}".encode()).hexdigest()
             receipt = await self.client.rpc("prompt.submit", session_id=self.target, input_id=f"riptide-voice-{key}",
                                             text=text, surface="voice-live", voice_context=context, queued=True)
             if receipt.get("ref", {}).get("session_id") != self.target or not identifier(receipt.get("admission_id")):
                 raise TalkError("invalidReply")
             self.emit("operation", pending=True)
             reply = await self.result(receipt["admission_id"])
-            if reply is not None:
-                await self.transport.speak_final(reply)
-            else:
-                await self.speak(event.delegation_id, "Hermes finished without a spoken reply. You can check the chat for details.")
+            if reply and len(reply.encode("utf-8")) > MAX_SPOKEN_REPLY_BYTES:
+                reply = "I've put the full answer in the chat."
+            await self.transport.speak_final(reply or "Check the chat for the result of that request.")
             self.emit("operation", pending=False)
             self.emit("result")
         except (OSError, ValueError, TimeoutError, TalkError, rt.RealtimeSessionError):
             self.emit("operation", pending=False)
             with suppress(rt.RealtimeSessionError, OSError):
-                await self.speak(event.delegation_id, "Check the Hermes chat for the status of that request.")
+                await self.transport.speak_final("Check the Hermes chat for the status of that request.")
 
     async def result(self, admission):
         async with asyncio.timeout(600):
@@ -247,6 +227,61 @@ class Gateway:
         return None
 
 
+class ChatReplySideband:
+    """Keep the transcript aligned with the audio the phone is allowed to play."""
+
+    def __init__(self, socket):
+        self.socket = socket
+        self.reply_start = None
+        self.reply_text = ""
+
+    @property
+    def final_usage(self):
+        return self.socket.final_usage
+
+    async def send_json(self, frame):
+        await self.socket.send_json(frame)
+
+    async def close(self):
+        await self.socket.close()
+
+    async def __aiter__(self):
+        async for frame in self.socket:
+            kind = frame.get("type")
+            turn = frame.get("turn")
+            turn = turn if isinstance(turn, dict) else {}
+            if kind == "turn.created" and turn.get("role") == "user":
+                self.reply_start = None
+                self.reply_text = ""
+            elif kind == "session.context.appended" and type(frame.get("end_ms")) is int and frame["end_ms"] >= 0:
+                # The adapter sends only speakable appends. The provider broadcasts
+                # their media offset to the data channel as well as the sideband.
+                if self.reply_start is None:
+                    self.reply_start = frame["end_ms"]
+            elif kind in ("output_transcript.added", "session.output_transcript.delta"):
+                item = frame.get("item") if kind == "output_transcript.added" else frame
+                if not isinstance(item, dict):
+                    continue
+                end = item.get("end_ms")
+                if self.reply_start is None or type(end) is int and end <= self.reply_start:
+                    continue
+                text = item.get("text" if kind == "output_transcript.added" else "delta")
+                if isinstance(text, str):
+                    self.reply_text = (self.reply_text + text)[:4000]
+            elif kind == "turn.done" and turn.get("role") == "assistant":
+                end = turn.get("end_ms")
+                if self.reply_start is None or type(end) is int and end <= self.reply_start:
+                    continue
+                start = turn.get("start_ms")
+                if type(start) is not int or start < self.reply_start:
+                    # A speakable append can be spoken inside a turn that started
+                    # before the append. Its final text includes the muted prefix.
+                    frame = {**frame, "turn": {**turn, "transcript": self.reply_text}}
+                self.reply_start = None
+                self.reply_text = ""
+            yield frame
+
+
 class Transport:
     def __init__(self):
         import talk_auth
@@ -271,7 +306,7 @@ class Transport:
             await sideband.open(url=media.sideband_url, headers=media.request_headers)
             sideband.session_id = media.session_id
             session = self.session_type(auth=media.auth, config=media.config)
-            session.attach_transport(sideband, media.setup, session_id=media.session_id, media=False)
+            session.attach_transport(ChatReplySideband(sideband), media.setup, session_id=media.session_id, media=False)
         except BaseException:
             await sideband.close()
             raise

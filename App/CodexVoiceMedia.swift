@@ -43,6 +43,7 @@ final class CodexVoiceMedia: NSObject {
     private var peer: RTCPeerConnection?
     private var disconnectDeadline: Task<Void, Never>?
     private var microphone: RTCAudioTrack?
+    private var playbackAllowed: Bool?
     private var channel: RTCDataChannel?
     private var audioDisabled = false
     private var previousAudioConfiguration: RTCAudioSessionConfiguration?
@@ -137,9 +138,22 @@ final class CodexVoiceMedia: NSObject {
     func accept(_ answer: String) async throws {
         guard let peer, peer.remoteDescription == nil else { throw VoiceMediaError.setup }
         try await peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answer))
+        applyPlaybackAllowance()
     }
 
     func setMuted(_ muted: Bool) { microphone?.isEnabled = !muted }
+
+    func setPlaybackAllowed(_ allowed: Bool) {
+        playbackAllowed = allowed
+        applyPlaybackAllowance()
+    }
+
+    private func applyPlaybackAllowance() {
+        guard let playbackAllowed else { return }
+        for receiver in peer?.receivers ?? [] {
+            (receiver.track as? RTCAudioTrack)?.source.volume = playbackAllowed ? 1 : 0
+        }
+    }
 
     func send(_ data: Data) {
         guard let channel, channel.readyState == .open, channel.bufferedAmount < 128 * 1024 else { return }
@@ -219,6 +233,10 @@ extension CodexVoiceMedia: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
+
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams: [RTCMediaStream]) {
+        Task { @MainActor [weak self] in self?.applyPlaybackAllowance() }
+    }
 }
 
 enum VoiceMediaError: LocalizedError {
