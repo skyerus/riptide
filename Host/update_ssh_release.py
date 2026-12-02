@@ -21,7 +21,8 @@ HOST = Path(__file__).resolve().parent
 PAYLOAD = ("ssh_acp.py", "hermes_screen.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
            "antigravity_call.py", "antigravity_call_media.py", "agent_usage.py",
            "attention_relay.py", "hermes_attention.py", "hermes_reply_feed.py", "hermes_pairing.py", "hermes_ssh_talk.py",
-           "agent_pairing_mcp.py", "agent_profile.py", "mcp_stdio.py", "ssh_pairing_files.py", "hermes_chrome_profile.py", "hermes_gateway_talk.py")
+           "agent_pairing_mcp.py", "agent_profile.py", "mcp_stdio.py", "ssh_pairing_files.py", "hermes_chrome_profile.py",
+           "hermes_gateway_talk.py", "hermes_codex_voice.py")
 RESOURCES = ("hermes-browser-handoff/SKILL.md", "antigravity-call-openssl.cnf")
 
 

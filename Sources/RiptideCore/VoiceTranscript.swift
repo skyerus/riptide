@@ -81,3 +81,70 @@ extension VoiceTranscript {
         }
     }
 }
+
+/// Uses the subscription call's media events to keep its remote audio quiet until a chat reply arrives.
+public struct VoiceReplyPlayback {
+    public enum Change: Equatable { case play, stop, finish }
+
+    private var replyStart: Int?
+    private var replyText = ""
+    private var playing = false
+    private var transcript = VoiceTranscript()
+
+    public init() {}
+
+    public var lines: [VoiceTranscriptLine] {
+        let partial = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return partial.isEmpty ? transcript.lines : transcript.lines + [.init(role: .assistant, text: partial)]
+    }
+
+    public mutating func accept(_ data: Data) -> Change? {
+        guard let event = try? JSONDecoder().decode(JSON.self, from: data) else { return nil }
+        let turn = event["turn"]
+        switch event["type"]?.string {
+        case "turn.created" where turn?["role"] == "user":
+            transcript.append(role: .assistant, text: replyText, final: true)
+            replyText = ""
+            replyStart = nil
+            playing = false
+            return .stop
+        case "session.context.appended":
+            guard let offset = event["end_ms"]?.integer, offset >= 0 else { return nil }
+            replyStart = replyStart ?? offset
+            return nil
+        case "turn.created" where turn?["role"] == "assistant":
+            guard let replyStart, let start = turn?["start_ms"]?.integer, start >= replyStart else { return nil }
+            return beginPlayback()
+        case "output_transcript.added", "session.output_transcript.delta":
+            let item = event["item"] ?? event
+            let start = (event["start_ms"] ?? item["start_ms"])?.integer
+            let end = (event["end_ms"] ?? item["end_ms"])?.integer
+            guard let replyStart, start.map({ $0 >= replyStart }) ?? (end.map { $0 > replyStart } ?? false),
+                  let text = (item["text"] ?? item["delta"])?.string else { return nil }
+            replyText += text.prefix(max(0, 16_000 - replyText.count))
+            return beginPlayback()
+        case "turn.done" where turn?["role"] == "user":
+            if let text = turn?["transcript"]?.string {
+                transcript.append(role: .user, text: text, itemID: turn?["id"]?.string, final: true)
+            }
+            return nil
+        case "turn.done" where turn?["role"] == "assistant":
+            guard let replyStart, let end = turn?["end_ms"]?.integer, end > replyStart else { return nil }
+            let text = turn?["start_ms"]?.integer.map { $0 >= replyStart } == true
+                ? turn?["transcript"]?.string ?? replyText : replyText
+            transcript.append(role: .assistant, text: text, itemID: turn?["id"]?.string, final: true)
+            replyText = ""
+            self.replyStart = nil
+            playing = false
+            return .finish
+        default:
+            return nil
+        }
+    }
+
+    private mutating func beginPlayback() -> Change? {
+        guard !playing else { return nil }
+        playing = true
+        return .play
+    }
+}

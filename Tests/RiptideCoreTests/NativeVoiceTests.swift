@@ -4,6 +4,44 @@ import Testing
 @testable import RiptideCore
 
 struct NativeVoiceTests {
+    @Test func chatReplyPlaybackWaitsForTheSpeakableAppendAndStopsOnInterruption() {
+        var playback = VoiceReplyPlayback()
+        func event(_ value: String) -> Data { Data(value.utf8) }
+        let userStarts = event(#"{"type":"turn.created","turn":{"role":"user"}}"#)
+        let earlyReply = event(#"{"type":"turn.done","turn":{"role":"assistant","end_ms":400}}"#)
+        let chatReplyArrives = event(#"{"type":"session.context.appended","end_ms":600}"#)
+        let chatReplyStarts = event(#"{"type":"turn.created","turn":{"role":"assistant","start_ms":600}}"#)
+        let chatReplyEnds = event(#"{"type":"turn.done","turn":{"role":"assistant","end_ms":2000}}"#)
+
+        #expect(playback.accept(userStarts) == .stop)
+        #expect(playback.accept(earlyReply) == nil)
+        #expect(playback.accept(chatReplyArrives) == nil)
+        #expect(playback.accept(earlyReply) == nil)
+        #expect(playback.accept(chatReplyStarts) == .play)
+        #expect(playback.accept(chatReplyEnds) == .finish)
+        #expect(playback.accept(chatReplyArrives) == nil)
+        #expect(playback.accept(chatReplyStarts) == .play)
+        #expect(playback.accept(userStarts) == .stop)
+        #expect(playback.accept(chatReplyEnds) == nil)
+    }
+
+    @Test func nativeCallTranscriptKeepsThePlayedPortionOfAMergedVoiceTurn() {
+        var playback = VoiceReplyPlayback()
+        for frame in [
+            #"{"type":"turn.done","turn":{"role":"user","id":"question","transcript":"What did we decide?"}}"#,
+            #"{"type":"output_transcript.added","item":{"text":"I don't have the context.","end_ms":500}}"#,
+            #"{"type":"session.context.appended","end_ms":600}"#,
+            #"{"type":"output_transcript.added","item":{"text":" the context."},"start_ms":400,"end_ms":600}"#,
+            #"{"type":"output_transcript.added","item":{"text":" We chose"},"start_ms":600,"end_ms":800}"#,
+            #"{"type":"output_transcript.added","item":{"text":" Friday."},"start_ms":800,"end_ms":1000}"#,
+            #"{"type":"turn.done","turn":{"role":"assistant","id":"answer","start_ms":300,"end_ms":1200,"transcript":"I don't have the context. We chose Friday."}}"#,
+        ] {
+            _ = playback.accept(Data(frame.utf8))
+        }
+        #expect(playback.lines == [.init(role: .user, text: "What did we decide?"),
+                                   .init(role: .assistant, text: "We chose Friday.")])
+    }
+
     @Test func antigravityDictationUsesTheSavedChatAndReturnsAnUnsentDraft() async throws {
         let recording = Data("fixture recording".utf8)
         let relay = AntigravityDictation(sessionID: "existing-hermes-chat") {

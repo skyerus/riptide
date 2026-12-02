@@ -198,6 +198,8 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     @ObservationIgnored private var media: CodexVoiceMedia?
     @ObservationIgnored private var deadline: Task<Void, Never>?
     @ObservationIgnored private var hermesEvents = HermesLiveEvents()
+    @ObservationIgnored private var replyPlayback: VoiceReplyPlayback?
+    @ObservationIgnored private var playbackTail: Task<Void, Never>?
     @ObservationIgnored private var delegating = false
 
     var connected: Bool { connectedAt != nil && !finished }
@@ -285,6 +287,10 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
                 let offer = try await peer.offer(listenOnly: listenOnly)
                 try checkCurrent()
                 let answer = try await talk.answer(offer: offer, sessionID: chatID, voice: voice)
+                if await talk.playsOnlyChatReplies() {
+                    replyPlayback = VoiceReplyPlayback()
+                    peer.setPlaybackAllowed(false)
+                }
                 try checkCurrent()
                 try await peer.accept(answer)
                 while !finished {
@@ -368,7 +374,8 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
         guard !finished else { return }
         let record = connectedInstant.map { start in
             ChatCallRecord(id: id, chat: locator, anchor: .acpMessages(model.messageCount(in: chatID)),
-                           endedAt: .now, duration: start.duration(to: clock.now).secondsValue, transcript: transcript.lines)
+                           endedAt: .now, duration: start.duration(to: clock.now).secondsValue,
+                           transcript: replyPlayback?.lines ?? transcript.lines)
         }
         let startup = self.startup
         let drainTalk: Bool
@@ -380,6 +387,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
         if !drainTalk { startup?.cancel() }
         model.setVoiceConnectionInUse(false)
         deadline?.cancel()
+        playbackTail?.cancel()
         if case .hermes = link { media?.send(HermesLiveEvents.closeFrame()) }
         media?.close()
         media = nil
@@ -405,7 +413,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
                 if drainTalk { await startup?.value }
                 let lines = await talk.end()
                 if var record {
-                    if !lines.isEmpty {
+                    if record.transcript.isEmpty && !lines.isEmpty {
                         record.transcript = lines
                         workspace?.calls.save(record)
                     }
@@ -449,7 +457,24 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     }
 
     private func receiveHermes(_ data: Data) {
-        guard case .hermes = link, !finished else { return }
+        guard !finished else { return }
+        if let change = replyPlayback?.accept(data) {
+            playbackTail?.cancel()
+            switch change {
+            case .play:
+                media?.setPlaybackAllowed(true)
+            case .stop:
+                media?.setPlaybackAllowed(false)
+            case .finish:
+                // The data channel can finish the turn before WebRTC plays the buffered audio.
+                playbackTail = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                    self?.media?.setPlaybackAllowed(false)
+                }
+            }
+        }
+        guard case .hermes = link else { return }
         transcript.acceptHermesMedia(data, listening: connected && audioControlsEnabled && !muted)
         switch hermesEvents.accept(data, listening: connected && audioControlsEnabled && !muted) {
         case .closed:

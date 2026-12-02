@@ -55,12 +55,7 @@ class Call:
     def voices(self):
         return self.transport.config.SUBSCRIPTION_VOICES
 
-    async def start(self, held, offer, voice=None):
-        if self.client is not None or not identifier(held) or not sdp(offer):
-            raise TalkError("invalidRequest")
-        if voice is not None and voice not in self.voices():
-            raise TalkError("invalidRequest")
-        auth = self.subscription()
+    async def bind(self, held):
         target = await asyncio.to_thread(self.gateway.target, self.profile, self.workspace, held)
         if target is None:
             raise TalkError("wrongChat")
@@ -70,6 +65,14 @@ class Call:
             raise TalkError("wrongChat")
         self.target = target
         self.drain = asyncio.create_task(self.drain_gateway())
+
+    async def start(self, held, offer, voice=None):
+        if self.client is not None or not identifier(held) or not sdp(offer):
+            raise TalkError("invalidRequest")
+        if voice is not None and voice not in self.voices():
+            raise TalkError("invalidRequest")
+        auth = self.subscription()
+        await self.bind(held)
         instructions = (
             "You are Hermes speaking with the user in their open chat. The chat agent reads the conversation, "
             "uses tools and owns approvals. Use client delegation for requests about previous messages or work, "
