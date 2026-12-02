@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from pathlib import Path
 import shlex
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from antigravity_dictation import PYTHON, DictationTerminal
+from antigravity_dictation import ONBOARDING_HELPER, PYTHON, DictationTerminal
 
 
 FIXTURE = r'''
@@ -115,3 +116,26 @@ class AntigravityDictationSettingsTests(unittest.IsolatedAsyncioTestCase):
                 proc = await asyncio.create_subprocess_exec(*argv, str(draft))
                 self.assertEqual(await asyncio.wait_for(proc.wait(), 4), 0)
             self.assertEqual(received, [b"Spoken draft from helper"])
+
+    async def test_onboarding_helper_marks_consumer_onboarding_complete(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            cache = home / ".gemini" / "antigravity-cli" / "cache"
+            cache.mkdir(parents=True)
+            onboarding = cache / "onboarding.json"
+            onboarding.write_text(json.dumps({
+                "consumerOnboardingComplete": False,
+                "enterpriseOnboardingComplete": False,
+                "onboardingComplete": False,
+            }), encoding="utf-8")
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-IBc", ONBOARDING_HELPER,
+                env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+            )
+            self.assertEqual(await asyncio.wait_for(proc.wait(), 4), 0)
+            self.assertEqual(json.loads(onboarding.read_text(encoding="utf-8")), {
+                "consumerOnboardingComplete": True,
+                "enterpriseOnboardingComplete": False,
+                "onboardingComplete": True,
+            })
+            self.assertEqual(stat.S_IMODE(onboarding.stat().st_mode), 0o600)

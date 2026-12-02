@@ -17,7 +17,7 @@ import tempfile
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from antigravity_dictation import ACCOUNT, AGY, RUN_TERMINAL, RUNUSER, DictationTerminal, stop_process
+from antigravity_dictation import ACCOUNT, AGY, RUN_TERMINAL, RUNUSER, DictationTerminal, ensure_onboarding, stop_process
 from antigravity_call_media import CallMedia, available as audio_available
 from hermes_gateway_talk import Call, Gateway, serve
 from hermes_ssh_talk import TalkError, identifier, sdp
@@ -183,6 +183,7 @@ class GoogleCall(Call):
         relay = directory / "hermes.sock"
         write_agent(directory, "/usr/bin/python3", str(Path(__file__).resolve()), relay)
         await self.confirm_google_sign_in(directory)
+        await ensure_onboarding(directory)
         # A second MCP server could present actions outside the bound Hermes chat.
         if json.loads(await self.cli_output(directory, "plugin", "list", "--json")) != []:
             raise TalkError("disabled")

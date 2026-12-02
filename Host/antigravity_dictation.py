@@ -42,6 +42,28 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as relay:
     relay.connect(sys.argv[1])
     relay.sendall(data)
 """
+ONBOARDING_HELPER = """import json, os
+from pathlib import Path
+path = Path.home() / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+path.parent.mkdir(parents=True, exist_ok=True)
+data = {}
+try:
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(loaded, dict):
+        data = loaded
+except (FileNotFoundError, ValueError):
+    pass
+if data.get("onboardingComplete") is True and data.get("consumerOnboardingComplete") is True:
+    raise SystemExit(0)
+data["consumerOnboardingComplete"] = True
+data.setdefault("enterpriseOnboardingComplete", False)
+data["onboardingComplete"] = True
+tmp = path.with_name(f".onboarding.{os.getpid()}.tmp")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2)
+os.replace(tmp, path)
+"""
 
 
 class DictationFailure(Exception):
@@ -91,6 +113,21 @@ async def stop_process(process):
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
+
+
+async def ensure_onboarding(directory):
+    process = await asyncio.create_subprocess_exec(
+        *RUNUSER, PYTHON, "-IBc", ONBOARDING_HELPER,
+        cwd=directory, start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+    )
+    try:
+        await asyncio.wait_for(process.wait(), 5)
+        if process.returncode:
+            raise DictationFailure("unavailable")
+    finally:
+        await stop_process(process)
 
 
 async def decode_audio(audio, directory):
@@ -262,6 +299,7 @@ async def transcribe(audio):
             path = Path(temp)
             os.chown(path, -1, account.pw_gid)
             path.chmod(0o750)
+            await ensure_onboarding(path)
             pcm = await decode_audio(audio, path)
             return await DictationTerminal(path, account.pw_uid, account.pw_gid).capture(pcm)
 
