@@ -13,7 +13,7 @@
              if captured is not None:
 --- a/agent/conversation_loop.py
 +++ b/agent/conversation_loop.py
-@@ -1595,6 +1595,9 @@
+@@ -1595,4 +1595,7 @@
      if block_message:
          s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
          return _finalize_from_state(agent, s)
@@ -21,8 +21,6 @@
 +    if (selected_result := run_selected_turn(agent, s)) is not None:
 +        return selected_result
      return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
- 
- 
 --- a/gateway/session_busy_controls.py
 +++ b/gateway/session_busy_controls.py
 @@ -34,6 +34,9 @@
