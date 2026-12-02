@@ -30,6 +30,7 @@ class Fixture:
         self.execution_runtime = execution_runtime
         self.runtime = "codex_app_server"
         self.model = "atlas"
+        self.antigravity_model = "gemini-4-neon"
         self.history = [
             self.chunk("fixture-history", history_text),
         ]
@@ -66,7 +67,13 @@ class Fixture:
                            {"value": "codex_app_server", "name": "Codex"},
                            {"value": "antigravity_acp", "name": "Google Antigravity"},
                        ]}
-            return [runtime, model] if self.runtime == "codex_app_server" else [runtime]
+            if self.runtime == "antigravity_acp":
+                model = {"id": "antigravity_model", "type": "select", "category": "model", "name": "Model",
+                         "currentValue": self.antigravity_model, "options": [
+                             {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                             {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                         ]}
+            return [runtime, model]
         if not self.composer_controls:
             return []
         return [
@@ -141,6 +148,8 @@ class Fixture:
                         self.runtime = value
                     elif config_id == "fixture_model" and self.runtime == "codex_app_server" and value in {"atlas", "mini"}:
                         self.model = value
+                    elif config_id == "antigravity_model" and self.runtime == "antigravity_acp" and value in {"gemini-4-neon", "gemini-4-carbon"}:
+                        self.antigravity_model = value
                     else:
                         await send(self.error(request_id, "Expected a setting supported by the active runtime."))
                         continue

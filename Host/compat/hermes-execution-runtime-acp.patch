@@ -27,8 +27,8 @@
          # three. Refused before authorization or any read: nothing is written or deferred.
          raise AuthorityRefusal('use_session_mutation_model')
      allowed = {'session_id', 'profile', 'key'} | ({'value'} if write else set())
-+    from agent.riptide_execution.owner import CONFIG_ID, runtime_config
-+    if params.get('key') == CONFIG_ID and not set(params) - allowed and ref.session_id:
++    from agent.riptide_execution.owner import CONFIG_KEYS, runtime_config
++    if params.get('key') in CONFIG_KEYS and not set(params) - allowed and ref.session_id:
 +        return await runtime_config(connection, ref, params, write)
      if params.get('key') == 'verbose' and not set(params) - allowed and ref.session_id:
          return verbose_config(connection, ref, params, write)
@@ -40,8 +40,8 @@
      if not isinstance(key, str):
          raise AuthorityRefusal('invalid_params')
 -    if key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
-+    from agent.riptide_execution.owner import CONFIG_ID
-+    if key == CONFIG_ID or key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
++    from agent.riptide_execution.owner import CONFIG_KEYS
++    if key in CONFIG_KEYS or key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
          from gateway.session_busy_controls import busy_config
          return await busy_config(connection, ref, params)
 --- a/gateway/session_tui_config.py
@@ -51,18 +51,18 @@
      if key == 'reasoning' or (key == 'yolo' and 'scope' in params):
          return await _set_command_setting(connection, ref, params)
 -    if key in _SESSION_CONTROL_KEYS or not isinstance(key, str):
-+    from agent.riptide_execution.owner import CONFIG_ID
-+    if key == CONFIG_ID or key in _SESSION_CONTROL_KEYS or not isinstance(key, str):
++    from agent.riptide_execution.owner import CONFIG_KEYS
++    if not isinstance(key, str) or key in CONFIG_KEYS or key in _SESSION_CONTROL_KEYS:
          from gateway.session_busy_controls import busy_config
          return await busy_config(connection, ref, params, write=True)
      if set(params) - {'session_id', 'profile', 'key', 'value'}:
 --- a/acp_adapter/gateway_session_meta.py
 +++ b/acp_adapter/gateway_session_meta.py
-@@ -103,7 +103,27 @@
+@@ -103,7 +103,30 @@
      """Project the owner's eligible speed choices alongside the existing ACP pickers."""
      from hermes_cli.gateway_client import GatewayRPCError
      from hermes_cli.models import model_supports_fast_mode
-+    from agent.riptide_execution.owner import ACP, CONFIG_ID
++    from agent.riptide_execution.owner import ACP, CONFIG_ID, MODEL_ID
      options = config_options(models, info, mode_id)
 +    try:
 +        runtime = await client.rpc("config.get", session_id=session_id, key=CONFIG_ID)
@@ -82,6 +82,9 @@
 +            ],
 +        ))
 +        if runtime["value"] == ACP:
++            if ACP in runtime["options"]:
++                controls = await client.rpc("config.get", session_id=session_id, key=MODEL_ID)
++                options.extend(SessionConfigOptionSelect.model_validate(option) for option in controls["options"])
 +            return options
      if not model_supports_fast_mode(info.get('model'), provider=info.get('provider'), base_url=info.get('base_url')):
          return options
@@ -92,11 +95,11 @@
              reasoning_choices, session_config_options,
          )
          from acp_adapter.modes import EDIT_APPROVAL_POLICY_CONFIG_ID, EDIT_APPROVAL_POLICY_TO_MODE
-+        from agent.riptide_execution.owner import CONFIG_ID
++        from agent.riptide_execution.owner import CONFIG_KEYS
          editor_id, session_id = session_id, self._held_session(session_id)
 -        if config_id == EDIT_APPROVAL_POLICY_CONFIG_ID:
-+        if config_id == CONFIG_ID:
-+            await (await self._client()).rpc("config.set", session_id=session_id, key=CONFIG_ID, value=value)
++        if config_id in CONFIG_KEYS:
++            await (await self._client()).rpc("config.set", session_id=session_id, key=config_id, value=value)
 +        elif config_id == EDIT_APPROVAL_POLICY_CONFIG_ID:
              if value not in EDIT_APPROVAL_POLICY_TO_MODE:
                  raise GatewayClientError("invalid_params")
@@ -106,7 +109,7 @@
          the full list. A partial ``session.info`` keeps what it omits."""
          from acp_adapter.gateway_session_meta import current_mode, model_state, session_config_options
 -        fields = ("model", "provider", "reasoning_effort")
-+        fields = ("model", "provider", "reasoning_effort", "execution_runtime")
++        fields = ("model", "provider", "reasoning_effort", "execution_runtime", "antigravity_config")
          if not any(key in payload for key in (*fields, "edit_approval_policy", "service_tier")):
              return
          seen = self._configs.get(sid)

@@ -100,18 +100,36 @@ final class UniversalAgentUITests: XCTestCase {
         XCTAssertTrue(antigravity.waitForExistence(timeout: 5))
         capture(app, named: "hermes-execution-runtime-choices")
         antigravity.tap()
-        XCTAssertTrue(waitForValue("Google Antigravity", in: settings))
+        XCTAssertTrue(waitForValue("Gemini 4 Neon", in: settings))
         XCTAssertTrue(history.exists)
 
         settings.tap()
         XCTAssertTrue(waitForValue("Google Antigravity", in: runtime))
-        XCTAssertFalse(model.exists, "The active runtime did not advertise any model choices.")
+        let geminiModel = app.buttons["config-picker-antigravity_model"]
+        XCTAssertTrue(waitForValue("Gemini 4 Neon", in: geminiModel))
+        XCTAssertFalse(model.exists)
         capture(app, named: "hermes-antigravity-drawer")
+        geminiModel.tap()
+        let carbon = app.buttons["config-antigravity_model-gemini-4-carbon"]
+        XCTAssertTrue(carbon.waitForExistence(timeout: 5))
+        capture(app, named: "hermes-antigravity-model-choices")
+        carbon.tap()
+        XCTAssertTrue(waitForValue("Gemini 4 Carbon", in: settings))
+
+        settings.tap()
+        XCTAssertTrue(waitForValue("Gemini 4 Carbon", in: geminiModel))
         runtime.tap()
         let codex = app.buttons["config-execution_runtime-codex_app_server"]
         XCTAssertTrue(codex.waitForExistence(timeout: 5))
         codex.tap()
         XCTAssertTrue(waitForValue("Atlas Mini", in: settings))
+        XCTAssertTrue(history.exists)
+
+        settings.tap()
+        runtime.tap()
+        XCTAssertTrue(antigravity.waitForExistence(timeout: 5))
+        antigravity.tap()
+        XCTAssertTrue(waitForValue("Gemini 4 Carbon", in: settings))
         XCTAssertTrue(history.exists)
     }
 
