@@ -22,9 +22,16 @@ struct ChatComposerSettings {
         return [model, runtime].compactMap { $0 }
     }
 
+    fileprivate var inlineIntelligence: SessionConfigOption? {
+        guard let option = options.first(where: { $0.category == .thoughtLevel }),
+              (2...10).contains(option.pickerChoices.count) else { return nil }
+        return option
+    }
+
     fileprivate var advancedOptions: [SessionConfigOption] {
         let drawerIDs = Set(drawerOptions.map(\.id))
-        return options.filter { !$0.pickerChoices.isEmpty && !drawerIDs.contains($0.id) }
+        let intelligenceID = inlineIntelligence?.id
+        return options.filter { !$0.pickerChoices.isEmpty && !drawerIDs.contains($0.id) && $0.id != intelligenceID }
     }
 }
 
@@ -181,8 +188,9 @@ private struct QuickModelPicker: View {
 
     var body: some View {
         let options = settings.drawerOptions
+        let hasAdvancedOptions = !settings.advancedOptions.isEmpty
         VStack(spacing: 5) {
-            if options.isEmpty {
+            if options.isEmpty && hasAdvancedOptions {
                 let summary = ModelSelectionSummary(settings: settings)
                 Button { open(.advanced) } label: {
                     ModelSelectionLabel(summary: summary, chevron: "chevron.right")
@@ -215,16 +223,13 @@ private struct QuickModelPicker: View {
                 }
             }
 
-            if let effort = settings.options.first(where: { $0.category == .thoughtLevel }) {
-                let choices = effort.pickerChoices
-                if (2...10).contains(choices.count) {
-                    IntelligenceSteps(option: effort, choices: choices) { choice in
-                        Task { await settings.select(effort.id, choice.id) }
-                    }
-                    .disabled(settings.configuring || settings.working)
+            if let effort = settings.inlineIntelligence {
+                IntelligenceSteps(option: effort, choices: effort.pickerChoices) { choice in
+                    Task { await settings.select(effort.id, choice.id) }
                 }
+                .disabled(settings.configuring || settings.working)
             }
-            if !options.isEmpty && !settings.advancedOptions.isEmpty {
+            if !options.isEmpty && hasAdvancedOptions {
                 Button { open(.advanced) } label: {
                     Label("Advanced", systemImage: "chevron.right")
                         .font(.subheadline)

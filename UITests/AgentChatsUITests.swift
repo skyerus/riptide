@@ -503,7 +503,7 @@ final class AgentChatsUITests: XCTestCase {
         quickPicker.tap()
         let modelRow = app.buttons["config-picker-model"]
         XCTAssertTrue(modelRow.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.buttons["config-picker-effort"].value as? String, "High")
+        XCTAssertFalse(app.buttons["config-picker-effort"].exists)
         capture(app, as: "Advanced model settings")
         modelRow.tap()
         let mini = app.buttons["config-model-atlas-mini"]
@@ -565,10 +565,8 @@ final class AgentChatsUITests: XCTestCase {
 
         controls.tap()
         app.buttons["advanced-model-controls"].tap()
-        app.buttons["config-picker-effort"].tap()
-        XCTAssertTrue(app.buttons["config-effort-low"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["config-effort-none"].exists)
-        XCTAssertFalse(app.buttons["config-effort-minimal"].exists)
+        XCTAssertTrue(app.buttons["config-picker-model"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["config-picker-effort"].exists)
     }
 
     @MainActor
