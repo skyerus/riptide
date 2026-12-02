@@ -29,6 +29,7 @@ class Fixture:
         self.fast = False
         self.execution_runtime = execution_runtime
         self.runtime = "codex_app_server"
+        self.model = "atlas"
         self.history = [
             self.chunk("fixture-history", history_text),
         ]
@@ -55,21 +56,21 @@ class Fixture:
                 params.get("cwd") == WORKSPACE)
 
     def config_options(self):
+        model = {"id": "fixture_model", "type": "select", "category": "model", "name": "Model",
+                 "currentValue": self.model, "options": [
+                     {"value": "atlas", "name": "Atlas"}, {"value": "mini", "name": "Atlas Mini"},
+                 ]}
         if self.execution_runtime:
-            return [
-                {"id": "execution_runtime", "type": "select", "category": "other", "name": "Execution runtime",
-                 "currentValue": self.runtime, "options": [
-                     {"value": "codex_app_server", "name": "Codex"},
-                     {"value": "antigravity_acp", "name": "Google Antigravity"},
-                 ]},
-            ]
+            runtime = {"id": "execution_runtime", "type": "select", "category": "other", "name": "Execution runtime",
+                       "currentValue": self.runtime, "options": [
+                           {"value": "codex_app_server", "name": "Codex"},
+                           {"value": "antigravity_acp", "name": "Google Antigravity"},
+                       ]}
+            return [runtime, model] if self.runtime == "codex_app_server" else [runtime]
         if not self.composer_controls:
             return []
         return [
-            {"id": "fixture_model", "type": "select", "category": "model", "name": "Model",
-             "currentValue": "atlas", "options": [
-                 {"value": "atlas", "name": "Atlas"}, {"value": "mini", "name": "Atlas Mini"},
-             ]},
+            model,
             {"id": "fixture_fast", "type": "boolean", "category": "speed",
              "name": "Fast mode", "currentValue": self.fast},
         ]
@@ -124,14 +125,25 @@ class Fixture:
                         continue
                     for item in self.history:
                         await update(item)
-                    await send(self.result(request_id, {"configOptions": self.config_options()}))
+                    fields = {"configOptions": self.config_options()}
+                    if self.execution_runtime:
+                        fields["models"] = {"currentModelId": "atlas", "availableModels": [
+                            {"modelId": "atlas", "name": "Atlas"},
+                        ]}
+                    await send(self.result(request_id, fields))
                 elif method == "session/set_config_option" and self.execution_runtime:
+                    config_id = params.get("configId")
                     value = params.get("value")
-                    if (params.get("sessionId") != MAIN_SESSION or params.get("configId") != "execution_runtime"
-                            or value not in {"codex_app_server", "antigravity_acp"}):
-                        await send(self.error(request_id, "Expected the same session and a supported execution runtime."))
+                    if params.get("sessionId") != MAIN_SESSION:
+                        await send(self.error(request_id, "Expected the paired ACP session ID."))
                         continue
-                    self.runtime = value
+                    if config_id == "execution_runtime" and value in {"codex_app_server", "antigravity_acp"}:
+                        self.runtime = value
+                    elif config_id == "fixture_model" and self.runtime == "codex_app_server" and value in {"atlas", "mini"}:
+                        self.model = value
+                    else:
+                        await send(self.error(request_id, "Expected a setting supported by the active runtime."))
+                        continue
                     await send(self.result(request_id, {"configOptions": self.config_options()}))
                 elif method == "session/set_config_option" and self.composer_controls:
                     if (params.get("sessionId") != MAIN_SESSION or params.get("configId") != "fixture_fast"

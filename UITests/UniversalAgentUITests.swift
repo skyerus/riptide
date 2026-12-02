@@ -78,21 +78,41 @@ final class UniversalAgentUITests: XCTestCase {
         let history = app.staticTexts["A reply from the original Codex turn."]
         XCTAssertTrue(history.waitForExistence(timeout: 12))
         let settings = app.buttons["model-options"]
-        XCTAssertTrue(waitForValue("Codex", in: settings))
+        XCTAssertTrue(waitForValue("Atlas", in: settings))
+        settings.tap()
+        let model = app.buttons["config-picker-fixture_model"]
+        let runtime = app.buttons["config-picker-execution_runtime"]
+        XCTAssertTrue(waitForValue("Atlas", in: model))
+        XCTAssertTrue(waitForValue("Codex", in: runtime))
+        capture(app, named: "hermes-model-and-runtime-drawer")
 
-        for (id, name) in [("antigravity_acp", "Google Antigravity"), ("codex_app_server", "Codex")] {
-            settings.tap()
-            app.buttons["advanced-model-controls"].tap()
-            app.buttons["config-picker-execution_runtime"].tap()
-            let choice = app.buttons["config-execution_runtime-\(id)"]
-            XCTAssertTrue(choice.waitForExistence(timeout: 5))
-            if id == "antigravity_acp" { capture(app, named: "hermes-execution-runtime-picker") }
-            choice.tap()
-            app.buttons["Done"].tap()
-            XCTAssertTrue(waitForValue(name, in: settings))
-            XCTAssertTrue(history.exists)
-            capture(app, named: "hermes-execution-\(id)")
-        }
+        model.tap()
+        let mini = app.buttons["config-fixture_model-mini"]
+        XCTAssertTrue(mini.waitForExistence(timeout: 5))
+        capture(app, named: "hermes-model-choices")
+        mini.tap()
+        XCTAssertTrue(waitForValue("Atlas Mini", in: settings))
+
+        settings.tap()
+        XCTAssertTrue(waitForValue("Codex", in: runtime))
+        runtime.tap()
+        let antigravity = app.buttons["config-execution_runtime-antigravity_acp"]
+        XCTAssertTrue(antigravity.waitForExistence(timeout: 5))
+        capture(app, named: "hermes-execution-runtime-choices")
+        antigravity.tap()
+        XCTAssertTrue(waitForValue("Google Antigravity", in: settings))
+        XCTAssertTrue(history.exists)
+
+        settings.tap()
+        XCTAssertTrue(waitForValue("Google Antigravity", in: runtime))
+        XCTAssertFalse(model.exists, "The active runtime did not advertise any model choices.")
+        capture(app, named: "hermes-antigravity-drawer")
+        runtime.tap()
+        let codex = app.buttons["config-execution_runtime-codex_app_server"]
+        XCTAssertTrue(codex.waitForExistence(timeout: 5))
+        codex.tap()
+        XCTAssertTrue(waitForValue("Atlas Mini", in: settings))
+        XCTAssertTrue(history.exists)
     }
 
     @MainActor
