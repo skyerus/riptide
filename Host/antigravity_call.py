@@ -17,7 +17,7 @@ import tempfile
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from antigravity_dictation import ACCOUNT, AGY, RUN_TERMINAL, RUNUSER, DictationTerminal, ensure_onboarding, stop_process
+from antigravity_dictation import ACCOUNT, AGY, RUN_TERMINAL, RUNUSER, ensure_onboarding, stop_process
 from antigravity_call_media import CallMedia, available as audio_available
 from hermes_gateway_talk import Call, Gateway, serve
 from hermes_ssh_talk import TalkError, identifier, sdp
@@ -28,7 +28,6 @@ AGENT = "riptide-call-operator"
 TOOL_SERVER = "riptide-hermes"
 TOOL = "answer_in_chat"
 MAX_TEXT = 4000
-START_VOICE = "/voice live"
 TOOL_SPEC = {
     "name": TOOL,
     "description": "Submit the caller's actual words to the existing Hermes chat and wait for its reply. "
@@ -187,12 +186,10 @@ class GoogleCall(Call):
         write_agent(directory, "/usr/bin/python3", str(Path(__file__).resolve()), relay)
         await self.confirm_google_sign_in(directory)
         await ensure_onboarding(directory)
-        terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
         permissions = {"allow": [f"mcp({TOOL_SERVER}/{TOOL})"],
                        "deny": [f"{kind}(*)" for kind in ("command", "read_file", "write_file", "read_url", "execute_url")]}
-        settings = json.dumps(terminal.cli_settings(
-            permissions=permissions, allowNonWorkspaceAccess=False, toolPermission="strict",
-        ))
+        settings = json.dumps({"trustedWorkspaces": [str(directory)], "permissions": permissions,
+                               "allowNonWorkspaceAccess": False, "toolPermission": "strict"})
         # A second MCP server could present actions outside the bound Hermes chat.
         if json.loads(await self.cli_output(directory, "--settings", settings, "plugin", "list", "--json")) != []:
             raise TalkError("disabled")
@@ -208,22 +205,12 @@ class GoogleCall(Call):
         self.session = self.media_factory(directory, self.account.pw_uid, self.account.pw_gid)
         answer = await self.session.start(offer)
 
-        await self.stack.enter_async_context(await terminal.start())
-        command = shlex.join((AGY, "--sandbox", "--agent", AGENT, "--settings", settings))
+        command = shlex.join((AGY, "--sandbox", "--agent", AGENT, "--settings", settings,
+                              "--prompt-interactive", "/voice live"))
         cli = await self.session.process("/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
                                          RUN_TERMINAL, "--quiet", "--return", "--flush",
                                          "--echo", "never", "--command", command, "/dev/null",
                                          stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
-        if await terminal.draft(cli, require_text=False):
-            raise TalkError("invalidReply")
-        # Dismiss any startup announcement before running the CLI's explicit Live command.
-        await terminal.keys(cli, b"\x1b")
-        if await terminal.draft(cli, require_text=False):
-            raise TalkError("invalidReply")
-        await terminal.keys(cli, START_VOICE.encode())
-        if await terminal.draft(cli, require_text=True) != START_VOICE:
-            raise TalkError("googleCallConfiguration")
-        await terminal.keys(cli, b"\r")
         await self.session.wait_for_voice_input(cli)
         self.reader = asyncio.create_task(self.watch_cli(cli))
         return {"ok": True, "sdp": answer}
