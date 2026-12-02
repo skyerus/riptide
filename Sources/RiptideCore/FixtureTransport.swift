@@ -683,7 +683,9 @@ public actor FixtureTransport: ACPTransport {
     private static func chunk(_ kind: String, id: String, text: String, progress: Bool = false) -> JSON {
         var update: [String: JSON] = ["sessionUpdate": .string(kind), "messageId": .string(id),
                                       "content": ["type": "text", "text": .string(text)]]
-        if progress { update["_meta"] = ["app.riptide.assistantProgress": .boolean(true)] }
+        var metadata: [String: JSON] = ["app.riptide.messageTimestamp": .number(Date.now.timeIntervalSince1970)]
+        if progress { metadata["app.riptide.assistantProgress"] = .boolean(true) }
+        update["_meta"] = .object(metadata)
         return .object(update)
     }
 }

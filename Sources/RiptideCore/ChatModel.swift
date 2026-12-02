@@ -39,6 +39,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
     public fileprivate(set) var content: Content
     public fileprivate(set) var photos: [TranscriptPhoto] = []
     public fileprivate(set) var receipt: MessageReceipt?
+    public fileprivate(set) var timestamp: Date?
     public fileprivate(set) var isAssistantProgress = false
 
     public var isConversationMessage: Bool {
@@ -155,10 +156,12 @@ public struct Transcript: Equatable, Sendable {
             }
             openMessage = nil
             if !text.isEmpty || entry.photos.isEmpty {
-                apply(.message(sessionID: sessionID, messageID: entry.messageID, role: role, text: text))
+                apply(.message(sessionID: sessionID, messageID: entry.messageID, role: role, text: text,
+                               timestamp: entry.timestamp))
             }
             for photo in entry.photos {
-                apply(.photo(sessionID: sessionID, messageID: entry.messageID, role: role, photo: photo))
+                apply(.photo(sessionID: sessionID, messageID: entry.messageID, role: role, photo: photo,
+                             timestamp: entry.timestamp))
             }
         }
     }
@@ -169,6 +172,7 @@ public struct Transcript: Equatable, Sendable {
             guard let old = previous.messageIndices[messageID],
                   !entries[index].isAssistantProgress, !previous.entries[old].isAssistantProgress else { continue }
             entries[index].id = previous.entries[old].id
+            if entries[index].timestamp == nil { entries[index].timestamp = previous.entries[old].timestamp }
             matched.insert(index)
         }
         for (toolID, index) in toolIndices {
@@ -200,7 +204,7 @@ public struct Transcript: Equatable, Sendable {
         openMessage = nil
         latestPromptIndex = entries.count
         activePromptIndex = entries.count
-        entries.append(ChatEntry(content: .message(.user, text), photos: photos))
+        entries.append(ChatEntry(content: .message(.user, text), photos: photos, timestamp: .now))
     }
 
     fileprivate mutating func restorePhotos(from store: SentPhotoStore, in sessionID: String) {
@@ -281,39 +285,41 @@ public struct Transcript: Equatable, Sendable {
     fileprivate mutating func addSteering(_ text: String) {
         openMessage = nil
         latestPromptIndex = entries.count
-        entries.append(ChatEntry(content: .message(.user, text), receipt: .delivered))
+        entries.append(ChatEntry(content: .message(.user, text), receipt: .delivered, timestamp: .now))
     }
 
     public mutating func apply(_ event: ACPEvent) {
         switch event {
-        case .message(_, let messageID, let role, let text):
+        case .message(_, let messageID, let role, let text, let timestamp):
             let index = messageID.flatMap { messageIndices[$0] } ?? (messageID == nil ? openMessage : nil)
             let messageIndex: Int
             if let index, case .message(let existingRole, let existing) = entries[index].content, existingRole == role {
                 messageIndex = index
                 entries[index].content = .message(role, existing + text)
+                if entries[index].timestamp == nil { entries[index].timestamp = timestamp }
             } else {
                 messageIndex = entries.count
                 openMessage = messageIndex
                 if let messageID { messageIndices[messageID] = messageIndex }
                 if role == .user { latestPromptIndex = messageIndex }
                 entries.append(ChatEntry(messageID: messageID, content: .message(role, text),
-                                         receipt: role == .user ? .delivered : nil))
+                                         receipt: role == .user ? .delivered : nil, timestamp: timestamp))
             }
             if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let latestPromptIndex, messageIndex > latestPromptIndex {
                 markPromptSeen()
             }
-        case .photo(_, let messageID, let role, let photo):
+        case .photo(_, let messageID, let role, let photo, let timestamp):
             if let messageID, let index = messageIndices[messageID],
                case .message(let existingRole, _) = entries[index].content, existingRole == role {
+                if entries[index].timestamp == nil { entries[index].timestamp = timestamp }
                 if !entries[index].photos.contains(photo) { entries[index].photos.append(photo) }
             } else {
                 let index = entries.count
                 if let messageID { messageIndices[messageID] = index }
                 if role == .user { latestPromptIndex = index }
                 entries.append(ChatEntry(messageID: messageID, content: .message(role, ""), photos: [photo],
-                                         receipt: role == .user ? .delivered : nil))
+                                         receipt: role == .user ? .delivered : nil, timestamp: timestamp))
             }
             // ID-less images are complete blocks. The next text chunk starts its own message.
             openMessage = nil
@@ -499,8 +505,8 @@ public final class AgentChatModel {
             case .replyTimedOut:
                 replyTimedOut = true
                 queuePaused = !queuedMessages.isEmpty
-            case .message(_, _, .user, _) where submittingPrompt,
-                 .photo(_, _, .user, _) where submittingPrompt:
+            case .message(_, _, .user, _, _) where submittingPrompt,
+                 .photo(_, _, .user, _, _) where submittingPrompt:
                 transcript.acknowledgePrompt()
             case .assistantProgress where !working:
                 break

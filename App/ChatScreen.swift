@@ -484,14 +484,15 @@ struct ChatScreen: View {
                     switch entry.content {
                     case .message(.user, let text):
                         TranscriptUserMessage(text: text, photos: entry.photos,
-                                              receipt: entry.id == latestUserMessageID ? entry.receipt : nil)
+                                              receipt: entry.id == latestUserMessageID ? entry.receipt : nil,
+                                              timestamp: entry.timestamp)
                     case .message(.assistant, let text):
                         TranscriptAssistantMessage(
                             text: text, photos: entry.photos,
                             streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
                                 chat.transcript.latestAssistantEntryID == entry.id,
                             imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
-                            openLink: { openURL($0) }
+                            openLink: { openURL($0) }, timestamp: entry.timestamp
                         )
                     case .tool(let activity):
                         toolRow(activity)
@@ -550,6 +551,7 @@ struct ChatScreen: View {
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("chat-transcript")
         .transcriptViewport($viewport, chat: chatKey, composerFocused: composerFocused, showsJumpToLatest: !pickerIsOpen)
+        .transcriptTimestampReveal()
     }
 
     private var transcriptEndsWithRunningTool: Bool {

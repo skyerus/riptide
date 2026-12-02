@@ -440,6 +440,7 @@ struct HermesGroupScreen: View {
         .accessibilityIdentifier("hermes-group-transcript")
         .transcriptViewport($viewport, composerFocused: composing, shortContentAlignment: .bottom,
                             showsJumpToLatest: false)
+        .transcriptTimestampReveal()
     }
 
     private func message(_ event: HermesGroupEvent, text: String) -> some View {
@@ -447,27 +448,31 @@ struct HermesGroupScreen: View {
         let author = session.author(of: event)
         let sent = session.sentPhotos[event.eventId]
         let displayText = sent?.text ?? text
-        return HStack(alignment: .top, spacing: 9) {
-            if event.isOwnMessage { Spacer(minLength: 36) }
-            else if event.actor.kind == "member" { GroupIdentityIcon(name: author, size: 30) }
-            VStack(alignment: event.isOwnMessage ? .trailing : .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(author).font(.subheadline.weight(.semibold)).foregroundStyle(ChatTheme.ink)
-                    Text(Date(timeIntervalSince1970: event.createdAt), style: .time)
-                        .font(.caption2).foregroundStyle(ChatTheme.muted)
-                }
-                if let sent { TranscriptPhotoStrip(photos: sent.photos) }
-                if !displayText.isEmpty {
-                    Text(verbatim: displayText)
-                        .font(.body)
-                        .foregroundStyle(ChatTheme.ink)
-                        .textSelection(.enabled)
-                        .padding(event.isOwnMessage ? 12 : 0)
-                        .background(event.isOwnMessage ? ChatTheme.raised : .clear, in: RoundedRectangle(cornerRadius: 17))
-                        .accessibilityIdentifier("hermes-group-message-\(event.seq)")
-                }
+        let date = Date(timeIntervalSince1970: event.createdAt)
+        let bubble = VStack(alignment: event.isOwnMessage ? .trailing : .leading, spacing: 5) {
+            Text(author).font(.subheadline.weight(.semibold)).foregroundStyle(ChatTheme.ink)
+            if let sent { TranscriptPhotoStrip(photos: sent.photos) }
+            if !displayText.isEmpty {
+                Text(verbatim: displayText)
+                    .font(.body)
+                    .foregroundStyle(ChatTheme.ink)
+                    .textSelection(.enabled)
+                    .padding(event.isOwnMessage ? 12 : 0)
+                    .background(event.isOwnMessage ? ChatTheme.raised : .clear, in: RoundedRectangle(cornerRadius: 17))
+                    .accessibilityIdentifier("hermes-group-message-\(event.seq)")
             }
-            if !event.isOwnMessage { Spacer(minLength: 18) }
+        }
+        return Group {
+            if event.isOwnMessage {
+                bubble.padding(.leading, 36).transcriptTimestamp(date, outgoing: true)
+            } else {
+                HStack(alignment: .top, spacing: 9) {
+                    if event.actor.kind == "member" { GroupIdentityIcon(name: author, size: 30) }
+                    bubble
+                    Spacer(minLength: 18)
+                }
+                .transcriptTimestamp(date)
+            }
         }
         .contextMenu {
             if session.pending == nil, event.payload.threadId != nil {
