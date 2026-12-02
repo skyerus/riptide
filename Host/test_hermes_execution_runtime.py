@@ -164,6 +164,42 @@ class HermesExecutionRuntimeTests(unittest.TestCase):
                 before_prompt.assert_not_called()
                 self.assertEqual(rpc.call_count, len(replies))
 
+    def test_applies_model_and_reasoning_from_google_before_prompting(self):
+        def option(category, current, *values):
+            return {"id": "native-" + category, "name": category, "category": category,
+                    "type": "select", "currentValue": current,
+                    "options": [{"value": value, "name": value} for value in values]}
+
+        models = option("model", "neon", "neon", "carbon")
+        effort = option("thought_level", "high", "high", "xhigh")
+        automatic = option("mode", "auto", "auto")
+        carbon = {**models, "currentValue": "carbon"}
+        carbon_effort = option("thought_level", "high", "low", "high")
+        opening = {"sessionId": "s", "configOptions": [models, effort, automatic]}
+        replies = [
+            {"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server"}},
+            opening,
+            {"configOptions": [carbon, carbon_effort, automatic]},
+            {"configOptions": [carbon, {**carbon_effort, "currentValue": "low"}, automatic]},
+            {"stopReason": "end_turn"},
+        ]
+        blocks = _prompt_blocks("hello")
+        client = ACPProcess([], "/workspace", lambda: False, None, None)
+        with patch.object(client, "call", side_effect=replies) as rpc:
+            self.assertEqual(client.turn(blocks, [], settings={"model": "carbon", "thought_level": "low"}), "end_turn")
+        self.assertEqual(rpc.call_args_list[2:], [
+            call("session/set_config_option", {"sessionId": "s", "configId": "native-model", "value": "carbon"}),
+            call("session/set_config_option", {"sessionId": "s", "configId": "native-thought_level", "value": "low"}),
+            call("session/prompt", {"sessionId": "s", "prompt": blocks}),
+        ])
+
+        handoff = Mock()
+        with patch.object(client, "call", side_effect=replies[:3]) as rpc:
+            with self.assertRaisesRegex(ACPFailure, "thought_level is unavailable"):
+                client.turn(blocks, [], before_prompt=handoff, settings={"model": "carbon", "thought_level": "xhigh"})
+        handoff.assert_not_called()
+        self.assertEqual(rpc.call_count, 3)
+
     def test_multimodal_prompt_uses_standard_acp_and_refuses_external_urls(self):
         content = [{"type": "text", "text": "photo"},
                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
@@ -212,6 +248,48 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transcript, ["Original Codex reply", "Antigravity reply", "Codex after returning"])
         self.assertEqual(state["riptide.execution_runtime.v1:other"], owner.CODEX)
         self.assertEqual(live.event_stream.publish.call_count, 2)
+
+    async def test_antigravity_model_is_scoped_to_the_saved_chat_and_validated(self):
+        class Refusal(Exception):
+            def __init__(self, code, **_):
+                super().__init__(code)
+
+        state = {"riptide.execution_runtime.v1:original": owner.ACP}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state.get, set=state.__setitem__))
+        live = SimpleNamespace(source="source", claim_gate=asyncio.Lock(), mutation_lock=asyncio.Lock(),
+                               event_stream=SimpleNamespace(publish=Mock()))
+        authority = SimpleNamespace(profile_id="/profile", sessions={"original": live, "other": live}, runner=object(),
+                                    _pending_rows=Mock(return_value=[]), _require_admission_open=Mock())
+        connection, ref = SimpleNamespace(authority=authority), SimpleNamespace(session_id="original")
+        adapters = {
+            "gateway.session_busy_controls": SimpleNamespace(authorize=Mock()),
+            "gateway.session_persistence": SimpleNamespace(authority_persistence=lambda _: store),
+            "gateway.session_policy": SimpleNamespace(policy_for_source=lambda *_: SimpleNamespace(cwd="/workspace")),
+            "persistence.core.errors": SimpleNamespace(AuthorityRefusal=Refusal),
+        }
+        def discover(_argv, _workspace, settings):
+            current = "carbon" if settings.get("model") == "carbon" else "neon"
+            return {"model": {"id": "model", "category": "model", "currentValue": current}}
+
+        model = {"key": owner.MODEL_ID}
+        with patch.dict(sys.modules, adapters), patch.object(owner, "runtime_target", return_value={"argv": []}), \
+                patch.object(owner, "discover_models", side_effect=discover):
+            initial = await owner.runtime_config(connection, ref, model, False)
+            self.assertEqual(initial["options"][0]["id"], owner.MODEL_ID)
+            self.assertEqual(initial["options"][0]["currentValue"], "neon")
+            await owner.runtime_config(connection, ref, {**model, "value": "carbon"}, True)
+            with self.assertRaisesRegex(Refusal, "invalid_params"):
+                await owner.runtime_config(connection, ref, {**model, "value": "unknown"}, True)
+            await owner.runtime_config(connection, ref, {"value": owner.CODEX}, True)
+            with self.assertRaisesRegex(Refusal, "invalid_params"):
+                await owner.runtime_config(connection, ref, {**model, "value": "neon"}, True)
+            await owner.runtime_config(connection, ref, {"value": owner.ACP}, True)
+            with owner.execution_scope((authority, "original", 1), "/workspace"):
+                self.assertEqual(owner.CURRENT.get()[1]["settings"], {"model": "carbon"})
+            other = SimpleNamespace(session_id="other")
+            await owner.runtime_config(connection, other, {"value": owner.ACP}, True)
+            with owner.execution_scope((authority, "other", 1), "/workspace"):
+                self.assertEqual(owner.CURRENT.get()[1]["settings"], {})
 
 
 if __name__ == "__main__":

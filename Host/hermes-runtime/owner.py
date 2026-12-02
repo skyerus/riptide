@@ -8,7 +8,13 @@ import os
 from pathlib import Path
 import stat
 
+from .transport import ACPFailure, discover_models
+
 CONFIG_ID = "execution_runtime"
+MODEL_ID = "antigravity_model"
+THOUGHT_LEVEL_ID = "antigravity_thought_level"
+MODEL_SETTINGS = {MODEL_ID: "model", THOUGHT_LEVEL_ID: "thought_level"}
+CONFIG_KEYS = (CONFIG_ID, *MODEL_SETTINGS)
 CODEX = "codex_app_server"
 ACP = "antigravity_acp"
 OPTIONS = {CODEX: "Codex", ACP: "Google Antigravity"}
@@ -39,6 +45,21 @@ def _selected(store, session_id):
     return store.state_meta.get(f"riptide.execution_runtime.v1:{session_id}") or CODEX
 
 
+def _model_key(session_id):
+    return f"riptide.antigravity_models.v1:{session_id}"
+
+
+def _model_settings(store, session_id):
+    return json.loads(store.state_meta.get(_model_key(session_id)) or "{}")
+
+
+def _model_controls(catalog):
+    return [
+        {**catalog[category], "id": key}
+        for key, category in MODEL_SETTINGS.items() if category in catalog
+    ]
+
+
 async def runtime_config(connection, ref, params, write):
     from gateway.session_busy_controls import authorize
     from gateway.session_persistence import authority_persistence
@@ -52,17 +73,46 @@ async def runtime_config(connection, ref, params, write):
     policy = policy_for_source(authority.runner, live.source)
     target = policy and runtime_target(authority.profile_id, policy.cwd)
     current = _selected(store, ref.session_id)
+    key = params.get("key", CONFIG_ID)
+    if key in MODEL_SETTINGS and not write:
+        if current != ACP or not target:
+            return {"options": []}
+        try:
+            catalog = await asyncio.to_thread(discover_models, target["argv"], policy.cwd,
+                                              _model_settings(store, ref.session_id))
+        except (ACPFailure, OSError):
+            return {"options": []}
+        return {"options": _model_controls(catalog)}
     if write:
         value = params.get("value")
-        if not isinstance(value, str) or value not in OPTIONS or (value == ACP and not target):
+        if not isinstance(value, str) or not value or len(value) > 256:
             raise AuthorityRefusal("invalid_params")
-        if value != current:
+        if key == CONFIG_ID and (value not in OPTIONS or (value == ACP and not target)):
+            raise AuthorityRefusal("invalid_params")
+        if key != CONFIG_ID or value != current:
             authority._require_admission_open()
             async with live.claim_gate, live.mutation_lock:
                 rows = await asyncio.to_thread(authority._pending_rows, ref)
                 if any(row.get("status") in {"queued", "started", "unknown"} for row in rows):
                     raise AuthorityRefusal("session_busy")
                 current = _selected(store, ref.session_id)
+                if key in MODEL_SETTINGS:
+                    if current != ACP or not target:
+                        raise AuthorityRefusal("invalid_params")
+                    category = MODEL_SETTINGS[key]
+                    preferred = {**_model_settings(store, ref.session_id), category: value}
+                    try:
+                        catalog = await asyncio.to_thread(discover_models, target["argv"], policy.cwd, preferred)
+                    except (ACPFailure, OSError) as exc:
+                        raise AuthorityRefusal("storage_unavailable", detail="Could not read Antigravity model options") from exc
+                    if catalog.get(category, {}).get("currentValue") != value:
+                        raise AuthorityRefusal("invalid_params", detail="Antigravity did not offer that setting")
+                    settings = {name: setting for name, setting in preferred.items()
+                                if catalog.get(name, {}).get("currentValue") == setting}
+                    store.state_meta.set(_model_key(ref.session_id), json.dumps(settings, sort_keys=True))
+                    live.event_stream.publish(ref.session_id, {"antigravity_config": settings},
+                                              event_type="session.info")
+                    return {"options": _model_controls(catalog)}
                 if value == current:
                     return {"key": CONFIG_ID, "value": value, "options": OPTIONS if target else {CODEX: OPTIONS[CODEX]}}
                 store.state_meta.set(f"riptide.execution_runtime.v1:{ref.session_id}", value)
@@ -77,13 +127,15 @@ def execution_scope(approval_owner, workspace):
     if approval_owner is not None:
         from gateway.session_persistence import authority_persistence
         authority, session_id, _ = approval_owner
-        current = _selected(authority_persistence(authority), session_id)
+        store = authority_persistence(authority)
+        current = _selected(store, session_id)
         if current == ACP:
             if workspace is None:
                 from agent.runtime_cwd import resolve_agent_cwd
                 workspace = str(resolve_agent_cwd())
             cwd = str(workspace)
-            selection = (cwd, runtime_target(authority.profile_id, cwd))
+            config = runtime_target(authority.profile_id, cwd)
+            selection = (cwd, {**config, "settings": _model_settings(store, session_id)} if config else None)
     token = CURRENT.set(selection)
     try:
         yield

@@ -95,7 +95,8 @@ def run_selected_turn(agent, state):
         attempted = True
         with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
                         output.update, _approve) as process:
-            stop_reason = process.turn(blocks, config.get("mcp_servers") or [], before_prompt=prepare_handoff)
+            stop_reason = process.turn(blocks, config.get("mcp_servers") or [], before_prompt=prepare_handoff,
+                                       settings=config["settings"])
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
     except InterruptedError:

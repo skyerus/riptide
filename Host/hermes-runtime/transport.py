@@ -1,6 +1,7 @@
 """Own a whole agent turn using standard ACP v1 over stdio."""
 
 from contextlib import suppress
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -15,6 +16,38 @@ class ACPFailure(RuntimeError):
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code
+
+
+MODEL_CATEGORIES = ("model", "thought_level")
+
+
+def select_choices(option):
+    return [
+        choice for group in option.get("options") or []
+        for choice in group.get("options", [group])
+        if isinstance(choice.get("value"), str) and isinstance(choice.get("name"), str)
+    ]
+
+
+def model_options(session):
+    return {
+        option["category"]: {**option, "options": select_choices(option)}
+        for option in session.get("configOptions") or []
+        if option.get("type") == "select" and option.get("category") in MODEL_CATEGORIES
+    }
+
+
+def discover_models(argv, workspace, settings):
+    # Catalog lookups never submit a prompt. Cache them across the drawer's
+    # open, write response and config-change notification.
+    return _discover_models(tuple(argv), workspace, tuple(sorted(settings.items())), int(time.monotonic() // 120))
+
+
+@lru_cache(maxsize=32)
+def _discover_models(argv, workspace, settings, _period):
+    with ACPProcess(argv, workspace, lambda: False, lambda _: None, lambda _: None, timeout=8) as process:
+        session = process.open_session([])
+        return model_options(process.configure_models(session, dict(settings), allow_missing=True))
 
 
 def approval_reply(options, decision):
@@ -137,8 +170,7 @@ class ACPProcess:
                 continue
             if not any(
                 choice.get("value") == "auto"
-                for group in option.get("options") or []
-                for choice in group.get("options", [group])
+                for choice in select_choices(option)
             ):
                 continue
             if option.get("currentValue") == "auto":
@@ -158,7 +190,7 @@ class ACPProcess:
         if modes.get("currentModeId") != "auto":
             self.call("session/set_mode", {"sessionId": self.session_id, "modeId": "auto"})
 
-    def turn(self, blocks, servers, before_prompt=None):
+    def open_session(self, servers):
         hello = self.call("initialize", {
             "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "Hermes ACP runtime"},
         })
@@ -168,6 +200,32 @@ class ACPProcess:
         self.session_id = session.get("sessionId")
         if not isinstance(self.session_id, str) or not self.session_id:
             raise ACPFailure("Antigravity did not open an ACP session")
+        return session
+
+    def configure_models(self, session, settings, *, allow_missing=False):
+        for category in MODEL_CATEGORIES:
+            if category not in settings:
+                continue
+            value = settings[category]
+            option = model_options(session).get(category, {})
+            if not any(choice["value"] == value for choice in option.get("options", [])):
+                if allow_missing:
+                    continue
+                raise ACPFailure(f"The selected Antigravity {option.get('name', category)} is unavailable")
+            if option.get("currentValue") == value:
+                continue
+            updated = self.call("session/set_config_option", {
+                "sessionId": self.session_id, "configId": option["id"], "value": value,
+            })
+            if model_options(updated).get(category, {}).get("currentValue") != value:
+                raise ACPFailure(f"Antigravity did not confirm the selected {option['name']}")
+            session = {**session, **updated}
+        return session
+
+    def turn(self, blocks, servers, before_prompt=None, settings=None):
+        session = self.open_session(servers)
+        if settings:
+            session = self.configure_models(session, settings)
         self._enable_auto_mode(session)
         if before_prompt is not None:
             before_prompt()
