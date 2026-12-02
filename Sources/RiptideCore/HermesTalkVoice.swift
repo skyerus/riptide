@@ -17,6 +17,7 @@ public enum HermesTalkVoiceError: LocalizedError, Equatable {
 
 public protocol HermesTalkCalling: Sendable {
     func answer(offer: String, sessionID: String, voice: String?) async throws -> String
+    func playsOnlyChatReplies() async -> Bool
     func availableVoices() async throws -> [String]
     func poll() async throws -> HermesTalkVoice.Activity?
     @discardableResult func end() async -> [VoiceTranscriptLine]
@@ -24,6 +25,7 @@ public protocol HermesTalkCalling: Sendable {
 
 public extension HermesTalkCalling {
     func availableVoices() async throws -> [String] { [] }
+    func playsOnlyChatReplies() async -> Bool { false }
 
     func answer(offer: String, sessionID: String) async throws -> String {
         try await answer(offer: offer, sessionID: sessionID, voice: nil)

@@ -81,3 +81,32 @@ extension VoiceTranscript {
         }
     }
 }
+
+/// Uses the subscription call's media events to keep its remote audio quiet until a chat reply arrives.
+public struct VoiceReplyPlayback {
+    public enum Change: Equatable { case play, stop, finish }
+
+    private var replyStart: Int?
+
+    public init() {}
+
+    public mutating func accept(_ data: Data) -> Change? {
+        guard let event = try? JSONDecoder().decode(JSON.self, from: data) else { return nil }
+        let turn = event["turn"]
+        switch event["type"]?.string {
+        case "turn.created" where turn?["role"] == "user":
+            replyStart = nil
+            return .stop
+        case "session.context.appended":
+            guard let offset = event["end_ms"]?.integer, offset >= 0 else { return nil }
+            replyStart = replyStart ?? offset
+            return .play
+        case "turn.done" where turn?["role"] == "assistant":
+            guard let replyStart, let end = turn?["end_ms"]?.integer, end > replyStart else { return nil }
+            self.replyStart = nil
+            return .finish
+        default:
+            return nil
+        }
+    }
+}
