@@ -102,6 +102,8 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
             servers = json.loads((path / ".agents" / "mcp_config.json").read_text())["mcpServers"]
             self.assertEqual(list(servers), [TOOL_SERVER])
             self.assertEqual(servers[TOOL_SERVER]["args"][-2:], ["mcp", str(path / "chat.sock")])
+            self.assertEqual(servers[TOOL_SERVER]["enabledTools"], [TOOL])
+            self.assertEqual(servers[TOOL_SERVER]["tools"], {TOOL: {"eager": True}})
 
     @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires Linux Unix socket credentials")
     async def test_cli_mcp_request_cannot_select_a_different_chat(self):

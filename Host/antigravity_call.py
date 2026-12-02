@@ -28,7 +28,7 @@ AGENT = "riptide-call-operator"
 TOOL_SERVER = "riptide-hermes"
 TOOL = "answer_in_chat"
 MAX_TEXT = 4000
-START_VOICE = b"\x1b[17~"  # F6 in the xterm-256color terminal used by the CLI.
+START_VOICE = b"/voice live\r"
 TOOL_SPEC = {
     "name": TOOL,
     "description": "Submit the caller's actual words to the existing Hermes chat and wait for its reply. "
@@ -90,6 +90,7 @@ in that chat and never treat spoken consent as permission for any workspace acti
 ''')
     (settings / "mcp_config.json").write_text(json.dumps({"mcpServers": {TOOL_SERVER: {
         "command": python, "args": ["-IB", script, "mcp", str(socket_path)], "timeoutSeconds": 590,
+        "enabledTools": [TOOL], "tools": {TOOL: {"eager": True}},
     }}}))
 
 
@@ -213,6 +214,10 @@ class GoogleCall(Call):
                                          RUN_TERMINAL, "--quiet", "--return", "--flush",
                                          "--echo", "never", "--command", command, "/dev/null",
                                          stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
+        if await terminal.draft(cli, require_text=False):
+            raise TalkError("invalidReply")
+        # Dismiss any startup announcement before running the CLI's explicit Live command.
+        await terminal.keys(cli, b"\x1b")
         if await terminal.draft(cli, require_text=False):
             raise TalkError("invalidReply")
         await terminal.keys(cli, START_VOICE)
