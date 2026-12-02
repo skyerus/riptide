@@ -28,7 +28,7 @@ AGENT = "riptide-call-operator"
 TOOL_SERVER = "riptide-hermes"
 TOOL = "answer_in_chat"
 MAX_TEXT = 4000
-START_VOICE = b"/voice live\r"
+START_VOICE = "/voice live"
 TOOL_SPEC = {
     "name": TOOL,
     "description": "Submit the caller's actual words to the existing Hermes chat and wait for its reply. "
@@ -220,7 +220,10 @@ class GoogleCall(Call):
         await terminal.keys(cli, b"\x1b")
         if await terminal.draft(cli, require_text=False):
             raise TalkError("invalidReply")
-        await terminal.keys(cli, START_VOICE)
+        await terminal.keys(cli, START_VOICE.encode())
+        if await terminal.draft(cli, require_text=True) != START_VOICE:
+            raise TalkError("googleCallConfiguration")
+        await terminal.keys(cli, b"\r")
         await self.session.wait_for_voice_input(cli)
         self.reader = asyncio.create_task(self.watch_cli(cli))
         return {"ok": True, "sdp": answer}
