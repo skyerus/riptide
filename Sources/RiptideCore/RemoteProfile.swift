@@ -149,6 +149,16 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         return .webSocket(at: url, bearer: credential)
     }
 
+    public func makeAntigravityDictation(credential: String, sessionID: String) -> AntigravityDictation? {
+        guard kind == .hermes, sshHostFingerprint != nil else { return nil }
+        return AntigravityDictation(sessionID: sessionID) {
+            guard let transport = sshTransport(credential: credential, command: "riptide-antigravity-dictation") else {
+                throw AntigravityDictation.Failure.disabled
+            }
+            return transport
+        }
+    }
+
     public var canUseSSHTalk: Bool { kind == .hermes && sshHostFingerprint != nil }
 
     public func hermesSubscriptionVoices(credential: String) async throws -> [String] {

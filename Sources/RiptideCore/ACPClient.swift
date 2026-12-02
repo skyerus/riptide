@@ -287,6 +287,7 @@ public actor ACPClient {
                              reportedModelName: SessionConfigOption.reportedModelName(in: response),
                              acceptsImages: acceptsImages(capabilities),
                              supportsDictation: metadata?["riptide.app/dictation"] == .integer(1),
+                             supportsAntigravityDictation: metadata?["riptide.app/antigravity-dictation"] == .integer(1),
                              supportsSteering: usesLegacyRiptideExtensions || metadata?["riptide.app/steering"] == .integer(1),
                              historySnapshot: historySnapshot)
     }

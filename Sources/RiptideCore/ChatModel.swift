@@ -416,6 +416,7 @@ public final class AgentChatModel {
         fileprivate var reportedModelName: String?
         public fileprivate(set) var acceptsImages = false
         public fileprivate(set) var supportsDictation = false
+        public fileprivate(set) var supportsAntigravityDictation = false
         fileprivate var supportsSteering = false
         public fileprivate(set) var context: ContextUsage?
         fileprivate var contextRevision = 0
@@ -1327,6 +1328,7 @@ public final class AgentChatModel {
         chat.reportedModelName = opened.reportedModelName
         chat.acceptsImages = opened.acceptsImages
         chat.supportsDictation = opened.supportsDictation
+        chat.supportsAntigravityDictation = opened.supportsAntigravityDictation
         chat.supportsSteering = opened.supportsSteering
         chat.loaded = true
         chat.connectionLost = false

@@ -157,6 +157,7 @@ public struct OpenedSession: Sendable {
     var reportedModelName: String? = nil
     var acceptsImages = false
     var supportsDictation = false
+    var supportsAntigravityDictation = false
     var supportsSteering = false
     var historySnapshot: ChatHistorySnapshot? = nil
 }

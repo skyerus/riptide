@@ -45,35 +45,18 @@ public struct CodexDictation: Sendable {
 
     public func transcribe(_ audio: Data) async throws -> String {
         guard !audio.isEmpty, audio.count <= Self.maximumAudioBytes else { throw CodexDictationError.invalidAudio }
-        try Task.checkCancellation()
         let request = Request(audio: audio, accountFingerprint: accountFingerprint)
-        let connect = connect
         do {
-            return try await withThrowingTaskGroup(of: String.self) { group in
-                group.addTask {
-                    let transport = try connect()
-                    try await transport.send(JSONEncoder().encode(request))
-                    var frames = transport.incoming.makeAsyncIterator()
-                    guard let frame = try await frames.next() else { throw CodexDictationError.connectionClosed }
-                    guard let reply = try? JSONDecoder().decode(Reply.self, from: frame) else {
-                        throw CodexDictationError.invalidResponse
-                    }
-                    if let error = reply.error { throw error.failure }
-                    guard let text = reply.text?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                        throw CodexDictationError.invalidResponse
-                    }
-                    guard !text.isEmpty else { throw CodexDictationError.noSpeech }
-                    return text
-                }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(40))
-                    throw CodexDictationError.timedOut
-                }
-                defer { group.cancelAll() }
-                guard let transcript = try await group.next() else { throw CodexDictationError.connectionClosed }
-                try Task.checkCancellation()
-                return transcript
+            let frame = try await exchangeDictation(request, timeout: .seconds(40), connect: connect)
+            guard let reply = try? JSONDecoder().decode(Reply.self, from: frame) else {
+                throw CodexDictationError.invalidResponse
             }
+            if let error = reply.error { throw error.failure }
+            guard let text = reply.text?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                throw CodexDictationError.invalidResponse
+            }
+            guard !text.isEmpty else { throw CodexDictationError.noSpeech }
+            return text
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as CodexDictationError {
@@ -106,5 +89,34 @@ public struct CodexDictation: Sendable {
             case .noSpeech: .noSpeech
             }
         }
+    }
+}
+
+func exchangeDictation<Request: Encodable & Sendable>(
+    _ request: Request, timeout: Duration, connect: @escaping @Sendable () throws -> any JSONMessageTransport
+) async throws -> Data {
+    try Task.checkCancellation()
+    return try await withThrowingTaskGroup(of: Data.self) { group in
+        group.addTask {
+            let transport = try connect()
+            do {
+                try await transport.send(JSONEncoder().encode(request))
+                var frames = transport.incoming.makeAsyncIterator()
+                guard let frame = try await frames.next() else { throw CodexDictationError.connectionClosed }
+                await transport.close()
+                return frame
+            } catch {
+                await transport.close()
+                throw error
+            }
+        }
+        group.addTask {
+            try await Task.sleep(for: timeout)
+            throw CodexDictationError.timedOut
+        }
+        defer { group.cancelAll() }
+        guard let frame = try await group.next() else { throw CodexDictationError.connectionClosed }
+        try Task.checkCancellation()
+        return frame
     }
 }

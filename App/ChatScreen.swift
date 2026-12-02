@@ -43,6 +43,12 @@ struct ChatScreen: View {
     private var chatState: AgentChatModel.ChatState { model.state(for: chatKey.chat) }
     private var isSelected: Bool { model.selectedID == chatKey.chat }
     private var dictationTranscriber: DictationTranscriber? {
+        if chatState.configOptions.first(where: { $0.category == .executionRuntime })?.currentValue == "antigravity_acp" {
+            guard chatState.supportsAntigravityDictation, let voiceRemote, let credential = remoteStore?.bearer(for: voiceRemote),
+                  let dictation = voiceRemote.makeAntigravityDictation(credential: credential, sessionID: chatKey.chat)
+            else { return nil }
+            return dictation.transcribe
+        }
         if let voiceRemote, chatState.supportsDictation || voiceRemote.kind == .hermes,
            let bearer = remoteStore?.bearer(for: voiceRemote),
            let dictation = voiceRemote.makeACPDictation(credential: bearer) {
