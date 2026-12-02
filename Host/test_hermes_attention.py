@@ -391,6 +391,15 @@ class HermesAttentionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(response), {"ok": True})
             self.assertIn(public_key, keys.read_text())
 
+            call_mute = {"operation": "call-reply-mute", "body": {
+                "id": device, "workspace": device, "chat": "test", "active": True,
+                "call": "00000000-0000-0000-0000-000000000006",
+            }}
+            ssh = await launch("riptide-attention")
+            response, _ = await asyncio.wait_for(ssh.communicate(json.dumps(call_mute).encode() + b"\n"), 5)
+            self.assertEqual(json.loads(response), {"ok": True})
+            self.assertIn(public_key, keys.read_text())
+
             ssh = await launch("riptide-acp")
             try:
                 for index, (method, params) in enumerate((
@@ -407,6 +416,7 @@ class HermesAttentionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(ssh.wait(), 5)
         self.assertEqual(requests, [{**registration, "scope": scope},
                                     {"operation": "register", "scope": scope, "body": {**body, "replyPreload": True}},
+                                    {**call_mute, "scope": scope},
                                     {"operation": "watch", "scope": scope, "chat": "test"}])
 
     def test_rollout_rewrites_only_restricted_hermes_keys_and_can_be_repeated(self):

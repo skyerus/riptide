@@ -7,10 +7,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from attention_relay import APNs, AttentionEvent, AttentionState, Relay
+from attention_relay import APNs, CALL_MUTE_SECONDS, AttentionEvent, AttentionState, Relay
 
 
 DEVICE = "01234567-89ab-4cde-8123-456789abcdef"
+OTHER_DEVICE = "01234567-89ab-4cde-8123-456789abcdee"
+CALL = "01234567-89ab-4cde-8123-456789abcded"
 CLIENT = "c" * 40
 PUBLISHER = "p" * 40
 
@@ -84,6 +86,53 @@ class AttentionRelayTests(unittest.TestCase):
         self.state.flush()
         self.assertEqual(self.sent, [(DEVICE, "main", "reply"), (DEVICE, "main", "reply")])
 
+    def test_active_call_drops_only_that_chat_reply_on_that_device(self):
+        self.state.devices[DEVICE]["policy"]["replies"] = True
+        self.state.register({**self.state.devices[DEVICE], "id": OTHER_DEVICE})
+        mute = {"id": DEVICE, "call": CALL, "workspace": "agent", "chat": "main", "active": True}
+        self.state.publish(self.event("reply", eventID="queued"))
+        self.state.update_call_reply_mute(mute)
+        self.state.publish(self.event("reply", eventID="during"))
+        self.state.publish(self.event("reply", chat="side"))
+        self.state.publish(self.event("reply", workspace="other"))
+        self.state.publish(self.event("approval"))
+        self.state.update_call_reply_mute({**mute, "active": False})
+        self.state.publish(self.event("reply", eventID="after"))
+        while self.state.pending:
+            self.state.flush()
+        self.assertEqual(
+            [entry[1:] for entry in self.sent if entry[0] == DEVICE],
+            [("side", "reply"), ("main", "reply"), ("main", "approval"), ("main", "reply")],
+        )
+        self.assertEqual(len([entry for entry in self.sent if entry[0] == OTHER_DEVICE]), 6)
+        self.assertIn("after", {entry["eventID"] for entry in self.state.entries()})
+
+    def test_call_mute_survives_registration_and_restart_then_expires_if_phone_disappears(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "devices.json"
+            self.state.device_file = path
+            registration = self.state.devices[DEVICE]
+            registration["policy"]["replies"] = True
+            mute = {"id": DEVICE, "call": CALL, "workspace": "agent", "chat": "main", "active": True}
+            self.state.update_call_reply_mute(mute)
+            self.state.register({**registration, "callReplyMute": None})
+            restored = AttentionState(clock=lambda: self.now, send=self.deliver, device_file=path)
+            restored.update_call_reply_mute({**mute, "call": OTHER_DEVICE, "active": False})
+            restored.publish(self.event("reply", eventID="during"))
+            restored.flush()
+            self.assertEqual(self.sent, [])
+            self.assertIn("during", {entry["eventID"] for entry in restored.entries()})
+            self.now += CALL_MUTE_SECONDS - 1
+            restored.update_call_reply_mute(mute)
+            self.now += 1
+            restored.publish(self.event("reply", eventID="renewed"))
+            restored.flush()
+            self.assertEqual(self.sent, [])
+            self.now += CALL_MUTE_SECONDS
+            restored.publish(self.event("reply", eventID="after"))
+            restored.flush()
+            self.assertEqual(self.sent, [(DEVICE, "main", "reply")])
+
     def test_short_focus_change_does_not_alert_until_desktop_is_actually_away(self):
         self.presence(True)
         self.state.publish(self.event())
@@ -155,6 +204,12 @@ class AttentionRelayTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as denied:
                     send("/v1/presence", PUBLISHER)
                 self.assertEqual(denied.exception.code, 401)
+                mute = {"id": DEVICE, "call": CALL, "workspace": "agent", "chat": "main", "active": True}
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    send("/v1/call-reply-mute", PUBLISHER, mute)
+                self.assertEqual(denied.exception.code, 401)
+                self.assertTrue(send("/v1/call-reply-mute", CLIENT, mute)["ok"])
+                self.assertEqual(self.state.devices[DEVICE]["callReplyMute"]["call"], CALL)
             finally:
                 server.shutdown()
                 thread.join(3)

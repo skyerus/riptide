@@ -21,7 +21,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(host))
     sys.path.insert(0, str(host.parent / "dependencies"))
 
-from attention_relay import APNs, AttentionState, MAX_EVENTS, WORKSPACE_ID, reply_preview, valid
+from attention_relay import APNs, AttentionState, CHAT_ID, MAX_EVENTS, WORKSPACE_ID, reply_preview, valid
 from hermes_reply_feed import HermesReplyFeed
 from hermes_chrome_profile import owned_directory
 from ssh_pairing_files import Edit, PROFILE, ed25519_keys, key_command, key_identity, lock_keys, read_owned
@@ -29,7 +29,6 @@ from ssh_pairing_files import Edit, PROFILE, ed25519_keys, key_command, key_iden
 
 MAX_FRAME = 8192
 MAX_REPLY_FRAME = 2 * 1024 * 1024
-CHAT_ID = r"[A-Za-z0-9._:-]{1,240}"
 EVENT_ID = r"[A-Za-z0-9._:-]{1,160}"
 REPLY_LIFETIME = 15 * 60
 LEASE = 8 * 60 * 60
@@ -88,10 +87,10 @@ async def serve_ssh(socket, scope=None, *, device=None):
             if not isinstance(request, dict) or set(request) != {"chat", "eventID"}:
                 raise ValueError("Only alert reply lookup is allowed with this key.")
             request.update(operation="reply", device=device)
-        else:
-            if (not isinstance(request, dict) or set(request) != {"operation", "body"}
-                    or request["operation"] != "register" or not isinstance(request["body"], dict)):
-                raise ValueError("Only device registration is allowed over SSH.")
+        elif (not isinstance(request, dict) or set(request) != {"operation", "body"}
+              or request["operation"] not in ("register", "call-reply-mute") or not isinstance(request["body"], dict)):
+            raise ValueError("Only device registration and call reply mutes are allowed over SSH.")
+        elif request["operation"] == "register":
             body = request["body"]
             key = body.pop("replyPreloadKey", None)
             preload = body.pop("supportsReplyPreload", None) is True
@@ -150,6 +149,13 @@ class HermesAttention:
                 self.state.register(body)
                 if self.reply_feed and not self.reply_alerts_enabled():
                     self.reply_feed.checkpoint.unlink(missing_ok=True)
+            return True
+        if request.get("operation") == "call-reply-mute":
+            body = request.get("body")
+            if not isinstance(body, dict) or body.get("id") != body.get("workspace"):
+                return False
+            async with self.state_lock:
+                self.state.update_call_reply_mute(body)
             return True
         if request.get("operation") == "reply":
             return await self.read_reply(request)
@@ -377,7 +383,7 @@ class HermesAttentionRouter:
 
     async def request(self, request):
         operation = request.get("operation")
-        if operation not in ("health", "register", "watch", "reply"):
+        if operation not in ("health", "register", "watch", "reply", "call-reply-mute"):
             return False
         scope, home = self.scope(request.get("scope"))
         if operation == "health":

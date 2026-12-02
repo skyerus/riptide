@@ -87,6 +87,7 @@ final class WorkspaceState {
     let localCodex: CodexLocalEndpoint?
     let remotes: RemoteStore
     let drafts = WorkspaceDrafts()
+    let alerts: WorkspaceAlerts
     let calls: WorkspaceVoiceCalls
     let avatars: AgentAvatarStore
     private let defaults: UserDefaults
@@ -163,7 +164,10 @@ final class WorkspaceState {
         self.defaults = defaults
         reportedContexts = (try? JSONDecoder().decode([ReportedContext].self,
                                                       from: defaults.data(forKey: "workspace.context-usage") ?? Data())) ?? []
-        calls = WorkspaceVoiceCalls(defaults: defaults, namespace: avatarNamespace)
+        let alerts = WorkspaceAlerts()
+        alerts.remotes = remotes
+        self.alerts = alerts
+        calls = WorkspaceVoiceCalls(defaults: defaults, namespace: avatarNamespace, alerts: alerts)
         avatars = AgentAvatarStore(namespace: avatarNamespace)
         recent = (try? JSONDecoder().decode([WorkspaceVisit].self,
                                           from: defaults.data(forKey: "workspace.recent") ?? Data())) ?? []

@@ -200,9 +200,6 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
 
     public func registerHermesNotifications(credential: String, token: String?, environment: String,
                                             policy: AttentionPolicy, replyPreloadKey: String? = nil) async throws {
-        guard kind == .hermes, let transport = sshTransport(credential: credential, command: "riptide-attention") else {
-            throw URLError(.unsupportedURL)
-        }
         struct Registration: Encodable {
             let id: UUID
             let workspace: String
@@ -216,7 +213,27 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             let operation = "register"
             let body: Registration
         }
-        struct Response: Decodable { let ok: Bool }
+        let body = Registration(id: id, workspace: id.uuidString, token: token, environment: environment,
+                                policy: policy, replyPreloadKey: replyPreloadKey)
+        try await updateHermesAttention(credential: credential, request: Request(body: body))
+    }
+
+    public func setHermesCallReplyMute(credential: String, call: UUID, chat: WorkspaceChatID, active: Bool) async throws {
+        guard chat.workspace == id.uuidString else { throw URLError(.unsupportedURL) }
+        struct Request: Encodable {
+            let operation = "call-reply-mute"
+            let body: CallReplyMute
+        }
+        let body = CallReplyMute(device: id, call: call, chat: chat, active: active)
+        try await updateHermesAttention(credential: credential, request: Request(body: body))
+    }
+
+    private struct AttentionUpdateResponse: Decodable { let ok: Bool }
+
+    private func updateHermesAttention(credential: String, request: some Encodable) async throws {
+        guard kind == .hermes, let transport = sshTransport(credential: credential, command: "riptide-attention") else {
+            throw URLError(.unsupportedURL)
+        }
         let deadline = Task {
             do { try await Task.sleep(for: .seconds(16)) } catch { return }
             await transport.close()
@@ -225,11 +242,9 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             deadline.cancel()
             Task { await transport.close() }
         }
-        let body = Registration(id: id, workspace: id.uuidString, token: token, environment: environment,
-                                policy: policy, replyPreloadKey: replyPreloadKey)
-        try await transport.send(JSONEncoder().encode(Request(body: body)))
+        try await transport.send(JSONEncoder().encode(request))
         for try await response in transport.incoming {
-            guard try JSONDecoder().decode(Response.self, from: response).ok else { break }
+            guard try JSONDecoder().decode(AttentionUpdateResponse.self, from: response).ok else { break }
             return
         }
         throw URLError(.cannotConnectToHost)

@@ -72,6 +72,7 @@ final class WorkspaceVoiceCalls {
     }
 
     private let defaults: UserDefaults
+    private let alerts: WorkspaceAlerts
     private let file: URL
     private var records: [ChatCallRecord]
     private var voices: [String: String]
@@ -91,8 +92,9 @@ final class WorkspaceVoiceCalls {
         }
     }
 
-    init(defaults: UserDefaults, namespace: UUID?) {
+    init(defaults: UserDefaults, namespace: UUID?, alerts: WorkspaceAlerts) {
         self.defaults = defaults
+        self.alerts = alerts
         let directory = URL.applicationSupportDirectory.appending(path: "RiptideCalls", directoryHint: .isDirectory)
         file = directory.appending(path: namespace?.uuidString ?? "history").appendingPathExtension("json")
         records = (try? JSONDecoder().decode([ChatCallRecord].self, from: Data(contentsOf: file))) ?? []
@@ -111,6 +113,7 @@ final class WorkspaceVoiceCalls {
         }
         active = call
         expanded = true
+        if let chat = call.chat { alerts.beginCall(call.id, chat: chat) }
         Task {
             switch call {
             case .codex(let model): await model.run()
@@ -124,8 +127,9 @@ final class WorkspaceVoiceCalls {
     func setClosingCodex(_ closing: Bool) { closingCodex = closing }
 
     func finished(_ id: UUID, dismiss: Bool) {
-        guard active?.id == id, dismiss || !expanded else { return }
-        presentation = nil
+        guard active?.id == id else { return }
+        alerts.endCall(id)
+        if dismiss || !expanded { presentation = nil }
     }
 
     func records(in chat: WorkspaceChatID?) -> [ChatCallRecord] {
@@ -316,7 +320,8 @@ extension Duration {
 }
 
 @MainActor
-func finishVoiceInBackground(_ finish: @escaping @MainActor () async -> Void) {
+@discardableResult
+func finishVoiceInBackground(_ finish: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
     let application = UIApplication.shared
     var background = UIBackgroundTaskIdentifier.invalid
     let end = {
@@ -325,7 +330,7 @@ func finishVoiceInBackground(_ finish: @escaping @MainActor () async -> Void) {
         background = .invalid
     }
     background = application.beginBackgroundTask(withName: "Save voice call", expirationHandler: end)
-    Task {
+    return Task {
         defer { end() }
         await finish()
     }

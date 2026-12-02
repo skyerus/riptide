@@ -18,6 +18,9 @@ from urllib.parse import parse_qs
 MAX_DEVICES = 8
 MAX_EVENTS = 250
 WORKSPACE_ID = r"[A-Za-z0-9._-]{1,160}"
+CHAT_ID = r"[A-Za-z0-9._:-]{1,240}"
+UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+CALL_MUTE_SECONDS = 120
 HOLD_SECONDS = 600
 PRESENCE_SECONDS = 45
 FOCUS_GRACE_SECONDS = 12
@@ -91,7 +94,7 @@ class AttentionEvent:
     def parse(cls, body):
         workspace, chat, reason, event_id = (body.get(key) for key in ("workspace", "chat", "reason", "eventID"))
         if (not valid(workspace, WORKSPACE_ID)
-                or not valid(chat, r"[A-Za-z0-9._:-]{1,240}")
+                or not valid(chat, CHAT_ID)
                 or not isinstance(reason, str) or reason not in REASONS
                 or not valid(event_id, r"[A-Za-z0-9._:-]{1,160}")):
             raise ValueError("Invalid event identifiers.")
@@ -115,6 +118,9 @@ class AttentionState:
         if device_file and device_file.exists():
             for row in json.loads(read_secret(device_file)).values():
                 self.register(row, save=False)
+                mute = row.get("callReplyMute")
+                if row["id"] in self.devices and isinstance(mute, dict) and mute.get("expires", 0) > self.clock():
+                    self.devices[row["id"]]["callReplyMute"] = mute
 
     def report_presence(self, body):
         workspace = body.get("workspace")
@@ -166,6 +172,7 @@ class AttentionState:
             raise RuntimeError("APNs is not configured.")
         if device not in self.devices and len(self.devices) >= MAX_DEVICES:
             raise RuntimeError("Device capacity reached.")
+        previous = self.devices.get(device, {})
         self.devices[device] = {
             "id": device,
             "token": token,
@@ -174,8 +181,45 @@ class AttentionState:
             "workspace": workspace,
             "replyPreload": body.get("replyPreload") is True,
         }
+        mute = previous.get("callReplyMute")
+        if mute and previous["workspace"] == workspace and mute["expires"] > self.clock():
+            self.devices[device]["callReplyMute"] = mute
         if save:
             self.persist()
+
+    def update_call_reply_mute(self, body):
+        device, call, workspace, chat, active = (
+            body.get(key) for key in ("id", "call", "workspace", "chat", "active")
+        )
+        if (not valid(device, UUID_PATTERN) or not valid(call, UUID_PATTERN)
+                or not valid(workspace, WORKSPACE_ID) or not valid(chat, CHAT_ID)
+                or type(active) is not bool):
+            raise ValueError("Invalid call reply mute.")
+        registration = self.devices.get(device)
+        if registration is None:
+            return
+        if registration["workspace"] not in (None, workspace):
+            raise ValueError("Call must belong to the device workspace.")
+        current = registration.get("callReplyMute")
+        if active:
+            now = self.clock()
+            registration["callReplyMute"] = {"call": call, "workspace": workspace, "chat": chat,
+                                             "expires": now + CALL_MUTE_SECONDS}
+            self.pending = {
+                key: item for key, item in self.pending.items()
+                if key[0] != device or not self.call_mutes_reply(registration, item[0], now)
+            }
+        elif current and current["call"] == call and (current["workspace"], current["chat"]) == (workspace, chat):
+            del registration["callReplyMute"]
+        else:
+            return
+        self.persist()
+
+    @staticmethod
+    def call_mutes_reply(registration, event, now):
+        mute = registration.get("callReplyMute")
+        return (event.reason == "reply" and mute is not None and mute["expires"] > now
+                and (mute["workspace"], mute["chat"]) == (event.workspace, event.chat))
 
     def remove(self, device, *, save=True):
         if self.devices.pop(device, None) is not None:
@@ -216,7 +260,8 @@ class AttentionState:
         if len(self.inbox) > 100:
             self.inbox.pop(next(iter(self.inbox)))
         for device, registration in self.devices.items():
-            if registration["workspace"] in (None, event.workspace):
+            if (registration["workspace"] in (None, event.workspace)
+                    and not self.call_mutes_reply(registration, event, now)):
                 self.pending[(device, event.delivery_target)] = (event, now, now, 0)
         while len(self.pending) > MAX_EVENTS:
             self.pending.pop(next(iter(self.pending)))
@@ -399,6 +444,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         handlers = {
             "/v1/devices": (self.server.client_token, self.server.state.register),
+            "/v1/call-reply-mute": (self.server.client_token, self.server.state.update_call_reply_mute),
             "/v1/presence": (self.server.publisher_token, self.server.state.report_presence),
             "/v1/events": (self.server.publisher_token, self.server.state.publish),
         }

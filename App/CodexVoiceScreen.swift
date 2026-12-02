@@ -44,7 +44,11 @@ final class CodexVoiceCallModel: VoiceCallControls {
     @ObservationIgnored private var media: CodexVoiceMedia?
     @ObservationIgnored private var startupDeadline: Task<Void, Never>?
 
-    var displayStatus: String { status }
+    var isThinking: Bool {
+        connected && !held && (listenOnly || systemAudioActive) && session?.working == true
+    }
+
+    var displayStatus: String { isThinking ? "Codex is working…" : status }
     var canMute: Bool { connected && (!listenOnly || fixture) }
     var audioControlsEnabled: Bool { !finished && !held && (systemAudioActive || (fixture && connected)) }
 
