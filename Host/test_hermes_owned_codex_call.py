@@ -1,0 +1,116 @@
+import asyncio
+from collections import deque
+import importlib.util
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+class Refusal(Exception):
+    pass
+
+
+class CodexError(Exception):
+    pass
+
+
+def load_gateway_module():
+    path = Path(__file__).parent / "hermes-runtime" / "codex_call.py"
+    spec = importlib.util.spec_from_file_location("riptide_owned_call_fixture", path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {
+        "agent.transports.codex_app_server": SimpleNamespace(CodexAppServerError=CodexError),
+        "gateway.session_busy_controls": SimpleNamespace(authorize=lambda *_: None),
+        "persistence.core.errors": SimpleNamespace(AuthorityRefusal=Refusal),
+    }):
+        spec.loader.exec_module(module)
+    return module
+
+
+owner = load_gateway_module()
+
+
+class NativeClient:
+    def __init__(self):
+        self.notifications = deque()
+        self.requests = []
+        self.session_id = None
+        self.account_type = "chatgpt"
+
+    def notify(self, method, **params):
+        self.notifications.append({"method": method, "params": {"threadId": "existing-thread", **params}})
+
+    def request(self, method, params, timeout):
+        self.requests.append((method, params))
+        if method == "account/read":
+            return {"account": {"type": self.account_type}}
+        if method == "thread/read":
+            return {"thread": {"id": "existing-thread", "turns": [{"items": [
+                {"type": "userMessage", "content": [{"type": "text", "text": "Pick a purple zebra."}]},
+                {"type": "agentMessage", "phase": "commentary", "text": "Working…"},
+                {"type": "agentMessage", "phase": "finalAnswer", "text": "Purple zebra it is."},
+            ]}]}}
+        if method == "thread/realtime/start":
+            self.session_id = params["realtimeSessionId"]
+            self.notify("thread/realtime/sdp", sdp="v=0 answer")
+            self.notify("thread/realtime/started", realtimeSessionId=self.session_id)
+        if method == "thread/realtime/stop":
+            self.notify("thread/realtime/closed")
+        return {}
+
+    def has_server_requests(self):
+        return False
+
+    def take_server_request(self):
+        return None
+
+    def take_notification(self, timeout=0):
+        return self.notifications.popleft() if self.notifications else None
+
+    def is_alive(self):
+        return True
+
+
+class OwnedCodexCallTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.native = NativeClient()
+        self.connection = SimpleNamespace()
+        self.gate = asyncio.Lock()
+        await self.gate.acquire()
+        self.call = owner.OwnedCall("hermes-chat", SimpleNamespace(claim_gate=self.gate), self.native, "existing-thread")
+        self.connection._riptide_owned_call = self.call
+        self.addAsyncCleanup(owner.close, self.connection)
+
+    async def test_native_start_uses_the_owned_thread_with_bounded_role_preserving_history(self):
+        self.assertEqual(await self.call.start("v=0 offer", "juniper"), "v=0 answer")
+        self.assertTrue(self.gate.locked())
+        self.assertEqual([name for name, _ in self.native.requests], ["account/read", "thread/read", "thread/realtime/start"])
+        params = self.native.requests[-1][1]
+        self.assertEqual(params["threadId"], "existing-thread")
+        self.assertEqual(params["transport"], {"type": "webrtc", "sdp": "v=0 offer"})
+        self.assertFalse(params["includeStartupContext"])
+        self.assertEqual(params["initialItems"][1:-1], [
+            {"role": "user", "text": "Pick a purple zebra."},
+            {"role": "assistant", "text": "Purple zebra it is."},
+        ])
+        self.call.accept({"method": "thread/realtime/transcript/done", "params": {
+            "threadId": "different-thread", "role": "assistant", "text": "Foreign transcript",
+        }})
+        self.assertFalse(self.call.events)
+        self.call.accept({"method": "thread/realtime/transcript/done", "params": {
+            "threadId": "existing-thread", "role": "assistant", "text": "A purple zebra.",
+        }})
+        self.assertEqual([item["text"] for item in self.call.events], ["A purple zebra."])
+        await owner.close(self.connection)
+        self.assertEqual(self.native.requests[-1], ("thread/realtime/stop", {"threadId": "existing-thread"}))
+        self.assertFalse(self.gate.locked())
+
+    async def test_sign_in_failure_never_starts_a_call(self):
+        self.native.account_type = "apiKey"
+        with self.assertRaisesRegex(Refusal, "voice_subscription_required"):
+            await self.call.start("v=0 offer", None)
+        await owner.close(self.connection)
+        self.assertEqual(self.native.requests, [("account/read", {})])
+        self.assertFalse(self.gate.locked())
