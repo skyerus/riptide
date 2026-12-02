@@ -90,6 +90,7 @@ in that chat and never treat spoken consent as permission for any workspace acti
 ''')
     (settings / "mcp_config.json").write_text(json.dumps({"mcpServers": {TOOL_SERVER: {
         "command": python, "args": ["-IB", script, "mcp", str(socket_path)], "timeoutSeconds": 590,
+        "enabledTools": [TOOL], "tools": {TOOL: {"eager": True}},
     }}}))
 
 
