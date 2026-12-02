@@ -190,14 +190,20 @@ class ACPProcess:
         if modes.get("currentModeId") != "auto":
             self.call("session/set_mode", {"sessionId": self.session_id, "modeId": "auto"})
 
-    def open_session(self, servers):
+    def open_session(self, servers, *, resume_session_id=None):
         hello = self.call("initialize", {
             "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "Hermes ACP runtime"},
         })
         if hello.get("protocolVersion") != 1 or hello.get("agentInfo", {}).get("name") != "Antigravity ACP Server":
             raise ACPFailure("The configured launcher did not identify as Google's Antigravity ACP server")
-        session = self.call("session/new", {"cwd": self.workspace, "mcpServers": servers})
-        self.session_id = session.get("sessionId")
+        if resume_session_id:
+            session = self.call("session/resume", {
+                "sessionId": resume_session_id, "cwd": self.workspace, "mcpServers": servers,
+            })
+            self.session_id = session.get("sessionId") or resume_session_id
+        else:
+            session = self.call("session/new", {"cwd": self.workspace, "mcpServers": servers})
+            self.session_id = session.get("sessionId")
         if not isinstance(self.session_id, str) or not self.session_id:
             raise ACPFailure("Antigravity did not open an ACP session")
         return session
@@ -222,8 +228,8 @@ class ACPProcess:
             session = {**session, **updated}
         return session
 
-    def turn(self, blocks, servers, before_prompt=None, settings=None):
-        session = self.open_session(servers)
+    def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+        session = self.open_session(servers, resume_session_id=resume_session_id)
         if settings:
             session = self.configure_models(session, settings)
         self._enable_auto_mode(session)

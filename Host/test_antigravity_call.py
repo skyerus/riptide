@@ -1,10 +1,12 @@
 import asyncio
+from contextlib import closing
 import json
 import math
 import os
 from pathlib import Path
 import pwd
 import socket
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -13,6 +15,10 @@ import unittest
 from unittest.mock import patch
 
 from antigravity_call import ACCOUNT, AGENT, TOOL, TOOL_SERVER, CallMedia, GoogleCall, write_agent
+from antigravity_dictation import DictationTerminal
+from antigravity_handoff import (
+    SESSION_CONFIG_ID, SessionBinding, fingerprint, parse_session_binding, plan_handoff, stage_call_home,
+)
 from hermes_ssh_talk import TalkError
 
 
@@ -95,15 +101,141 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_the_bound_chat_is_exposed_to_the_google_voice_agent(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
-            write_agent(path, "/usr/bin/python3", "/riptide/antigravity_call.py", path / "chat.sock")
+            write_agent(path, "/usr/bin/python3", "/riptide/antigravity_call.py", path / "chat.sock",
+                        extra_context="Earlier context line")
             definition = (path / ".agents" / "agents" / f"{AGENT}.md").read_text()
             self.assertIn('commandExecutionPolicy: "off"', definition)
             self.assertIn("tools: [send_message]", definition)
+            self.assertIn("Earlier context line", definition)
+            rule = (path / ".agents" / "rules" / f"{AGENT}.md").read_text()
+            self.assertIn("trigger: always_on", rule)
+            self.assertIn(TOOL, rule)
+            self.assertIn("Earlier context line", rule)
             servers = json.loads((path / ".agents" / "mcp_config.json").read_text())["mcpServers"]
             self.assertEqual(list(servers), [TOOL_SERVER])
             self.assertEqual(servers[TOOL_SERVER]["args"][-2:], ["mcp", str(path / "chat.sock")])
             self.assertEqual(servers[TOOL_SERVER]["enabledTools"], [TOOL])
             self.assertEqual(servers[TOOL_SERVER]["tools"], {TOOL: {"eager": True}})
+
+    def test_cli_settings_allow_bound_chat_tool_and_deny_local_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            terminal = DictationTerminal(Path(temp), os.getuid(), os.getgid())
+            settings = json.loads(GoogleCall.build_cli_settings(terminal))
+            self.assertNotIn("toolPermission", settings)
+            self.assertFalse(settings["allowNonWorkspaceAccess"])
+            self.assertEqual(settings["permissions"]["allow"], [f"mcp({TOOL_SERVER}/{TOOL})"])
+            self.assertIn("command(*)", settings["permissions"]["deny"])
+            self.assertIn("read_file(*)", settings["permissions"]["deny"])
+            self.assertIn("write_file(*)", settings["permissions"]["deny"])
+            resumed = GoogleCall.build_cli_command("{}", conversation_id="conv-123")
+            self.assertIn("--conversation conv-123", resumed)
+            self.assertIn(f"--agent {AGENT}", resumed)
+            fresh = GoogleCall.build_cli_command("{}")
+            self.assertNotIn("--conversation", fresh)
+
+    def test_handoff_plan_prefers_native_resume_and_handles_deltas_or_cold_start(self):
+        turns = [("user", "Our project is ORION-9."), ("assistant", "Noted ORION-9.")]
+        count, digest = fingerprint(turns)
+        binding = parse_session_binding({
+            "key": SESSION_CONFIG_ID,
+            "value": "conv-abc-123",
+            "options": {
+                "workspace": "/workspace",
+                "synced_count": str(count),
+                "synced_digest": digest,
+                "gemini_dir": ".riptide-antigravity",
+            },
+        })
+        self.assertEqual(binding, SessionBinding("conv-abc-123", "/workspace", count, digest, ".riptide-antigravity"))
+        messages = [
+            {"row_id": 1, "role": "user", "content": "Our project is ORION-9."},
+            {"row_id": 2, "role": "assistant", "content": "Noted ORION-9."},
+        ]
+        exact = plan_handoff(binding, "/workspace", messages)
+        self.assertEqual(exact.conversation_id, "conv-abc-123")
+        self.assertIsNone(exact.extra_context)
+
+        # Intervening Codex turns after synced Antigravity conversation keep native resume + delta.
+        with_delta = plan_handoff(binding, "/workspace", messages + [
+            {"row_id": 3, "role": "user", "content": "Switch to Codex briefly."},
+            {"row_id": 4, "role": "assistant", "content": "Codex handled step 2."},
+        ])
+        self.assertEqual(with_delta.conversation_id, "conv-abc-123")
+        self.assertIn("Codex handled step 2.", with_delta.extra_context)
+        self.assertNotIn("ORION-9", with_delta.extra_context)
+
+        # Cold start (no Antigravity binding yet) seeds bounded recent turns.
+        cold = plan_handoff(None, "/workspace", messages)
+        self.assertIsNone(cold.conversation_id)
+        self.assertIn("ORION-9", cold.extra_context)
+
+        # Path traversal IDs are rejected.
+        self.assertIsNone(parse_session_binding({
+            "value": "../escape", "options": {"workspace": "/workspace", "synced_count": "0", "synced_digest": digest},
+        }))
+
+    def test_stage_call_home_snapshots_only_the_target_conversation_and_voice_auth(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            call_dir = root / "call"
+            voice_home = root / "voice_home"
+            acp_home = root / "acp_home"
+            call_dir.mkdir()
+
+            # Voice home auth + unrelated artifacts that must not leak.
+            v_cli = voice_home / ".gemini" / "antigravity-cli"
+            (v_cli / "cache").mkdir(parents=True)
+            (v_cli / "conversations").mkdir()
+            (v_cli / "plugins").mkdir()
+            (voice_home / ".gemini" / "config").mkdir(parents=True)
+            (voice_home / ".gemini" / "config" / "config.json").write_text('{"voice": true}')
+            (v_cli / "installation_id").write_text("voice-install-id")
+            (v_cli / "jetski_state.pbtxt").write_text("auth: ok")
+            (v_cli / "cache" / "onboarding.json").write_text('{"onboardingComplete": true}')
+            (v_cli / "cache" / "last_conversations.json").write_text('{"old": "leak"}')
+            (v_cli / "conversations" / "unrelated-voice.db").write_text("do not copy")
+            (v_cli / "plugins" / "extra.json").write_text("do not copy")
+
+            # ACP home has two conversations; only target should be snapshotted.
+            a_cli = acp_home / ".riptide-antigravity" / "antigravity-cli"
+            (a_cli / "conversations").mkdir(parents=True)
+            (a_cli / "annotations").mkdir()
+            (a_cli / "brain" / "target-conv").mkdir(parents=True)
+            (a_cli / "brain" / "other-conv").mkdir(parents=True)
+            with closing(sqlite3.connect(a_cli / "conversations" / "target-conv.db")) as db:
+                db.execute("CREATE TABLE steps (id INTEGER PRIMARY KEY, body TEXT)")
+                db.execute("INSERT INTO steps VALUES (1, 'ORION-9')")
+                db.commit()
+            with closing(sqlite3.connect(a_cli / "conversations" / "other-conv.db")) as db:
+                db.execute("CREATE TABLE steps (id INTEGER PRIMARY KEY, body TEXT)")
+                db.execute("INSERT INTO steps VALUES (1, 'SECRET-OTHER')")
+                db.commit()
+            (a_cli / "annotations" / "target-conv.pbtxt").write_text('title: "ORION-9"')
+            (a_cli / "brain" / "target-conv" / "notes.md").write_text("artifact")
+            (a_cli / "brain" / "other-conv" / "secret.md").write_text("secret")
+
+            staged = stage_call_home(
+                call_dir, voice_home, acp_home, "target-conv", ".riptide-antigravity",
+                os.getuid(), os.getgid(),
+            )
+            self.assertEqual(staged, call_dir / "home")
+            s_cli = staged / ".gemini" / "antigravity-cli"
+            self.assertEqual((s_cli / "installation_id").read_text(), "voice-install-id")
+            self.assertEqual((staged / ".gemini" / "config" / "config.json").read_text(), '{"voice": true}')
+            self.assertFalse((s_cli / "cache" / "last_conversations.json").exists())
+            self.assertFalse((s_cli / "plugins").exists())
+            self.assertEqual(sorted(p.name for p in (s_cli / "conversations").iterdir()), ["target-conv.db"])
+            with closing(sqlite3.connect(s_cli / "conversations" / "target-conv.db")) as db:
+                self.assertEqual(db.execute("SELECT body FROM steps").fetchall(), [("ORION-9",)])
+            self.assertEqual((s_cli / "annotations" / "target-conv.pbtxt").read_text(), 'title: "ORION-9"')
+            self.assertEqual((s_cli / "brain" / "target-conv" / "notes.md").read_text(), "artifact")
+            self.assertFalse((s_cli / "brain" / "other-conv").exists())
+
+            # Missing DB returns None cleanly.
+            self.assertIsNone(stage_call_home(
+                root / "missing-call", voice_home, acp_home, "does-not-exist", ".riptide-antigravity",
+                os.getuid(), os.getgid(),
+            ))
 
     @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires Linux Unix socket credentials")
     async def test_cli_mcp_request_cannot_select_a_different_chat(self):

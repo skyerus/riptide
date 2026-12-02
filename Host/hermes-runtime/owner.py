@@ -8,13 +8,14 @@ import os
 from pathlib import Path
 import stat
 
+from .antigravity_session import ACP_GEMINI_DIR, SESSION_CONFIG_ID, config_response
 from .transport import ACPFailure, discover_models
 
 CONFIG_ID = "execution_runtime"
 MODEL_ID = "antigravity_model"
 THOUGHT_LEVEL_ID = "antigravity_thought_level"
 MODEL_SETTINGS = {MODEL_ID: "model", THOUGHT_LEVEL_ID: "thought_level"}
-CONFIG_KEYS = (CONFIG_ID, *MODEL_SETTINGS)
+CONFIG_KEYS = (CONFIG_ID, *MODEL_SETTINGS, SESSION_CONFIG_ID)
 CODEX = "codex_app_server"
 ACP = "antigravity_acp"
 OPTIONS = {CODEX: "Codex", ACP: "Google Antigravity"}
@@ -23,7 +24,7 @@ CONFIG = Path("/etc/riptide/hermes-execution-runtime.json")
 OFFICIAL_ACP_COMMAND = (
     "/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
     "/usr/local/libexec/riptide/antigravity/1.5.22/agy",
-    "acp", "--sandbox", "--gemini-dir", ".riptide-antigravity",
+    "acp", "--sandbox", "--gemini-dir", ACP_GEMINI_DIR,
 )
 
 
@@ -89,6 +90,12 @@ async def runtime_config(connection, ref, params, write):
     target = policy and runtime_target(authority.profile_id, policy.cwd)
     current = _selected(store, ref.session_id)
     key = params.get("key", CONFIG_ID)
+    if key == SESSION_CONFIG_ID:
+        if write:
+            raise AuthorityRefusal("invalid_params")
+        if current != ACP or not target:
+            return {"key": SESSION_CONFIG_ID, "value": "", "options": {}}
+        return config_response(store, ref.session_id)
     if key in MODEL_SETTINGS and not write:
         if current != ACP or not target:
             return {"options": []}
@@ -150,7 +157,15 @@ def execution_scope(approval_owner, workspace):
             config = None
             if policy and (workspace is None or str(workspace) == cwd):
                 config = runtime_target(authority.profile_id, cwd)
-            selection = (cwd, {**config, "settings": _model_settings(store, session_id)} if config else None)
+            selection = (
+                cwd,
+                {
+                    **config,
+                    "settings": _model_settings(store, session_id),
+                    "session_store": store,
+                    "hermes_session_id": session_id,
+                } if config else None,
+            )
     token = CURRENT.set(selection)
     try:
         yield
