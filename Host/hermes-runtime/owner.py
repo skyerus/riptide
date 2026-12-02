@@ -15,8 +15,9 @@ OPTIONS = {CODEX: "Codex", ACP: "Google Antigravity"}
 CURRENT = contextvars.ContextVar("hermes_execution_runtime", default=None)
 CONFIG = Path("/etc/riptide/hermes-execution-runtime.json")
 OFFICIAL_ACP_COMMAND = (
-    "/usr/sbin/runuser", "-u", "riptide-antigravity", "--",
-    "/var/lib/riptide-antigravity/.local/bin/agy", "acp", "--sandbox",
+    "/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+    "/usr/local/libexec/riptide/antigravity/1.5.22/agy",
+    "acp", "--sandbox", "--gemini-dir", ".riptide-antigravity",
 )
 
 

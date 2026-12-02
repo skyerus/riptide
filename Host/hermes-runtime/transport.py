@@ -42,7 +42,7 @@ class ACPProcess:
         self.process = subprocess.Popen(
             self.argv, cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True,
-            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"},
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")},
         )
         self.reader = Thread(target=self._read, daemon=True)
         self.reader.start()
