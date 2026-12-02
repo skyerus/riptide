@@ -1,4 +1,4 @@
-"""Hermes gateway's session-scoped execution choice for explicitly enabled workspaces."""
+"""Hermes gateway's session-scoped execution choice on an enabled host."""
 
 import asyncio
 import contextlib
@@ -28,17 +28,32 @@ OFFICIAL_ACP_COMMAND = (
 
 
 def runtime_target(profile, workspace):
-    """A single personal Antigravity instance, enabled only for its explicit profile and cwd."""
+    """Offer Antigravity host-wide and keep configured MCP servers in their original scope."""
+    if not workspace:
+        return None
+    cwd = Path(workspace)
     try:
+        if not cwd.is_absolute() or not cwd.is_dir():
+            return None
         info = CONFIG.stat()
         if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
             return None
         config = json.loads(CONFIG.read_text())
-        if config["profile"] != str(profile) or config["workspace"] != workspace:
-            return None
-        return {**config, "argv": OFFICIAL_ACP_COMMAND}
-    except (FileNotFoundError, PermissionError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError):
         return None
+    if not isinstance(config, dict):
+        return None
+
+    tool_scope = (config.get("profile"), config.get("workspace"))
+    # A pre-existing profile/workspace manifest already opted the host in.
+    legacy_manifest = all(isinstance(path, str) and Path(path).is_absolute() for path in tool_scope)
+    enabled = config.get("enabled", legacy_manifest)
+    if enabled is not True:
+        return None
+    target = {"argv": OFFICIAL_ACP_COMMAND}
+    if tool_scope == (str(profile), workspace) and "mcp_servers" in config:
+        target["mcp_servers"] = config["mcp_servers"]
+    return target
 
 
 def _selected(store, session_id):
@@ -126,15 +141,15 @@ def execution_scope(approval_owner, workspace):
     selection = None
     if approval_owner is not None:
         from gateway.session_persistence import authority_persistence
+        from gateway.session_policy import policy_for_source
         authority, session_id, _ = approval_owner
         store = authority_persistence(authority)
-        current = _selected(store, session_id)
-        if current == ACP:
-            if workspace is None:
-                from agent.runtime_cwd import resolve_agent_cwd
-                workspace = str(resolve_agent_cwd())
-            cwd = str(workspace)
-            config = runtime_target(authority.profile_id, cwd)
+        if _selected(store, session_id) == ACP:
+            policy = policy_for_source(authority.runner, authority.sessions[session_id].source)
+            cwd = policy.cwd if policy else None
+            config = None
+            if policy and (workspace is None or str(workspace) == cwd):
+                config = runtime_target(authority.profile_id, cwd)
             selection = (cwd, {**config, "settings": _model_settings(store, session_id)} if config else None)
     token = CURRENT.set(selection)
     try:

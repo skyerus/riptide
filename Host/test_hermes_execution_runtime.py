@@ -210,6 +210,86 @@ class HermesExecutionRuntimeTests(unittest.TestCase):
 
 
 class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_and_future_profiles_switch_with_their_own_workspace(self):
+        def connect(profile, workspace):
+            state = {}
+            store = SimpleNamespace(state_meta=SimpleNamespace(get=state.get, set=state.__setitem__))
+            live = SimpleNamespace(source=SimpleNamespace(cwd=str(workspace)), claim_gate=asyncio.Lock(),
+                                   mutation_lock=asyncio.Lock(), event_stream=SimpleNamespace(publish=Mock()))
+            authority = SimpleNamespace(profile_id=str(profile), sessions={ref.session_id: live}, store=store,
+                                        runner=object(), _pending_rows=Mock(return_value=[]),
+                                        _require_admission_open=Mock())
+            return SimpleNamespace(authority=authority)
+
+        ref = SimpleNamespace(session_id="main-chat")
+        authorize = Mock()
+        adapters = {
+            "gateway.session_busy_controls": SimpleNamespace(authorize=authorize),
+            "gateway.session_persistence": SimpleNamespace(authority_persistence=lambda authority: authority.store),
+            "gateway.session_policy": SimpleNamespace(policy_for_source=lambda _, source: source),
+            "persistence.core.errors": SimpleNamespace(AuthorityRefusal=ValueError),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspaces = [root / name for name in ("main", "second", "future")]
+            for workspace in workspaces[:2]:
+                workspace.mkdir()
+            main_profile = root / "main-profile"
+            main = connect(main_profile, workspaces[0])
+            second = connect(root / "second-profile", workspaces[1])
+            manifest = root / "manifest.json"
+            tools = [{"name": "main-tools"}]
+            manifest.write_text(json.dumps({
+                "profile": str(main_profile), "workspace": str(workspaces[0]), "mcp_servers": tools,
+            }))
+            manifest.chmod(0o600)
+
+            with patch.dict(sys.modules, adapters), patch.object(owner, "CONFIG", manifest):
+                self.assertNotIn("mcp_servers", owner.runtime_target(main_profile, str(workspaces[1])))
+                self.assertNotIn("mcp_servers", owner.runtime_target(second.authority.profile_id, str(workspaces[0])))
+                for connection, workspace in zip((main, second), workspaces):
+                    self.assertEqual((await owner.runtime_config(connection, ref, {}, False))["options"], owner.OPTIONS)
+                    await owner.runtime_config(connection, ref, {"value": owner.ACP}, True)
+                    with owner.execution_scope((connection.authority, ref.session_id, 1), None):
+                        cwd, config = owner.CURRENT.get()
+                        self.assertEqual(cwd, str(workspace))
+                        self.assertEqual(config.get("mcp_servers"), tools if connection is main else None)
+
+                workspaces[2].mkdir()
+                future = connect(root / "future-profile", workspaces[2])
+                initial = await owner.runtime_config(future, ref, {}, False)
+                self.assertEqual((initial["value"], initial["options"]), (owner.CODEX, owner.OPTIONS))
+                await owner.runtime_config(future, ref, {"value": owner.ACP}, True)
+                with owner.execution_scope((future.authority, ref.session_id, 1), workspaces[0]):
+                    self.assertEqual(owner.CURRENT.get(), (str(workspaces[2]), None))
+                with owner.execution_scope((future.authority, ref.session_id, 1), workspaces[2]):
+                    cwd, config = owner.CURRENT.get()
+                    self.assertEqual(cwd, str(workspaces[2]))
+                    self.assertNotIn("mcp_servers", config)
+                authorize.assert_called_with(future, ref, {"value": owner.ACP}, "session:control")
+
+                await owner.runtime_config(main, ref, {"value": owner.CODEX}, True)
+                self.assertEqual((await owner.runtime_config(second, ref, {}, False))["value"], owner.ACP)
+                self.assertEqual((await owner.runtime_config(future, ref, {}, False))["value"], owner.ACP)
+
+    def test_host_opt_in_requires_a_valid_manifest_and_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            manifest = workspace / "manifest.json"
+            with patch.object(owner, "CONFIG", manifest):
+                self.assertIsNone(owner.runtime_target("/any-profile", str(workspace)))
+                for body in ("[]", "{}", "invalid JSON", '{"enabled": false}'):
+                    manifest.write_text(body)
+                    self.assertIsNone(owner.runtime_target("/any-profile", str(workspace)))
+                manifest.write_text('{"enabled": true}')
+                manifest.chmod(0o600)
+                self.assertEqual(owner.runtime_target("/any-profile", str(workspace)),
+                                 {"argv": owner.OFFICIAL_ACP_COMMAND})
+                self.assertIsNone(owner.runtime_target("/any-profile", "relative"))
+                self.assertIsNone(owner.runtime_target("/any-profile", str(workspace / "missing")))
+                manifest.chmod(0o666)
+                self.assertIsNone(owner.runtime_target("/any-profile", str(workspace)))
+
     async def test_switches_existing_session_and_leaves_other_sessions_alone(self):
         class Refusal(Exception):
             pass
