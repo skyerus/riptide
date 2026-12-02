@@ -42,7 +42,16 @@ struct ChatScreen: View {
     }
     private var chatState: AgentChatModel.ChatState { model.state(for: chatKey.chat) }
     private var isSelected: Bool { model.selectedID == chatKey.chat }
+    private var usesAntigravity: Bool {
+        chatState.configOptions.first { $0.category == .executionRuntime }?.currentValue == "antigravity_acp"
+    }
     private var dictationTranscriber: DictationTranscriber? {
+        if usesAntigravity {
+            guard chatState.supportsAntigravityDictation, let voiceRemote, let credential = remoteStore?.bearer(for: voiceRemote),
+                  let dictation = voiceRemote.makeAntigravityDictation(credential: credential, sessionID: chatKey.chat)
+            else { return nil }
+            return dictation.transcribe
+        }
         if let voiceRemote, chatState.supportsDictation || voiceRemote.kind == .hermes,
            let bearer = remoteStore?.bearer(for: voiceRemote),
            let dictation = voiceRemote.makeACPDictation(credential: bearer) {
@@ -191,8 +200,12 @@ struct ChatScreen: View {
         .alert("Voice call unavailable", isPresented: Binding(
             get: { voiceError != nil }, set: { if !$0 { voiceError = nil } }
         )) {
-            Button("Voice settings") { pairingVoice = true }
-            Button("Cancel", role: .cancel) {}
+            if usesAntigravity {
+                Button("OK", role: .cancel) {}
+            } else {
+                Button("Voice settings") { pairingVoice = true }
+                Button("Cancel", role: .cancel) {}
+            }
         } message: { Text(voiceError ?? "") }
         .task(id: openAttempt) {
             if let id = initialChatID, id != model.target.mainSessionID {
@@ -368,9 +381,18 @@ struct ChatScreen: View {
             if active.chat == chat { workspace.calls.resume() }
             return
         }
-        guard remoteStore.hasVoiceRoute(for: voiceRemote) else { pairingVoice = true; return }
         do {
-            let link = try remoteStore.voiceLink(for: voiceRemote)
+            let link: NativeVoiceLink
+            if usesAntigravity {
+                guard chatState.supportsAntigravityCall, let credential = remoteStore.bearer(for: voiceRemote),
+                      let talk = voiceRemote.makeAntigravitySSHTalk(credential: credential) else {
+                    throw NativeVoiceError.antigravityCallUnavailable
+                }
+                link = .hermesTalk(talk, allowsVoiceSelection: false)
+            } else {
+                guard remoteStore.hasVoiceRoute(for: voiceRemote) else { pairingVoice = true; return }
+                link = try remoteStore.voiceLink(for: voiceRemote)
+            }
             let call = NativeAgentCall(name: agentName, model: model, locator: chat, link: link, workspace: workspace) {
                 AnyView(Group {
                     if model.selectedID == chat.chat {

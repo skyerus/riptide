@@ -84,6 +84,8 @@ actor HermesSSHTalk: HermesTalkCalling {
                 case "disabled": throw NativeVoiceError.sshTalkUnavailable
                 case "subscription": throw HermesTalkVoiceError.subscriptionRequired
                 case "wrongChat": throw HermesTalkVoiceError.wrongChat
+                case "googleSignIn": throw NativeVoiceError.antigravityCallSignIn
+                case "googleCallConfiguration": throw NativeVoiceError.antigravityCallConfiguration
                 case "authentication": throw NativeVoiceError.authentication
                 case "unavailable": throw NativeVoiceError.unavailable
                 default:

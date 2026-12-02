@@ -4,6 +4,19 @@ import Testing
 @testable import RiptideCore
 
 struct NativeVoiceTests {
+    @Test func antigravityDictationUsesTheSavedChatAndReturnsAnUnsentDraft() async throws {
+        let recording = Data("fixture recording".utf8)
+        let relay = AntigravityDictation(sessionID: "existing-hermes-chat") {
+            ScriptedTransport { request in
+                #expect(request["sessionId"] == "existing-hermes-chat")
+                #expect(request["audio"] == .string(recording.base64EncodedString()))
+                #expect(request["accountFingerprint"] == nil)
+                return [["text": "  Keep this draft.\n"]]
+            }
+        }
+        #expect(try await relay.transcribe(recording) == "Keep this draft.")
+    }
+
     @Test func hermesUsesNativeHTTPAndSeedsOnlyBoundChatHistory() async throws {
         let profile = try #require(NativeVoiceProfile(kind: .hermes, address: "https://hermes.example", hermesProfile: "test"))
         let token = String(repeating: "h", count: 48)

@@ -67,6 +67,55 @@ final class UniversalAgentUITests: XCTestCase {
     }
 
     @MainActor
+    func testExecutionRuntimeSwitchRetainsTheExistingChat() throws {
+        guard let port = ProcessInfo.processInfo.environment["RIPTIDE_EXECUTION_RUNTIME_PORT"] else {
+            throw XCTSkip("Start the loopback fixture with --execution-runtime.")
+        }
+        continueAfterFailure = false
+        let app = freshApp()
+        pair(app, connect: "connect-acp", name: "Hermes QA", port: port, first: true)
+        open(app, agent: "Hermes QA")
+        let history = app.staticTexts["A reply from the original Codex turn."]
+        XCTAssertTrue(history.waitForExistence(timeout: 12))
+        let settings = app.buttons["model-options"]
+        XCTAssertTrue(waitForValue("Atlas", in: settings))
+        settings.tap()
+        let model = app.buttons["config-picker-fixture_model"]
+        let runtime = app.buttons["config-picker-execution_runtime"]
+        XCTAssertTrue(waitForValue("Atlas", in: model))
+        XCTAssertTrue(waitForValue("Codex", in: runtime))
+        capture(app, named: "hermes-model-and-runtime-drawer")
+
+        model.tap()
+        let mini = app.buttons["config-fixture_model-mini"]
+        XCTAssertTrue(mini.waitForExistence(timeout: 5))
+        capture(app, named: "hermes-model-choices")
+        mini.tap()
+        XCTAssertTrue(waitForValue("Atlas Mini", in: settings))
+
+        settings.tap()
+        XCTAssertTrue(waitForValue("Codex", in: runtime))
+        runtime.tap()
+        let antigravity = app.buttons["config-execution_runtime-antigravity_acp"]
+        XCTAssertTrue(antigravity.waitForExistence(timeout: 5))
+        capture(app, named: "hermes-execution-runtime-choices")
+        antigravity.tap()
+        XCTAssertTrue(waitForValue("Google Antigravity", in: settings))
+        XCTAssertTrue(history.exists)
+
+        settings.tap()
+        XCTAssertTrue(waitForValue("Google Antigravity", in: runtime))
+        XCTAssertFalse(model.exists, "The active runtime did not advertise any model choices.")
+        capture(app, named: "hermes-antigravity-drawer")
+        runtime.tap()
+        let codex = app.buttons["config-execution_runtime-codex_app_server"]
+        XCTAssertTrue(codex.waitForExistence(timeout: 5))
+        codex.tap()
+        XCTAssertTrue(waitForValue("Atlas Mini", in: settings))
+        XCTAssertTrue(history.exists)
+    }
+
+    @MainActor
     func testDevinCLISharesNativeFastModeAndDictation() throws {
         guard let port = ProcessInfo.processInfo.environment["RIPTIDE_UNIVERSAL_AGENT_DEVIN_PORT"] else {
             throw XCTSkip("Start the trusted loopback ACP fixture for the Devin CLI preset.")

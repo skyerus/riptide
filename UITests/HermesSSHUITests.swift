@@ -171,6 +171,12 @@ final class HermesSSHUITests: XCTestCase {
         let session = try String(contentsOf: proof.appending(path: "session"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let app = XCUIApplication()
+        let checksGoogleCall = environment["RIPTIDE_SSH_GOOGLE_CALL_FIXTURE"] == "1"
+        if checksGoogleCall {
+            app.launchEnvironment["RIPTIDE_DEMO"] = "0"
+            app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+            app.launchEnvironment["RIPTIDE_NATIVE_VOICE_CHECK"] = "1"
+        }
         app.launch()
 
         func button(_ identifier: String) -> XCUIElement {
@@ -239,6 +245,20 @@ final class HermesSSHUITests: XCTestCase {
         let ready = NSPredicate(format: "exists == true AND enabled == true")
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: ready, object: composer)],
                                        timeout: 25), .completed)
+        if checksGoogleCall {
+            let call = app.buttons["native-call-in-chat"]
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: ready, object: call)], timeout: 14), .completed)
+            call.tap()
+            let status = app.staticTexts["native-voice-status"]
+            let signIn = NSPredicate(format: "label == %@", "Sign in to Google Antigravity on the paired host to make calls.")
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: signIn, object: status)], timeout: 25), .completed)
+            let capture = XCTAttachment(screenshot: app.screenshot())
+            capture.name = "Google call requires host sign-in in the existing Hermes chat"
+            capture.lifetime = .keepAlways
+            add(capture)
+            try Data().write(to: proof.appending(path: "live-verified"))
+            return
+        }
         composer.tap()
         composer.typeText("Read-only Riptide check. Reply with the word Riptide immediately followed by Verified, as one word. Do not use any tools.")
         button("send-message").tap()

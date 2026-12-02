@@ -58,7 +58,7 @@ public enum NativeVoiceError: LocalizedError, Equatable {
     case invalidEndpoint, invalidReply, unavailable, authentication, expired
     case openClawPairingRequired(String)
     case gatewayUnavailable
-    case sshTalkUnavailable, timedOut
+    case sshTalkUnavailable, antigravityCallSignIn, antigravityCallUnavailable, antigravityCallConfiguration, timedOut
 
     public var errorDescription: String? {
         switch self {
@@ -70,6 +70,9 @@ public enum NativeVoiceError: LocalizedError, Equatable {
         case .openClawPairingRequired(let id): "Approve OpenClaw device request \(id) on the Gateway, then tap Pair again."
         case .gatewayUnavailable: "The gateway did not accept this voice session. Check Talk settings and chat permissions."
         case .sshTalkUnavailable: "Hermes Talk isn’t enabled for this SSH pairing. Check the voice setup on the host."
+        case .antigravityCallSignIn: "Sign in to Google Antigravity on the paired host to make calls."
+        case .antigravityCallUnavailable: "Google Antigravity calls aren’t enabled for this paired host."
+        case .antigravityCallConfiguration: "The Google CLI couldn’t load the Hermes call agent on this host."
         case .timedOut: "The voice host took too long to reply. Try calling again."
         }
     }

@@ -9,8 +9,23 @@ struct ChatComposerSettings {
     var error: String? = nil
     var select: (String, String) async -> Bool = { _, _ in false }
 
-    var modelName: String? { options.first { $0.category == .model }?.currentName ?? reportedModelName }
+    var modelName: String? {
+        let model = options.first { $0.category == .model }?.currentName
+        return model ?? (options.contains { $0.category == .executionRuntime } ? nil : reportedModelName)
+    }
     var hasChoices: Bool { options.contains { !$0.pickerChoices.isEmpty } }
+
+    fileprivate var drawerOptions: [SessionConfigOption] {
+        guard let runtime = options.first(where: { $0.category == .executionRuntime && !$0.pickerChoices.isEmpty })
+        else { return [] }
+        let model = options.first { $0.category == .model && !$0.pickerChoices.isEmpty }
+        return [model, runtime].compactMap { $0 }
+    }
+
+    fileprivate var advancedOptions: [SessionConfigOption] {
+        let drawerIDs = Set(drawerOptions.map(\.id))
+        return options.filter { !$0.pickerChoices.isEmpty && !drawerIDs.contains($0.id) }
+    }
 }
 
 struct ChatModelControls: View {
@@ -74,7 +89,7 @@ struct ChatModelPicker: ViewModifier {
     let composerHeight: CGFloat
     let chatID: String?
     @Binding var isExpanded: Bool
-    @State private var showAdvanced = false
+    @State private var sheet: ModelPickerPage?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
@@ -90,9 +105,9 @@ struct ChatModelPicker: ViewModifier {
                         .accessibilityLabel("Dismiss model controls")
                         .accessibilityIdentifier("dismiss-model-picker")
 
-                        QuickModelPicker(settings: settings) {
+                        QuickModelPicker(settings: settings) { page in
                             isExpanded = false
-                            showAdvanced = true
+                            sheet = page
                         }
                         .padding(.bottom, 4)
                     }
@@ -102,17 +117,24 @@ struct ChatModelPicker: ViewModifier {
                 }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: visible)
-            .sheet(isPresented: $showAdvanced) {
-                AdvancedModelPicker(settings: settings)
+            .sheet(item: $sheet) { page in
+                ModelPickerSheet(settings: settings, page: page)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .presentationBackground(.regularMaterial)
             }
             .onChange(of: chatID) {
                 isExpanded = false
-                showAdvanced = false
+                sheet = nil
             }
     }
+}
+
+private enum ModelPickerPage: Hashable, Identifiable {
+    case advanced
+    case option(String)
+
+    var id: Self { self }
 }
 
 private struct ModelSelectionSummary {
@@ -122,7 +144,8 @@ private struct ModelSelectionSummary {
 
     init(settings: ChatComposerSettings) {
         let effort = settings.options.first { $0.category == .thoughtLevel }?.currentName
-        title = settings.modelName ?? effort ?? "Model options"
+        let runtime = settings.options.first { $0.category == .executionRuntime }?.currentName
+        title = settings.modelName ?? runtime ?? effort ?? "Model options"
         intelligence = settings.modelName == nil ? nil : effort
     }
 }
@@ -152,23 +175,45 @@ private struct ModelSelectionLabel: View {
     }
 }
 
-struct QuickModelPicker: View {
+private struct QuickModelPicker: View {
     let settings: ChatComposerSettings
-    let showAdvanced: () -> Void
+    let open: (ModelPickerPage) -> Void
 
     var body: some View {
-        let summary = ModelSelectionSummary(settings: settings)
+        let options = settings.drawerOptions
         VStack(spacing: 5) {
-            Button(action: showAdvanced) {
-                ModelSelectionLabel(summary: summary, chevron: "chevron.right")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .contentShape(Rectangle())
+            if options.isEmpty {
+                let summary = ModelSelectionSummary(settings: settings)
+                Button { open(.advanced) } label: {
+                    ModelSelectionLabel(summary: summary, chevron: "chevron.right")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Advanced")
+                .accessibilityValue(summary.accessibilityValue)
+                .accessibilityIdentifier("advanced-model-controls")
+            } else {
+                ForEach(options) { option in
+                    if option.id != options.first?.id { Divider() }
+                    Button { open(.option(option.id)) } label: {
+                        HStack(spacing: 8) {
+                            ModelOptionLabel(option: option)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ChatTheme.muted)
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(option.pickerTitle)
+                    .accessibilityValue(option.currentName ?? "")
+                    .accessibilityIdentifier("config-picker-\(option.id)")
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Advanced")
-            .accessibilityValue(summary.accessibilityValue)
-            .accessibilityIdentifier("advanced-model-controls")
 
             if let effort = settings.options.first(where: { $0.category == .thoughtLevel }) {
                 let choices = effort.pickerChoices
@@ -178,6 +223,16 @@ struct QuickModelPicker: View {
                     }
                     .disabled(settings.configuring || settings.working)
                 }
+            }
+            if !options.isEmpty && !settings.advancedOptions.isEmpty {
+                Button { open(.advanced) } label: {
+                    Label("Advanced", systemImage: "chevron.right")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("advanced-model-controls")
             }
             ModelControlStatus(settings: settings)
         }
@@ -282,40 +337,58 @@ private struct IntelligenceSteps: View {
     }
 }
 
-struct AdvancedModelPicker: View {
+private struct ModelPickerSheet: View {
     let settings: ChatComposerSettings
+    let page: ModelPickerPage
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    ForEach(settings.options.filter { !$0.pickerChoices.isEmpty }) { option in
-                        NavigationLink(value: option.id) {
-                            HStack(spacing: 12) {
-                                Text(option.pickerTitle)
-                                Spacer(minLength: 4)
-                                Text(option.currentName ?? "Agent default")
-                                    .foregroundStyle(ChatTheme.muted)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .accessibilityLabel(option.pickerTitle)
-                        .accessibilityValue(option.currentName ?? "")
-                        .accessibilityIdentifier("config-picker-\(option.id)")
-                    }
+            Group {
+                switch page {
+                case .advanced: advanced
+                case .option(let optionID): ModelOptionChoices(settings: settings, optionID: optionID)
                 }
-                ModelControlStatus(settings: settings)
             }
-            .scrollContentBackground(.hidden)
-            .navigationTitle("Advanced")
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
-            .navigationDestination(for: String.self) { optionID in
-                ModelOptionChoices(settings: settings, optionID: optionID)
+        }
+    }
+
+    private var advanced: some View {
+        List {
+            Section {
+                ForEach(settings.advancedOptions) { option in
+                    NavigationLink(value: option.id) { ModelOptionLabel(option: option) }
+                        .accessibilityLabel(option.pickerTitle)
+                        .accessibilityValue(option.currentName ?? "")
+                        .accessibilityIdentifier("config-picker-\(option.id)")
+                }
             }
+            ModelControlStatus(settings: settings)
+        }
+        .scrollContentBackground(.hidden)
+        .navigationTitle("Advanced")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: String.self) { optionID in
+            ModelOptionChoices(settings: settings, optionID: optionID)
+        }
+    }
+}
+
+private struct ModelOptionLabel: View {
+    let option: SessionConfigOption
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(option.pickerTitle)
+                .layoutPriority(1)
+            Spacer(minLength: 6)
+            Text(option.currentName ?? "Agent default")
+                .foregroundStyle(ChatTheme.muted)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(2)
         }
     }
 }
@@ -407,6 +480,7 @@ private extension SessionConfigOption {
     var pickerTitle: String {
         switch category {
         case .thoughtLevel: "Intelligence"
+        case .executionRuntime: "Execution runtime"
         case .speed, .serviceTier: "Speed"
         case .model, .modelConfig: name
         }

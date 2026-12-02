@@ -1,0 +1,212 @@
+"""Own a whole agent turn using standard ACP v1 over stdio."""
+
+from contextlib import suppress
+import hashlib
+import json
+import os
+from queue import Empty, Full, Queue
+import signal
+import subprocess
+from threading import Thread
+import time
+
+
+class ACPFailure(RuntimeError):
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+def approval_reply(options, decision):
+    expected = {"once": "allow_once", "deny": "reject_once"}.get(decision)
+    for opt in options:
+        if expected and isinstance(opt, dict) and opt.get("kind") == expected and isinstance(opt.get("optionId"), str):
+            return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+class ACPProcess:
+    def __init__(self, argv, workspace, interrupted, update, approve, timeout=600):
+        self.argv = argv
+        self.workspace = workspace
+        self.interrupted = interrupted
+        self.update = update
+        self.approve = approve
+        self.timeout = timeout
+        self.frames = Queue(maxsize=64)
+        self.next_id = 0
+        self.session_id = None
+        self.process = None
+
+    def __enter__(self):
+        self.process = subprocess.Popen(
+            self.argv, cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")},
+        )
+        self.reader = Thread(target=self._read, daemon=True)
+        self.reader.start()
+        return self
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait()
+        self.process.stdin.close()
+        self.reader.join(timeout=1)
+
+    def _read(self):
+        with self.process.stdout as stream:
+            while line := stream.readline(2 * 1024 * 1024 + 1):
+                if not line.endswith(b"\n") or not self._enqueue(line):
+                    break
+        self._enqueue(None)
+
+    def _enqueue(self, frame):
+        while self.process.poll() is None or not self.frames.full():
+            try:
+                self.frames.put(frame, timeout=0.1)
+                return True
+            except Full:
+                continue
+        return False
+
+    def send(self, **frame):
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=True).encode() + b"\n")
+        self.process.stdin.flush()
+
+    def call(self, method, params):
+        self.next_id += 1
+        request_id = self.next_id
+        self.send(id=request_id, method=method, params=params)
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            if self.interrupted():
+                if self.session_id is not None:
+                    with suppress(OSError):
+                        self.send(method="session/cancel", params={"sessionId": self.session_id})
+                raise InterruptedError()
+            try:
+                line = self.frames.get(timeout=0.1)
+            except Empty:
+                continue
+            if line is None:
+                raise ACPFailure(f"Antigravity closed during {method}")
+            data = json.loads(line)
+            if data.get("jsonrpc") != "2.0":
+                raise ACPFailure("Antigravity returned an invalid ACP message")
+            if "method" in data:
+                self._event(data)
+                continue
+            if data.get("id") != request_id:
+                raise ACPFailure("Antigravity returned a different request ID")
+            if "error" in data:
+                code = data["error"].get("code")
+                if code == -32000:
+                    raise ACPFailure("Google sign-in is required on the Antigravity host", code)
+                raise ACPFailure(f"Antigravity rejected {method} (ACP error {code})", code)
+            if not isinstance(data.get("result"), dict):
+                raise ACPFailure("Antigravity returned an invalid ACP result")
+            return data["result"]
+        raise ACPFailure(f"Antigravity timed out during {method}")
+
+    def _event(self, data):
+        params = data.get("params") or {}
+        method = data["method"]
+        if method == "session/update" and params.get("sessionId") == self.session_id:
+            self.update(params["update"])
+        if "id" not in data:
+            return
+        if method == "session/request_permission" and self.session_id is not None and params.get("sessionId") == self.session_id:
+            options = params.get("options") or []
+            decision = self.approve(params.get("toolCall") or {}) if not self.interrupted() else None
+            self.send(id=data["id"], result=approval_reply(options, decision))
+            return
+        self.send(id=data["id"], error={"code": -32601, "message": "ACP client operation unavailable."})
+
+    def _enable_auto_mode(self, session):
+        # ACP agents can expose execution modes as config options or session modes.
+        for option in session.get("configOptions") or []:
+            if option.get("category") != "mode" or option.get("type") != "select":
+                continue
+            if not any(
+                choice.get("value") == "auto"
+                for group in option.get("options") or []
+                for choice in group.get("options", [group])
+            ):
+                continue
+            if option.get("currentValue") == "auto":
+                return
+            updated = self.call("session/set_config_option", {
+                "sessionId": self.session_id, "configId": option["id"], "value": "auto",
+            })
+            if any(
+                item.get("id") == option["id"] and item.get("currentValue") == "auto"
+                for item in updated.get("configOptions") or []
+            ):
+                return
+            raise ACPFailure("Antigravity did not confirm Auto mode")
+        modes = session.get("modes") or {}
+        if not any(mode.get("id") == "auto" for mode in modes.get("availableModes") or []):
+            raise ACPFailure("Antigravity did not offer Auto mode for this account or host")
+        if modes.get("currentModeId") != "auto":
+            self.call("session/set_mode", {"sessionId": self.session_id, "modeId": "auto"})
+
+    def turn(self, blocks, servers, before_prompt=None):
+        hello = self.call("initialize", {
+            "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "Hermes ACP runtime"},
+        })
+        if hello.get("protocolVersion") != 1 or hello.get("agentInfo", {}).get("name") != "Antigravity ACP Server":
+            raise ACPFailure("The configured launcher did not identify as Google's Antigravity ACP server")
+        session = self.call("session/new", {"cwd": self.workspace, "mcpServers": servers})
+        self.session_id = session.get("sessionId")
+        if not isinstance(self.session_id, str) or not self.session_id:
+            raise ACPFailure("Antigravity did not open an ACP session")
+        self._enable_auto_mode(session)
+        if before_prompt is not None:
+            before_prompt()
+        return self.call("session/prompt", {"sessionId": self.session_id, "prompt": blocks})["stopReason"]
+
+
+class TurnOutput:
+    """Translate events to Hermes's ordinary streaming and transcript surfaces."""
+
+    def __init__(self, stream, started, finished, turn_id):
+        self.stream = stream
+        self.started = started
+        self.finished = finished
+        self.turn_id = turn_id
+        self.text = []
+        self.tools = {}
+
+    def update(self, event):
+        kind = event.get("sessionUpdate")
+        if kind == "agent_message_chunk" and event.get("content", {}).get("type") == "text":
+            text = event["content"]["text"]
+            self.text.append(text)
+            self.stream(text)
+        if kind in {"tool_call", "tool_call_update"} and (wire_id := event.get("toolCallId")):
+            tool = self.tools.get(wire_id)
+            if tool is None:
+                stable_id = "acp_" + hashlib.sha256(f"{self.turn_id}:{wire_id}".encode()).hexdigest()[:24]
+                tool = self.tools[wire_id] = {"id": stable_id, "name": event.get("title") or "Antigravity tool",
+                                             "status": "pending"}
+                self.started(tool["id"], tool["name"], {})
+            status = event.get("status")
+            if status in {"completed", "failed"} and tool["status"] not in {"completed", "failed"}:
+                tool["status"] = status
+                self.finished(tool["id"], tool["name"], {}, {"status": status})
+
+    def rows(self):
+        for tool in self.tools.values():
+            yield {"role": "assistant", "content": None, "tool_calls": [
+                {"id": tool["id"], "type": "function", "function": {"name": "antigravity_tool", "arguments": json.dumps({"title": tool["name"]})}}
+            ]}
+            yield {"role": "tool", "tool_call_id": tool["id"],
+                   "content": json.dumps({"status": tool["status"]})}

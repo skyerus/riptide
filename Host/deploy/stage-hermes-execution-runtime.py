@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Stage or apply the versioned Hermes execution runtime adapter."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+HOST = Path(__file__).resolve().parents[1]
+PIN = "8fc0374447313e276f6b9a2764bfc750190c966a"
+PATCH = HOST / "compat" / "hermes-execution-runtime-acp.patch"
+MODULES = HOST / "hermes-runtime"
+
+
+def git(repo, *args, check=True):
+    return subprocess.run(["git", "-C", str(repo), *map(str, args)], check=check,
+                          text=True, stdout=subprocess.PIPE, stderr=None if check else subprocess.DEVNULL)
+
+
+def install(source, releases):
+    revision = git(HOST, "rev-parse", "HEAD").stdout.strip()
+    if git(source, "rev-parse", "HEAD").stdout.strip() != PIN:
+        raise ValueError("The Hermes source is not the pinned compatible revision.")
+    release = releases / revision
+    module = release / "riptide_execution"
+    module.mkdir(parents=True, exist_ok=True)
+    payload = {path.name: path.read_bytes() for path in MODULES.glob("*.py")}
+    payload["__init__.py"] = b""
+    for name, data in payload.items():
+        compile(data, name, "exec")
+        out = module / name
+        if out.exists() and out.read_bytes() != data:
+            raise ValueError("The staged release has different module contents.")
+        out.write_bytes(data)
+    staged_patch = release / PATCH.name
+    if staged_patch.exists() and staged_patch.read_bytes() != PATCH.read_bytes():
+        raise ValueError("The staged release has a different compatibility patch.")
+    shutil.copyfile(PATCH, staged_patch)
+
+    already = git(source, "apply", "--reverse", "--check", staged_patch, check=False).returncode == 0
+    if not already:
+        git(source, "apply", "--check", staged_patch)
+    target = source / "agent" / module.name
+    if target.is_symlink() and target.resolve() != module:
+        raise ValueError("A different Hermes execution module is already connected.")
+    if not target.exists():
+        target.symlink_to(module, target_is_directory=True)
+    if not target.is_symlink() or target.resolve() != module:
+        raise ValueError("An unrecognized local execution module already exists.")
+    if not already:
+        git(source, "apply", staged_patch)
+    print("Patched Hermes checkout:", source, flush=True)
+    print("Versioned execution adapter:", release, flush=True)
+
+
+def write_config(target, profile, workspace, mcp_config=None):
+    for path in (target, profile, workspace):
+        if not path.is_absolute():
+            raise ValueError("Use absolute configuration, profile and workspace paths.")
+    if target.exists():
+        raise ValueError("The execution runtime configuration already exists.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    value = {"profile": str(profile.resolve(strict=True)), "workspace": str(workspace.resolve(strict=True))}
+    if mcp_config:
+        servers = json.loads(mcp_config.read_text())
+        if not isinstance(servers, list) or any(
+            not isinstance(server, dict) or set(server) != {"name", "command", "args", "env"}
+            or not isinstance(server["name"], str) or not isinstance(server["command"], str)
+            or not Path(server["command"]).is_absolute() or not isinstance(server["args"], list)
+            or not isinstance(server["env"], list) for server in servers
+        ):
+            raise ValueError("MCP configuration must be a list of ACP stdio server descriptors with absolute commands.")
+        value["mcp_servers"] = servers
+    data = json.dumps(value) + "\n"
+    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+        output.write(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hermes-source", type=Path, required=True)
+    parser.add_argument("--releases", type=Path, required=True)
+    parser.add_argument("--enable", nargs=2, metavar=("HERMES_PROFILE_HOME", "WORKSPACE"), type=Path)
+    parser.add_argument("--mcp-config", type=Path, help="ACP stdio server descriptors for the enabled workspace")
+    args = parser.parse_args()
+    if args.mcp_config and not args.enable:
+        parser.error("--mcp-config requires --enable")
+    try:
+        install(args.hermes_source.resolve(strict=True), args.releases.resolve())
+        if args.enable:
+            write_config(Path("/etc/riptide/hermes-execution-runtime.json"), *args.enable, args.mcp_config)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Hermes runtime setup failed. {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

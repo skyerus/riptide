@@ -46,7 +46,7 @@ for line in sys.stdin:
     packet = json.loads(line)
     method = packet["method"]
     if method == "initialize":
-        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "_meta": {"riptide.app/antigravity-dictation": 1}}}
     else:
         value = method == "session/set_config_option" and packet["params"]["value"]
         result = {"configOptions": [{"id": "vendor-speed", "type": "boolean", "category": "speed", "currentValue": value}]}
@@ -69,6 +69,7 @@ for line in sys.stdin:
                     initialized = call(1, "initialize", {"protocolVersion": 1,
                         "clientCapabilities": {"session": {"configOptions": {"boolean": {}}}}})
                     self.assertEqual(initialized["result"]["agentCapabilities"]["_meta"]["riptide.app/dictation"], 1)
+                    self.assertNotIn("riptide.app/antigravity-dictation", initialized["result"]["agentCapabilities"]["_meta"])
                     call(2, "session/load", {"sessionId": "main", "cwd": workspace, "mcpServers": []})
                     change = {"sessionId": "main", "configId": "vendor-speed", "type": "boolean", "value": True}
                     self.assertIs(call(3, "session/set_config_option", change)["result"]["configOptions"][0]["currentValue"], True)
