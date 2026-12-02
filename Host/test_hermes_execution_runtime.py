@@ -14,7 +14,7 @@ package = importlib.util.module_from_spec(spec)
 package.__path__ = [str(MODULES)]
 sys.modules[package.__name__] = package
 
-from riptide_execution_test import owner
+from riptide_execution_test import antigravity_session, owner, turn as runtime_turn
 from riptide_execution_test.transport import ACPFailure, ACPProcess, TurnOutput, approval_reply
 from riptide_execution_test.turn import _prompt_blocks
 
@@ -208,6 +208,126 @@ class HermesExecutionRuntimeTests(unittest.TestCase):
         with self.assertRaises(ACPFailure):
             _prompt_blocks(content)
 
+    def test_acp_turn_resumes_existing_native_session_when_requested(self):
+        blocks = _prompt_blocks("follow up")
+        replies = [
+            {"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server"}},
+            {"modes": {"currentModeId": "auto", "availableModes": [{"id": "auto", "name": "Auto"}]}},
+            {"stopReason": "end_turn"},
+        ]
+        client = ACPProcess([], "/workspace", lambda: False, None, None)
+        with patch.object(client, "call", side_effect=replies) as rpc:
+            stopped = client.turn(blocks, [{"name": "tools"}], resume_session_id="native-conv-1")
+        self.assertEqual(stopped, "end_turn")
+        self.assertEqual(client.session_id, "native-conv-1")
+        self.assertEqual(rpc.call_args_list[1], call("session/resume", {
+            "sessionId": "native-conv-1", "cwd": "/workspace", "mcpServers": [{"name": "tools"}],
+        }))
+        self.assertEqual(rpc.call_args_list[2], call("session/prompt", {
+            "sessionId": "native-conv-1", "prompt": blocks,
+        }))
+
+    def test_run_selected_turn_persists_resumes_and_recovers_missing_session(self):
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        calls = []
+
+        class FakeACP:
+            def __init__(self, argv, workspace, interrupted, update, approve):
+                self.update = update
+                self.session_id = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append((resume_session_id, blocks))
+                if resume_session_id == "missing-conv":
+                    raise ACPFailure("Antigravity rejected session/resume (ACP error -32002)", -32002)
+                if before_prompt:
+                    before_prompt()
+                self.session_id = resume_session_id or f"agy-conv-{len(calls)}"
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"reply-{len(calls)}"}})
+                return "end_turn"
+
+        codex_runtime = SimpleNamespace(
+            _codex_developer_instructions=lambda _: "Hermes instructions",
+            _close_codex_session=Mock(),
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _agent, turn, messages: messages.extend(turn.projected_messages) or True,
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=Mock(),
+            _transform_codex_reply=lambda _agent, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda _int, _msgs, **kw: kw,
+        )
+        history_seed = SimpleNamespace(render_history_seed=lambda msgs: f"SEED({len(msgs)})")
+        agent = SimpleNamespace(_fire_stream_delta=Mock(), _interrupt_requested=False, _session_db=object())
+        config = {
+            "argv": ["agy", "acp"], "mcp_servers": [], "settings": {},
+            "session_store": store, "hermes_session_id": "hermes-1",
+        }
+
+        with patch.dict(sys.modules, {
+            "agent.codex_runtime": codex_runtime,
+            "agent.codex_runtime_history_seed": history_seed,
+        }), patch.object(runtime_turn, "ACPProcess", FakeACP):
+            token = owner.CURRENT.set(("/workspace", config))
+            try:
+                # Turn 1: fresh session with seeded history
+                messages = [{"role": "user", "content": "first question"}]
+                res1 = runtime_turn.run_selected_turn(agent, SimpleNamespace(
+                    turn_id="t1", user_message="first question", messages=messages,
+                ))
+                self.assertTrue(res1["completed"])
+                self.assertIsNone(calls[0][0])
+                self.assertEqual(len(calls[0][1]), 2)  # context seed + user prompt
+                binding = antigravity_session.read_binding(store, "hermes-1")
+                self.assertEqual(binding["conversation_id"], "agy-conv-1")
+                self.assertEqual(binding["synced_count"], 2)
+
+                # Turn 2: resumes native conversation without re-seeding context
+                messages.append({"role": "user", "content": "second question"})
+                res2 = runtime_turn.run_selected_turn(agent, SimpleNamespace(
+                    turn_id="t2", user_message="second question", messages=messages,
+                ))
+                self.assertTrue(res2["completed"])
+                self.assertEqual(calls[1][0], "agy-conv-1")
+                self.assertEqual(calls[1][1], [{"type": "text", "text": "second question"}])
+                self.assertEqual(antigravity_session.read_binding(store, "hermes-1")["synced_count"], 4)
+
+                # Turn 3: stale after intervening Codex turn -> opens fresh seeded session
+                messages.extend([
+                    {"role": "user", "content": "codex turn"},
+                    {"role": "assistant", "content": "codex reply"},
+                    {"role": "user", "content": "back to antigravity"},
+                ])
+                res3 = runtime_turn.run_selected_turn(agent, SimpleNamespace(
+                    turn_id="t3", user_message="back to antigravity", messages=messages,
+                ))
+                self.assertTrue(res3["completed"])
+                self.assertIsNone(calls[2][0])
+                self.assertEqual(len(calls[2][1]), 2)
+
+                # Turn 4: missing native conversation (-32002) transparently falls back to session/new
+                antigravity_session.write_binding(
+                    store, "hermes-1", "missing-conv", "/workspace",
+                    antigravity_session.visible_turns(messages),
+                )
+                messages.append({"role": "user", "content": "after clean"})
+                res4 = runtime_turn.run_selected_turn(agent, SimpleNamespace(
+                    turn_id="t4", user_message="after clean", messages=messages,
+                ))
+                self.assertTrue(res4["completed"])
+                self.assertEqual(calls[3][0], "missing-conv")
+                self.assertIsNone(calls[4][0])
+                self.assertEqual(len(calls[4][1]), 2)
+                self.assertEqual(antigravity_session.read_binding(store, "hermes-1")["conversation_id"], "agy-conv-5")
+            finally:
+                owner.CURRENT.reset(token)
+
 
 class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_existing_and_future_profiles_switch_with_their_own_workspace(self):
@@ -370,6 +490,48 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
             await owner.runtime_config(connection, other, {"value": owner.ACP}, True)
             with owner.execution_scope((authority, "other", 1), "/workspace"):
                 self.assertEqual(owner.CURRENT.get()[1]["settings"], {})
+
+    async def test_antigravity_session_config_is_read_only_and_scoped(self):
+        class Refusal(Exception):
+            pass
+
+        state = {"riptide.execution_runtime.v1:chat-1": owner.ACP}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state.get, set=state.__setitem__))
+        antigravity_session.write_binding(
+            store, "chat-1", "native-conv-42", "/workspace",
+            [("user", "hello"), ("assistant", "hi there")],
+        )
+        live = SimpleNamespace(source="source", claim_gate=asyncio.Lock(), mutation_lock=asyncio.Lock(),
+                               event_stream=SimpleNamespace(publish=Mock()))
+        authority = SimpleNamespace(profile_id="/profile", sessions={"chat-1": live, "chat-2": live}, runner=object(),
+                                    _pending_rows=Mock(return_value=[]), _require_admission_open=Mock())
+        connection = SimpleNamespace(authority=authority)
+        adapters = {
+            "gateway.session_busy_controls": SimpleNamespace(authorize=Mock()),
+            "gateway.session_persistence": SimpleNamespace(authority_persistence=lambda _: store),
+            "gateway.session_policy": SimpleNamespace(policy_for_source=lambda *_: SimpleNamespace(cwd="/workspace")),
+            "persistence.core.errors": SimpleNamespace(AuthorityRefusal=Refusal),
+        }
+        with patch.dict(sys.modules, adapters), patch.object(owner, "runtime_target", return_value={"argv": []}):
+            result = await owner.runtime_config(
+                connection, SimpleNamespace(session_id="chat-1"), {"key": owner.SESSION_CONFIG_ID}, False,
+            )
+            self.assertEqual(result["key"], owner.SESSION_CONFIG_ID)
+            self.assertEqual(result["value"], "native-conv-42")
+            self.assertEqual(result["options"]["workspace"], "/workspace")
+            self.assertEqual(result["options"]["synced_count"], "2")
+            self.assertEqual(result["options"]["gemini_dir"], ".riptide-antigravity")
+
+            other = await owner.runtime_config(
+                connection, SimpleNamespace(session_id="chat-2"), {"key": owner.SESSION_CONFIG_ID}, False,
+            )
+            self.assertEqual(other, {"key": owner.SESSION_CONFIG_ID, "value": "", "options": {}})
+
+            with self.assertRaisesRegex(Refusal, "invalid_params"):
+                await owner.runtime_config(
+                    connection, SimpleNamespace(session_id="chat-1"),
+                    {"key": owner.SESSION_CONFIG_ID, "value": "forged"}, True,
+                )
 
 
 if __name__ == "__main__":

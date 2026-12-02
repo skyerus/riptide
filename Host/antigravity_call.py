@@ -19,6 +19,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from antigravity_dictation import ACCOUNT, AGY, RUN_TERMINAL, RUNUSER, DictationTerminal, ensure_onboarding, stop_process
 from antigravity_call_media import CallMedia, available as audio_available
+from antigravity_handoff import SESSION_CONFIG_ID, parse_session_binding, plan_handoff, stage_call_home
 from hermes_gateway_talk import Call, Gateway, serve
 from hermes_ssh_talk import TalkError, identifier, sdp
 from mcp_stdio import MCPServer, ToolContent
@@ -68,9 +69,18 @@ def bridge_mcp(address):
     MCPServer(TOOL_SERVER, [TOOL_SPEC], call_tool, sys.stdin.buffer, sys.stdout.buffer).serve()
 
 
-def write_agent(directory, python, script, socket_path):
+def write_agent(directory, python, script, socket_path, *, extra_context=None):
     settings = directory / ".agents"
-    (settings / "agents").mkdir(parents=True)
+    (settings / "agents").mkdir(parents=True, exist_ok=True)
+    (settings / "rules").mkdir(parents=True, exist_ok=True)
+    base_instructions = (
+        f"You speak with the caller in their open Hermes chat. Pass each spoken message as faithfully\n"
+        f"as possible to {TOOL}. Wait for the Hermes result and speak it without inventing actions or facts.\n"
+        f"The bound chat owns its workspace, tools and approvals. Ask the caller to review approval prompts\n"
+        f"in that chat and never treat spoken consent as permission for any workspace action.\n"
+        f"Never call local shell, file, browser, or web tools directly."
+    )
+    context_section = f"\n\n{extra_context.strip()}" if isinstance(extra_context, str) and extra_context.strip() else ""
     (settings / "agents" / f"{AGENT}.md").write_text(f'''---
 name: {AGENT}
 description: Speaks with the caller and responds through the bound Hermes chat.
@@ -83,10 +93,14 @@ inheritCustomizations: false
 ---
 # System Prompt
 
-You speak with the caller in their open Hermes chat. Pass each spoken message as faithfully
-as possible to {TOOL}. Wait for the Hermes result and speak it without inventing actions or facts.
-The bound chat owns its workspace, tools and approvals. Ask the caller to review approval prompts
-in that chat and never treat spoken consent as permission for any workspace action.
+{base_instructions}{context_section}
+''')
+    # Resumed native conversations retain their original tool definitions, so an always-on
+    # workspace rule keeps every call turn routed through answer_in_chat from the first hop.
+    (settings / "rules" / f"{AGENT}.md").write_text(f'''---
+trigger: always_on
+---
+{base_instructions}{context_section}
 ''')
     (settings / "mcp_config.json").write_text(json.dumps({"mcpServers": {TOOL_SERVER: {
         "command": python, "args": ["-IB", script, "mcp", str(socket_path)], "timeoutSeconds": 590,
@@ -95,9 +109,10 @@ in that chat and never treat spoken consent as permission for any workspace acti
 
 
 class GoogleCall(Call):
-    def __init__(self, profile, workspace, gateway, *, media_factory=CallMedia):
+    def __init__(self, profile, workspace, gateway, *, media_factory=CallMedia, acp_home=None):
         super().__init__(profile, workspace, None, gateway, None)
         self.media_factory = media_factory
+        self.acp_home = Path(acp_home) if acp_home is not None else Path.home()
         self.call_id = uuid.uuid4().hex
         self.account = None
 
@@ -133,6 +148,29 @@ class GoogleCall(Call):
         choice = await self.client.rpc("config.get", session_id=self.target, key="execution_runtime")
         if choice.get("value") != "antigravity_acp" or "antigravity_acp" not in choice.get("options", {}):
             raise TalkError("wrongChat")
+
+    async def read_antigravity_session(self):
+        try:
+            response = await self.client.rpc("config.get", session_id=self.target, key=SESSION_CONFIG_ID)
+        except Exception:
+            return None
+        return parse_session_binding(response)
+
+    @staticmethod
+    def build_cli_settings(terminal):
+        permissions = {
+            "allow": [f"mcp({TOOL_SERVER}/{TOOL})"],
+            "deny": [f"{kind}(*)" for kind in ("command", "read_file", "write_file", "read_url", "execute_url")],
+        }
+        return json.dumps(terminal.cli_settings(permissions=permissions, allowNonWorkspaceAccess=False))
+
+    @staticmethod
+    def build_cli_command(settings, *, conversation_id=None):
+        argv = [AGY, "--sandbox", "--agent", AGENT]
+        if conversation_id:
+            argv.extend(["--conversation", conversation_id])
+        argv.extend(["--settings", settings])
+        return shlex.join(argv)
 
     @staticmethod
     async def cli_output(directory, *args):
@@ -174,25 +212,32 @@ class GoogleCall(Call):
         if target is None:
             raise TalkError("wrongChat")
         self.client = await self.gateway_client()
-        snapshot = await self.client.rpc("session.resume", session_id=target, omit_messages=True)
+        snapshot = await self.client.rpc("session.resume", session_id=target)
         if snapshot.get("session_id") != target or snapshot.get("running") or snapshot.get("pending") or snapshot.get("prompts"):
             raise TalkError("wrongChat")
         self.target = target
         await self.check_runtime()
+        binding = await self.read_antigravity_session()
         self.drain = asyncio.create_task(self.drain_gateway())
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="riptide-agy-call-"))).resolve()
         os.chown(directory, -1, self.account.pw_gid)
         directory.chmod(0o750)
         relay = directory / "hermes.sock"
-        write_agent(directory, "/usr/bin/python3", str(Path(__file__).resolve()), relay)
         await self.confirm_google_sign_in(directory)
         await ensure_onboarding(directory)
+        plan = plan_handoff(binding, self.workspace, snapshot.get("messages"))
+        call_home = None
+        if plan.conversation_id:
+            call_home = await asyncio.to_thread(
+                stage_call_home, directory, self.account.pw_dir, self.acp_home,
+                plan.conversation_id, plan.gemini_dir, self.account.pw_uid, self.account.pw_gid,
+            )
+            if call_home is None:
+                plan = plan_handoff(None, self.workspace, snapshot.get("messages"))
+        write_agent(directory, "/usr/bin/python3", str(Path(__file__).resolve()), relay,
+                    extra_context=plan.extra_context)
         terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
-        permissions = {"allow": [f"mcp({TOOL_SERVER}/{TOOL})"],
-                       "deny": [f"{kind}(*)" for kind in ("command", "read_file", "write_file", "read_url", "execute_url")]}
-        settings = json.dumps(terminal.cli_settings(
-            permissions=permissions, allowNonWorkspaceAccess=False, toolPermission="strict",
-        ))
+        settings = self.build_cli_settings(terminal)
         # A second MCP server could present actions outside the bound Hermes chat.
         if json.loads(await self.cli_output(directory, "--settings", settings, "plugin", "list", "--json")) != []:
             raise TalkError("disabled")
@@ -209,9 +254,11 @@ class GoogleCall(Call):
         answer = await self.session.start(offer)
 
         await self.stack.enter_async_context(await terminal.start())
-        command = shlex.join((AGY, "--sandbox", "--agent", AGENT, "--settings", settings))
-        cli = await self.session.process("/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-                                         RUN_TERMINAL, "--quiet", "--return", "--flush",
+        command = self.build_cli_command(settings, conversation_id=plan.conversation_id if call_home else None)
+        env_args = ["/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true"]
+        if call_home is not None:
+            env_args.append(f"HOME={call_home}")
+        cli = await self.session.process(*env_args, RUN_TERMINAL, "--quiet", "--return", "--flush",
                                          "--echo", "never", "--command", command, "/dev/null",
                                          stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
         if await terminal.draft(cli, require_text=False):

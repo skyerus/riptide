@@ -4,6 +4,10 @@ from base64 import b64decode
 from binascii import Error as Base64Error
 from types import SimpleNamespace
 
+from .antigravity_session import (
+    clear_binding, prior_turns_before_user, read_binding, resumable_conversation,
+    turns_after_reply, write_binding,
+)
 from .owner import CURRENT
 from .transport import ACPFailure, ACPProcess, TurnOutput
 
@@ -78,13 +82,26 @@ def run_selected_turn(agent, state):
                         state.turn_id,
                         compaction=getattr(agent, "codex_compaction_callback", None))
     stop_reason, error, attempted = None, None, False
+    store = config.get("session_store") if isinstance(config, dict) else None
+    hermes_session_id = config.get("hermes_session_id") if isinstance(config, dict) else None
+    prior_turns = prior_turns_before_user(state.messages, state.user_message)
+    antigravity_conversation_id = None
+    prompt_dispatched = False
     try:
         if not config:
             raise ACPFailure("Antigravity is unavailable in this Hermes workspace")
-        blocks = _prompt_blocks(state.user_message)
-        if context := _context(agent, state.messages):
-            blocks.insert(0, {"type": "text", "text": context})
+        prompt_blocks = _prompt_blocks(state.user_message)
+        binding = read_binding(store, hermes_session_id)
+        resume_id = resumable_conversation(binding, workspace, prior_turns)
+
+        def seeded_blocks():
+            blocks = list(prompt_blocks)
+            if context := _context(agent, state.messages):
+                blocks.insert(0, {"type": "text", "text": context})
+            return blocks
+
         def prepare_handoff():
+            nonlocal prompt_dispatched
             # Only retire Codex after ACP accepted the workspace. The next Codex
             # turn must seed its model-side thread from the combined transcript.
             if _stored_codex_thread_id(agent) is not None:
@@ -92,12 +109,32 @@ def run_selected_turn(agent, state):
                 if _stored_codex_thread_id(agent) is not None:
                     raise ACPFailure("Hermes could not save the Codex handoff.")
             _close_codex_session(agent)
+            prompt_dispatched = True
 
         attempted = True
-        with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
-                        output.update, _approve) as process:
-            stop_reason = process.turn(blocks, config.get("mcp_servers") or [], before_prompt=prepare_handoff,
-                                       settings=config["settings"])
+        mcp_servers = config.get("mcp_servers") or []
+        settings = config["settings"]
+        if resume_id:
+            try:
+                with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
+                                output.update, _approve) as process:
+                    stop_reason = process.turn(prompt_blocks, mcp_servers, before_prompt=prepare_handoff,
+                                               settings=settings, resume_session_id=resume_id)
+                    antigravity_conversation_id = process.session_id
+            except ACPFailure as exc:
+                if exc.code != -32002 or prompt_dispatched:
+                    raise
+                with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
+                                output.update, _approve) as process:
+                    stop_reason = process.turn(seeded_blocks(), mcp_servers, before_prompt=prepare_handoff,
+                                               settings=settings)
+                    antigravity_conversation_id = process.session_id
+        else:
+            with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
+                            output.update, _approve) as process:
+                stop_reason = process.turn(seeded_blocks(), mcp_servers, before_prompt=prepare_handoff,
+                                           settings=settings)
+                antigravity_conversation_id = process.session_id
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
     except InterruptedError:
@@ -116,6 +153,12 @@ def run_selected_turn(agent, state):
     persisted = _persist_projected_messages(agent, turn, state.messages) if rows else False
     if rows and getattr(agent, "_session_db", None) is not None and not persisted:
         error = "The Antigravity turn could not be saved to Hermes."
+    if store is not None and hermes_session_id:
+        if stop_reason == "end_turn" and not error and antigravity_conversation_id:
+            write_binding(store, hermes_session_id, antigravity_conversation_id, workspace,
+                          turns_after_reply(prior_turns, state.user_message, text))
+        elif prompt_dispatched:
+            clear_binding(store, hermes_session_id)
     result = _turn_result((turn.interrupted, interrupted[1]), state.messages, api_calls=int(attempted),
                           completed=stop_reason == "end_turn" and not error,
                           error=error, agent_persisted=bool(getattr(agent, "_session_db", None)), **reply)
