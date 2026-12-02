@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class Refusal(Exception):
@@ -125,3 +125,26 @@ class OwnedCodexCallTests(unittest.IsolatedAsyncioTestCase):
         await owner.close(self.connection)
         self.assertEqual(self.native.requests, [("account/read", {})])
         self.assertFalse(self.gate.locked())
+
+    async def test_cold_chat_uses_the_resumed_thread_and_closes_its_connection(self):
+        live = SimpleNamespace(claim_gate=self.gate)
+        ref = SimpleNamespace(session_id="hermes-chat")
+        authority = SimpleNamespace(agent=lambda _: None)
+        session = SimpleNamespace(_client=self.native, close=Mock())
+        with patch.object(owner, "resume_codex", return_value=(session, "existing-thread", None)) as resume:
+            call = await owner.open_codex(authority, ref, live)
+        resume.assert_called_once_with(authority, ref)
+        self.connection._riptide_owned_call = call
+        self.assertEqual(await call.start("v=0 offer", None), "v=0 answer")
+        self.assertEqual(self.native.requests[1], ("thread/read", {"threadId": "existing-thread", "includeTurns": True}))
+        await owner.close(self.connection)
+        session.close.assert_called_once_with()
+        self.assertFalse(self.gate.locked())
+
+    async def test_unbound_chat_starts_native_voice_with_its_saved_text(self):
+        history = owner.bounded_items([("user", "A saved message.")])
+        self.call.startup_items = history
+        self.assertEqual(await self.call.start("v=0 offer", None), "v=0 answer")
+        self.assertEqual([name for name, _ in self.native.requests], ["account/read", "thread/realtime/start"])
+        self.assertEqual(self.native.requests[-1][1]["initialItems"][1:-1],
+                         [{"role": "user", "text": "A saved message."}])
