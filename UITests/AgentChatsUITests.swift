@@ -193,6 +193,34 @@ final class AgentChatsUITests: XCTestCase {
     }
 
     @MainActor
+    func testChatTimestampSwipeReturnsMessagesToTheirOriginalPositions() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launch()
+        openMainChat(app, agent: "hermes")
+        send("What is on the agenda?", in: app)
+
+        let prompt = app.staticTexts["What is on the agenda?"]
+        let reply = app.staticTexts["You can come back to this conversation whenever you need it."]
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        XCTAssertTrue(prompt.isHittable)
+        let originalPrompt = prompt.frame
+        let originalReply = reply.frame
+        capture(app, as: "Timestamps hidden")
+        let start = prompt.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        let end = start.withOffset(CGVector(dx: -140, dy: 0))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 3)
+
+        let restored = NSPredicate { _, _ in
+            abs(prompt.frame.minX - originalPrompt.minX) <= 1 && abs(reply.frame.minY - originalReply.minY) <= 1
+        }
+        wait(for: [XCTNSPredicateExpectation(predicate: restored, object: nil)], timeout: 3)
+        XCTAssertFalse(app.buttons["jump-to-latest"].exists)
+        capture(app, as: "Timestamps hidden after release")
+    }
+
+    @MainActor
     func testChatTablesWrapCellsAndScrollWhenColumnsDoNotFit() {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString

@@ -40,6 +40,10 @@ struct ChatTests {
         #expect(model.selected.displayTranscript.entries.map(\.content) == [
             .message(.user, "Saved question"), .message(.user, "New question"), .message(.assistant, reply)
         ])
+        let expectedDates: [Date?] = [
+            nil, Date(timeIntervalSince1970: 1_800_000_000), Date(timeIntervalSince1970: 1_800_000_012.5)
+        ]
+        #expect(model.selected.displayTranscript.entries.map(\.timestamp) == expectedDates)
         let prefetchedIDs = model.selected.displayTranscript.entries.map(\.id)
         #expect(prefetchedIDs.first == cachedID)
         #expect(prefetchedIDs.last == replyID)
@@ -48,6 +52,7 @@ struct ChatTests {
         try await transport.finishResume()
         await open.value
         #expect(model.selected.loaded)
+        #expect(model.selected.displayTranscript.entries.map(\.timestamp) == expectedDates)
         #expect(model.selected.displayTranscript.entries.map(\.content) == [
             .message(.user, "Saved question"), .message(.user, "New question"), .message(.assistant, reply)
         ])
@@ -568,14 +573,18 @@ struct ChatTests {
 
     @Test func explicitMessageIDKeepsChunksTogetherThroughToolUpdates() {
         var transcript = Transcript()
-        transcript.apply(.message(sessionID: "demo", messageID: "reply", role: .assistant, text: "one "))
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        transcript.apply(.message(sessionID: "demo", messageID: "reply", role: .assistant, text: "one ",
+                                  timestamp: timestamp))
         transcript.apply(.tool(sessionID: "demo", activity: ToolActivity(id: "tool", title: "Example", status: "pending")))
-        transcript.apply(.message(sessionID: "demo", messageID: "reply", role: .assistant, text: "two"))
+        transcript.apply(.message(sessionID: "demo", messageID: "reply", role: .assistant, text: "two",
+                                  timestamp: timestamp.addingTimeInterval(3)))
         transcript.apply(.tool(sessionID: "demo", activity: ToolActivity(id: "tool", title: nil, status: "completed")))
         #expect(transcript.entries.map(\.content) == [
             .message(.assistant, "one two"),
             .tool(ToolActivity(id: "tool", title: "Example", status: "completed"))
         ])
+        #expect(transcript.entries.map(\.timestamp) == [timestamp, nil])
     }
 
     @Test func agentActivityMarksTheMessageSeenBeforeAReply() {
@@ -669,18 +678,15 @@ private actor FastHistoryTransport: ACPTransport {
     func sendPreview() throws {
         try emit(.reply(try #require(previewID), result: [
             "updates": .array([
-                Self.update("user_message_chunk", text: "Saved question"),
-                Self.update("user_message_chunk", text: "New question"),
-                Self.update("agent_message_chunk", text: recentReply)
-            ])
+                Self.update("user_message_chunk", text: "Saved question")
+            ] + Self.newMessages(reply: recentReply))
         ]))
     }
 
     func disconnect() { output.finish() }
 
     func finishResume() throws {
-        for update in [Self.update("user_message_chunk", text: "New question"),
-                       Self.update("agent_message_chunk", text: reply)] {
+        for update in Self.newMessages(reply: reply) {
             try emit(.notification("_riptide/session/history", params: ["sessionId": .string(chat), "update": update]))
         }
         try emit(.request("session/request_permission", id: "handback", params: [
@@ -698,6 +704,15 @@ private actor FastHistoryTransport: ACPTransport {
 
     static func update(_ kind: String, text: String) -> JSON {
         ["sessionUpdate": .string(kind), "messageId": .string(text), "content": ["type": "text", "text": .string(text)]]
+    }
+
+    private static func newMessages(reply: String) -> [JSON] {
+        [
+            ["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "New question"],
+             "_meta": ["app.riptide.messageRowId": .integer(2), "app.riptide.messageTimestamp": .integer(1_800_000_000)]],
+            ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": .string(reply)],
+             "_meta": ["app.riptide.messageRowId": .integer(3), "app.riptide.messageTimestamp": .number(1_800_000_012.5)]]
+        ]
     }
 
     private func emit(_ message: JSON) throws { output.yield(try JSONEncoder().encode(message)) }

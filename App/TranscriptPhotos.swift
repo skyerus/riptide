@@ -145,6 +145,7 @@ struct TranscriptAssistantMessage: View {
     var photoClient: CodexLiveClient?
     var imageLoader: ((UUID) async throws -> Data)?
     var openLink: ((URL) -> Void)?
+    var timestamp: Date?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -156,6 +157,7 @@ struct TranscriptAssistantMessage: View {
                     .id(photos[index].source)
             }
         }
+        .transcriptTimestamp(timestamp)
     }
 }
 

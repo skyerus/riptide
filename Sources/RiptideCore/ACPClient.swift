@@ -51,8 +51,8 @@ public struct PermissionRequest: Identifiable, Sendable, Equatable {
 }
 
 public enum ACPEvent: Sendable, Equatable {
-    case message(sessionID: String, messageID: String?, role: ChatRole, text: String)
-    case photo(sessionID: String, messageID: String?, role: ChatRole, photo: TranscriptPhoto)
+    case message(sessionID: String, messageID: String?, role: ChatRole, text: String, timestamp: Date? = nil)
+    case photo(sessionID: String, messageID: String?, role: ChatRole, photo: TranscriptPhoto, timestamp: Date? = nil)
     case assistantProgress(sessionID: String, messageID: String, text: String)
     case agentActivity(sessionID: String)
     case turnActivity(sessionID: String, working: Bool, steerAdmissionID: String?)
@@ -68,7 +68,7 @@ public enum ACPEvent: Sendable, Equatable {
 
     var sessionID: String {
         switch self {
-        case .message(let sessionID, _, _, _), .photo(let sessionID, _, _, _), .assistantProgress(let sessionID, _, _),
+        case .message(let sessionID, _, _, _, _), .photo(let sessionID, _, _, _, _), .assistantProgress(let sessionID, _, _),
              .tool(let sessionID, _), .configOptions(let sessionID, _),
              .context(let sessionID, _), .subscriptionUsage(let sessionID, _, _), .permissionClosed(let sessionID, _), .plan(let sessionID, _),
              .agentActivity(let sessionID), .turnActivity(let sessionID, _, _), .replyTimedOut(let sessionID),
@@ -642,7 +642,7 @@ public actor ACPClient {
                     newVoiceSessionKeys?[sessionID] = key
                 }
                 guard let event = Self.event(update, sessionID: sessionID, replaying: replaying[sessionID] != nil) else { return }
-                if case .message(_, _, .assistant, let text) = event, let soFar = voiceReplies[sessionID] {
+                if case .message(_, _, .assistant, let text, _) = event, let soFar = voiceReplies[sessionID] {
                     voiceReplies[sessionID] = String((soFar + text).suffix(4_800))
                 }
                 if replaying[sessionID] != nil {
@@ -663,6 +663,17 @@ public actor ACPClient {
             else if let result = message["result"] { request.resume(returning: result) }
             else { request.resume(throwing: ACPError.malformedResponse) }
         }
+    }
+
+    private static func messageTimestamp(_ value: JSON?) -> Date? {
+        let seconds: Double
+        switch value {
+        case .number(let value): seconds = value
+        case .integer(let value): seconds = Double(value)
+        default: return nil
+        }
+        guard seconds.isFinite, (0..<253_402_300_800).contains(seconds) else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     private static func event(_ update: JSON, sessionID: String, replaying: Bool) -> ACPEvent? {
@@ -698,27 +709,31 @@ public actor ACPClient {
             return .plan(sessionID: sessionID, steps: steps.prefix(24).compactMap { TurnPlanStep($0) })
         case "agent_message_chunk", "user_message_chunk":
             let role: ChatRole = update["sessionUpdate"] == "agent_message_chunk" ? .assistant : .user
-            let messageID = update["messageId"]?.string
+            let wireMessageID = update["messageId"]?.string
+            let metadata = update["_meta"]
+            let messageID = wireMessageID ?? metadata?["app.riptide.messageRowId"]?.integer.map(String.init)
+            let timestamp = Self.messageTimestamp(metadata?["app.riptide.messageTimestamp"]) ?? (replaying ? nil : .now)
             if role == .assistant,
                let rawID = update["_meta"]?["app.riptide.generatedImage"]?.string, let id = UUID(uuidString: rawID) {
                 return .photo(sessionID: sessionID, messageID: "image-\(id.uuidString)", role: role,
-                              photo: TranscriptPhoto(name: "Generated image", source: .agentImage(id)))
+                              photo: TranscriptPhoto(name: "Generated image", source: .agentImage(id)), timestamp: timestamp)
             }
             let content = update["content"]
             if content?["type"] == "image",
                let mimeType = content?["mimeType"]?.string, mimeType.hasPrefix("image/"),
                let bytes = TranscriptPhoto.imageData(content?["data"]?.string) {
                 return .photo(sessionID: sessionID, messageID: messageID, role: role,
-                              photo: TranscriptPhoto(name: role == .assistant ? "Generated image" : "Photo", source: .data(bytes)))
+                              photo: TranscriptPhoto(name: role == .assistant ? "Generated image" : "Photo", source: .data(bytes)),
+                              timestamp: timestamp)
             }
             guard content?["type"] == "text", let text = content?["text"]?.string else { return nil }
-            if replaying, role == .assistant, messageID == nil, let compaction = ContextCompaction(legacyRecord: text) {
+            if replaying, role == .assistant, wireMessageID == nil, let compaction = ContextCompaction(legacyRecord: text) {
                 return .contextCompaction(sessionID: sessionID, compaction)
             }
             if role == .assistant, let messageID, update["_meta"]?["app.riptide.assistantProgress"] == .boolean(true) {
                 return .assistantProgress(sessionID: sessionID, messageID: messageID, text: text)
             }
-            return .message(sessionID: sessionID, messageID: messageID, role: role, text: text)
+            return .message(sessionID: sessionID, messageID: messageID, role: role, text: text, timestamp: timestamp)
         case "tool_call", "tool_call_update":
             guard let id = update["toolCallId"]?.string else { return nil }
             return .tool(sessionID: sessionID, activity: ToolActivity(

@@ -153,6 +153,12 @@ final class HermesGroupsUITests: XCTestCase {
         XCTAssertTrue(finalReply.waitForExistence(timeout: 8))
         XCTAssertEqual(app.staticTexts.matching(identifier: "hermes-group-message-1").count, 1)
         capture(app, "riptide-group-discussion")
+        let originalReply = finalReply.frame
+        let start = finalReply.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        let end = start.withOffset(CGVector(dx: -140, dy: 0))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 3)
+        let restored = NSPredicate { _, _ in finalReply.frame == originalReply }
+        wait(for: [XCTNSPredicateExpectation(predicate: restored, object: nil)], timeout: 3)
         app.buttons["workspace-switcher"].tap()
         app.buttons["switcher-group-chats"].tap()
         XCTAssertTrue(editorial.waitForExistence(timeout: 8))

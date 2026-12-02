@@ -25,6 +25,7 @@ struct TranscriptUserMessage: View {
     var photos: [TranscriptPhoto] = []
     var receipt: MessageReceipt? = nil
     var photoClient: CodexLiveClient? = nil
+    var timestamp: Date?
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
@@ -47,6 +48,7 @@ struct TranscriptUserMessage: View {
             }
         }
         .padding(.leading, 32)
+        .transcriptTimestamp(timestamp, outgoing: true)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
