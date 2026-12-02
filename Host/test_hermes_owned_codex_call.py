@@ -16,12 +16,17 @@ class CodexError(Exception):
     pass
 
 
+class CodexTransportError(CodexError):
+    pass
+
+
 def load_gateway_module():
     path = Path(__file__).parent / "hermes-runtime" / "codex_call.py"
     spec = importlib.util.spec_from_file_location("riptide_owned_call_fixture", path)
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {
-        "agent.transports.codex_app_server": SimpleNamespace(CodexAppServerError=CodexError),
+        "agent.transports.codex_app_server": SimpleNamespace(CodexAppServerError=CodexError,
+                                                            CodexAppServerTransportError=CodexTransportError),
         "gateway.session_busy_controls": SimpleNamespace(authorize=lambda *_: None),
         "persistence.core.errors": SimpleNamespace(AuthorityRefusal=Refusal),
     }):
@@ -79,7 +84,9 @@ class OwnedCodexCallTests(unittest.IsolatedAsyncioTestCase):
         self.connection = SimpleNamespace()
         self.gate = asyncio.Lock()
         await self.gate.acquire()
-        self.call = owner.OwnedCall("hermes-chat", SimpleNamespace(claim_gate=self.gate), self.native, "existing-thread")
+        self.retired = []
+        self.call = owner.OwnedCall("hermes-chat", SimpleNamespace(claim_gate=self.gate), self.native,
+                                   "existing-thread", lambda: self.retired.append(True))
         self.connection._riptide_owned_call = self.call
         self.addAsyncCleanup(owner.close, self.connection)
 
@@ -103,9 +110,13 @@ class OwnedCodexCallTests(unittest.IsolatedAsyncioTestCase):
             "threadId": "existing-thread", "role": "assistant", "text": "A purple zebra.",
         }})
         self.assertEqual([item["text"] for item in self.call.events], ["A purple zebra."])
+        await owner.close(self.connection, "unrelated-chat")
+        self.assertTrue(self.gate.locked())
         await owner.close(self.connection)
         self.assertEqual(self.native.requests[-1], ("thread/realtime/stop", {"threadId": "existing-thread"}))
         self.assertFalse(self.gate.locked())
+        self.assertFalse(self.retired)
+        self.assertEqual([item["type"] for item in self.call.events], ["transcript"])
 
     async def test_sign_in_failure_never_starts_a_call(self):
         self.native.account_type = "apiKey"

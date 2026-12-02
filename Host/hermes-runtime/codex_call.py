@@ -6,7 +6,7 @@ from contextlib import suppress
 from functools import partial
 from uuid import uuid4
 
-from agent.transports.codex_app_server import CodexAppServerError
+from agent.transports.codex_app_server import CodexAppServerError, CodexAppServerTransportError
 from gateway.session_busy_controls import authorize
 from persistence.core.errors import AuthorityRefusal
 
@@ -51,16 +51,19 @@ def initial_items(thread):
 
 
 class OwnedCall:
-    def __init__(self, session_id, live, client, thread_id):
+    def __init__(self, session_id, live, client, thread_id, retire):
         self.session_id = session_id
         self.live = live
         self.client = client
         self.thread_id = thread_id
+        self.retire = retire
         self.id = str(uuid4())
         self.cursor = 0
         self.events = deque(maxlen=256)
         self.reader = None
         self.closed = False
+        self.stopped = False
+        self.stopping = False
         self.requested = False
         self.answer = None
         self.started = False
@@ -90,11 +93,15 @@ class OwnedCall:
         if self.client.has_server_requests():
             raise AuthorityRefusal("session_busy")
         self.requested = True
-        await self.request("thread/realtime/start", version="v3", outputModality="audio",
-                           includeStartupContext=False, initialItems=initial_items(thread),
-                           realtimeSessionId=self.id, voiceSessionId=self.id,
-                           transport={"type": "webrtc", "sdp": offer},
-                           **({"voice": voice} if voice else {}))
+        try:
+            await self.request("thread/realtime/start", version="v3", outputModality="audio",
+                               includeStartupContext=False, initialItems=initial_items(thread),
+                               realtimeSessionId=self.id, voiceSessionId=self.id,
+                               transport={"type": "webrtc", "sdp": offer},
+                               **({"voice": voice} if voice else {}))
+        except CodexAppServerError as exc:
+            self.requested = isinstance(exc, CodexAppServerTransportError)
+            raise
         async with asyncio.timeout(22):
             while not self.closed and not (self.started and self.answer):
                 await self.read_next()
@@ -125,7 +132,9 @@ class OwnedCall:
                 self.turn = None
                 self.emit("operation", pending=False)
                 self.emit("result")
-        elif method in ("thread/realtime/error", "thread/realtime/closed"):
+        elif method == "thread/realtime/closed":
+            self.stopped = self.closed = True
+        elif method == "thread/realtime/error":
             self.closed = True
 
     async def read_next(self):
@@ -147,28 +156,40 @@ class OwnedCall:
                 await self.read_next()
         except (CodexAppServerError, OSError):
             self.closed = True
-        if self.closed:
+        if not self.stopping:
             self.emit("error")
 
     async def stop(self):
+        self.stopping = True
         try:
-            if self.requested and self.client.is_alive():
+            if self.requested and not self.stopped and self.client.is_alive():
                 with suppress(CodexAppServerError, TimeoutError, OSError):
                     await self.request("thread/realtime/stop")
             if self.reader is not None:
                 # Give the server a chance to send the final transcript, but bound a broken peer.
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.reader, 3)
+            if self.requested and not self.stopped and self.client.is_alive():
+                with suppress(CodexAppServerError, TimeoutError, OSError):
+                    async with asyncio.timeout(3):
+                        while not self.stopped and self.client.is_alive():
+                            await self.read_next()
             if self.turn and self.client.is_alive():
                 with suppress(CodexAppServerError, TimeoutError, OSError):
                     await self.request("turn/interrupt", turnId=self.turn)
         finally:
             self.closed = True
-            self.live.claim_gate.release()
+            try:
+                if self.requested and not self.stopped and self.client.is_alive():
+                    await asyncio.to_thread(self.retire)
+            finally:
+                self.live.claim_gate.release()
 
 
-async def close(connection):
-    if call := connection.__dict__.pop("_riptide_owned_call", None):
+async def close(connection, session_id=None):
+    call = getattr(connection, "_riptide_owned_call", None)
+    if call is not None and (session_id is None or call.session_id == session_id):
+        del connection._riptide_owned_call
         await call.stop()
 
 
@@ -199,7 +220,14 @@ async def _start(connection, ref, params):
         if (getattr(agent, "session_id", None) != ref.session_id or not thread
                 or client is None or not client.is_alive() or session._active_turn_id is not None):
             raise AuthorityRefusal("voice_unavailable")
-        call = OwnedCall(ref.session_id, live, client, thread)
+
+        def retire():
+            from agent.codex_runtime import _close_codex_session
+
+            if getattr(agent, "_codex_session", None) is session:
+                _close_codex_session(agent)
+
+        call = OwnedCall(ref.session_id, live, client, thread, retire)
         connection._riptide_owned_call = call
         return {"sdp": await call.start(offer, voice)}
     except (CodexAppServerError, TimeoutError, OSError) as exc:

@@ -33,7 +33,16 @@
          from gateway.session_busy_controls import handlers as busy_handlers
          handlers.update(busy_handlers(self))
          from gateway.session_queued_controls import handlers as queued_handlers
-@@ -1025,6 +1027,8 @@
+@@ -807,6 +809,8 @@
+                   'detached': False}
+         if self.subscriptions.get(session_id) != subscription_id:
+             return result
++        from agent.riptide_execution.codex_call import close as close_owned_voice
++        await close_owned_voice(self, session_id)
+         await self.authority.detach(self.actor, subscription_id, end_reason=end_reason)
+         if self.subscriptions.get(session_id) == subscription_id:
+             del self.subscriptions[session_id]
+@@ -1025,6 +1029,8 @@
              params["prompt_id"], {"answer": params["answer"]}, kind="clarify")
 
      async def close(self):
