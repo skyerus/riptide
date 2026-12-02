@@ -1,12 +1,14 @@
 import asyncio
 import os
 from pathlib import Path
+import shlex
 import socket
+import stat
 import sys
 import tempfile
 import unittest
 
-from antigravity_dictation import DictationTerminal
+from antigravity_dictation import PYTHON, DictationTerminal
 
 
 FIXTURE = r'''
@@ -79,3 +81,37 @@ class AntigravityDictationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 writer.close()
                 await writer.wait_closed()
+
+
+class AntigravityDictationSettingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cli_settings_trusts_scratch_workspace_and_uses_shared_editor_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            terminal = DictationTerminal(Path(temp), os.getuid(), os.getgid())
+            async with await terminal.start():
+                settings = terminal.cli_settings()
+                self.assertEqual(settings["trustedWorkspaces"], [str(terminal.directory)])
+                editor_argv = shlex.split(settings["editor"])
+                self.assertEqual(editor_argv, [PYTHON, "-IB", str(terminal.editor_script), str(terminal.prompt_socket)])
+                self.assertEqual(stat.S_IMODE(terminal.editor_script.stat().st_mode), 0o640)
+
+    async def test_editor_helper_sends_prompt_file_over_unix_socket(self):
+        with tempfile.TemporaryDirectory() as temp:
+            terminal = DictationTerminal(Path(temp), os.getuid(), os.getgid())
+            received = []
+
+            async def accept(reader, writer):
+                received.append(await reader.read())
+                writer.close()
+                await writer.wait_closed()
+
+            server = await terminal.start()
+            server.close()
+            await server.wait_closed()
+            terminal.prompt_socket.unlink(missing_ok=True)
+            async with await asyncio.start_unix_server(accept, path=terminal.prompt_socket):
+                draft = terminal.directory / "draft.txt"
+                draft.write_text("Spoken draft from helper", encoding="utf-8")
+                argv = shlex.split(terminal.editor_command(python=sys.executable))
+                proc = await asyncio.create_subprocess_exec(*argv, str(draft))
+                self.assertEqual(await asyncio.wait_for(proc.wait(), 4), 0)
+            self.assertEqual(received, [b"Spoken draft from helper"])

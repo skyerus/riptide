@@ -23,6 +23,7 @@ from hermes_ssh_talk import identifier
 
 ACCOUNT = "riptide-antigravity"
 AGY = "/var/lib/riptide-antigravity/.local/bin/agy"
+PYTHON = "/usr/bin/python3"
 RUNUSER = ("/usr/sbin/runuser", "-u", ACCOUNT, "--")
 FFMPEG = "/usr/bin/ffmpeg"
 RUN_TERMINAL = "/usr/bin/script"
@@ -31,6 +32,16 @@ MAX_SECONDS = 120
 MAX_DRAFT = 32_768
 F5 = b"\x1b[15~"
 EDIT_PROMPT = b"\x07"
+EDITOR_HELPER = f"""import socket, sys
+with open(sys.argv[2], "rb") as draft:
+    data = draft.read({MAX_DRAFT + 1})
+if len(data) > {MAX_DRAFT}:
+    raise SystemExit(1)
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as relay:
+    relay.settimeout(3)
+    relay.connect(sys.argv[1])
+    relay.sendall(data)
+"""
 
 
 class DictationFailure(Exception):
@@ -38,7 +49,7 @@ class DictationFailure(Exception):
 
 
 def audio_tools_available():
-    return all(os.access(path, os.X_OK) for path in (AGY, FFMPEG, RUN_TERMINAL))
+    return all(os.access(path, os.X_OK) for path in (AGY, FFMPEG, RUN_TERMINAL, PYTHON))
 
 
 def local_tcp_uid(remote, local):
@@ -102,11 +113,12 @@ async def decode_audio(audio, directory):
 
 class DictationTerminal:
     def __init__(self, directory, uid, gid):
-        self.directory = directory
+        self.directory = Path(directory).resolve()
         self.uid, self.gid = uid, gid
         self.drafts = asyncio.Queue(maxsize=2)
         self.microphones = asyncio.Queue(maxsize=1)
-        self.prompt_socket = directory / "prompt.sock"
+        self.prompt_socket = self.directory / "prompt.sock"
+        self.editor_script = self.directory / "editor.py"
         self.mic_port = None
 
     async def receive_draft(self, reader, writer):
@@ -132,10 +144,23 @@ class DictationTerminal:
     async def start(self):
         os.chown(self.directory, -1, self.gid)
         self.directory.chmod(0o750)
+        self.editor_script.write_text(EDITOR_HELPER, encoding="ascii")
+        os.chown(self.editor_script, -1, self.gid)
+        self.editor_script.chmod(0o640)
         server = await asyncio.start_unix_server(self.receive_draft, path=self.prompt_socket)
         os.chown(self.prompt_socket, -1, self.gid)
         self.prompt_socket.chmod(0o660)
         return server
+
+    def editor_command(self, python=PYTHON):
+        return shlex.join((python, "-IB", str(self.editor_script), str(self.prompt_socket)))
+
+    def cli_settings(self, *, python=PYTHON, **extra):
+        return {
+            "editor": self.editor_command(python=python),
+            "trustedWorkspaces": [str(self.directory)],
+            **extra,
+        }
 
     async def request_microphone(self, reader, writer):
         try:
@@ -150,10 +175,10 @@ class DictationTerminal:
             await writer.wait_closed()
 
     async def open_cli(self):
-        editor = shlex.join((sys.executable, "-I", str(Path(__file__).resolve()), "editor", str(self.prompt_socket)))
-        args = shlex.join((AGY, "--sandbox", "--mode", "plan", "--settings", json.dumps({"editor": editor})))
+        args = shlex.join((AGY, "--sandbox", "--mode", "plan", "--settings", json.dumps(self.cli_settings())))
         return await asyncio.create_subprocess_exec(
-            *RUNUSER, "/usr/bin/env", "SHELL=/bin/sh", RUN_TERMINAL, "--quiet", "--return", "--flush",
+            *RUNUSER, "/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+            f"ANTIGRAVITY_MIC=127.0.0.1:{self.mic_port}", RUN_TERMINAL, "--quiet", "--return", "--flush",
             "--echo", "never", "--command", args, "/dev/null",
             cwd=self.directory, start_new_session=True, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
@@ -208,6 +233,8 @@ class DictationTerminal:
             try:
                 if await self.draft(cli, require_text=False):
                     raise DictationFailure("unavailable")
+                while not self.drafts.empty():
+                    self.drafts.get_nowait()
                 await self.keys(cli, F5)
                 await self.play_recording(cli, pcm)
                 return await self.draft(cli, require_text=True)

@@ -177,7 +177,7 @@ class GoogleCall(Call):
         self.target = target
         await self.check_runtime()
         self.drain = asyncio.create_task(self.drain_gateway())
-        directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="riptide-agy-call-")))
+        directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="riptide-agy-call-"))).resolve()
         os.chown(directory, -1, self.account.pw_gid)
         directory.chmod(0o750)
         relay = directory / "hermes.sock"
@@ -199,14 +199,14 @@ class GoogleCall(Call):
 
         terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
         await self.stack.enter_async_context(await terminal.start())
-        editor = shlex.join(("/usr/bin/python3", "-IB", str(Path(__file__).resolve().with_name("antigravity_dictation.py")),
-                             "editor", str(terminal.prompt_socket)))
         permissions = {"allow": [f"mcp({TOOL_SERVER}/{TOOL})"],
                        "deny": [f"{kind}(*)" for kind in ("command", "read_file", "write_file", "read_url", "execute_url")]}
-        settings = json.dumps({"editor": editor, "permissions": permissions, "allowNonWorkspaceAccess": False,
-                               "toolPermission": "strict"})
+        settings = json.dumps(terminal.cli_settings(
+            permissions=permissions, allowNonWorkspaceAccess=False, toolPermission="strict",
+        ))
         command = shlex.join((AGY, "--sandbox", "--agent", AGENT, "--settings", settings))
-        cli = await self.session.process("/usr/bin/env", "SHELL=/bin/sh", RUN_TERMINAL, "--quiet", "--return", "--flush",
+        cli = await self.session.process("/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+                                         RUN_TERMINAL, "--quiet", "--return", "--flush",
                                          "--echo", "never", "--command", command, "/dev/null",
                                          stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
         if await terminal.draft(cli, require_text=False):
