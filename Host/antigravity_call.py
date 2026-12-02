@@ -116,7 +116,9 @@ class GoogleCall(Call):
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != self.account.pw_uid or info.st_size > 32768:
                     raise TalkError("disabled")
-                if json.load(settings).get("mcpServers"):
+                # The CLI can leave an empty placeholder for an unconfigured manifest.
+                payload = settings.read(32769)
+                if len(payload) > 32768 or (payload and json.loads(payload).get("mcpServers")):
                     raise TalkError("disabled")
         except FileNotFoundError:
             pass

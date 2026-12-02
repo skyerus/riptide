@@ -10,6 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from antigravity_call import ACCOUNT, AGENT, TOOL, TOOL_SERVER, CallMedia, GoogleCall, write_agent
 from hermes_ssh_talk import TalkError
@@ -48,6 +49,22 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         self.call = GoogleCall(Path("/profile"), Path("/workspace"), None)
         self.client = self.call.client = GatewayFixture()
         self.call.target = "existing-hermes-chat"
+
+    def test_empty_global_manifest_allows_calls_without_enabling_global_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / ".gemini" / "config" / "mcp_config.json"
+            config.parent.mkdir(parents=True)
+            account = SimpleNamespace(pw_dir=temp, pw_uid=os.getuid())
+            with patch("antigravity_call.available", return_value=True), patch("antigravity_call.pwd.getpwnam", return_value=account):
+                for payload in (b"", b'{"mcpServers":{}}'):
+                    with self.subTest(payload=payload):
+                        config.write_bytes(payload)
+                        self.call.subscription()
+                for payload in (b" ", b'{"mcpServers":{"unrelated":{}}}'):
+                    with self.subTest(payload=payload):
+                        config.write_bytes(payload)
+                        with self.assertRaisesRegex(TalkError, "disabled"):
+                            self.call.subscription()
 
     async def test_uses_same_chat_and_leaves_permission_decisions_to_hermes(self):
         self.call.work = asyncio.create_task(self.call.submit("spoken-1", "Check the release."))
