@@ -33,6 +33,17 @@
      if params.get('key') == 'verbose' and not set(params) - allowed and ref.session_id:
          return verbose_config(connection, ref, params, write)
      if params.get('key') == 'show_reasoning' and not set(params) - allowed and ref.session_id:
+--- a/gateway/session_config.py
++++ b/gateway/session_config.py
+@@ -68,6 +68,7 @@
+     key = params.get('key')
+     if not isinstance(key, str):
+         raise AuthorityRefusal('invalid_params')
+-    if key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
++    from agent.riptide_execution.owner import CONFIG_ID
++    if key == CONFIG_ID or key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
+         from gateway.session_busy_controls import busy_config
+         return await busy_config(connection, ref, params)
 --- a/gateway/session_tui_config.py
 +++ b/gateway/session_tui_config.py
 @@ -188,7 +188,8 @@
