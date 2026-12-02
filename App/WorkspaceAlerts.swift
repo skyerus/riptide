@@ -86,6 +86,15 @@ final class WorkspaceAlerts {
     private(set) var message: String?
     private(set) var pushEnabled = false
     private var pushWorkspaces = Set<String>()
+    private struct CallMute {
+        let id: UUID
+        let chat: WorkspaceChatID
+        let updatePush: ((Bool) async throws -> Void)?
+        let renewal: Task<Void, Never>?
+    }
+
+    @ObservationIgnored private var callMute: CallMute?
+    @ObservationIgnored private var callMuteCleanup: Task<Void, Never>?
     weak var remotes: RemoteStore?
     var openWorkspace: ((WorkspaceChatNotification?) -> Void)?
     var preloadReply: ((WorkspaceChatNotification) -> Void)?
@@ -202,8 +211,55 @@ final class WorkspaceAlerts {
         await syncPush()
     }
 
+    func beginCall(_ id: UUID, chat: WorkspaceChatID) {
+        let updatePush = callMuteRoute(id, chat: chat)
+        let previous = callMuteCleanup
+        let renewal = updatePush.map { update in
+            Task {
+                await previous?.value
+                while !Task.isCancelled {
+                    // Finish any in-flight renewal before sending the release.
+                    let refresh = Task {
+                        do { try await update(true); return true }
+                        catch { return false }
+                    }
+                    let renewed = await refresh.value
+                    do { try await Task.sleep(for: .seconds(renewed ? 30 : 10)) }
+                    catch { break }
+                }
+            }
+        }
+        callMute = CallMute(id: id, chat: chat, updatePush: updatePush, renewal: renewal)
+    }
+
+    func endCall(_ id: UUID) {
+        guard let mute = callMute, mute.id == id else { return }
+        callMute = nil
+        mute.renewal?.cancel()
+        guard let updatePush = mute.updatePush else { return }
+        callMuteCleanup = finishVoiceInBackground {
+            await mute.renewal?.value
+            try? await updatePush(false)
+        }
+    }
+
+    private func callMuteRoute(_ id: UUID, chat: WorkspaceChatID) -> ((Bool) async throws -> Void)? {
+        guard pushAvailable else { return nil }
+        if let relay {
+            let deviceID = self.deviceID
+            return { try await relay.setCallReplyMute(device: deviceID, call: id, chat: chat, active: $0) }
+        }
+        guard let profile = hermesProfiles.first(where: { $0.id.uuidString == chat.workspace }),
+              let credential = remotes?.bearer(for: profile) else { return nil }
+        return { try await profile.setHermesCallReplyMute(credential: credential, call: id, chat: chat, active: $0) }
+    }
+
+    private func isMutedByCall(_ entry: WorkspaceAttention) -> Bool {
+        entry.reason == .reply && callMute?.chat == entry.chat
+    }
+
     func receive(_ entry: WorkspaceAttention, appIsActive: Bool) {
-        guard !appIsActive, policy.delivery != .off else { return }
+        guard !appIsActive, policy.delivery != .off, !isMutedByCall(entry) else { return }
         guard !pushWorkspaces.contains(entry.chat.workspace) else { return }
         let now = Date()
         recent = recent.filter { now.timeIntervalSince($0.value) < 90 }
@@ -212,7 +268,8 @@ final class WorkspaceAlerts {
         let current = revision
         Task {
             let presence = self.policy.delivery == .whenAway ? try? await self.relay?.presence(workspace: entry.chat.workspace) : nil
-            guard self.revision == current, self.policy.allows(entry.reason, appIsActive: false, desktop: presence) else { return }
+            guard self.revision == current, !self.isMutedByCall(entry),
+                  self.policy.allows(entry.reason, appIsActive: false, desktop: presence) else { return }
             let content = UNMutableNotificationContent()
             content.title = "Riptide"
             content.body = entry.notificationBody

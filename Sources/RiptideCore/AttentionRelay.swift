@@ -11,6 +11,22 @@ public struct RelayedAttention: Codable, Equatable, Sendable {
     public var receipt: String { "\(workspace)/\(chat)/\(eventID)" }
 }
 
+struct CallReplyMute: Encodable {
+    let id: UUID
+    let call: UUID
+    let chat: String
+    let workspace: String
+    let active: Bool
+
+    init(device: UUID, call: UUID, chat: WorkspaceChatID, active: Bool) {
+        id = device
+        self.call = call
+        self.chat = chat.chat
+        workspace = chat.workspace
+        self.active = active
+    }
+}
+
 public struct AttentionRelay: Sendable {
     public let origin: URL
     private let bearer: String
@@ -60,6 +76,11 @@ public struct AttentionRelay: Sendable {
         }
         let body = try JSONEncoder().encode(Registration(id: id, token: token, environment: environment, policy: policy))
         _ = try await send("/v1/devices", body: body)
+    }
+
+    public func setCallReplyMute(device: UUID, call: UUID, chat: WorkspaceChatID, active: Bool) async throws {
+        let body = try JSONEncoder().encode(CallReplyMute(device: device, call: call, chat: chat, active: active))
+        _ = try await send("/v1/call-reply-mute", body: body)
     }
 
     private func send(_ path: String, query: URLQueryItem? = nil, body: Data? = nil) async throws -> Data {

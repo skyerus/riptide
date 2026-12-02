@@ -214,4 +214,24 @@ struct WorkspaceExperienceTests {
         let relay = try #require(AttentionRelay(origin: "https://relay.example", bearer: String(repeating: "t", count: 40), request: request))
         #expect(try await relay.presence(workspace: "work-codex") == nil)
     }
+
+    @Test(arguments: [true, false])
+    func relaySendsCallMuteForOneDeviceAndChat(active: Bool) async throws {
+        let device = UUID()
+        let call = UUID()
+        let chat = WorkspaceChatID(workspace: "hermes", chat: "main")
+        let request: @Sendable (URLRequest) async throws -> Data = { request in
+            #expect(request.url?.path == "/v1/call-reply-mute")
+            #expect(request.httpMethod == "POST")
+            let body = try JSONDecoder().decode(JSON.self, from: #require(request.httpBody))
+            #expect(body == [
+                "id": .string(device.uuidString), "call": .string(call.uuidString),
+                "workspace": .string(chat.workspace), "chat": .string(chat.chat), "active": .boolean(active)
+            ])
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        let relay = try #require(AttentionRelay(origin: "https://relay.example",
+                                                 bearer: String(repeating: "t", count: 40), request: request))
+        try await relay.setCallReplyMute(device: device, call: call, chat: chat, active: active)
+    }
 }

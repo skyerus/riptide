@@ -4,7 +4,7 @@ import SwiftUI
 struct WorkspaceNavigation: View {
     @Bindable var workspace: WorkspaceState
     @Environment(\.scenePhase) private var scenePhase
-    @State private var alerts = WorkspaceAlerts()
+    private var alerts: WorkspaceAlerts { workspace.alerts }
     @State private var sideChatsAgent: WorkspaceAgent?
     @State private var drawerSelection: WorkspaceRoute?
     @State private var switcherSelection: WorkspaceRoute?
@@ -86,7 +86,6 @@ struct WorkspaceNavigation: View {
         .onChange(of: scenePhase, initial: true) {
             workspace.setSceneActive(scenePhase == .active)
             if scenePhase == .active {
-                alerts.remotes = workspace.remotes
                 workspace.notifyAttention = { [weak workspace, weak alerts] entry in
                     guard let workspace, let alerts else { return }
                     alerts.receive(entry, appIsActive: workspace.sceneIsActive)

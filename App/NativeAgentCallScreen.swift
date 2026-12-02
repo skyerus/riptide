@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 protocol VoiceCallControls: SystemVoiceCall {
     var displayStatus: String { get }
+    var isThinking: Bool { get }
     var muted: Bool { get }
     var canMute: Bool { get }
     var audioRoute: VoiceCallAudioRoute { get }
@@ -95,6 +96,12 @@ struct AgentCallScreen<Call: VoiceCallControls, Approvals: View>: View {
                         .background(ChatTheme.raised, in: Circle())
                 }
             }
+            .background {
+                if call.isThinking {
+                    CallThinkingHalo()
+                        .allowsHitTesting(false)
+                }
+            }
             .padding(.bottom, 8)
             .accessibilityHidden(true)
             Text(call.name)
@@ -171,6 +178,34 @@ struct AgentCallScreen<Call: VoiceCallControls, Approvals: View>: View {
     }
 }
 
+private struct CallThinkingHalo: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if reduceMotion {
+            Circle()
+                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.65), lineWidth: 2)
+                .frame(width: 114, height: 114)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                let rotation = context.date.timeIntervalSinceReferenceDate
+                    .truncatingRemainder(dividingBy: 2.4) / 2.4
+                Circle()
+                    .strokeBorder(
+                        AngularGradient(
+                            colors: [ChatTheme.sidebarAccent.opacity(0.15), ChatTheme.sidebarAccent,
+                                     ChatTheme.sidebarAccent.opacity(0.15)],
+                            center: .center
+                        ),
+                        lineWidth: 2
+                    )
+                    .rotationEffect(.degrees(rotation * 360))
+                    .frame(width: 114, height: 114)
+            }
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class NativeAgentCall: Identifiable, VoiceCallControls {
@@ -187,6 +222,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     @ObservationIgnored private let clock = ContinuousClock()
     @ObservationIgnored private var connectedInstant: ContinuousClock.Instant?
     private var status = "Calling…"
+    private var talkActivity: HermesTalkVoice.Activity?
     private(set) var connectedAt: Date?
     private(set) var muted = false
     private(set) var finished = false
@@ -200,15 +236,24 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     @ObservationIgnored private var hermesEvents = HermesLiveEvents()
     @ObservationIgnored private var replyPlayback: VoiceReplyPlayback?
     @ObservationIgnored private var playbackTail: Task<Void, Never>?
-    @ObservationIgnored private var delegating = false
+    private var delegating = false
 
     var connected: Bool { connectedAt != nil && !finished }
     var canMute: Bool { connected && !listenOnly }
     var audioControlsEnabled: Bool { systemAudioActive && !held && !finished }
 
+    var isThinking: Bool {
+        connected && !held && (listenOnly || systemAudioActive) &&
+            (delegating || talkActivity == .working || model.workingChats.contains(chatID))
+    }
+
     var displayStatus: String {
         if connected && held { return "On hold" }
         if connected && !listenOnly && !systemAudioActive { return "Audio paused" }
+        if isThinking {
+            if case .openClaw = link { return "OpenClaw is working…" }
+            return "Hermes is working…"
+        }
         return status
     }
 
@@ -297,13 +342,17 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
                     let activity = try await talk.poll()
                     if finished { break }
                     try checkCurrent()
-                    if connected, let activity {
+                    if let activity {
+                        talkActivity = activity
                         switch activity {
-                        case .listening: status = listenOnly ? "Connected · Microphone off" : "Connected"
-                        case .working: status = "Hermes is working…"
+                        case .listening:
+                            if connected { status = listenOnly ? "Connected · Microphone off" : "Connected" }
+                        case .working: break
                         case .result:
-                            status = "Hermes returned a result"
-                            await model.refreshTalkHistory(in: chatID)
+                            if connected {
+                                status = "Hermes returned a result"
+                                await model.refreshTalkHistory(in: chatID)
+                            }
                         }
                     }
                     try await Task.sleep(for: .seconds(1))
@@ -485,7 +534,6 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
                 return
             }
             delegating = true
-            status = "Hermes is working…"
             Task { [weak self, model, chatID] in
                 do {
                     let reply = try await model.submitHermesVoice(text, in: chatID)
