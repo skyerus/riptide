@@ -116,7 +116,9 @@ class GoogleCall(Call):
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != self.account.pw_uid or info.st_size > 32768:
                     raise TalkError("disabled")
-                if json.load(settings).get("mcpServers"):
+                # The CLI can leave an empty placeholder for an unconfigured manifest.
+                payload = settings.read(32769)
+                if len(payload) > 32768 or (payload and json.loads(payload).get("mcpServers")):
                     raise TalkError("disabled")
         except FileNotFoundError:
             pass
@@ -184,10 +186,17 @@ class GoogleCall(Call):
         write_agent(directory, "/usr/bin/python3", str(Path(__file__).resolve()), relay)
         await self.confirm_google_sign_in(directory)
         await ensure_onboarding(directory)
+        terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
+        permissions = {"allow": [f"mcp({TOOL_SERVER}/{TOOL})"],
+                       "deny": [f"{kind}(*)" for kind in ("command", "read_file", "write_file", "read_url", "execute_url")]}
+        settings = json.dumps(terminal.cli_settings(
+            permissions=permissions, allowNonWorkspaceAccess=False, toolPermission="strict",
+        ))
         # A second MCP server could present actions outside the bound Hermes chat.
-        if json.loads(await self.cli_output(directory, "plugin", "list", "--json")) != []:
+        if json.loads(await self.cli_output(directory, "--settings", settings, "plugin", "list", "--json")) != []:
             raise TalkError("disabled")
-        catalog = (await self.cli_output(directory, "agents")).decode("utf-8", "replace")
+        # Discovery and the interactive call must see the same trusted scratch workspace.
+        catalog = (await self.cli_output(directory, "--settings", settings, "agents")).decode("utf-8", "replace")
         if not re.search(rf"(?<![\w-]){re.escape(AGENT)}(?![\w-])", catalog):
             # Interactive --agent can fall back to the default agent when discovery fails.
             raise TalkError("googleCallConfiguration")
@@ -198,13 +207,7 @@ class GoogleCall(Call):
         self.session = self.media_factory(directory, self.account.pw_uid, self.account.pw_gid)
         answer = await self.session.start(offer)
 
-        terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
         await self.stack.enter_async_context(await terminal.start())
-        permissions = {"allow": [f"mcp({TOOL_SERVER}/{TOOL})"],
-                       "deny": [f"{kind}(*)" for kind in ("command", "read_file", "write_file", "read_url", "execute_url")]}
-        settings = json.dumps(terminal.cli_settings(
-            permissions=permissions, allowNonWorkspaceAccess=False, toolPermission="strict",
-        ))
         command = shlex.join((AGY, "--sandbox", "--agent", AGENT, "--settings", settings))
         cli = await self.session.process("/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
                                          RUN_TERMINAL, "--quiet", "--return", "--flush",
