@@ -31,6 +31,7 @@ class Fixture:
         self.runtime = "codex_app_server"
         self.model = "atlas"
         self.antigravity_model = "gemini-4-neon"
+        self.antigravity_effort = "high"
         self.history = [
             self.chunk("fixture-history", history_text),
         ]
@@ -73,6 +74,11 @@ class Fixture:
                              {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
                              {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
                          ]}
+                effort = {"id": "antigravity_thought_level", "type": "select", "category": "thought_level",
+                          "name": "Thought level", "currentValue": self.antigravity_effort,
+                          "options": [{"value": value, "name": value.capitalize()}
+                                      for value in ("low", "medium", "high")]}
+                return [runtime, model, effort]
             return [runtime, model]
         if not self.composer_controls:
             return []
@@ -150,6 +156,8 @@ class Fixture:
                         self.model = value
                     elif config_id == "antigravity_model" and self.runtime == "antigravity_acp" and value in {"gemini-4-neon", "gemini-4-carbon"}:
                         self.antigravity_model = value
+                    elif config_id == "antigravity_thought_level" and self.runtime == "antigravity_acp" and value in {"low", "medium", "high"}:
+                        self.antigravity_effort = value
                     else:
                         await send(self.error(request_id, "Expected a setting supported by the active runtime."))
                         continue

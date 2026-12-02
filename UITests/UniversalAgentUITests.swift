@@ -100,7 +100,7 @@ final class UniversalAgentUITests: XCTestCase {
         XCTAssertTrue(antigravity.waitForExistence(timeout: 5))
         capture(app, named: "hermes-execution-runtime-choices")
         antigravity.tap()
-        XCTAssertTrue(waitForValue("Gemini 4 Neon", in: settings))
+        XCTAssertTrue(waitForValue("Gemini 4 Neon, High", in: settings))
         XCTAssertTrue(history.exists)
 
         settings.tap()
@@ -108,13 +108,18 @@ final class UniversalAgentUITests: XCTestCase {
         let geminiModel = app.buttons["config-picker-antigravity_model"]
         XCTAssertTrue(waitForValue("Gemini 4 Neon", in: geminiModel))
         XCTAssertFalse(model.exists)
-        capture(app, named: "hermes-antigravity-drawer")
+        let effort = app.descendants(matching: .any).matching(identifier: "intelligence-steps").firstMatch
+        XCTAssertTrue(waitForValue("High", in: effort))
+        XCTAssertFalse(app.buttons["advanced-model-controls"].exists)
+        effort.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5)).tap()
+        XCTAssertTrue(waitForValue("Low", in: effort))
+        capture(app, named: "hermes-antigravity-drawer-without-duplicate-advanced")
         geminiModel.tap()
         let carbon = app.buttons["config-antigravity_model-gemini-4-carbon"]
         XCTAssertTrue(carbon.waitForExistence(timeout: 5))
         capture(app, named: "hermes-antigravity-model-choices")
         carbon.tap()
-        XCTAssertTrue(waitForValue("Gemini 4 Carbon", in: settings))
+        XCTAssertTrue(waitForValue("Gemini 4 Carbon, Low", in: settings))
 
         settings.tap()
         XCTAssertTrue(waitForValue("Gemini 4 Carbon", in: geminiModel))
@@ -129,7 +134,7 @@ final class UniversalAgentUITests: XCTestCase {
         runtime.tap()
         XCTAssertTrue(antigravity.waitForExistence(timeout: 5))
         antigravity.tap()
-        XCTAssertTrue(waitForValue("Gemini 4 Carbon", in: settings))
+        XCTAssertTrue(waitForValue("Gemini 4 Carbon, Low", in: settings))
         XCTAssertTrue(history.exists)
     }
 
