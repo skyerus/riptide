@@ -220,9 +220,21 @@ final class RemoteStore {
     }
 
     func subscriptionVoices(for profile: RemoteProfile) async throws -> [String] {
-        guard profile.canUseSSHTalk, voice(for: profile) == nil else { return [] }
+        try await voiceCatalog(for: profile, harness: .codex).voices
+    }
+
+    func voiceCatalog(for profile: RemoteProfile, harness: VoiceHarness) async throws -> VoiceRouteCatalog {
+        guard profile.canUseSSHTalk, harness == .antigravity || voice(for: profile) == nil else {
+            return VoiceRouteCatalog(voices: [], supportsPreview: false)
+        }
         guard let credential = bearer(for: profile) else { throw PairingFailure.keychain }
-        return try await profile.hermesSubscriptionVoices(credential: credential)
+        return try await profile.voiceCatalog(for: harness, credential: credential)
+    }
+
+    func voicePreviewClient(for profile: RemoteProfile, harness: VoiceHarness) -> (any HermesTalkCalling)? {
+        guard profile.canUseSSHTalk, harness == .antigravity || voice(for: profile) == nil,
+              let credential = bearer(for: profile) else { return nil }
+        return profile.makeSSHTalk(for: harness, credential: credential)
     }
 
     func voiceLink(for profile: RemoteProfile) throws -> NativeVoiceLink {

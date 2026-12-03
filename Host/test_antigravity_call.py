@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from antigravity_call import ACCOUNT, AGENT, TOOL, TOOL_SERVER, CallMedia, GoogleCall, write_agent
+from antigravity_call import ACCOUNT, AGENT, PREVIEW_AGENT, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall, write_agent, write_preview_agent
 from antigravity_dictation import DictationTerminal
 from antigravity_handoff import (
     SESSION_CONFIG_ID, SessionBinding, fingerprint, parse_session_binding, plan_handoff, stage_call_home,
@@ -262,6 +262,37 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(rejected["isError"])
                 self.assertEqual(accepted["content"][0]["text"], "Hermes completed the check.")
                 self.assertEqual([method for method, _ in self.client.requests].count("prompt.submit"), 1)
+
+    def test_voices_catalog_and_cli_settings_pass_selected_voice(self):
+        self.assertEqual(self.call.voices(), VOICES)
+        self.assertIn("Fola", VOICES)
+        self.assertIn("Arlo", VOICES)
+        self.assertTrue(self.call.supports_preview())
+        with tempfile.TemporaryDirectory() as temp:
+            terminal = DictationTerminal(Path(temp), os.getuid(), os.getgid())
+            settings = json.loads(GoogleCall.build_cli_settings(terminal, voice="Arlo"))
+            self.assertEqual(settings["voice"], {"voice": "Arlo"})
+            self.assertEqual(settings["permissions"]["allow"], [f"mcp({TOOL_SERVER}/{TOOL})"])
+            preview_settings = json.loads(GoogleCall.build_cli_settings(terminal, voice="Fola", allow_chat_tool=False))
+            self.assertEqual(preview_settings["voice"], {"voice": "Fola"})
+            self.assertNotIn("allow", preview_settings["permissions"])
+
+    def test_preview_agent_is_tool_free(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            write_preview_agent(path, "Arlo")
+            definition = (path / ".agents" / "agents" / f"{PREVIEW_AGENT}.md").read_text()
+            self.assertIn("tools: []", definition)
+            self.assertIn("inheritMcp: false", definition)
+            self.assertIn("Arlo", definition)
+            self.assertFalse((path / ".agents" / "mcp_config.json").exists())
+
+    async def test_rejects_unknown_antigravity_voice_on_start_and_preview(self):
+        fresh = GoogleCall(Path("/profile"), Path("/workspace"), None)
+        with self.assertRaisesRegex(TalkError, "invalidRequest"):
+            await fresh.start("chat-1", "v=0 offer", "NotARealVoice")
+        with self.assertRaisesRegex(TalkError, "invalidRequest"):
+            await fresh.preview("NotARealVoice", "v=0 offer")
 
 
 @unittest.skipUnless(os.environ.get("RIPTIDE_TEST_GOOGLE_MEDIA") == "1", "runs in the isolated Linux audio fixture")

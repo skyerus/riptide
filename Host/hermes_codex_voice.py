@@ -101,10 +101,13 @@ class CodexCall(Call):
     def voices(self):
         return SUBSCRIPTION_VOICES
 
+    def supports_preview(self):
+        return True
+
     async def start(self, held, offer, voice=None):
         if voice is not None and voice not in self.voices():
             raise TalkError("invalidRequest")
-        if self.client is not None or not identifier(held) or not sdp(offer):
+        if self.client is not None or self.session is not None or not identifier(held) or not sdp(offer):
             raise TalkError("invalidRequest")
         access, account = self.subscription()
         await self.bind(held)
@@ -113,6 +116,32 @@ class CodexCall(Call):
         )
         self.reader = asyncio.create_task(self.listen())
         return {"ok": True, "sdp": answer, "playback": "chatReplies"}
+
+    async def preview(self, voice, offer):
+        if self.client is not None or self.session is not None or not sdp(offer) or voice not in self.voices():
+            raise TalkError("invalidRequest")
+        access, account = self.subscription()
+        self.session, answer = await CodexMedia.start(
+            self.binary, offer=offer, chat=f"preview-{voice}", voice=voice, access=access, account=account,
+        )
+        self.reader = asyncio.create_task(self.listen_preview(voice.capitalize()))
+        return {"ok": True, "sdp": answer}
+
+    async def listen_preview(self, name):
+        try:
+            await self.session.speak(f"Hi, I'm {name}. Ready whenever you want to talk.")
+            async with asyncio.timeout(15):
+                while True:
+                    event = await self.session.receive()
+                    kind = event.get("type")
+                    if kind == "error":
+                        break
+                    if kind == "reply":
+                        self.emit("result")
+                        return
+        except (OSError, ValueError, TimeoutError, TalkError):
+            pass
+        self.emit("error")
 
     async def say(self, text):
         self.awaiting_reply = True
@@ -166,6 +195,10 @@ class CodexCall(Call):
 class OwnedCodexCall(Call):
     """Forward call control to the gateway that holds the paired chat's native writer."""
 
+    def __init__(self, profile, workspace, auth, gateway, transport):
+        super().__init__(profile, workspace, auth, gateway, transport)
+        self.previewing = False
+
     async def rpc(self, client, operation, **params):
         from hermes_cli.gateway_client import GatewayRPCError
 
@@ -182,10 +215,10 @@ class OwnedCodexCall(Call):
     async def status(self):
         client = await self.gateway_client()
         reply = await self.rpc(client, "status", _timeout=4)
-        return {"ok": True, "voices": reply["voices"]}
+        return {"ok": True, "voices": reply["voices"], "preview": bool(reply.get("preview"))}
 
     async def start(self, held, offer, voice=None):
-        if self.client is not None or not identifier(held) or not sdp(offer):
+        if self.client is not None or self.previewing or not identifier(held) or not sdp(offer):
             raise TalkError("invalidRequest")
         await self.bind(held)
         reply = await self.rpc(self.client, "start", session_id=self.target, sdp=offer, voice=voice, _timeout=36)
@@ -193,10 +226,23 @@ class OwnedCodexCall(Call):
             raise TalkError("invalidReply")
         return {"ok": True, "sdp": reply["sdp"]}
 
-    async def poll_events(self, after):
-        if self.target is None or type(after) is not int or after < 0:
+    async def preview(self, voice, offer):
+        if self.client is not None or self.previewing or not isinstance(voice, str) or not sdp(offer):
             raise TalkError("invalidRequest")
-        reply = await self.rpc(self.client, "events", session_id=self.target, after=after, _timeout=4)
+        self.client = await self.gateway_client()
+        reply = await self.rpc(self.client, "preview", sdp=offer, voice=voice, _timeout=36)
+        if not sdp(reply.get("sdp")):
+            raise TalkError("invalidReply")
+        self.previewing = True
+        return {"ok": True, "sdp": reply["sdp"]}
+
+    async def poll_events(self, after):
+        if (self.target is None and not self.previewing) or type(after) is not int or after < 0:
+            raise TalkError("invalidRequest")
+        params = {"after": after}
+        if self.target is not None:
+            params["session_id"] = self.target
+        reply = await self.rpc(self.client, "events", _timeout=4, **params)
         return {"ok": True, "cursor": reply["cursor"], "events": reply["events"]}
 
     async def close(self):
@@ -204,7 +250,11 @@ class OwnedCodexCall(Call):
             if self.target is not None:
                 with suppress(TalkError, OSError, TimeoutError):
                     await self.rpc(self.client, "stop", session_id=self.target, _timeout=5)
+            elif self.previewing and self.client is not None:
+                with suppress(TalkError, OSError, TimeoutError):
+                    await self.rpc(self.client, "stop", _timeout=5)
         finally:
+            self.previewing = False
             await super().close()
 
 

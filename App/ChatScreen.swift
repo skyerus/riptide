@@ -56,6 +56,63 @@ struct ChatScreen: View {
         default: agentName
         }
     }
+    private var activeVoiceHarness: VoiceHarness {
+        VoiceHarness.forRuntime(activeRuntimeID)
+    }
+    private var showsVoiceSettingsAction: Bool {
+        if voiceRemote?.kind.supportsNativeVoicePairing == true { return true }
+        #if DEBUG
+        return model.target.id == "antigravity" || model.target.id == "hermes"
+        #else
+        return false
+        #endif
+    }
+    private var voiceSettingsRoutes: [VoiceHarnessRoute] {
+        if let voiceRemote, let remoteStore {
+            let codexRoute = VoiceHarnessRoute(
+                harness: .codex,
+                unavailableMessage: voiceRemote.canUseSSHTalk && remoteStore.voice(for: voiceRemote) == nil
+                    ? nil
+                    : "This voice route uses the host’s configured voice.",
+                loadCatalog: voiceRemote.canUseSSHTalk && remoteStore.voice(for: voiceRemote) == nil ? {
+                    try await remoteStore.voiceCatalog(for: voiceRemote, harness: .codex)
+                } : nil,
+                makePreviewClient: { remoteStore.voicePreviewClient(for: voiceRemote, harness: .codex) }
+            )
+            if voiceRemote.kind == .hermes && voiceRemote.canUseSSHTalk {
+                let agySupported = chatState.supportsAntigravityCall || usesAntigravity
+                let antigravityRoute = VoiceHarnessRoute(
+                    harness: .antigravity,
+                    unavailableMessage: agySupported ? nil : "Google Antigravity calls aren’t enabled on this paired host.",
+                    loadCatalog: agySupported ? {
+                        try await remoteStore.voiceCatalog(for: voiceRemote, harness: .antigravity)
+                    } : nil,
+                    makePreviewClient: agySupported ? {
+                        remoteStore.voicePreviewClient(for: voiceRemote, harness: .antigravity)
+                    } : nil
+                )
+                return [codexRoute, antigravityRoute]
+            }
+            return [codexRoute]
+        }
+        #if DEBUG
+        if model.target.id == "antigravity" || model.target.id == "hermes" {
+            return [
+                VoiceHarnessRoute(
+                    harness: .codex,
+                    loadCatalog: { VoiceRouteCatalog(voices: VoiceCatalog.codexDefaults.map(\.id), supportsPreview: true) },
+                    simulatePreview: true
+                ),
+                VoiceHarnessRoute(
+                    harness: .antigravity,
+                    loadCatalog: { VoiceRouteCatalog(voices: VoiceCatalog.antigravityDefaults.map(\.id), supportsPreview: true) },
+                    simulatePreview: true
+                ),
+            ]
+        }
+        #endif
+        return []
+    }
     private var activeModelID: String? {
         chatState.configOptions.first { $0.category == .model }?.currentValue ?? chatState.modelName
     }
@@ -155,6 +212,14 @@ struct ChatScreen: View {
                             showUsage = true
                         }
                         .accessibilityIdentifier("chat-usage")
+                        if showsVoiceSettingsAction {
+                            Button("Voice settings", systemImage: "waveform") {
+                                showModelPicker = false
+                                composerFocused = false
+                                showVoiceSettings = true
+                            }
+                            .accessibilityIdentifier("chat-voice-settings")
+                        }
                         if chatState.transcript.hasCompletedToolCalls {
                             ToolCallsMenuButton(showsCompletedCalls: $showsCompletedToolCalls)
                         }
@@ -225,13 +290,17 @@ struct ChatScreen: View {
         .sheet(isPresented: $showVoiceSettings, onDismiss: {
             if pairAfterVoiceSettings { pairAfterVoiceSettings = false; pairingVoice = true }
         }) {
-            if let voiceRemote, let remoteStore {
-                AgentVoiceSettings(workspaceID: chatKey.workspace, availableVoices: {
-                    try await remoteStore.subscriptionVoices(for: voiceRemote)
-                }, pair: {
-                    pairAfterVoiceSettings = true
-                    showVoiceSettings = false
-                })
+            let routes = voiceSettingsRoutes
+            if !routes.isEmpty {
+                AgentVoiceSettings(
+                    workspaceID: chatKey.workspace,
+                    routes: routes,
+                    initialHarness: activeVoiceHarness,
+                    pair: voiceRemote != nil ? {
+                        pairAfterVoiceSettings = true
+                        showVoiceSettings = false
+                    } : nil
+                )
             }
         }
         .alert("Voice call unavailable", isPresented: Binding(
@@ -436,12 +505,13 @@ struct ChatScreen: View {
                       let talk = voiceRemote.makeAntigravitySSHTalk(credential: credential) else {
                     throw NativeVoiceError.antigravityCallUnavailable
                 }
-                link = .hermesTalk(talk, allowsVoiceSelection: false)
+                link = .hermesTalk(talk, allowsVoiceSelection: true)
             } else {
                 guard remoteStore.hasVoiceRoute(for: voiceRemote) else { pairingVoice = true; return }
                 link = try remoteStore.voiceLink(for: voiceRemote)
             }
-            let call = NativeAgentCall(name: agentName, model: model, locator: chat, link: link, workspace: workspace) {
+            let call = NativeAgentCall(name: agentName, model: model, locator: chat, link: link,
+                                       harness: activeVoiceHarness, workspace: workspace) {
                 AnyView(Group {
                     if model.selectedID == chat.chat {
                         ForEach(model.selected.permissions) { permissionCard($0) }

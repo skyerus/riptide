@@ -148,3 +148,49 @@ class OwnedCodexCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([name for name, _ in self.native.requests], ["account/read", "thread/realtime/start"])
         self.assertEqual(self.native.requests[-1][1]["initialItems"][1:-1],
                          [{"role": "user", "text": "A saved message."}])
+
+    async def test_status_advertises_voices_and_preview_support(self):
+        connection = SimpleNamespace(actor=SimpleNamespace(capabilities={"session:submit"}))
+        ref = SimpleNamespace(session_id=None)
+        reply = await owner.handle(connection, ref, {"operation": "status"})
+        self.assertEqual(reply["voices"], list(owner.VOICES))
+        self.assertTrue(reply["preview"])
+
+    async def test_preview_uses_ephemeral_thread_speaks_sample_and_cleans_up(self):
+        loop = asyncio.get_running_loop()
+        spoken = asyncio.Event()
+        original_request = self.native.request
+
+        def preview_request(method, params, timeout):
+            result = original_request(method, params, timeout)
+            if method == "thread/realtime/appendSpeech":
+                self.native.notify("thread/realtime/transcript/done", role="assistant", text=params["text"])
+                loop.call_soon_threadsafe(spoken.set)
+            return result
+
+        self.native.request = preview_request
+        self.native.close = Mock()
+        connection = SimpleNamespace(actor=SimpleNamespace(capabilities={"session:submit"}), authority=SimpleNamespace())
+        ref = SimpleNamespace(session_id=None)
+        with patch.object(owner, "open_preview_codex", return_value=(self.native, "existing-thread")):
+            reply = await owner.handle(connection, ref, {"operation": "preview", "sdp": "v=0 offer", "voice": "juniper"})
+            self.assertEqual(reply, {"sdp": "v=0 answer"})
+            await asyncio.wait_for(spoken.wait(), 2)
+            for _ in range(20):
+                polled = await owner.handle(connection, ref, {"operation": "events", "after": 0})
+                if any(event["type"] == "result" for event in polled["events"]):
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                self.fail("Preview call did not emit a completion result")
+            self.assertEqual(await owner.handle(connection, ref, {"operation": "stop"}), {})
+        start_params = next(params for method, params in self.native.requests if method == "thread/realtime/start")
+        self.assertEqual(start_params["voice"], "juniper")
+        self.assertTrue(start_params["clientManagedHandoffs"])
+        self.native.close.assert_called_once_with()
+
+    async def test_preview_rejects_unknown_voice(self):
+        connection = SimpleNamespace(actor=SimpleNamespace(capabilities={"session:submit"}), authority=SimpleNamespace())
+        ref = SimpleNamespace(session_id=None)
+        with self.assertRaisesRegex(Refusal, "invalid_params"):
+            await owner.handle(connection, ref, {"operation": "preview", "sdp": "v=0 offer", "voice": "unknown"})

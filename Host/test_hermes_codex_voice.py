@@ -1,10 +1,11 @@
 import asyncio
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from hermes_codex_voice import CodexCall
+from hermes_codex_voice import CodexCall, OwnedCodexCall
 
 
 class CodexCallTests(unittest.IsolatedAsyncioTestCase):
@@ -50,3 +51,42 @@ class CodexCallTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await call.close()
         media.close.assert_awaited_once()
+
+    async def test_codex_preview_speaks_sample_and_emits_result(self):
+        call = CodexCall(Path("/profile"), Path("/workspace"), Path("/auth"), None, Path("/bridge"))
+        call.subscription = Mock(return_value=("fixture-access", "fixture-account"))
+        incoming = asyncio.Queue()
+
+        async def speak(text):
+            incoming.put_nowait({"type": "reply", "text": text})
+
+        media = SimpleNamespace(session_id="preview-session", receive=incoming.get,
+                                speak=AsyncMock(side_effect=speak), close=AsyncMock())
+        with patch("hermes_codex_voice.CodexMedia.start", AsyncMock(return_value=(media, "v=0 answer"))) as start:
+            try:
+                result = await call.preview("juniper", "v=0 offer")
+                self.assertEqual(result, {"ok": True, "sdp": "v=0 answer"})
+                await asyncio.wait_for(call.reader, 2)
+                start.assert_awaited_once_with(Path("/bridge"), offer="v=0 offer", chat="preview-juniper",
+                                              voice="juniper", access="fixture-access", account="fixture-account")
+                self.assertEqual([event["type"] for event in call.activity], ["result"])
+            finally:
+                await call.close()
+        media.close.assert_awaited_once()
+
+    async def test_owned_codex_call_forwards_preview_and_status(self):
+        call = OwnedCodexCall(Path("/profile"), Path("/workspace"), None, None, None)
+        rpc = AsyncMock(side_effect=[
+            {"voices": ["arbor", "juniper"], "preview": True},
+            {"sdp": "v=0 preview"},
+            {"cursor": 1, "events": [{"sequence": 1, "type": "result"}]},
+            {},
+        ])
+        call.gateway_client = AsyncMock(return_value=SimpleNamespace(rpc=rpc))
+        with patch.dict(sys.modules, {"hermes_cli": SimpleNamespace(),
+                                      "hermes_cli.gateway_client": SimpleNamespace(GatewayRPCError=RuntimeError)}):
+            self.assertEqual(await call.status(), {"ok": True, "voices": ["arbor", "juniper"], "preview": True})
+            self.assertEqual(await call.preview("juniper", "v=0 offer"), {"ok": True, "sdp": "v=0 preview"})
+            self.assertEqual(await call.poll_events(0), {"ok": True, "cursor": 1, "events": [{"sequence": 1, "type": "result"}]})
+            await call.close()
+        self.assertEqual([entry.kwargs["operation"] for entry in rpc.await_args_list], ["status", "preview", "events", "stop"])

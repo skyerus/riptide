@@ -55,11 +55,47 @@ class Call:
     def voices(self):
         return self.transport.config.SUBSCRIPTION_VOICES
 
+    def supports_preview(self):
+        return True
+
     async def status(self):
         self.subscription()
         client = await self.gateway_client()
         await client.rpc("runtime.describe", _timeout=4)
-        return {"ok": True, "voices": self.voices()}
+        return {"ok": True, "voices": list(self.voices()), "preview": self.supports_preview()}
+
+    async def preview(self, voice, offer):
+        if self.client is not None or self.session is not None or not sdp(offer) or voice not in self.voices():
+            raise TalkError("invalidRequest")
+        auth = self.subscription()
+        name = voice.capitalize()
+        instructions = (
+            f"You are previewing the {name} voice for the caller. Speak one short, warm, natural greeting "
+            f"introducing yourself as {name} when prompted, then stop."
+        )
+        config = self.transport.config.LiveConfig(auth_mode="subscription", voice=voice)
+        rt = self.transport.events
+        setup = rt.SessionSetup(model=config.model, voice=config.voice, instructions=instructions,
+                                turn_detection=rt.RealtimeTurnDetection(rt.RealtimeTurnDetectionMode.PROVIDER_NATIVE))
+        media = await self.transport.negotiate(offer, setup, auth, config)
+        self.session = await self.transport.open_session(media)
+        self.reader = asyncio.create_task(self.listen_preview(name))
+        return {"ok": True, "sdp": media.answer_sdp}
+
+    async def listen_preview(self, name):
+        rt = self.transport.events
+        try:
+            await self.transport.speak_final(f"Hi, I'm {name}. Ready whenever you want to talk.")
+            async with asyncio.timeout(15):
+                async for event in self.session:
+                    if isinstance(event, rt.Transcript) and event.role is rt.TranscriptRole.ASSISTANT and event.final:
+                        self.emit("result")
+                        return
+                    if isinstance(event, (rt.ProviderFailure, rt.SessionTerminated)):
+                        break
+        except (OSError, ValueError, TimeoutError, rt.RealtimeSessionError):
+            pass
+        self.emit("error")
 
     async def poll_events(self, after):
         return self.events(after)
@@ -314,7 +350,7 @@ async def serve(call):
             if not isinstance(request, dict):
                 raise TalkError("invalidRequest")
             operation = request.get("operation")
-            if operation == "status" and request.keys() == {"operation"} and call.client is None:
+            if operation == "status" and request.keys() == {"operation"} and call.client is None and call.session is None:
                 reply = await call.status()
                 await call.stack.aclose()
             elif operation == "start" and request.keys() in (
@@ -323,6 +359,9 @@ async def serve(call):
                 # Leave time for a bounded reply before the phone's 44-second setup deadline.
                 async with asyncio.timeout(38):
                     reply = await call.start(request["sessionID"], request["sdp"], request.get("voice"))
+            elif operation == "preview" and request.keys() == {"operation", "voice", "sdp"}:
+                async with asyncio.timeout(36):
+                    reply = await call.preview(request["voice"], request["sdp"])
             elif operation == "events" and request.keys() == {"operation", "after"}:
                 reply = await call.poll_events(request["after"])
             else:
