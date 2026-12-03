@@ -266,7 +266,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     }
 
     init(name: String, model: AgentChatModel, locator: WorkspaceChatID, link: NativeVoiceLink,
-         workspace: WorkspaceState, approvals: @escaping () -> AnyView) {
+         harness: VoiceHarness = .codex, workspace: WorkspaceState, approvals: @escaping () -> AnyView) {
         self.name = name
         self.model = model
         self.locator = locator
@@ -274,7 +274,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
         self.link = link
         self.workspace = workspace
         self.approvals = approvals
-        let selected = workspace.calls.voice(for: locator.workspace)
+        let selected = workspace.calls.voice(for: locator.workspace, harness: harness)
         if case .hermesTalk(_, let allowsVoiceSelection) = link, allowsVoiceSelection, !selected.isEmpty { voice = selected }
         else { voice = nil }
     }

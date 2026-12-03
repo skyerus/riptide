@@ -17,14 +17,22 @@ public enum HermesTalkVoiceError: LocalizedError, Equatable {
 
 public protocol HermesTalkCalling: Sendable {
     func answer(offer: String, sessionID: String, voice: String?) async throws -> String
+    func preview(offer: String, voice: String) async throws -> String
     func playsOnlyChatReplies() async -> Bool
     func availableVoices() async throws -> [String]
+    func voiceCatalog() async throws -> VoiceRouteCatalog
     func poll() async throws -> HermesTalkVoice.Activity?
     @discardableResult func end() async -> [VoiceTranscriptLine]
 }
 
 public extension HermesTalkCalling {
     func availableVoices() async throws -> [String] { [] }
+    func voiceCatalog() async throws -> VoiceRouteCatalog {
+        VoiceRouteCatalog(voices: try await availableVoices(), supportsPreview: false)
+    }
+    func preview(offer: String, voice: String) async throws -> String {
+        throw NativeVoiceError.unavailable
+    }
     func playsOnlyChatReplies() async -> Bool { false }
 
     func answer(offer: String, sessionID: String) async throws -> String {

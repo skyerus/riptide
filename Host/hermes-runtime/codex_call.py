@@ -201,11 +201,161 @@ class OwnedCall:
                 self.live.claim_gate.release()
 
 
+class PreviewCall:
+    """Short-lived ephemeral realtime session for auditioning a Codex voice."""
+
+    def __init__(self, client, thread_id, retire, voice):
+        self.client = client
+        self.thread_id = thread_id
+        self.retire = retire
+        self.voice = voice
+        self.id = str(uuid4())
+        self.cursor = 0
+        self.events = deque(maxlen=64)
+        self.reader = None
+        self.closed = False
+        self.stopped = False
+        self.stopping = False
+        self.requested = False
+        self.answer = None
+        self.started = False
+        self.finished = False
+
+    async def request(self, method, **params):
+        return await asyncio.to_thread(self.client.request, method, {"threadId": self.thread_id, **params}, 10)
+
+    def emit(self, kind, **fields):
+        self.cursor += 1
+        self.events.append({"sequence": self.cursor, "type": kind, **fields})
+
+    async def start(self, offer):
+        account = await asyncio.to_thread(self.client.request, "account/read", {}, 5)
+        if (account.get("account") or {}).get("type") != "chatgpt":
+            raise AuthorityRefusal("voice_subscription_required")
+        self.requested = True
+        try:
+            await self.request(
+                "thread/realtime/start",
+                version="v3",
+                outputModality="audio",
+                includeStartupContext=False,
+                clientManagedHandoffs=True,
+                realtimeSessionId=self.id,
+                voiceSessionId=self.id,
+                transport={"type": "webrtc", "sdp": offer},
+                voice=self.voice,
+            )
+        except CodexAppServerError as exc:
+            self.requested = isinstance(exc, CodexAppServerTransportError)
+            raise
+        async with asyncio.timeout(22):
+            while not self.closed and not (self.started and self.answer):
+                await self.read_next()
+        if self.closed:
+            raise AuthorityRefusal("voice_unavailable")
+        self.reader = asyncio.create_task(self.run_preview())
+        return self.answer
+
+    def accept(self, message):
+        method, params = message.get("method"), message.get("params") or {}
+        if params.get("threadId") != self.thread_id:
+            return
+        if method == "thread/realtime/started":
+            self.started = (params.get("realtimeSessionId") or params.get("sessionId")) == self.id
+        elif method == "thread/realtime/sdp":
+            answer = params.get("sdp")
+            if isinstance(answer, str) and answer.startswith("v=0") and len(answer.encode()) <= 65_536:
+                self.answer = answer
+        elif method == "thread/realtime/transcript/done":
+            if params.get("role") == "assistant" and not self.finished:
+                self.finished = True
+                self.emit("result")
+        elif method == "thread/realtime/closed":
+            self.stopped = self.closed = True
+        elif method == "thread/realtime/error":
+            self.closed = True
+
+    async def read_next(self):
+        request = self.client.take_server_request()
+        if request is not None:
+            await asyncio.to_thread(self.client.respond_error, request["id"], -32601,
+                                    "Voice previews do not support tool approvals.")
+        message = await asyncio.to_thread(self.client.take_notification, 0.15)
+        if message is not None:
+            self.accept(message)
+        if not self.client.is_alive():
+            self.closed = True
+
+    async def run_preview(self):
+        name = self.voice.capitalize()
+        try:
+            await self.request("thread/realtime/appendSpeech",
+                               text=f"Hi, I'm {name}. Ready whenever you want to talk.")
+            async with asyncio.timeout(15):
+                while not self.closed and not self.finished:
+                    await self.read_next()
+        except (CodexAppServerError, OSError, TimeoutError):
+            if not self.finished and not self.stopping:
+                self.emit("error")
+        if self.closed and not self.finished and not self.stopping:
+            self.emit("error")
+
+    async def stop(self):
+        self.stopping = True
+        try:
+            if self.requested and not self.stopped and self.client.is_alive():
+                with suppress(CodexAppServerError, TimeoutError, OSError):
+                    await self.request("thread/realtime/stop")
+            if self.reader is not None:
+                self.reader.cancel()
+                with suppress(asyncio.CancelledError, TimeoutError):
+                    await asyncio.wait_for(self.reader, 2)
+        finally:
+            self.closed = True
+            with suppress(Exception):
+                await asyncio.to_thread(self.retire)
+
+
 async def close(connection, session_id=None):
     call = getattr(connection, "_riptide_owned_call", None)
     if call is not None and (session_id is None or call.session_id == session_id):
         del connection._riptide_owned_call
         await call.stop()
+    if session_id is None:
+        preview = getattr(connection, "_riptide_preview_call", None)
+        if preview is not None:
+            del connection._riptide_preview_call
+            await preview.stop()
+
+
+def open_preview_codex(authority):
+    """Open an isolated ephemeral Codex app-server thread for voice preview only."""
+    import os
+    from agent.transports.codex_app_server import CodexAppServerClient
+    from gateway.session_authorities import owner_scope
+
+    with owner_scope(authority, hydrate_secrets=True):
+        codex_bin = os.environ.get("CODEX_BIN") or "codex"
+        codex_home = os.environ.get("CODEX_HOME")
+        client = CodexAppServerClient(codex_bin=codex_bin, codex_home=codex_home)
+        try:
+            client.initialize(client_name="hermes", client_title="Hermes Agent",
+                              client_version="riptide-preview", capabilities={"experimentalApi": True})
+            response = client.request("thread/start", {
+                "ephemeral": True,
+                "cwd": "/tmp",
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+                "baseInstructions": "Voice preview only.",
+            }, 10)
+            thread_id = (response.get("thread") or {}).get("id")
+            if not isinstance(thread_id, str) or not thread_id:
+                raise AuthorityRefusal("voice_unavailable")
+            return client, thread_id
+        except BaseException:
+            with suppress(Exception):
+                client.close()
+            raise
 
 
 def resume_codex(authority, ref):
@@ -320,12 +470,56 @@ async def _start(connection, ref, params):
             await close(connection)
 
 
+async def _preview(connection, params):
+    offer, voice = params.get("sdp"), params.get("voice")
+    if (not isinstance(offer, str) or not offer.startswith("v=0") or len(offer.encode()) > 65_536
+            or not isinstance(voice, str) or voice not in VOICES):
+        raise AuthorityRefusal("invalid_params")
+    previous = getattr(connection, "_riptide_preview_call", None)
+    if previous is not None:
+        del connection._riptide_preview_call
+        await previous.stop()
+    preview = None
+    try:
+        client, thread_id = await asyncio.to_thread(open_preview_codex, connection.authority)
+        preview = PreviewCall(client, thread_id, client.close, voice)
+        connection._riptide_preview_call = preview
+        return {"sdp": await preview.start(offer)}
+    except (CodexAppServerError, TimeoutError, OSError) as exc:
+        raise AuthorityRefusal("voice_unavailable") from exc
+    finally:
+        if preview is not None and preview.reader is None:
+            if getattr(connection, "_riptide_preview_call", None) is preview:
+                del connection._riptide_preview_call
+            await preview.stop()
+
+
 async def handle(connection, ref, params):
     operation = params.get("operation")
     if operation == "status" and set(params) == {"operation"}:
         if "session:submit" not in connection.actor.capabilities:
             raise AuthorityRefusal("permission_denied")
-        return {"voices": list(VOICES)}
+        return {"voices": list(VOICES), "preview": True}
+    if operation == "preview" and set(params) == {"operation", "sdp", "voice"}:
+        if "session:submit" not in connection.actor.capabilities:
+            raise AuthorityRefusal("permission_denied")
+        return await _preview(connection, params)
+    if ref.session_id is None:
+        if "session:submit" not in connection.actor.capabilities:
+            raise AuthorityRefusal("permission_denied")
+        preview = getattr(connection, "_riptide_preview_call", None)
+        if preview is None:
+            raise AuthorityRefusal("voice_unavailable")
+        if operation == "stop" and set(params) == {"operation"}:
+            del connection._riptide_preview_call
+            await preview.stop()
+            return {}
+        if operation == "events" and set(params) == {"operation", "after"}:
+            after = params.get("after")
+            if type(after) is not int or not 0 <= after <= preview.cursor or (preview.events and after < preview.events[0]["sequence"] - 1):
+                raise AuthorityRefusal("invalid_params")
+            return {"cursor": preview.cursor, "events": [event for event in preview.events if event["sequence"] > after]}
+        raise AuthorityRefusal("invalid_params")
     if not isinstance(ref.session_id, str) or not ref.session_id or ref.session_id not in connection.subscriptions:
         raise AuthorityRefusal("permission_denied")
     authorize(connection, ref, params, "session:submit")

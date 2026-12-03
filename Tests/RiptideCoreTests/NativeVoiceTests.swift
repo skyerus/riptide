@@ -200,6 +200,50 @@ struct NativeVoiceTests {
         #expect(NativeVoiceProfile(kind: .openClaw, address: "wss://host.example?token=bad") == nil)
         #expect(NativeVoiceProfile(kind: .openClaw, address: "wss://host.example") != nil)
     }
+
+    @Test func voiceCatalogResolvesCodexAndAntigravityMetadataAndPreservesHostExtras() {
+        #expect(VoiceHarness.forRuntime("antigravity_acp") == .antigravity)
+        #expect(VoiceHarness.forRuntime("codex_app_server") == .codex)
+        #expect(VoiceHarness.forRuntime(nil) == .codex)
+
+        let codex = VoiceCatalog.resolve(wireVoices: ["vale", "arbor", "marin", "cove"], for: .codex)
+        #expect(codex.map(\.id) == ["arbor", "cove", "vale", "marin"])
+        #expect(codex[0].description == "Easygoing and versatile")
+        #expect(codex[1].isDefault == true)
+        #expect(codex[3].name == "Marin")
+
+        let agy = VoiceCatalog.resolve(wireVoices: ["Tari", "Arlo", "Fola"], for: .antigravity)
+        #expect(agy.map(\.id) == ["Fola", "Arlo", "Tari"])
+        #expect(agy[0].isDefault == true)
+        #expect(agy[0].description == "Clear and friendly")
+    }
+
+    @Test func sshTalkReadsVoiceCatalogPreviewCapabilityAndRunsPreview() async throws {
+        let talk = HermesSSHTalk {
+            ScriptedTransport { request in
+                switch request["operation"]?.string {
+                case "status":
+                    return [["ok": .boolean(true), "voices": .array(["Fola", "Arlo"]), "preview": .boolean(true)]]
+                case "preview":
+                    #expect(request["voice"] == "Arlo")
+                    #expect(request["sdp"] == "v=0\r\n")
+                    return [["ok": .boolean(true), "sdp": "v=0 preview-answer\r\n"]]
+                case "events":
+                    return [["ok": .boolean(true), "cursor": .integer(1),
+                             "events": .array([["sequence": .integer(1), "type": "result"]])]]
+                default:
+                    Issue.record("Unexpected SSH talk operation")
+                    return []
+                }
+            }
+        }
+        let catalog = try await talk.voiceCatalog()
+        #expect(catalog == VoiceRouteCatalog(voices: ["Fola", "Arlo"], supportsPreview: true))
+        let answer = try await talk.preview(offer: "v=0\r\n", voice: "Arlo")
+        #expect(answer == "v=0 preview-answer\r\n")
+        #expect(try await talk.poll() == .result)
+        await talk.end()
+    }
 }
 
 private final class VoiceTestTransport: JSONMessageTransport {

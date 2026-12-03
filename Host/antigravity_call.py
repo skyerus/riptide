@@ -26,8 +26,10 @@ from mcp_stdio import MCPServer, ToolContent
 
 
 AGENT = "riptide-call-operator"
+PREVIEW_AGENT = "riptide-voice-preview"
 TOOL_SERVER = "riptide-hermes"
 TOOL = "answer_in_chat"
+VOICES = ("Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari")
 MAX_TEXT = 4000
 START_VOICE = b"\x1b[17~"  # F6 in the xterm-256color terminal used by the CLI.
 TOOL_SPEC = {
@@ -108,6 +110,36 @@ trigger: always_on
     }}}))
 
 
+def write_preview_agent(directory, voice):
+    settings = directory / ".agents"
+    (settings / "agents").mkdir(parents=True, exist_ok=True)
+    (settings / "rules").mkdir(parents=True, exist_ok=True)
+    instructions = (
+        f"You are previewing the {voice} voice for the user in Riptide. "
+        f"Reply with one short, natural, friendly sentence introducing yourself as {voice}. "
+        f"Do not call any tools, run commands, read files, or browse the web."
+    )
+    (settings / "agents" / f"{PREVIEW_AGENT}.md").write_text(f'''---
+name: {PREVIEW_AGENT}
+description: Plays a short spoken preview of the selected Antigravity voice.
+mainAgent: true
+subagent: false
+commandExecutionPolicy: "off"
+tools: []
+inheritMcp: false
+inheritCustomizations: false
+---
+# System Prompt
+
+{instructions}
+''')
+    (settings / "rules" / f"{PREVIEW_AGENT}.md").write_text(f'''---
+trigger: always_on
+---
+{instructions}
+''')
+
+
 class GoogleCall(Call):
     def __init__(self, profile, workspace, gateway, *, media_factory=CallMedia, acp_home=None):
         super().__init__(profile, workspace, None, gateway, None)
@@ -142,7 +174,10 @@ class GoogleCall(Call):
             raise TalkError("disabled") from error
 
     def voices(self):
-        return ()
+        return VOICES
+
+    def supports_preview(self):
+        return True
 
     async def check_runtime(self):
         choice = await self.client.rpc("config.get", session_id=self.target, key="execution_runtime")
@@ -157,16 +192,20 @@ class GoogleCall(Call):
         return parse_session_binding(response)
 
     @staticmethod
-    def build_cli_settings(terminal):
+    def build_cli_settings(terminal, *, voice=None, allow_chat_tool=True):
         permissions = {
-            "allow": [f"mcp({TOOL_SERVER}/{TOOL})"],
             "deny": [f"{kind}(*)" for kind in ("command", "read_file", "write_file", "read_url", "execute_url")],
         }
-        return json.dumps(terminal.cli_settings(permissions=permissions, allowNonWorkspaceAccess=False))
+        if allow_chat_tool:
+            permissions["allow"] = [f"mcp({TOOL_SERVER}/{TOOL})"]
+        extra = {"permissions": permissions, "allowNonWorkspaceAccess": False}
+        if voice is not None:
+            extra["voice"] = {"voice": voice}
+        return json.dumps(terminal.cli_settings(**extra))
 
     @staticmethod
-    def build_cli_command(settings, *, conversation_id=None):
-        argv = [AGY, "--sandbox", "--agent", AGENT]
+    def build_cli_command(settings, *, conversation_id=None, agent=AGENT):
+        argv = [AGY, "--sandbox", "--agent", agent]
         if conversation_id:
             argv.extend(["--conversation", conversation_id])
         argv.extend(["--settings", settings])
@@ -205,7 +244,8 @@ class GoogleCall(Call):
             raise TalkError("unavailable") from error
 
     async def start(self, held, offer, voice=None):
-        if self.client is not None or not identifier(held) or not sdp(offer) or voice is not None:
+        if (self.client is not None or self.session is not None or not identifier(held) or not sdp(offer)
+                or (voice is not None and voice not in self.voices())):
             raise TalkError("invalidRequest")
         self.subscription()
         target = await asyncio.to_thread(self.gateway.target, self.profile, self.workspace, held)
@@ -237,7 +277,7 @@ class GoogleCall(Call):
         write_agent(directory, "/usr/bin/python3", str(Path(__file__).resolve()), relay,
                     extra_context=plan.extra_context)
         terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
-        settings = self.build_cli_settings(terminal)
+        settings = self.build_cli_settings(terminal, voice=voice)
         # A second MCP server could present actions outside the bound Hermes chat.
         if json.loads(await self.cli_output(directory, "--settings", settings, "plugin", "list", "--json")) != []:
             raise TalkError("disabled")
@@ -267,6 +307,47 @@ class GoogleCall(Call):
         await self.session.wait_for_voice_input(cli)
         self.reader = asyncio.create_task(self.watch_cli(cli))
         return {"ok": True, "sdp": answer}
+
+    async def preview(self, voice, offer):
+        if self.client is not None or self.session is not None or not sdp(offer) or voice not in self.voices():
+            raise TalkError("invalidRequest")
+        self.subscription()
+        directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="riptide-agy-preview-"))).resolve()
+        os.chown(directory, -1, self.account.pw_gid)
+        directory.chmod(0o750)
+        await self.confirm_google_sign_in(directory)
+        await ensure_onboarding(directory)
+        write_preview_agent(directory, voice)
+        terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
+        settings = self.build_cli_settings(terminal, voice=voice, allow_chat_tool=False)
+        if json.loads(await self.cli_output(directory, "--settings", settings, "plugin", "list", "--json")) != []:
+            raise TalkError("disabled")
+        catalog = (await self.cli_output(directory, "--settings", settings, "agents")).decode("utf-8", "replace")
+        if not re.search(rf"(?<![\w-]){re.escape(PREVIEW_AGENT)}(?![\w-])", catalog):
+            raise TalkError("googleCallConfiguration")
+        self.session = self.media_factory(directory, self.account.pw_uid, self.account.pw_gid)
+        answer = await self.session.start(offer)
+
+        await self.stack.enter_async_context(await terminal.start())
+        command = self.build_cli_command(settings, agent=PREVIEW_AGENT)
+        env_args = ["/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true"]
+        cli = await self.session.process(*env_args, RUN_TERMINAL, "--quiet", "--return", "--flush",
+                                         "--echo", "never", "--command", command, "/dev/null",
+                                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
+        if await terminal.draft(cli, require_text=False):
+            raise TalkError("invalidReply")
+        await terminal.keys(cli, START_VOICE)
+        await self.session.wait_for_voice_input(cli)
+        await terminal.keys(cli, f"Hi! Introduce yourself as {voice} in one short sentence.\r".encode("utf-8"))
+        self.reader = asyncio.create_task(self.watch_preview(cli))
+        return {"ok": True, "sdp": answer}
+
+    async def watch_preview(self, cli):
+        try:
+            await asyncio.wait_for(cli.wait(), 12)
+            self.emit("error")
+        except TimeoutError:
+            self.emit("result")
 
     async def watch_cli(self, cli):
         await cli.wait()

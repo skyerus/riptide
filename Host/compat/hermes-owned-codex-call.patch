@@ -53,12 +53,12 @@
          self._siblings.clear()
 --- a/tui_gateway/contracts/canonical_projections.py
 +++ b/tui_gateway/contracts/canonical_projections.py
-@@ -117,6 +117,24 @@
+@@ -117,6 +117,25 @@
      receipt_status: str
 
 
 +class OwnedCodexVoiceParams(Params):
-+    operation: Literal["status", "start", "events", "stop"]
++    operation: Literal["status", "start", "preview", "events", "stop"]
 +    session_id: str | None = None
 +    sdp: str | None = None
 +    voice: str | None = None
@@ -70,6 +70,7 @@
 +    cursor: int | None = None
 +    events: list[dict] | None = None
 +    voices: list[str] | None = None
++    preview: bool | None = None
 +
 +
 +canonical_method("riptide.codexVoice", params=OwnedCodexVoiceParams, result=OwnedCodexVoiceResult)

@@ -162,10 +162,21 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public var canUseSSHTalk: Bool { kind == .hermes && sshHostFingerprint != nil }
 
     public func hermesSubscriptionVoices(credential: String) async throws -> [String] {
-        guard let talk = makeHermesSSHTalk(credential: credential) else {
-            throw NativeVoiceError.sshTalkUnavailable
+        try await voiceCatalog(for: .codex, credential: credential).voices
+    }
+
+    public func voiceCatalog(for harness: VoiceHarness, credential: String) async throws -> VoiceRouteCatalog {
+        guard let talk = makeSSHTalk(for: harness, credential: credential) else {
+            throw harness == .antigravity ? NativeVoiceError.antigravityCallUnavailable : NativeVoiceError.sshTalkUnavailable
         }
-        return try await talk.availableVoices()
+        return try await talk.voiceCatalog()
+    }
+
+    public func makeSSHTalk(for harness: VoiceHarness, credential: String) -> (any HermesTalkCalling)? {
+        switch harness {
+        case .codex: makeHermesSSHTalk(credential: credential)
+        case .antigravity: makeAntigravitySSHTalk(credential: credential)
+        }
     }
 
     public func makeHermesSSHTalk(credential: String) -> (any HermesTalkCalling)? {

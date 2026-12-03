@@ -95,8 +95,32 @@ final class CodexVoiceMedia: NSObject {
         if speaker { try audioSession.overrideOutputAudioPort(.speaker) }
     }
 
-    func offer(listenOnly: Bool, dataChannel: Bool = true) async throws -> String {
-        if listenOnly {
+    func preparePreviewAudio() throws {
+        _ = Self.factory
+        let session = RTCAudioSession.sharedInstance()
+        let configuration = RTCAudioSessionConfiguration()
+        configuration.category = AVAudioSession.Category.playback.rawValue
+        configuration.categoryOptions = []
+        configuration.mode = AVAudioSession.Mode.default.rawValue
+
+        session.lockForConfiguration()
+        defer { session.unlockForConfiguration() }
+        let audioSession = AVAudioSession.sharedInstance()
+        try audioSession.setCategory(.playback, mode: .default, options: [])
+        try audioSession.setActive(true)
+        previousAudioConfiguration = RTCAudioSessionConfiguration.webRTC()
+        RTCAudioSessionConfiguration.setWebRTC(configuration)
+        session.useManualAudio = false
+        session.isAudioEnabled = true
+    }
+
+    func previewOffer() async throws -> String {
+        try preparePreviewAudio()
+        return try await offer(listenOnly: true, dataChannel: false, disableAudio: false)
+    }
+
+    func offer(listenOnly: Bool, dataChannel: Bool = true, disableAudio: Bool = true) async throws -> String {
+        if listenOnly && disableAudio {
             let session = RTCAudioSession.sharedInstance()
             session.useManualAudio = true
             session.isAudioEnabled = false

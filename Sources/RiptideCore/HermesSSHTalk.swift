@@ -1,15 +1,15 @@
 import Foundation
 
 actor HermesSSHTalk: HermesTalkCalling {
-    private let connect: @Sendable () -> SSHACPTransport?
-    private var transport: SSHACPTransport?
+    private let connect: @Sendable () -> (any JSONMessageTransport)?
+    private var transport: (any JSONMessageTransport)?
     private var started = false
     private var polling = false
     private var closed = false
     private var chatReplyPlayback = false
     private var events = HermesTalkEvents()
 
-    init(connect: @escaping @Sendable () -> SSHACPTransport?) {
+    init(connect: @escaping @Sendable () -> (any JSONMessageTransport)?) {
         self.connect = connect
     }
 
@@ -21,13 +21,36 @@ actor HermesSSHTalk: HermesTalkCalling {
         self.transport = transport
         do {
             var params: [String: JSON] = ["operation": "start", "sessionID": .string(sessionID), "sdp": .string(offer)]
-            if let voice, try await Self.voices(over: transport).contains(voice) {
+            if let voice, try await Self.catalog(over: transport).voices.contains(voice) {
                 params["voice"] = .string(voice)
             }
             let reply = try await Self.exchange(.object(params), over: transport, timeout: .seconds(44))
             guard !closed else { throw NativeVoiceError.expired }
             let answer = try NativeVoiceHTTP.checkedSDP(reply["sdp"]?.string)
             chatReplyPlayback = reply["playback"] == "chatReplies"
+            started = true
+            return answer
+        } catch {
+            await end()
+            throw error
+        }
+    }
+
+    func preview(offer: String, voice: String) async throws -> String {
+        guard !closed, transport == nil else { throw NativeVoiceError.expired }
+        let offer = try NativeVoiceHTTP.checkedSDP(offer)
+        let trimmedVoice = voice.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedVoice.isEmpty else { throw NativeVoiceError.invalidReply }
+        try Task.checkCancellation()
+        guard let transport = connect() else { throw NativeVoiceError.authentication }
+        self.transport = transport
+        do {
+            let reply = try await Self.exchange(
+                ["operation": "preview", "voice": .string(trimmedVoice), "sdp": .string(offer)],
+                over: transport, timeout: .seconds(40)
+            )
+            guard !closed else { throw NativeVoiceError.expired }
+            let answer = try NativeVoiceHTTP.checkedSDP(reply["sdp"]?.string)
             started = true
             return answer
         } catch {
@@ -50,20 +73,26 @@ actor HermesSSHTalk: HermesTalkCalling {
     }
 
     func availableVoices() async throws -> [String] {
+        try await voiceCatalog().voices
+    }
+
+    func voiceCatalog() async throws -> VoiceRouteCatalog {
         guard let transport = connect() else { throw NativeVoiceError.authentication }
         do {
-            let voices = try await Self.voices(over: transport)
+            let catalog = try await Self.catalog(over: transport)
             await transport.close()
-            return voices
+            return catalog
         } catch {
             await transport.close()
             throw error
         }
     }
 
-    private static func voices(over transport: SSHACPTransport) async throws -> [String] {
+    private static func catalog(over transport: any JSONMessageTransport) async throws -> VoiceRouteCatalog {
         let response = try await exchange(["operation": "status"], over: transport, timeout: .seconds(8))
-        return response["voices"]?.array?.compactMap(\.string) ?? []
+        let voices = response["voices"]?.array?.compactMap(\.string) ?? []
+        let supportsPreview = response["preview"] == .boolean(true)
+        return VoiceRouteCatalog(voices: voices, supportsPreview: supportsPreview)
     }
 
     @discardableResult
@@ -76,7 +105,7 @@ actor HermesSSHTalk: HermesTalkCalling {
         return events.transcript.lines
     }
 
-    private static func exchange(_ request: JSON, over transport: SSHACPTransport,
+    private static func exchange(_ request: JSON, over transport: any JSONMessageTransport,
                                  timeout: Duration) async throws -> JSON {
         try await withThrowingTaskGroup(of: JSON.self) { group in
             group.addTask {

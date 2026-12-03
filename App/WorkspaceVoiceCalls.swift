@@ -76,6 +76,7 @@ final class WorkspaceVoiceCalls {
     private let file: URL
     private var records: [ChatCallRecord]
     private var voices: [String: String]
+    private var harnessVoices: [String: String]
     private(set) var active: Call?
     private var expanded = false
     private var closingCodex = false
@@ -99,6 +100,7 @@ final class WorkspaceVoiceCalls {
         file = directory.appending(path: namespace?.uuidString ?? "history").appendingPathExtension("json")
         records = (try? JSONDecoder().decode([ChatCallRecord].self, from: Data(contentsOf: file))) ?? []
         voices = defaults.dictionary(forKey: "voice.preferences") as? [String: String] ?? [:]
+        harnessVoices = defaults.dictionary(forKey: "voice.preferences.harnesses.v1") as? [String: String] ?? [:]
     }
 
     func canOpen(chat: WorkspaceChatID? = nil) -> Bool {
@@ -144,11 +146,21 @@ final class WorkspaceVoiceCalls {
         persist(chat: record.chat)
     }
 
-    func voice(for workspace: String) -> String { voices[workspace] ?? "" }
+    func voice(for workspace: String, harness: VoiceHarness = .codex) -> String {
+        if let stored = harnessVoices[Self.voiceKey(workspace: workspace, harness: harness)] {
+            return stored
+        }
+        return harness == .codex ? (voices[workspace] ?? "") : ""
+    }
 
-    func setVoice(_ voice: String, for workspace: String) {
-        voices[workspace] = voice.isEmpty ? nil : voice
-        defaults.set(voices, forKey: "voice.preferences")
+    func setVoice(_ voice: String, for workspace: String, harness: VoiceHarness = .codex) {
+        let key = Self.voiceKey(workspace: workspace, harness: harness)
+        harnessVoices[key] = voice.isEmpty ? nil : voice
+        defaults.set(harnessVoices, forKey: "voice.preferences.harnesses.v1")
+        if harness == .codex {
+            voices[workspace] = voice.isEmpty ? nil : voice
+            defaults.set(voices, forKey: "voice.preferences")
+        }
     }
 
     func forget(_ workspace: String) {
@@ -156,7 +168,13 @@ final class WorkspaceVoiceCalls {
         if active?.chat?.workspace == workspace { active?.end() }
         records.removeAll { $0.chat.workspace == workspace }
         persist(chat: nil)
-        setVoice("", for: workspace)
+        for harness in VoiceHarness.allCases {
+            setVoice("", for: workspace, harness: harness)
+        }
+    }
+
+    private static func voiceKey(workspace: String, harness: VoiceHarness) -> String {
+        "\(workspace)::\(harness.rawValue)"
     }
 
     private func persist(chat: WorkspaceChatID?) {
@@ -252,64 +270,6 @@ struct ChatCallReceipt: View {
         .padding(.vertical, 8)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("chat-call-ended")
-    }
-}
-
-struct AgentVoiceSettings: View {
-    let workspaceID: String
-    let availableVoices: (() async throws -> [String])?
-    var pair: (() -> Void)?
-    @Environment(WorkspaceState.self) private var workspace
-    @Environment(\.dismiss) private var dismiss
-    @State private var options: [String] = []
-    @State private var loading = true
-    @State private var failure: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if availableVoices != nil {
-                    Section {
-                        if loading { ProgressView("Loading voices…") }
-                        else if let failure { Text(failure).foregroundStyle(.secondary) }
-                        else if !options.isEmpty {
-                            Picker("Voice", selection: Binding(
-                                get: { options.contains(workspace.calls.voice(for: workspaceID)) ? workspace.calls.voice(for: workspaceID) : "" },
-                                set: { workspace.calls.setVoice($0, for: workspaceID) }
-                            )) {
-                                Text("Host default").tag("")
-                                ForEach(options, id: \.self) { voice in Text(voice.capitalized).tag(voice) }
-                            }
-                            .accessibilityIdentifier("agent-voice-picker")
-                        } else {
-                            Text("This voice route uses the host’s configured voice.").foregroundStyle(.secondary)
-                        }
-                    } footer: {
-                        if !options.isEmpty { Text("Applies when you start the next call.") }
-                    }
-                } else {
-                    Text("This voice route uses the host’s configured voice.").foregroundStyle(.secondary)
-                }
-                if let pair { Button("Pair voice route…", action: pair) }
-            }
-            .navigationTitle("Voice settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .task {
-                guard let availableVoices else { return }
-                do {
-                    options = try await availableVoices().filter { !$0.isEmpty }.reduce(into: []) {
-                        if !$0.contains($1) { $0.append($1) }
-                    }
-                    if !options.isEmpty, !options.contains(workspace.calls.voice(for: workspaceID)) {
-                        workspace.calls.setVoice("", for: workspaceID)
-                    }
-                } catch {
-                    if !Task.isCancelled { failure = "Couldn’t load the host’s voices." }
-                }
-                loading = false
-            }
-        }
     }
 }
 
