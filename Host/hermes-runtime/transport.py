@@ -59,17 +59,26 @@ def approval_reply(options, decision):
 
 
 class ACPProcess:
-    def __init__(self, argv, workspace, interrupted, update, approve, timeout=600):
+    def __init__(self, argv, workspace, interrupted, update, approve, timeout=600,
+                 max_turn_duration=3600, activity=None, skip_permissions=False):
         self.argv = argv
         self.workspace = workspace
         self.interrupted = interrupted
         self.update = update
         self.approve = approve
         self.timeout = timeout
+        self.max_turn_duration = max_turn_duration
+        self.activity = activity
+        self.skip_permissions = bool(skip_permissions)
         self.frames = Queue(maxsize=64)
         self.next_id = 0
         self.session_id = None
         self.process = None
+
+    def _touch(self, description):
+        if callable(self.activity):
+            with suppress(Exception):
+                self.activity(description)
 
     def __enter__(self):
         self.process = subprocess.Popen(
@@ -118,8 +127,14 @@ class ACPProcess:
         self.next_id += 1
         request_id = self.next_id
         self.send(id=request_id, method=method, params=params)
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
+        renew_on_event = method == "session/prompt"
+        started_at = time.monotonic()
+        idle_deadline = started_at + self.timeout
+        hard_deadline = (
+            started_at + max(self.max_turn_duration, self.timeout)
+            if renew_on_event else idle_deadline
+        )
+        while time.monotonic() < min(idle_deadline, hard_deadline):
             if self.interrupted():
                 if self.session_id is not None:
                     with suppress(OSError):
@@ -136,6 +151,8 @@ class ACPProcess:
                 raise ACPFailure("Antigravity returned an invalid ACP message")
             if "method" in data:
                 self._event(data)
+                if renew_on_event:
+                    idle_deadline = time.monotonic() + self.timeout
                 continue
             if data.get("id") != request_id:
                 raise ACPFailure("Antigravity returned a different request ID")
@@ -153,12 +170,21 @@ class ACPProcess:
         params = data.get("params") or {}
         method = data["method"]
         if method == "session/update" and params.get("sessionId") == self.session_id:
-            self.update(params["update"])
+            update = params["update"]
+            kind = update.get("sessionUpdate") if isinstance(update, dict) else None
+            self._touch(f"antigravity acp: {kind or 'update'}")
+            self.update(update)
         if "id" not in data:
             return
         if method == "session/request_permission" and self.session_id is not None and params.get("sessionId") == self.session_id:
             options = params.get("options") or []
-            decision = self.approve(params.get("toolCall") or {}) if not self.interrupted() else None
+            if self.skip_permissions:
+                decision = "once" if not self.interrupted() else None
+                self._touch("antigravity acp: auto-approved tool")
+            else:
+                self._touch("antigravity acp: waiting for approval")
+                decision = self.approve(params.get("toolCall") or {}) if not self.interrupted() else None
+                self._touch("antigravity acp: approval resolved")
             self.send(id=data["id"], result=approval_reply(options, decision))
             return
         self.send(id=data["id"], error={"code": -32601, "message": "ACP client operation unavailable."})
@@ -232,9 +258,11 @@ class ACPProcess:
         session = self.open_session(servers, resume_session_id=resume_session_id)
         if settings:
             session = self.configure_models(session, settings)
-        self._enable_auto_mode(session)
+        if not self.skip_permissions:
+            self._enable_auto_mode(session)
         if before_prompt is not None:
             before_prompt()
+        self._touch("antigravity acp: session/prompt")
         return self.call("session/prompt", {"sessionId": self.session_id, "prompt": blocks})["stopReason"]
 
 
