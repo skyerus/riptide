@@ -26,6 +26,17 @@ OFFICIAL_ACP_COMMAND = (
     "/usr/local/libexec/riptide/antigravity/1.5.22/agy",
     "acp", "--sandbox", "--gemini-dir", ACP_GEMINI_DIR,
 )
+OFFICIAL_ACP_BYPASS_COMMAND = (
+    "/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+    "/usr/local/libexec/riptide/antigravity/1.5.22/agy",
+    "acp", "--dangerously-skip-permissions", "--gemini-dir", ACP_GEMINI_DIR,
+)
+
+
+def acp_argv(argv, *, bypass=False):
+    if bypass and tuple(argv) == OFFICIAL_ACP_COMMAND:
+        return OFFICIAL_ACP_BYPASS_COMMAND
+    return argv
 
 
 def runtime_target(profile, workspace):

@@ -8,7 +8,7 @@ from .antigravity_session import (
     clear_binding, prior_turns_before_user, read_binding, resumable_conversation,
     turns_after_reply, write_binding,
 )
-from .owner import CURRENT
+from .owner import CURRENT, acp_argv
 from .transport import ACPFailure, ACPProcess, TurnOutput
 
 
@@ -35,6 +35,23 @@ def _prompt_blocks(content):
     if not blocks:
         raise ACPFailure("Antigravity did not receive a supported prompt")
     return blocks
+
+
+def _approval_bypass_active():
+    try:
+        from tools.approval import is_approval_bypass_active
+        return bool(is_approval_bypass_active())
+    except Exception:
+        return False
+
+
+def _touch_activity(agent, description):
+    touch = getattr(agent, "_touch_activity", None)
+    if callable(touch):
+        try:
+            touch(description)
+        except Exception:
+            pass
 
 
 def _approve(tool):
@@ -114,24 +131,27 @@ def run_selected_turn(agent, state):
         attempted = True
         mcp_servers = config.get("mcp_servers") or []
         settings = config["settings"]
+        bypass = _approval_bypass_active()
+        argv = acp_argv(config["argv"], bypass=bypass)
+        touch = lambda description: _touch_activity(agent, description)
         if resume_id:
             try:
-                with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
-                                output.update, _approve) as process:
+                with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
+                                output.update, _approve, activity=touch, skip_permissions=bypass) as process:
                     stop_reason = process.turn(prompt_blocks, mcp_servers, before_prompt=prepare_handoff,
                                                settings=settings, resume_session_id=resume_id)
                     antigravity_conversation_id = process.session_id
             except ACPFailure as exc:
                 if exc.code != -32002 or prompt_dispatched:
                     raise
-                with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
-                                output.update, _approve) as process:
+                with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
+                                output.update, _approve, activity=touch, skip_permissions=bypass) as process:
                     stop_reason = process.turn(seeded_blocks(), mcp_servers, before_prompt=prepare_handoff,
                                                settings=settings)
                     antigravity_conversation_id = process.session_id
         else:
-            with ACPProcess(config["argv"], workspace, lambda: bool(agent._interrupt_requested),
-                            output.update, _approve) as process:
+            with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
+                            output.update, _approve, activity=touch, skip_permissions=bypass) as process:
                 stop_reason = process.turn(seeded_blocks(), mcp_servers, before_prompt=prepare_handoff,
                                            settings=settings)
                 antigravity_conversation_id = process.session_id

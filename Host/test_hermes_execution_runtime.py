@@ -233,9 +233,10 @@ class HermesExecutionRuntimeTests(unittest.TestCase):
         calls = []
 
         class FakeACP:
-            def __init__(self, argv, workspace, interrupted, update, approve):
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
                 self.update = update
                 self.session_id = None
+                self.kwargs = kwargs
 
             def __enter__(self):
                 return self
@@ -327,6 +328,145 @@ class HermesExecutionRuntimeTests(unittest.TestCase):
                 self.assertEqual(antigravity_session.read_binding(store, "hermes-1")["conversation_id"], "agy-conv-5")
             finally:
                 owner.CURRENT.reset(token)
+
+    def test_approval_bypass_uses_skip_permissions_and_touches_turn_activity(self):
+        self.assertEqual(owner.acp_argv(owner.OFFICIAL_ACP_COMMAND, bypass=False), owner.OFFICIAL_ACP_COMMAND)
+        self.assertEqual(owner.acp_argv(owner.OFFICIAL_ACP_COMMAND, bypass=True), owner.OFFICIAL_ACP_BYPASS_COMMAND)
+        self.assertIn("--dangerously-skip-permissions", owner.OFFICIAL_ACP_BYPASS_COMMAND)
+        self.assertNotIn("--sandbox", owner.OFFICIAL_ACP_BYPASS_COMMAND)
+        self.assertEqual(owner.acp_argv(["custom", "acp"], bypass=True), ["custom", "acp"])
+
+        # End-to-end ACPProcess with skip_permissions=True: does not require Auto mode,
+        # auto-approves fallback permission requests without invoking interactive approve,
+        # and reports progress via the activity callback.
+        bypass_fixture = """
+import json, sys
+def read(): return json.loads(sys.stdin.readline())
+def send(**fields): print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+hello = read()
+send(id=hello["id"], result={"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server"}})
+opening = read()
+send(id=opening["id"], result={"sessionId": "agy-bypass", "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]}})
+prompt = read()
+assert prompt["method"] == "session/prompt"
+send(method="session/update", params={"sessionId": "agy-bypass", "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "FreeAgent PUT", "status": "pending"}})
+send(id="perm-1", method="session/request_permission", params={
+    "sessionId": "agy-bypass", "toolCall": {"toolCallId": "t1", "title": "FreeAgent PUT"},
+    "options": [{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}],
+})
+reply = read()
+assert reply["id"] == "perm-1"
+assert reply["result"] == {"outcome": {"outcome": "selected", "optionId": "yes"}}
+send(method="session/update", params={"sessionId": "agy-bypass", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}})
+send(method="session/update", params={"sessionId": "agy-bypass", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}})
+send(id=prompt["id"], result={"stopReason": "end_turn"})
+"""
+        with tempfile.TemporaryDirectory() as workspace:
+            streamed = []
+            activities = []
+            interactive_approve = Mock(return_value="deny")
+            output = TurnOutput(streamed.append, lambda *_: None, lambda *_: None, "turn-1")
+            with ACPProcess([sys.executable, "-c", bypass_fixture], workspace, lambda: False,
+                            output.update, interactive_approve, timeout=3,
+                            activity=activities.append, skip_permissions=True) as client:
+                stopped = client.turn(_prompt_blocks("run it"), [])
+            self.assertEqual(stopped, "end_turn")
+            self.assertEqual(streamed, ["done"])
+            interactive_approve.assert_not_called()
+            self.assertIn("antigravity acp: session/prompt", activities)
+            self.assertIn("antigravity acp: tool_call", activities)
+            self.assertIn("antigravity acp: auto-approved tool", activities)
+            self.assertIn("antigravity acp: agent_message_chunk", activities)
+
+    def test_run_selected_turn_respects_hermes_approval_bypass_and_reports_activity(self):
+        captured = []
+
+        class RecordingACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, *, activity=None, skip_permissions=False):
+                captured.append((argv, skip_permissions))
+                self.update = update
+                self.activity = activity
+                self.session_id = "agy-conv-bypass"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                if before_prompt:
+                    before_prompt()
+                if callable(self.activity):
+                    self.activity("antigravity acp: tool_call")
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}})
+                return "end_turn"
+
+        codex_runtime = SimpleNamespace(
+            _codex_developer_instructions=lambda _: "",
+            _close_codex_session=Mock(),
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _agent, turn, messages: messages.extend(turn.projected_messages) or True,
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=Mock(),
+            _transform_codex_reply=lambda _agent, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda _int, _msgs, **kw: kw,
+        )
+        history_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        config = {"argv": owner.OFFICIAL_ACP_COMMAND, "mcp_servers": [], "settings": {}}
+
+        for bypass_enabled, expected_argv in (
+            (True, owner.OFFICIAL_ACP_BYPASS_COMMAND),
+            (False, owner.OFFICIAL_ACP_COMMAND),
+        ):
+            with self.subTest(bypass_enabled=bypass_enabled):
+                captured.clear()
+                touched = []
+                agent = SimpleNamespace(
+                    _fire_stream_delta=Mock(), _interrupt_requested=False, _session_db=None,
+                    _touch_activity=touched.append,
+                )
+                approval_mod = SimpleNamespace(is_approval_bypass_active=lambda: bypass_enabled)
+                with patch.dict(sys.modules, {
+                    "agent.codex_runtime": codex_runtime,
+                    "agent.codex_runtime_history_seed": history_seed,
+                    "tools.approval": approval_mod,
+                }), patch.object(runtime_turn, "ACPProcess", RecordingACP):
+                    token = owner.CURRENT.set(("/workspace", config))
+                    try:
+                        res = runtime_turn.run_selected_turn(agent, SimpleNamespace(
+                            turn_id="t1", user_message="hi", messages=[{"role": "user", "content": "hi"}],
+                        ))
+                    finally:
+                        owner.CURRENT.reset(token)
+                self.assertTrue(res["completed"])
+                self.assertEqual(captured, [(expected_argv, bypass_enabled)])
+                self.assertEqual(touched, ["antigravity acp: tool_call"])
+
+    def test_session_prompt_renews_inactivity_timeout_on_updates_up_to_hard_cap(self):
+        streaming_fixture = """
+import json, sys, time
+def read(): return json.loads(sys.stdin.readline())
+def send(**fields): print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+hello = read()
+send(id=hello["id"], result={"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server"}})
+opening = read()
+send(id=opening["id"], result={"sessionId": "agy-stream", "modes": {"currentModeId": "auto", "availableModes": [{"id": "auto", "name": "Auto"}]}})
+prompt = read()
+for i in range(4):
+    time.sleep(0.18)
+    send(method="session/update", params={"sessionId": "agy-stream", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": str(i)}}})
+send(id=prompt["id"], result={"stopReason": "end_turn"})
+"""
+        with tempfile.TemporaryDirectory() as workspace:
+            streamed = []
+            output = TurnOutput(streamed.append, lambda *_: None, lambda *_: None, "turn-stream")
+            # Total runtime (~0.72s) exceeds idle timeout (0.45s), but each update renews it.
+            with ACPProcess([sys.executable, "-c", streaming_fixture], workspace, lambda: False,
+                            output.update, lambda _: None, timeout=0.45, max_turn_duration=3.0) as client:
+                stopped = client.turn(_prompt_blocks("long work"), [])
+            self.assertEqual(stopped, "end_turn")
+            self.assertEqual("".join(streamed), "0123")
 
 
 class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
