@@ -231,3 +231,43 @@ class ChromeComputerUseTests(unittest.TestCase):
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
         ]})
         self.assertEqual(response.content[1], {"type": "image", "mimeType": "image/png", "data": "AA=="})
+
+    def test_signet_reviewed_input_observes_capture_and_verifies_lease(self):
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-capture-123"
+        signet.verify_lease.return_value = True
+        self.native.handle_computer_use.return_value = {
+            "_multimodal": True,
+            "content": [
+                {"type": "text", "text": "Chrome"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            ],
+        }
+        chrome = Chrome("/profile", self.lease, Mock(), None, self.native,
+                        codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet)
+        chrome.window = Mock(return_value=(":20", 33, 123))
+
+        chrome.call("computer_use", {"action": "capture"}, None)
+        signet.observe_capture.assert_called_once()
+        self.assertEqual(chrome.captured_sha256, "sha-capture-123")
+
+        self.native.handle_computer_use.return_value = '{"ok":true}'
+        reply = chrome.call("chrome_input", {"action": "click", "coordinate": [100, 200]}, None)
+        self.assertTrue(reply["ok"])
+        signet.verify_lease.assert_called_once_with(
+            "chrome_input", {"action": "click", "coordinate": [100, 200]}, "sha-capture-123"
+        )
+
+    def test_signet_reviewed_input_blocks_without_valid_lease(self):
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-capture-999"
+        signet.verify_lease.return_value = False
+        chrome = Chrome("/profile", self.lease, Mock(), None, self.native,
+                        codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet)
+        chrome.window = Mock(return_value=(":20", 33, 123))
+
+        chrome.call("computer_use", {"action": "capture"}, None)
+        self.native.handle_computer_use.reset_mock()
+        reply = chrome.call("chrome_input", {"action": "click", "coordinate": [100, 200]}, None)
+        self.assertIn("not approved by Agent Signet", reply["error"])
+        self.native.handle_computer_use.assert_not_called()

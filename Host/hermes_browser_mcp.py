@@ -10,6 +10,7 @@ import subprocess
 import sys
 from threading import Event, Thread
 import time
+import urllib.request
 
 from hermes_chrome_profile import BrowserRoute, browser_route, profile_slug
 from hermes_screen import BrowserWindow, ScreenError
@@ -107,18 +108,93 @@ class HumanControl(ScreenError):
     pass
 
 
+class SignetBrowserClient:
+    """Thin trusted adapter pushing captures to Agent Signet and verifying 15s action leases."""
+
+    def __init__(self, base_url, token_file, scope_key):
+        self.base_url = str(base_url).rstrip("/")
+        self.token_file = Path(token_file) if token_file else None
+        self.scope_key = str(scope_key)
+
+    def _token(self):
+        tok = os.environ.get("SIGNET_TOKEN", "").strip()
+        if tok:
+            return tok
+        if self.token_file and self.token_file.is_file():
+            return self.token_file.read_text("utf-8").strip()
+        return ""
+
+    def _post(self, path, payload, timeout=5):
+        token = self._token()
+        if not token:
+            return None
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def observe_capture(self, result):
+        if not isinstance(result, ToolContent):
+            return ""
+        screenshot_b64 = ""
+        screenshot_mime = "image/png"
+        for block in result.content:
+            if isinstance(block, dict) and block.get("type") == "image" and block.get("data"):
+                screenshot_b64 = str(block["data"])
+                screenshot_mime = str(block.get("mimeType") or "image/png")
+                break
+        if not screenshot_b64:
+            return ""
+        try:
+            resp = self._post(
+                "/v1/browser/observe",
+                {
+                    "scope_key": self.scope_key,
+                    "page_id": "default",
+                    "screenshot_b64": screenshot_b64,
+                    "screenshot_mime": screenshot_mime,
+                },
+                timeout=5,
+            )
+            return str((resp or {}).get("capture_sha256") or "")
+        except Exception:
+            return ""
+
+    def verify_lease(self, tool_name, tool_args, capture_sha256):
+        try:
+            resp = self._post(
+                "/v1/browser/verify-lease",
+                {
+                    "tool_name": tool_name,
+                    "tool_args": tool_args,
+                    "capture_sha256": capture_sha256,
+                },
+                timeout=5,
+            )
+            return bool(resp and resp.get("valid") is True)
+        except Exception:
+            return False
+
+
 class Chrome:
-    def __init__(self, home, lease, desktop, placement, native, *, codex_reviewed_input=False, shared=None,
-                 paired_home=None):
+    def __init__(self, home, lease, desktop, placement, native, *, codex_reviewed_input=False,
+                 signet_reviewed_input=False, signet_client=None, shared=None, paired_home=None):
         self.home = home
         self.lease = lease
         self.desktop = desktop
         self.placement = placement
         self.native = native
         self.codex_reviewed_input = codex_reviewed_input
+        self.signet_reviewed_input = signet_reviewed_input
+        self.signet_client = signet_client
         self.shared = shared
         self.paired_home = paired_home
         self.captured = None
+        self.captured_sha256 = ""
 
     def route_status(self):
         route = (browser_route(self.paired_home) if self.paired_home is not None
@@ -231,13 +307,17 @@ class Chrome:
             if (name != "chrome_input" or not isinstance(action, str) or action not in INPUT_ACTIONS
                     or not args.keys() <= INPUT_FIELDS):
                 return {"error": "Invalid Chrome action or fields. Use computer_use to capture and chrome_input to act."}
-            if not self.codex_reviewed_input:
+            if not self.codex_reviewed_input and not self.signet_reviewed_input:
                 return {"error": "Chrome input requires the paired Codex App Server approval route."}
         target = self.window(epoch, open_or_activate=capture, fit_capture=capture)
         was_captured, self.captured = self.captured, None
+        was_sha256, self.captured_sha256 = self.captured_sha256, ""
         previous_turn = None if turn is None else turn - 1
         if not capture and was_captured != (epoch, target, previous_turn):
             return {"error": "Capture the Chrome window again before sending input."}
+        if not capture and self.signet_reviewed_input and not self.codex_reviewed_input:
+            if self.signet_client is None or not self.signet_client.verify_lease(name, args, was_sha256):
+                return {"error": "Chrome input was not approved by Agent Signet for this capture and action."}
         _, window_id, pid = target
 
         def approve(_target, _description, **_scopes):
@@ -265,6 +345,8 @@ class Chrome:
             raise ScreenError("Chrome control changed. Capture it again after handback.")
         if capture and (isinstance(result, ToolContent) or "error" not in result):
             self.captured = (epoch, target, turn)
+            if self.signet_client is not None:
+                self.captured_sha256 = self.signet_client.observe_capture(result)
         return result
 
 
@@ -273,6 +355,9 @@ def main():
     parser.add_argument("--hermes-source", type=Path, required=True)
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--codex-reviewed-input", action="store_true")
+    parser.add_argument("--signet-reviewed-input", action="store_true")
+    parser.add_argument("--signet-url", default=os.environ.get("SIGNET_URL", "http://127.0.0.1:8787"))
+    parser.add_argument("--signet-token-file", type=Path, default=None)
     args = parser.parse_args()
     if not all(path.is_absolute() and path.is_dir() for path in (args.hermes_source, args.profile)):
         parser.error("Use the installed Hermes source and the paired profile’s absolute paths.")
@@ -287,8 +372,15 @@ def main():
         placement = import_module("tools.bot_desktop.placement")
         native = import_module("tools.computer_use.tool")
         schema = import_module("tools.computer_use.schema").COMPUTER_USE_SCHEMA
+    signet_client = None
+    if args.signet_reviewed_input:
+        tok_file = args.signet_token_file or Path(os.environ.get("SIGNET_TOKEN_FILE") or str(args.profile / "signet.token"))
+        signet_client = SignetBrowserClient(args.signet_url, tok_file, scope_key=str(args.profile))
     chrome = Chrome(home, lease, desktop, placement, native,
-                    codex_reviewed_input=args.codex_reviewed_input, shared=shared, paired_home=args.profile)
+                    codex_reviewed_input=args.codex_reviewed_input,
+                    signet_reviewed_input=args.signet_reviewed_input,
+                    signet_client=signet_client,
+                    shared=shared, paired_home=args.profile)
     MCPServer(SERVER, tool_definitions(schema), chrome.call, sys.stdin.buffer, writer).serve()
 
 
