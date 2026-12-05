@@ -60,7 +60,7 @@ def approval_reply(options, decision):
 
 class ACPProcess:
     def __init__(self, argv, workspace, interrupted, update, approve, timeout=600,
-                 max_turn_duration=3600, activity=None, skip_permissions=False):
+                 max_turn_duration=3600, activity=None, skip_permissions=False, extra_env=None):
         self.argv = argv
         self.workspace = workspace
         self.interrupted = interrupted
@@ -70,6 +70,7 @@ class ACPProcess:
         self.max_turn_duration = max_turn_duration
         self.activity = activity
         self.skip_permissions = bool(skip_permissions)
+        self.extra_env = dict(extra_env) if extra_env else {}
         self.frames = Queue(maxsize=64)
         self.next_id = 0
         self.session_id = None
@@ -81,10 +82,14 @@ class ACPProcess:
                 self.activity(description)
 
     def __enter__(self):
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")}
+        for key, value in self.extra_env.items():
+            if value is not None:
+                env[str(key)] = str(value)
         self.process = subprocess.Popen(
             self.argv, cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True,
-            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")},
+            env=env,
         )
         self.reader = Thread(target=self._read, daemon=True)
         self.reader.start()

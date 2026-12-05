@@ -673,6 +673,88 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
                     {"key": owner.SESSION_CONFIG_ID, "value": "forged"}, True,
                 )
 
+    def test_execution_scope_forwards_paired_browser_mcp_and_handoff_bridge(self):
+        import os
+        import stat
+        from hermes_browser_mcp import ask_handoff_via_socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "hermes-profile"
+            workspace = profile / "workspace"
+            workspace.mkdir(parents=True)
+            (profile / "signet.token").write_text("asig_test\n")
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"enabled": True}))
+            manifest.chmod(0o600)
+
+            browser_spec = {
+                "name": "riptide_hermes_browser",
+                "command": "/usr/bin/python3",
+                "args": [
+                    "/usr/local/libexec/riptide/browser/Host/hermes_browser_mcp.py",
+                    "--hermes-source", "/root/.hermes/hermes-agent",
+                    "--profile", str(profile),
+                ],
+                "env": [],
+            }
+            state = {"riptide.execution_runtime.v1:chat-b": owner.ACP}
+            store = SimpleNamespace(state_meta=SimpleNamespace(get=state.get, set=state.__setitem__))
+            live = SimpleNamespace(source="src-b")
+            authority = SimpleNamespace(
+                profile_id=str(profile),
+                sessions={"chat-b": live},
+                runner=object(),
+                _local_editor_mcp={"scope-1": [browser_spec]},
+            )
+            policy = SimpleNamespace(cwd=str(workspace), editor_mcp_json=json.dumps({"scope": "scope-1"}))
+            adapters = {
+                "gateway.session_persistence": SimpleNamespace(authority_persistence=lambda _: store),
+                "gateway.session_policy": SimpleNamespace(policy_for_source=lambda *_: policy),
+            }
+            with patch.dict(sys.modules, adapters), patch.object(owner, "CONFIG", manifest):
+                with owner.execution_scope((authority, "chat-b", 1), str(workspace)):
+                    cwd, cfg = owner.CURRENT.get()
+                    self.assertEqual(cwd, str(workspace))
+                    servers = cfg["mcp_servers"]
+                    self.assertEqual(len(servers), 1)
+                    self.assertEqual(servers[0]["name"], "riptide_hermes_browser")
+                    self.assertIn("--signet-reviewed-input", servers[0]["args"])
+
+            # Verify Signet env extraction for profile
+            env_map = runtime_turn._browser_signet_env(servers)
+            self.assertEqual(env_map["SIGNET_BROWSER_SCOPE"], str(profile))
+            self.assertEqual(env_map["SIGNET_TOKEN_FILE"], str(profile / "signet.token"))
+
+            # Verify handoff socket bridge calls agent.clarify_callback with exact Riptide form
+            clarify_calls = []
+            touched = []
+
+            def fake_clarify(questions):
+                clarify_calls.append(questions)
+                return {"outcome": "submitted", "answers": {"q0": "Browser handoff complete"}}
+
+            agent = SimpleNamespace(clarify_callback=fake_clarify)
+            with runtime_turn._browser_handoff_bridge(agent, servers, touched.append) as active:
+                b_env = {e["name"]: e["value"] for e in active[0]["env"]}
+                sock_path = b_env["RIPTIDE_HANDOFF_SOCKET"]
+                tok = b_env["RIPTIDE_HANDOFF_TOKEN"]
+                self.assertEqual(stat.S_IMODE(os.stat(sock_path).st_mode), 0o600)
+                # Wrong token is rejected without calling clarify
+                self.assertFalse(ask_handoff_via_socket(sock_path, "wrong-token", "Sign in to Google."))
+                self.assertEqual(clarify_calls, [])
+                # Valid token bridges to clarify and returns True
+                self.assertTrue(ask_handoff_via_socket(sock_path, tok, "Sign in to Google."))
+                self.assertEqual(len(clarify_calls), 1)
+                self.assertEqual(clarify_calls[0][0]["question"], "Sign in to Google.")
+                self.assertEqual(clarify_calls[0][0]["choices"], ["Browser handoff complete"])
+                self.assertEqual(touched, [
+                    "antigravity acp: waiting for browser handoff",
+                    "antigravity acp: browser handoff resolved",
+                ])
+            # Socket directory is cleaned up after context exit
+            self.assertFalse(Path(sock_path).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

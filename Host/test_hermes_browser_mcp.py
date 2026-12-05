@@ -280,3 +280,44 @@ class ChromeComputerUseTests(unittest.TestCase):
             (profile / "signet.token").write_text("asig_test\n")
             with_token = connector("/usr/bin/python3", "/src/hermes", profile)
             self.assertIn("--signet-reviewed-input", with_token["args"])
+
+    def test_handoff_uses_socket_bridge_when_elicit_is_unavailable(self):
+        import os
+        import socket
+        from threading import Thread
+
+        with tempfile.TemporaryDirectory(dir="/tmp" if Path("/tmp").is_dir() else None) as tmp:
+            sock_path = str(Path(tmp) / "h.sock")
+            seen = []
+            accept_next = [True]
+
+            def serve_once():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(sock_path)
+                    srv.listen(2)
+                    for _ in range(2):
+                        conn, _ = srv.accept()
+                        with conn:
+                            raw = conn.recv(4096).decode("utf-8").strip()
+                            req = json.loads(raw)
+                            seen.append(req)
+                            ok = accept_next[0] and req.get("token") == "tok-123"
+                            if ok:
+                                self.state.epoch += 2
+                            conn.sendall((json.dumps({"accepted": ok}) + "\n").encode("utf-8"))
+
+            t = Thread(target=serve_once, daemon=True)
+            t.start()
+            import time
+            deadline = time.monotonic() + 2.0
+            while not Path(sock_path).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            with patch.dict(os.environ, {"RIPTIDE_HANDOFF_SOCKET": sock_path, "RIPTIDE_HANDOFF_TOKEN": "tok-123"}):
+                res = self.chrome.call("chrome_handoff", {"reason": "Sign in to Google."}, None)
+                self.assertEqual(res, {"status": "handed_back"})
+                accept_next[0] = False
+                res2 = self.chrome.call("chrome_handoff", {"reason": "Sign in to Google."}, None)
+                self.assertEqual(res2, {"status": "cancelled"})
+            t.join(timeout=2.0)
+            self.assertEqual(seen[0], {"token": "tok-123", "reason": "Sign in to Google."})

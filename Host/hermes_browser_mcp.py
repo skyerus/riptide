@@ -6,6 +6,7 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from threading import Event, Thread
@@ -21,6 +22,9 @@ HANDOFF = "Browser handoff complete"
 INPUT_ACTIONS = {"click", "scroll", "type", "key"}
 INPUT_FIELDS = {"action", "element", "coordinate", "direction", "amount", "text", "keys"}
 HANDOFF_ACTIVITY_INTERVAL = 2
+HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
+HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
+HANDOFF_BRIDGE_TIMEOUT = 300
 
 
 def connector(python, source, home, *, signet_reviewed_input=None):
@@ -61,14 +65,45 @@ def tool_definitions(schema):
     ]
 
 
-def ask_handoff(elicit, message):
-    if elicit is None:
+def ask_handoff_via_socket(socket_path, token, message, *, timeout=HANDOFF_BRIDGE_TIMEOUT):
+    payload = json.dumps({"token": token, "reason": message}, ensure_ascii=True).encode("utf-8") + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(socket_path)
+            conn.sendall(payload)
+            conn.shutdown(socket.SHUT_WR)
+            chunks = []
+            received = 0
+            while received < 4096:
+                chunk = conn.recv(4096 - received)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+                if b"\n" in chunk:
+                    break
+        line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            return False
+        reply = json.loads(line)
+        return isinstance(reply, dict) and reply.get("accepted") is True
+    except (OSError, ValueError):
         return False
-    reply = elicit({"mode": "form", "message": message,
-                   "requestedSchema": {"type": "object", "properties": {
-                       "browser": {"type": "string", "enum": [HANDOFF]},
-                   }}}) or {}
-    return reply.get("action") == "accept" and reply.get("content") == {"browser": HANDOFF}
+
+
+def ask_handoff(elicit, message):
+    if elicit is not None:
+        reply = elicit({"mode": "form", "message": message,
+                       "requestedSchema": {"type": "object", "properties": {
+                           "browser": {"type": "string", "enum": [HANDOFF]},
+                       }}}) or {}
+        return reply.get("action") == "accept" and reply.get("content") == {"browser": HANDOFF}
+    sock_path = os.environ.get(HANDOFF_SOCKET_ENV, "").strip()
+    token = os.environ.get(HANDOFF_TOKEN_ENV, "").strip()
+    if sock_path and token:
+        return ask_handoff_via_socket(sock_path, token, message)
+    return False
 
 
 @contextmanager

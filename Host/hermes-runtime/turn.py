@@ -2,6 +2,15 @@
 
 from base64 import b64decode
 from binascii import Error as Base64Error
+from contextlib import contextmanager, suppress
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import tempfile
+from threading import Event, Thread
 from types import SimpleNamespace
 
 from .antigravity_session import (
@@ -82,6 +91,141 @@ def _context(agent, messages):
     ) if part)
 
 
+BROWSER_SERVER_NAME = "riptide_hermes_browser"
+BROWSER_HANDOFF_CHOICE = "Browser handoff complete"
+HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
+HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
+
+
+def _browser_profile_from_servers(mcp_servers):
+    for server in mcp_servers or ():
+        if not isinstance(server, dict) or server.get("name") != BROWSER_SERVER_NAME:
+            continue
+        args = server.get("args")
+        if isinstance(args, list):
+            for idx in range(len(args) - 1):
+                if args[idx] == "--profile" and isinstance(args[idx + 1], str) and Path(args[idx + 1]).is_absolute():
+                    return args[idx + 1]
+    return None
+
+
+def _browser_signet_env(mcp_servers):
+    profile = _browser_profile_from_servers(mcp_servers)
+    if not profile:
+        return {}
+    env = {"SIGNET_BROWSER_SCOPE": profile}
+    tok = Path(profile) / "signet.token"
+    if tok.is_file():
+        env["SIGNET_TOKEN_FILE"] = str(tok)
+    return env
+
+
+@contextmanager
+def _browser_handoff_bridge(agent, mcp_servers, touch):
+    """Bridge chrome_handoff from Antigravity's browser MCP to Hermes's turn-bound clarify UI."""
+    clarify = getattr(agent, "clarify_callback", None)
+    has_browser = any(isinstance(s, dict) and s.get("name") == BROWSER_SERVER_NAME for s in (mcp_servers or ()))
+    if not has_browser or not callable(clarify):
+        yield mcp_servers
+        return
+
+    base_tmp = "/tmp" if Path("/tmp").is_dir() else None
+    tmpdir = tempfile.mkdtemp(prefix="rt-ho-", dir=base_tmp)
+    os.chmod(tmpdir, 0o700)
+    sock_path = Path(tmpdir) / "s"
+    token = secrets.token_hex(24)
+    stop = Event()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        srv.listen(4)
+        srv.settimeout(0.25)
+    except OSError:
+        srv.close()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        yield mcp_servers
+        return
+
+    def _handle_conn(conn):
+        accepted = False
+        try:
+            conn.settimeout(5.0)
+            chunks = []
+            received = 0
+            while received < 4096:
+                chunk = conn.recv(4096 - received)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+                if b"\n" in chunk:
+                    break
+            raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            req = json.loads(raw) if raw else {}
+            req_tok = req.get("token") if isinstance(req, dict) else None
+            reason = req.get("reason") if isinstance(req, dict) else None
+            if (isinstance(req_tok, str) and secrets.compare_digest(req_tok, token)
+                    and isinstance(reason, str) and 0 < len(reason.strip()) <= 120):
+                touch("antigravity acp: waiting for browser handoff")
+                try:
+                    reply = clarify([{
+                        "qid": "q0",
+                        "question": reason.strip(),
+                        "choices": [BROWSER_HANDOFF_CHOICE],
+                        "choices_offered": [BROWSER_HANDOFF_CHOICE],
+                        "multi_select": False,
+                    }])
+                finally:
+                    touch("antigravity acp: browser handoff resolved")
+                accepted = (
+                    isinstance(reply, dict)
+                    and reply.get("outcome") == "submitted"
+                    and (reply.get("answers") or {}).get("q0") == BROWSER_HANDOFF_CHOICE
+                )
+        except Exception:
+            accepted = False
+        finally:
+            with suppress(OSError):
+                conn.sendall((json.dumps({"accepted": accepted}) + "\n").encode("utf-8"))
+            with suppress(OSError):
+                conn.close()
+
+    def _serve():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            _handle_conn(conn)
+
+    thread = Thread(target=_serve, name="riptide-acp-browser-handoff", daemon=True)
+    thread.start()
+
+    enriched = []
+    for server in mcp_servers:
+        if isinstance(server, dict) and server.get("name") == BROWSER_SERVER_NAME:
+            env_list = [
+                item for item in (server.get("env") or [])
+                if not (isinstance(item, dict) and item.get("name") in {HANDOFF_SOCKET_ENV, HANDOFF_TOKEN_ENV})
+            ]
+            env_list.append({"name": HANDOFF_SOCKET_ENV, "value": str(sock_path)})
+            env_list.append({"name": HANDOFF_TOKEN_ENV, "value": token})
+            enriched.append({**server, "env": env_list})
+        else:
+            enriched.append(server)
+    try:
+        yield enriched
+    finally:
+        stop.set()
+        with suppress(OSError):
+            srv.close()
+        thread.join(timeout=2.0)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def run_selected_turn(agent, state):
     """Return None when the configured Hermes execution route should handle this turn."""
     selection = CURRENT.get()
@@ -134,27 +278,32 @@ def run_selected_turn(agent, state):
         bypass = _approval_bypass_active()
         argv = acp_argv(config["argv"], bypass=bypass)
         touch = lambda description: _touch_activity(agent, description)
-        if resume_id:
-            try:
+        extra_env = _browser_signet_env(mcp_servers)
+        acp_kwargs = {"activity": touch, "skip_permissions": bypass}
+        if extra_env:
+            acp_kwargs["extra_env"] = extra_env
+        with _browser_handoff_bridge(agent, mcp_servers, touch) as active_mcp_servers:
+            if resume_id:
+                try:
+                    with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
+                                    output.update, _approve, **acp_kwargs) as process:
+                        stop_reason = process.turn(prompt_blocks, active_mcp_servers, before_prompt=prepare_handoff,
+                                                   settings=settings, resume_session_id=resume_id)
+                        antigravity_conversation_id = process.session_id
+                except ACPFailure as exc:
+                    if exc.code != -32002 or prompt_dispatched:
+                        raise
+                    with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
+                                    output.update, _approve, **acp_kwargs) as process:
+                        stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
+                                                   settings=settings)
+                        antigravity_conversation_id = process.session_id
+            else:
                 with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
-                                output.update, _approve, activity=touch, skip_permissions=bypass) as process:
-                    stop_reason = process.turn(prompt_blocks, mcp_servers, before_prompt=prepare_handoff,
-                                               settings=settings, resume_session_id=resume_id)
-                    antigravity_conversation_id = process.session_id
-            except ACPFailure as exc:
-                if exc.code != -32002 or prompt_dispatched:
-                    raise
-                with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
-                                output.update, _approve, activity=touch, skip_permissions=bypass) as process:
-                    stop_reason = process.turn(seeded_blocks(), mcp_servers, before_prompt=prepare_handoff,
+                                output.update, _approve, **acp_kwargs) as process:
+                    stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
                                                settings=settings)
                     antigravity_conversation_id = process.session_id
-        else:
-            with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
-                            output.update, _approve, activity=touch, skip_permissions=bypass) as process:
-                stop_reason = process.turn(seeded_blocks(), mcp_servers, before_prompt=prepare_handoff,
-                                           settings=settings)
-                antigravity_conversation_id = process.session_id
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
     except InterruptedError:
