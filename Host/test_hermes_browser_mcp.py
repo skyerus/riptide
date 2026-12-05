@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from hermes_browser_mcp import HANDOFF, Chrome, tool_result
+from hermes_browser_mcp import HANDOFF, Chrome, connector, tool_result
 from hermes_chrome_profile import SHARED_BROWSER, browser_route
 
 
@@ -271,3 +271,12 @@ class ChromeComputerUseTests(unittest.TestCase):
         reply = chrome.call("chrome_input", {"action": "click", "coordinate": [100, 200]}, None)
         self.assertIn("not approved by Agent Signet", reply["error"])
         self.native.handle_computer_use.assert_not_called()
+
+    def test_connector_auto_enables_signet_reviewed_input_when_token_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            without_token = connector("/usr/bin/python3", "/src/hermes", profile)
+            self.assertNotIn("--signet-reviewed-input", without_token["args"])
+            (profile / "signet.token").write_text("asig_test\n")
+            with_token = connector("/usr/bin/python3", "/src/hermes", profile)
+            self.assertIn("--signet-reviewed-input", with_token["args"])

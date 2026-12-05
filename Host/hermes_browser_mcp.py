@@ -23,9 +23,12 @@ INPUT_FIELDS = {"action", "element", "coordinate", "direction", "amount", "text"
 HANDOFF_ACTIVITY_INTERVAL = 2
 
 
-def connector(python, source, home):
-    return {"name": SERVER, "command": str(python), "args": [str(Path(__file__).resolve()),
-            "--hermes-source", str(source), "--profile", str(home)], "env": []}
+def connector(python, source, home, *, signet_reviewed_input=None):
+    args = [str(Path(__file__).resolve()), "--hermes-source", str(source), "--profile", str(home)]
+    use_signet = (Path(home) / "signet.token").is_file() if signet_reviewed_input is None else bool(signet_reviewed_input)
+    if use_signet:
+        args.append("--signet-reviewed-input")
+    return {"name": SERVER, "command": str(python), "args": args, "env": []}
 
 
 def tool_definitions(schema):
