@@ -71,6 +71,12 @@ for raw in sys.stdin:
                 "pid": pid,
             },
         }), flush=True)
+        # Emit asynchronous trailing available_commands_update just like Hermes GatewayACPAgent.
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "available_commands_update", "availableCommands": []}},
+        }), flush=True)
     elif method == "session/prompt":
         sid = params["sessionId"]
         print(json.dumps({

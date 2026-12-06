@@ -45,6 +45,12 @@ _RESUME_METADATA_UPDATES = frozenset({
     "session_info_update",
 })
 
+# Purely informational updates (e.g. slash-command catalog emitted asynchronously
+# right after session resume) that never alter transcript history or config state.
+_NON_INVALIDATING_UPDATES = frozenset({
+    "available_commands_update",
+})
+
 
 def _rpc_id(value):
     return isinstance(value, (str, int)) and not isinstance(value, bool)
@@ -274,6 +280,8 @@ class ACPWorker:
                         for meta in active_resumes:
                             if len(meta[4]) < 16:
                                 meta[4].append(line)
+                    elif update_kind in _NON_INVALIDATING_UPDATES:
+                        pass
                     else:
                         self.invalidate_session(session_id)
                         for meta in active_resumes:
