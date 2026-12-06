@@ -75,6 +75,7 @@ struct RiptideApp: App {
             .tint(ChatTheme.accent)
             .task {
                 workspace.warmAllWorkspaces()
+                OnDeviceSpeechTranscriber.prewarm()
                 await seedBusyInbox()
             }
         }

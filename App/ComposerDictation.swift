@@ -80,7 +80,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
         } actions: {
             if dictation.active {
                 control("Cancel dictation", symbol: "xmark", identifier: "dictation-cancel", action: dictation.cancel)
-                if dictation.canFinish, let transcribe {
+                if dictation.canFinish, (transcribe != nil || OnDeviceSpeechTranscriber.isAvailable) {
                     control("Stop dictation", symbol: "stop.fill", identifier: "dictation-stop") {
                         dictation.finish(transcribe: transcribe, insert: insert)
                     }
@@ -100,7 +100,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
                     .accessibilityIdentifier("dictation-send")
                 }
             } else {
-                if transcribe != nil {
+                if transcribe != nil || OnDeviceSpeechTranscriber.isAvailable {
                     control("Dictate", symbol: "mic", identifier: "dictation-start", disabled: !canDictate || importingAttachments) {
                         dismissKeyboard()
                         dictation.start()
@@ -202,7 +202,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
         }
     }
 
-    private func finish(_ transcribe: @escaping DictationTranscriber, then action: @escaping () -> Void) {
+    private func finish(_ transcribe: DictationTranscriber?, then action: @escaping () -> Void) {
         dictation.finish(transcribe: transcribe) { transcript in
             insert(transcript)
             action()
@@ -253,6 +253,7 @@ private final class ComposerDictation {
                 return
             }
             #endif
+            OnDeviceSpeechTranscriber.prewarm()
             let allowed = await AVAudioApplication.requestRecordPermission()
             guard !Task.isCancelled else { return }
             guard allowed else {
@@ -309,19 +310,33 @@ private final class ComposerDictation {
         phase = .recorded
     }
 
-    func finish(transcribe: @escaping DictationTranscriber, insert: @escaping (String) -> Void) {
+    func finish(transcribe: DictationTranscriber?, insert: @escaping (String) -> Void) {
         guard canFinish else { return }
         stopRecording()
         let url = recordingURL
         recordingURL = nil
         phase = .transcribing
         task = Task {
+            defer { if let url { try? FileManager.default.removeItem(at: url) } }
             do {
-                let audio: Data
-                do {
-                    defer { if let url { try? FileManager.default.removeItem(at: url) } }
-                    audio = try url.map { try Data(contentsOf: $0) } ?? DictationFixture.relayAudio ?? Data()
+                if let url, OnDeviceSpeechTranscriber.isAvailable {
+                    do {
+                        let transcript = try await OnDeviceSpeechTranscriber.transcribeFile(at: url)
+                        guard !Task.isCancelled else { return }
+                        insert(transcript)
+                        phase = .idle
+                        return
+                    } catch is CancellationError {
+                        return
+                    } catch OnDeviceSpeechError.noSpeech {
+                        throw OnDeviceSpeechError.noSpeech
+                    } catch {
+                        // Fall through to remote transcriber if on-device speech cannot run.
+                        if transcribe == nil { throw error }
+                    }
                 }
+                guard let transcribe else { throw OnDeviceSpeechError.unavailable }
+                let audio = try url.map { try Data(contentsOf: $0) } ?? DictationFixture.relayAudio ?? Data()
                 try Task.checkCancellation()
                 let transcript = try await transcribe(audio)
                 guard !Task.isCancelled else { return }
