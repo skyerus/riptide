@@ -57,6 +57,11 @@ for raw in sys.stdin:
                 "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}}},
             }), flush=True)
         print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "config_option_update", "configOptions": []}},
+        }), flush=True)
+        print(json.dumps({
             "jsonrpc": "2.0", "id": req_id,
             "result": {
                 "checkpoint": expected,
@@ -153,7 +158,7 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(res1["result"]["resumeCalls"], 1)
             self.assertFalse(res1["result"]["reuseHistory"])
-            self.assertEqual(len(notifs1), 1)
+            self.assertEqual(len(notifs1), 2)
             cp = res1["result"]["checkpoint"]
 
             # Disconnect cleanly -> worker is parked (keeping same PID + gateway + resume cache!)
@@ -174,10 +179,12 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             res2, notifs2 = await self._rpc(r2, w2, 2, "_riptide/session/resume", {
                 "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
             })
-            # Served straight from daemon memory: resumeCalls is STILL 1 (never hit upstream!), reuseHistory=True!
+            # Served straight from daemon memory: resumeCalls is STILL 1, reuseHistory=True,
+            # and the resume metadata notification (config_option_update) was cleanly replayed!
             self.assertEqual(res2["result"]["resumeCalls"], 1)
             self.assertTrue(res2["result"]["reuseHistory"])
-            self.assertEqual(notifs2, [])
+            self.assertEqual(len(notifs2), 1)
+            self.assertEqual(notifs2[0]["params"]["update"]["sessionUpdate"], "config_option_update")
 
             # Mutating session via prompt invalidates cached resume
             prompt_res, _ = await self._rpc(r2, w2, 3, "session/prompt", {

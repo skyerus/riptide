@@ -37,6 +37,14 @@ _MUTATING_SESSION_METHODS = frozenset({
     "_riptide/session/steer",
 })
 
+_RESUME_METADATA_UPDATES = frozenset({
+    "config_option_update",
+    "usage_update",
+    "available_commands_update",
+    "current_mode_update",
+    "session_info_update",
+})
+
 
 def _rpc_id(value):
     return isinstance(value, (str, int)) and not isinstance(value, bool)
@@ -167,12 +175,12 @@ class ACPWorker:
         entry = self.resume_cache.get(cache_key)
         if entry is None:
             return None
-        cached_at, result = entry
+        cached_at, meta_lines, result = entry
         if time.monotonic() - cached_at > RESUME_CACHE_TTL_SECONDS:
             self.resume_cache.pop(cache_key, None)
             return None
         response = {"jsonrpc": "2.0", "id": packet["id"], "result": result}
-        return json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
+        return [*meta_lines, json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"]
 
     async def forward_from_client(self, line):
         """Forward one JSON-RPC line from the attached client to the worker subprocess."""
@@ -189,11 +197,12 @@ class ACPWorker:
             req_id = packet.get("id")
             if isinstance(method, str) and _rpc_id(req_id):
                 if method == "_riptide/session/resume":
-                    cached_line = self.lookup_cached_resume(packet)
-                    if cached_line is not None:
+                    cached_lines = self.lookup_cached_resume(packet)
+                    if cached_lines is not None:
                         writer = self.attached_writer
                         if writer is not None and not writer.is_closing():
-                            writer.write(cached_line)
+                            for out_line in cached_lines:
+                                writer.write(out_line)
                             await writer.drain()
                         return
                 params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
@@ -204,7 +213,7 @@ class ACPWorker:
                     self.active_prompts.add(session_id)
                 meta = None
                 if method == "_riptide/session/resume" and session_id and isinstance(params.get("cwd"), str):
-                    meta = (session_id, params["cwd"], _canonical_hash(params.get("mcpServers") or []), False)
+                    meta = [session_id, params["cwd"], _canonical_hash(params.get("mcpServers") or []), False, []]
                 elif method == "session/prompt" and session_id:
                     meta = session_id
                 self.in_flight[req_id] = (method, meta)
@@ -254,12 +263,21 @@ class ACPWorker:
             params = packet.get("params")
             if isinstance(params, dict):
                 session_id = params.get("sessionId")
+                update = params.get("update")
+                update_kind = update.get("sessionUpdate") if isinstance(update, dict) else None
                 if isinstance(session_id, str):
-                    self.invalidate_session(session_id)
-                    # If a live update arrived mid-resume, mark that in-flight resume dirty so we don't cache it.
-                    for inflight_id, (inflight_method, meta) in list(self.in_flight.items()):
-                        if inflight_method == "_riptide/session/resume" and meta and meta[0] == session_id:
-                            self.in_flight[inflight_id] = (inflight_method, (meta[0], meta[1], meta[2], True))
+                    active_resumes = [
+                        meta for inflight_method, meta in self.in_flight.values()
+                        if inflight_method == "_riptide/session/resume" and meta and meta[0] == session_id
+                    ]
+                    if active_resumes and update_kind in _RESUME_METADATA_UPDATES:
+                        for meta in active_resumes:
+                            if len(meta[4]) < 16:
+                                meta[4].append(line)
+                    else:
+                        self.invalidate_session(session_id)
+                        for meta in active_resumes:
+                            meta[3] = True
             return
 
         if isinstance(method, str) and _rpc_id(req_id):
@@ -282,7 +300,7 @@ class ACPWorker:
             if inflight_method == "session/prompt" and isinstance(meta, str):
                 self.active_prompts.discard(meta)
             elif inflight_method == "_riptide/session/resume" and meta is not None:
-                session_id, cwd, mcp_hash, saw_live_update = meta
+                session_id, cwd, mcp_hash, saw_live_update, meta_lines = meta
                 result = packet.get("result")
                 if isinstance(result, dict) and not saw_live_update and not self.pending_server_requests:
                     self.warm_gateway = True
@@ -292,7 +310,7 @@ class ACPWorker:
                         self.invalidate_session(session_id)
                         cached_result = {**result, "reuseHistory": True}
                         cache_key = (session_id, cwd, mcp_hash, checkpoint["rows"], checkpoint["digest"])
-                        self.resume_cache[cache_key] = (time.monotonic(), cached_result)
+                        self.resume_cache[cache_key] = (time.monotonic(), list(meta_lines), cached_result)
                 else:
                     self.invalidate_session(session_id)
             elif inflight_method == "session/list" and isinstance(packet.get("result"), dict):
