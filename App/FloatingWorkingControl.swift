@@ -6,6 +6,11 @@ enum FloatingTurnStatus: Equatable, Sendable {
     case reconnecting(label: String, retryable: Bool)
     case offline(label: String)
 
+    fileprivate var isWorking: Bool {
+        if case .working = self { return true }
+        return false
+    }
+
     fileprivate var isSyncing: Bool {
         if case .syncing = self { return true }
         return false
@@ -222,6 +227,7 @@ struct FloatingWorkingControl: View {
             .padding(.horizontal, 13)
             .accessibilityElement(children: .combine)
             .accessibilityLabel(status.accessibilityLabel)
+            .accessibilityIdentifier(status.isWorking ? "turn-working" : "floating-status-segment")
 
             if status.showsRetryAction, let onRetryConnection {
                 segmentDivider

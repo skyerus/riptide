@@ -653,7 +653,6 @@ struct ChatScreen: View {
         let chat = chatState
         let history = chat.displayTranscript
         let latestUserMessageID = history.latestUserMessageID
-        let firstActiveOutputID = history.firstActiveOutputID
         let entries = history.visibleEntries(showCompletedToolCalls: true)
         let built = buildTranscriptBlocks(from: entries)
         let blocks = built.blocks
@@ -680,9 +679,6 @@ struct ChatScreen: View {
                         )
                         .id("\(groupID.uuidString)-\(showsCompletedToolCalls)")
                     case .entry(let entry, let position):
-                        if entry.id == firstActiveOutputID, let startedAt = chat.turnStartedAt {
-                            WorkingTurnHeader(startedAt: startedAt)
-                        }
                         switch entry.content {
                         case .message(.user, let text):
                             TranscriptUserMessage(text: text, photos: entry.photos,
@@ -718,9 +714,6 @@ struct ChatScreen: View {
                 }) { ChatCallReceipt(record: $0) }
                 if workspace.calls.saveFailure == chatKey {
                     Text("This call couldn’t be saved on this device.").font(.footnote).foregroundStyle(.secondary)
-                }
-                if firstActiveOutputID == nil, let startedAt = chat.turnStartedAt {
-                    WorkingTurnHeader(startedAt: startedAt)
                 }
                 ForEach(chat.permissions) { request in
                     permissionCard(request)
@@ -789,7 +782,7 @@ struct ChatScreen: View {
                 }
                 if let compaction = chat.transcript.activeCompaction, !hasVisiblePairingRequest {
                     ContextCompactionLine(compaction: compaction)
-                } else if chat.working && !hasVisiblePairingRequest {
+                } else if chat.working && !hasVisiblePairingRequest && !chat.transcript.activeToolCalls.isEmpty {
                     CollapsibleWorkLogGroup(
                         tools: chat.transcript.activeToolCalls,
                         isWorking: true
