@@ -422,29 +422,23 @@ async def _connect_daemon(socket_path, workspace, command, *, talk_config=None, 
         return None, None
 
 
-async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
-                profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None,
-                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None):
-    loop = asyncio.get_running_loop()
-    source = asyncio.StreamReader(limit=MAX_FRAME)
-    stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
+async def serve_channel(read_line, write_line, workspace, command, browser_mcp=None, attention_socket=None,
+                        pairing_config=None, profile_state=None, attention_scope=None, *, dictation_enabled=False,
+                        antigravity_dictation_enabled=False, antigravity_call_enabled=False,
+                        antigravity_audio_probe=None, usage_config=None, daemon_socket=None,
+                        hermes_talk_config=None, hermes_screen_home=None, on_ready=None):
     agent = None
     daemon_audio_caps = None
-    try:
-        if daemon_socket is not None:
-            agent, daemon_audio_caps = await _connect_daemon(
-                daemon_socket, workspace, command,
-                talk_config=hermes_talk_config, screen_home=hermes_screen_home,
-            )
-        if agent is None:
-            agent = await asyncio.create_subprocess_exec(
-                *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                cwd=workspace, limit=MAX_FRAME,
-            )
-    except BaseException:
-        stdin.close()
-        raise
+    if daemon_socket is not None:
+        agent, daemon_audio_caps = await _connect_daemon(
+            daemon_socket, workspace, command,
+            talk_config=hermes_talk_config, screen_home=hermes_screen_home,
+        )
+    if agent is None:
+        agent = await asyncio.create_subprocess_exec(
+            *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            cwd=workspace, limit=MAX_FRAME,
+        )
     if daemon_audio_caps is not None:
         antigravity_dictation_enabled, antigravity_call_enabled = daemon_audio_caps
         audio_probe_task = None
@@ -472,15 +466,14 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
     initialized = asyncio.Event()
 
     def write(message):
-        sys.stdout.buffer.write(message)
-        sys.stdout.buffer.flush()
+        write_line(message)
 
     async def send_profile(packet):
         write(json.dumps(packet).encode() + b"\n")
 
     async def to_agent():
         nonlocal initialize_id
-        while line := await source.readline():
+        while line := await read_line():
             packet = json.loads(line)
             method = packet.get("method") if isinstance(packet, dict) else None
             if method == STAGE_ATTACHMENTS and initialized.is_set() and packet.get("jsonrpc") == "2.0":
@@ -572,6 +565,9 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
                 pending.add(request_id)
             write(line)
 
+    if callable(on_ready):
+        on_ready()
+
     pumps = [asyncio.create_task(action()) for action in (to_agent, from_agent)]
     if profile_state is not None:
         pumps.append(asyncio.create_task(publish_changes(profile_state, initialized, send_profile)))
@@ -580,12 +576,11 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
         for task in done:
             task.result()
     finally:
-        stdin.close()
         if audio_probe_task is not None:
             audio_probe_task.cancel()
         for task in pumps:
             task.cancel()
-        await asyncio.gather(*pumps, *( [audio_probe_task] if audio_probe_task is not None else [] ),
+        await asyncio.gather(*pumps, *([audio_probe_task] if audio_probe_task is not None else []),
                              return_exceptions=True)
         if getattr(agent, "is_daemon", False):
             await agent.close()
@@ -602,7 +597,35 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
                     await agent.wait()
 
 
-if __name__ == "__main__":
+async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
+                profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
+                antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None,
+                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None):
+    loop = asyncio.get_running_loop()
+    source = asyncio.StreamReader(limit=MAX_FRAME)
+    stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
+
+    def write(message):
+        sys.stdout.buffer.write(message)
+        sys.stdout.buffer.flush()
+
+    try:
+        await serve_channel(
+            source.readline, write, workspace, command,
+            browser_mcp=browser_mcp, attention_socket=attention_socket, pairing_config=pairing_config,
+            profile_state=profile_state, attention_scope=attention_scope,
+            dictation_enabled=dictation_enabled,
+            antigravity_dictation_enabled=antigravity_dictation_enabled,
+            antigravity_call_enabled=antigravity_call_enabled,
+            antigravity_audio_probe=antigravity_audio_probe,
+            usage_config=usage_config, daemon_socket=daemon_socket,
+            hermes_talk_config=hermes_talk_config, hermes_screen_home=hermes_screen_home,
+        )
+    finally:
+        stdin.close()
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description="Narrow a dedicated OpenSSH key to Riptide’s ACP client.")
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--hermes-groups", nargs=2, metavar=("PROFILE_HOME", "HERMES"))
@@ -623,7 +646,74 @@ if __name__ == "__main__":
     parser.add_argument("--usage-name")
     parser.add_argument("--daemon-socket", type=Path, default=DEFAULT_DAEMON_SOCKET)
     parser.add_argument("--no-daemon", action="store_true")
+    parser.add_argument("--authorized-keys", type=Path, default=None)
     parser.add_argument("command", nargs=argparse.REMAINDER)
+    return parser
+
+
+def resolve_channel_kwargs(args, command):
+    if args.agent_profile_state and not args.agent_profile_state.is_absolute():
+        raise ValueError("An absolute agent profile state path is required.")
+    if args.pairing_config and not args.pairing_config.is_absolute():
+        raise ValueError("An absolute pairing manifest path is required.")
+    if args.attention_socket and not args.attention_socket.is_absolute():
+        raise ValueError("An absolute notification relay socket path is required.")
+    attention_scope = None
+    if args.attention_profile is not None:
+        from ssh_pairing_files import PROFILE
+        if args.attention_socket is None or not PROFILE.fullmatch(args.attention_profile):
+            raise ValueError("A Hermes profile and private relay socket are required for scoped alerts.")
+        attention_scope = {"profile": args.attention_profile, "workspace": args.workspace}
+    if not command or not os.path.isabs(command[0]):
+        raise ValueError("An absolute agent command is required.")
+    if not os.path.isabs(args.workspace) or not os.path.isdir(args.workspace):
+        raise ValueError("An existing absolute workspace is required.")
+    browser_mcp = None
+    if args.hermes_browser_mcp:
+        python, source = map(Path, args.hermes_browser_mcp)
+        if args.hermes_screen is None or not python.is_absolute() or not source.is_absolute() or not source.is_dir():
+            raise ValueError("The Chrome connector requires --hermes-screen and the absolute Hermes Python and source paths.")
+        home = Path(args.hermes_screen[0])
+        if not home.is_absolute() or not home.is_dir():
+            raise ValueError("Use an existing absolute Hermes screen profile.")
+        from hermes_browser_mcp import connector
+        browser_mcp = connector(python, source, home.resolve())
+    route = antigravity_gateway(
+        args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command
+    )
+    audio_probe = (lambda: antigravity_audio_capabilities(route)) if route is not None else None
+    usage_config = UsageConfig(
+        provider=args.usage_provider,
+        source_url=args.usage_source,
+        token_file=args.usage_token_file,
+        account_id=args.usage_account,
+        command=args.usage_command,
+        provider_name=args.usage_name,
+        codex_auth_file=args.codex_dictation_auth,
+        antigravity_enabled=route is not None or Path("/etc/riptide/hermes-execution-runtime.json").is_file(),
+        workspace=args.workspace,
+    )
+    if usage_config.enabled:
+        validate_usage_config(usage_config)
+    return {
+        "workspace": args.workspace,
+        "command": command,
+        "browser_mcp": browser_mcp,
+        "attention_socket": args.attention_socket,
+        "pairing_config": args.pairing_config,
+        "profile_state": args.agent_profile_state,
+        "attention_scope": attention_scope,
+        "dictation_enabled": bool(args.codex_dictation_auth),
+        "antigravity_audio_probe": audio_probe,
+        "usage_config": usage_config if usage_config.enabled else None,
+        "daemon_socket": None if args.no_daemon else args.daemon_socket,
+        "hermes_talk_config": args.hermes_talk_config,
+        "hermes_screen_home": args.hermes_screen[0] if args.hermes_screen else None,
+    }
+
+
+if __name__ == "__main__":
+    parser = build_parser()
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     requested = os.environ.get("SSH_ORIGINAL_COMMAND")
@@ -649,6 +739,14 @@ if __name__ == "__main__":
             parser.exit(1, "Invalid notification device.\n")
         from hermes_attention import serve_ssh
         asyncio.run(serve_ssh(args.attention_socket, attention_scope, device=args.notification_device))
+        sys.exit(0)
+    if requested == "riptide-acp-mux":
+        from ssh_acp_mux import serve_mux
+        auth_keys = args.authorized_keys or (Path.home() / ".ssh" / "authorized_keys")
+        try:
+            asyncio.run(serve_mux(auth_keys, daemon_socket=None if args.no_daemon else args.daemon_socket))
+        except (OSError, ValueError):
+            parser.exit(1, "The multiplexed ACP transport closed.\n")
         sys.exit(0)
     if requested == "riptide-pair-hermes":
         if args.pairing_config is None:

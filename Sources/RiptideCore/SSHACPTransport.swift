@@ -7,10 +7,12 @@ import NIOSSH
 
 public struct SSHDeviceIdentity: Sendable {
     let key: NIOSSHPrivateKey
+    private let signingKey: Curve25519.Signing.PrivateKey
     public let privateCredential: String
 
     public init() {
         let privateKey = Curve25519.Signing.PrivateKey()
+        signingKey = privateKey
         key = NIOSSHPrivateKey(ed25519Key: privateKey)
         privateCredential = privateKey.rawRepresentation.base64EncodedString()
     }
@@ -18,11 +20,16 @@ public struct SSHDeviceIdentity: Sendable {
     init?(privateCredential: String) {
         guard let bytes = Data(base64Encoded: privateCredential),
               let privateKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: bytes) else { return nil }
+        signingKey = privateKey
         key = NIOSSHPrivateKey(ed25519Key: privateKey)
         self.privateCredential = privateCredential
     }
 
     public var publicKey: String { String(openSSHPublicKey: key.publicKey) }
+
+    public func sign(_ payload: Data) throws -> Data {
+        try signingKey.signature(for: payload)
+    }
 }
 
 enum SSHACPError: LocalizedError {
@@ -82,7 +89,7 @@ final class SSHACPTransport: ACPTransport {
                         try channel.pipeline.syncOperations.addHandler(SSHConnectionErrors())
                     }
                 }
-            if command == "riptide-acp" || command == "riptide-codex" {
+            if command == "riptide-acp" || command == "riptide-acp-mux" || command == "riptide-codex" {
                 // Kernel keepalives can preserve the SSH socket while app code is suspended.
                 _ = bootstrap
                     .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)

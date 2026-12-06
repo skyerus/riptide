@@ -18,7 +18,7 @@ from ssh_pairing_files import Edit, key_command, lock_keys, read_owned, require
 
 
 HOST = Path(__file__).resolve().parent
-PAYLOAD = ("ssh_acp.py", "riptide_acp_daemon.py", "hermes_screen.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
+PAYLOAD = ("ssh_acp.py", "ssh_acp_mux.py", "riptide_acp_daemon.py", "hermes_screen.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
            "antigravity_call.py", "antigravity_call_media.py", "antigravity_handoff.py", "agent_usage.py",
            "attention_relay.py", "hermes_attention.py", "hermes_reply_feed.py", "hermes_pairing.py", "hermes_ssh_talk.py",
            "agent_pairing_mcp.py", "agent_profile.py", "mcp_stdio.py", "ssh_pairing_files.py", "hermes_chrome_profile.py",

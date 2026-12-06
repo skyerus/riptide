@@ -773,6 +773,27 @@ public final class AgentChatModel {
         }
     }
 
+    public func confirmHostAlive(refreshCatalog: Bool) async {
+        guard !Task.isCancelled else { return }
+        sceneActive = true
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        if let existing = client, connectionPhase.isConnected {
+            if chats[selectedID]?.loaded != true {
+                await open(selectedID)
+            }
+            if refreshCatalog || sessions.isEmpty {
+                Task { [weak self] in
+                    guard let self, self.client === existing, !Task.isCancelled else { return }
+                    await self.refreshSessions(maximumPages: 2)
+                }
+            }
+            return
+        }
+        await warmUp()
+    }
+
     public func handleForegroundWakeup(_ kind: AppWakeupKind) async {
         guard !Task.isCancelled else { return }
         sceneActive = true

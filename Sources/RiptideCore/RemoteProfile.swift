@@ -117,16 +117,35 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         RemotePairingFields.validBearer(value)
     }
 
+    public var sshHostKey: SSHHostKey? {
+        guard let sshHostFingerprint,
+              let endpoint = RemotePairingFields.sshEndpoint(address),
+              let pin = SSHHostPin(sshHostFingerprint) else { return nil }
+        return SSHHostKey(
+            host: endpoint.host,
+            port: endpoint.port,
+            username: endpoint.username,
+            fingerprint: pin.fingerprint
+        )
+    }
+
     public func makeACPClient(credential: String,
+                              hostPool: SSHHostPool = .shared,
                               onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
                               onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil) -> ACPClient? {
         guard kind.chatProtocol == .acpV1, mainSessionID != nil else { return nil }
         if sshHostFingerprint != nil {
-            return sshTransport(credential: credential, command: "riptide-acp").map {
-                ACPClient(transport: $0, restrictedSSH: true, requestsFastResume: kind == .hermes,
-                          usesLegacyRiptideExtensions: !kind.usesGenericACP,
-                          onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
-            }
+            guard let hostKey = sshHostKey,
+                  let identity = SSHDeviceIdentity(privateCredential: credential) else { return nil }
+            let transport = hostPool.channelTransport(
+                hostKey: hostKey,
+                profileID: id.uuidString,
+                workspace: workspace,
+                identity: identity
+            )
+            return ACPClient(transport: transport, restrictedSSH: true, requestsFastResume: kind == .hermes,
+                             usesLegacyRiptideExtensions: !kind.usesGenericACP,
+                             onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
         }
         guard let url = Self.secureURL(address), Self.validBearer(credential) else { return nil }
         let transport = RemoteWebSocketTransport(url: url, bearer: credential, maximumMessageSize: 2 * 1024 * 1024)
