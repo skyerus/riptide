@@ -1,5 +1,6 @@
 """Project a complete Antigravity ACP turn into the current Hermes conversation."""
 
+import atexit
 from base64 import b64decode
 from binascii import Error as Base64Error
 from contextlib import contextmanager, suppress
@@ -10,7 +11,8 @@ import secrets
 import shutil
 import socket
 import tempfile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
+import time
 from types import SimpleNamespace
 
 from .antigravity_session import (
@@ -120,34 +122,70 @@ def _browser_signet_env(mcp_servers):
     return env
 
 
-@contextmanager
-def _browser_handoff_bridge(agent, mcp_servers, touch):
-    """Bridge chrome_handoff from Antigravity's browser MCP to Hermes's turn-bound clarify UI."""
-    clarify = getattr(agent, "clarify_callback", None)
-    has_browser = any(isinstance(s, dict) and s.get("name") == BROWSER_SERVER_NAME for s in (mcp_servers or ()))
-    if not has_browser or not callable(clarify):
-        yield mcp_servers
-        return
+class _PersistentBrowserHandoffBridge:
+    """Long-lived Unix-socket bridge bound to a persistent ACPProcess across turns."""
 
-    base_tmp = "/tmp" if Path("/tmp").is_dir() else None
-    tmpdir = tempfile.mkdtemp(prefix="rt-ho-", dir=base_tmp)
-    os.chmod(tmpdir, 0o700)
-    sock_path = Path(tmpdir) / "s"
-    token = secrets.token_hex(24)
-    stop = Event()
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        srv.bind(str(sock_path))
-        os.chmod(sock_path, 0o600)
-        srv.listen(4)
-        srv.settimeout(0.25)
-    except OSError:
-        srv.close()
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        yield mcp_servers
-        return
+    def __init__(self, mcp_servers):
+        self._lock = Lock()
+        self._clarify = None
+        self._touch = lambda _desc: None
+        self._tmpdir = None
+        self._srv = None
+        self._stop = Event()
+        self._thread = None
+        self.mcp_servers = list(mcp_servers or ())
 
-    def _handle_conn(conn):
+        has_browser = any(isinstance(s, dict) and s.get("name") == BROWSER_SERVER_NAME for s in self.mcp_servers)
+        if not has_browser:
+            return
+
+        base_tmp = "/tmp" if Path("/tmp").is_dir() else None
+        tmpdir = tempfile.mkdtemp(prefix="rt-ho-", dir=base_tmp)
+        os.chmod(tmpdir, 0o700)
+        sock_path = Path(tmpdir) / "s"
+        token = secrets.token_hex(24)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+            srv.listen(4)
+            srv.settimeout(0.25)
+        except OSError:
+            srv.close()
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return
+
+        self._tmpdir = tmpdir
+        self._srv = srv
+        self._token = token
+        self._thread = Thread(target=self._serve, name="riptide-acp-browser-handoff", daemon=True)
+        self._thread.start()
+
+        enriched = []
+        for server in self.mcp_servers:
+            if isinstance(server, dict) and server.get("name") == BROWSER_SERVER_NAME:
+                env_list = [
+                    item for item in (server.get("env") or [])
+                    if not (isinstance(item, dict) and item.get("name") in {HANDOFF_SOCKET_ENV, HANDOFF_TOKEN_ENV})
+                ]
+                env_list.append({"name": HANDOFF_SOCKET_ENV, "value": str(sock_path)})
+                env_list.append({"name": HANDOFF_TOKEN_ENV, "value": token})
+                enriched.append({**server, "env": env_list})
+            else:
+                enriched.append(server)
+        self.mcp_servers = enriched
+
+    def bind_turn(self, clarify, touch):
+        with self._lock:
+            self._clarify = clarify if callable(clarify) else None
+            self._touch = touch if callable(touch) else (lambda _desc: None)
+
+    def unbind_turn(self):
+        with self._lock:
+            self._clarify = None
+            self._touch = lambda _desc: None
+
+    def _handle_conn(self, conn):
         accepted = False
         try:
             conn.settimeout(5.0)
@@ -165,7 +203,10 @@ def _browser_handoff_bridge(agent, mcp_servers, touch):
             req = json.loads(raw) if raw else {}
             req_tok = req.get("token") if isinstance(req, dict) else None
             reason = req.get("reason") if isinstance(req, dict) else None
-            if (isinstance(req_tok, str) and secrets.compare_digest(req_tok, token)
+            with self._lock:
+                clarify = self._clarify
+                touch = self._touch
+            if (callable(clarify) and isinstance(req_tok, str) and secrets.compare_digest(req_tok, self._token)
                     and isinstance(reason, str) and 0 < len(reason.strip()) <= 120):
                 touch("antigravity acp: waiting for browser handoff")
                 try:
@@ -191,39 +232,140 @@ def _browser_handoff_bridge(agent, mcp_servers, touch):
             with suppress(OSError):
                 conn.close()
 
-    def _serve():
-        while not stop.is_set():
+    def _serve(self):
+        while not self._stop.is_set():
             try:
-                conn, _ = srv.accept()
+                conn, _ = self._srv.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-            _handle_conn(conn)
+            self._handle_conn(conn)
 
-    thread = Thread(target=_serve, name="riptide-acp-browser-handoff", daemon=True)
-    thread.start()
+    def close(self):
+        self._stop.set()
+        self.unbind_turn()
+        if self._srv is not None:
+            with suppress(OSError):
+                self._srv.close()
+            self._srv = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._tmpdir is not None:
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            self._tmpdir = None
 
-    enriched = []
-    for server in mcp_servers:
-        if isinstance(server, dict) and server.get("name") == BROWSER_SERVER_NAME:
-            env_list = [
-                item for item in (server.get("env") or [])
-                if not (isinstance(item, dict) and item.get("name") in {HANDOFF_SOCKET_ENV, HANDOFF_TOKEN_ENV})
-            ]
-            env_list.append({"name": HANDOFF_SOCKET_ENV, "value": str(sock_path)})
-            env_list.append({"name": HANDOFF_TOKEN_ENV, "value": token})
-            enriched.append({**server, "env": env_list})
-        else:
-            enriched.append(server)
+
+@contextmanager
+def _browser_handoff_bridge(agent, mcp_servers, touch):
+    """Bridge chrome_handoff from Antigravity's browser MCP to Hermes's turn-bound clarify UI."""
+    clarify = getattr(agent, "clarify_callback", None)
+    has_browser = any(isinstance(s, dict) and s.get("name") == BROWSER_SERVER_NAME for s in (mcp_servers or ()))
+    if not has_browser or not callable(clarify):
+        yield mcp_servers
+        return
+    bridge = _PersistentBrowserHandoffBridge(mcp_servers)
+    bridge.bind_turn(clarify, touch)
     try:
-        yield enriched
+        yield bridge.mcp_servers
     finally:
-        stop.set()
-        with suppress(OSError):
-            srv.close()
-        thread.join(timeout=2.0)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        bridge.close()
+
+
+PERSISTENT_ACP_IDLE_TTL_SECONDS = 1800.0
+PERSISTENT_ACP_MAX_SESSIONS = 4
+
+
+class _PersistentACPEntry:
+    def __init__(self, process, bridge, signature):
+        self.process = process
+        self.bridge = bridge
+        self.signature = signature
+        self.last_used_at = time.monotonic()
+
+    def close(self):
+        with suppress(Exception):
+            self.process.close()
+        with suppress(Exception):
+            self.bridge.close()
+
+
+class _PersistentACPPool:
+    """Keep live Antigravity ACP subprocesses warm across turns per Hermes session."""
+
+    def __init__(self, max_sessions=PERSISTENT_ACP_MAX_SESSIONS, idle_ttl=PERSISTENT_ACP_IDLE_TTL_SECONDS):
+        self._lock = Lock()
+        self._entries = {}  # hermes_session_id -> _PersistentACPEntry
+        self._max_sessions = max_sessions
+        self._idle_ttl = idle_ttl
+
+    def _evict_expired_locked(self, now):
+        expired = []
+        for sid, entry in list(self._entries.items()):
+            if not entry.process.is_alive() or (now - entry.last_used_at > self._idle_ttl):
+                expired.append(self._entries.pop(sid))
+        return expired
+
+    def checkout(self, session_id, signature, resume_id):
+        if not session_id:
+            return None
+        now = time.monotonic()
+        stale = []
+        matched = None
+        with self._lock:
+            stale.extend(self._evict_expired_locked(now))
+            entry = self._entries.pop(session_id, None)
+            if entry is not None:
+                if (entry.process.is_alive() and entry.signature == signature
+                        and resume_id is not None and entry.process.session_id == resume_id):
+                    matched = entry
+                else:
+                    stale.append(entry)
+        for item in stale:
+            item.close()
+        return matched
+
+    def park(self, session_id, entry):
+        if not session_id or not entry.process.is_alive():
+            entry.close()
+            return
+        entry.process.set_idle(True)
+        entry.bridge.unbind_turn()
+        entry.last_used_at = time.monotonic()
+        evicted = []
+        with self._lock:
+            evicted.extend(self._evict_expired_locked(entry.last_used_at))
+            previous = self._entries.pop(session_id, None)
+            if previous is not None and previous is not entry:
+                evicted.append(previous)
+            self._entries[session_id] = entry
+            while len(self._entries) > self._max_sessions:
+                oldest_sid = min(self._entries, key=lambda sid: self._entries[sid].last_used_at)
+                if oldest_sid == session_id:
+                    break
+                evicted.append(self._entries.pop(oldest_sid))
+        for item in evicted:
+            item.close()
+
+    def close_all(self):
+        with self._lock:
+            entries = list(self._entries.values())
+            self._entries.clear()
+        for entry in entries:
+            entry.close()
+
+
+_ACP_POOL = _PersistentACPPool()
+atexit.register(_ACP_POOL.close_all)
+
+
+def _supports_persistent_pool(process_cls):
+    return all(hasattr(process_cls, name) for name in ("start", "close", "rebind", "is_alive", "set_idle"))
+
+
+def _mcp_signature(mcp_servers):
+    return json.dumps(mcp_servers or [], sort_keys=True, separators=(",", ":"))
 
 
 def run_selected_turn(agent, state):
@@ -282,28 +424,93 @@ def run_selected_turn(agent, state):
         acp_kwargs = {"activity": touch, "skip_permissions": bypass}
         if extra_env:
             acp_kwargs["extra_env"] = extra_env
-        with _browser_handoff_bridge(agent, mcp_servers, touch) as active_mcp_servers:
+        interrupted_fn = lambda: bool(agent._interrupt_requested)
+        clarify_cb = getattr(agent, "clarify_callback", None)
+
+        if hermes_session_id and _supports_persistent_pool(ACPProcess):
+            signature = (tuple(argv), workspace, tuple(sorted(extra_env.items())), _mcp_signature(mcp_servers))
+            entry = _ACP_POOL.checkout(hermes_session_id, signature, resume_id)
+
+            def _run_persistent(blocks, target_resume_id, existing_entry=None):
+                cur = existing_entry
+                if cur is not None:
+                    cur.process.rebind(
+                        interrupted=interrupted_fn, update=output.update, approve=_approve,
+                        activity=touch, skip_permissions=bypass,
+                    )
+                    if not cur.process.is_alive():
+                        cur.close()
+                        cur = None
+                if cur is None:
+                    bridge = _PersistentBrowserHandoffBridge(mcp_servers)
+                    proc = ACPProcess(argv, workspace, interrupted_fn, output.update, _approve, **acp_kwargs)
+                    try:
+                        proc.start()
+                    except BaseException:
+                        bridge.close()
+                        raise
+                    cur = _PersistentACPEntry(proc, bridge, signature)
+                cur.bridge.bind_turn(clarify_cb, touch)
+                keep = False
+                try:
+                    reason = cur.process.turn(
+                        blocks, cur.bridge.mcp_servers, before_prompt=prepare_handoff,
+                        settings=settings, resume_session_id=target_resume_id,
+                    )
+                    conv_id = cur.process.session_id
+                    if reason == "end_turn" and conv_id and cur.process.is_alive():
+                        keep = True
+                    return reason, conv_id
+                finally:
+                    if keep:
+                        _ACP_POOL.park(hermes_session_id, cur)
+                    else:
+                        cur.close()
+
             if resume_id:
                 try:
-                    with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
-                                    output.update, _approve, **acp_kwargs) as process:
-                        stop_reason = process.turn(prompt_blocks, active_mcp_servers, before_prompt=prepare_handoff,
-                                                   settings=settings, resume_session_id=resume_id)
-                        antigravity_conversation_id = process.session_id
-                except ACPFailure as exc:
-                    if exc.code != -32002 or prompt_dispatched:
+                    stop_reason, antigravity_conversation_id = _run_persistent(prompt_blocks, resume_id, entry)
+                except (ACPFailure, OSError) as exc:
+                    if prompt_dispatched:
                         raise
-                    with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
+                    if entry is not None and not (isinstance(exc, ACPFailure) and exc.code == -32002):
+                        try:
+                            stop_reason, antigravity_conversation_id = _run_persistent(prompt_blocks, resume_id, None)
+                        except ACPFailure as retry_exc:
+                            if retry_exc.code != -32002 or prompt_dispatched:
+                                raise
+                            stop_reason, antigravity_conversation_id = _run_persistent(seeded_blocks(), None, None)
+                    elif isinstance(exc, ACPFailure) and exc.code == -32002:
+                        stop_reason, antigravity_conversation_id = _run_persistent(seeded_blocks(), None, None)
+                    else:
+                        raise
+            else:
+                if entry is not None:
+                    entry.close()
+                stop_reason, antigravity_conversation_id = _run_persistent(seeded_blocks(), None, None)
+        else:
+            with _browser_handoff_bridge(agent, mcp_servers, touch) as active_mcp_servers:
+                if resume_id:
+                    try:
+                        with ACPProcess(argv, workspace, interrupted_fn,
+                                        output.update, _approve, **acp_kwargs) as process:
+                            stop_reason = process.turn(prompt_blocks, active_mcp_servers, before_prompt=prepare_handoff,
+                                                       settings=settings, resume_session_id=resume_id)
+                            antigravity_conversation_id = process.session_id
+                    except ACPFailure as exc:
+                        if exc.code != -32002 or prompt_dispatched:
+                            raise
+                        with ACPProcess(argv, workspace, interrupted_fn,
+                                        output.update, _approve, **acp_kwargs) as process:
+                            stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
+                                                       settings=settings)
+                            antigravity_conversation_id = process.session_id
+                else:
+                    with ACPProcess(argv, workspace, interrupted_fn,
                                     output.update, _approve, **acp_kwargs) as process:
                         stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
                                                    settings=settings)
                         antigravity_conversation_id = process.session_id
-            else:
-                with ACPProcess(argv, workspace, lambda: bool(agent._interrupt_requested),
-                                output.update, _approve, **acp_kwargs) as process:
-                    stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
-                                               settings=settings)
-                    antigravity_conversation_id = process.session_id
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
     except InterruptedError:

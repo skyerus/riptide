@@ -184,13 +184,47 @@ class ACPProcess:
         self.next_id = 0
         self.session_id = None
         self.process = None
+        self.reader = None
+        self._session = None
+        self._auto_mode_enabled = False
+        self._idle = False
+        self._idle_fault = False
 
     def _touch(self, description):
         if callable(self.activity):
             with suppress(Exception):
                 self.activity(description)
 
-    def __enter__(self):
+    def is_alive(self):
+        return (not self._idle_fault and self.process is not None
+                and self.process.poll() is None
+                and self.reader is not None and self.reader.is_alive())
+
+    def set_idle(self, idle):
+        self._idle = bool(idle)
+        while True:
+            try:
+                frame = self.frames.get_nowait()
+            except Empty:
+                break
+            if frame is None:
+                self._idle_fault = True
+                if not self._idle:
+                    self.frames.put(None)
+                break
+
+    def rebind(self, *, interrupted, update, approve, activity=None, skip_permissions=None):
+        self.set_idle(False)
+        self.interrupted = interrupted
+        self.update = update
+        self.approve = approve
+        self.activity = activity
+        if skip_permissions is not None:
+            self.skip_permissions = bool(skip_permissions)
+
+    def start(self):
+        if self.process is not None:
+            return self
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")}
         for key, value in self.extra_env.items():
             if value is not None:
@@ -204,7 +238,10 @@ class ACPProcess:
         self.reader.start()
         return self
 
-    def __exit__(self, *_):
+    def close(self):
+        self._idle = False
+        if self.process is None:
+            return
         if self.process.poll() is None:
             with suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGTERM)
@@ -214,13 +251,40 @@ class ACPProcess:
                 with suppress(ProcessLookupError):
                     os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait()
-        self.process.stdin.close()
-        self.reader.join(timeout=1)
+        if self.process.stdin is not None:
+            with suppress(OSError):
+                self.process.stdin.close()
+        if self.reader is not None:
+            self.reader.join(timeout=1)
+        self.process = None
+        self.reader = None
+        self._session = None
+        self._auto_mode_enabled = False
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *_):
+        self.close()
 
     def _read(self):
         with self.process.stdout as stream:
             while line := stream.readline(2 * 1024 * 1024 + 1):
-                if not line.endswith(b"\n") or not self._enqueue(line):
+                if not line.endswith(b"\n"):
+                    break
+                if self._idle:
+                    # Keep the pipe drained while parked between turns; if the server initiates
+                    # a JSON-RPC request while no turn is active, retire this worker cleanly.
+                    try:
+                        pkt = json.loads(line)
+                        if isinstance(pkt, dict) and "method" in pkt and "id" in pkt:
+                            self._idle_fault = True
+                            break
+                    except ValueError:
+                        self._idle_fault = True
+                        break
+                    continue
+                if not self._enqueue(line):
                     break
         self._enqueue(None)
 
@@ -369,11 +433,19 @@ class ACPProcess:
         return session
 
     def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
-        session = self.open_session(servers, resume_session_id=resume_session_id)
+        if (self._session is not None and self.session_id
+                and resume_session_id is not None and self.session_id == resume_session_id):
+            session = self._session
+        else:
+            session = self.open_session(servers, resume_session_id=resume_session_id)
+            self._session = session
+            self._auto_mode_enabled = False
         if settings:
             session = self.configure_models(session, settings)
-        if not self.skip_permissions:
+            self._session = session
+        if not self.skip_permissions and not self._auto_mode_enabled:
             self._enable_auto_mode(session)
+            self._auto_mode_enabled = True
         if before_prompt is not None:
             before_prompt()
         self._touch("antigravity acp: session/prompt")

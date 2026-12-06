@@ -808,6 +808,204 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
         runtime_transport._MODEL_CATALOG_REFRESHING.clear()
         runtime_transport._MODEL_CATALOG_DISK_LOADED = False
 
+    def test_run_selected_turn_reuses_persistent_acp_process_and_browser_bridge(self):
+        # Multi-turn ACP subprocess fixture that tracks RPC counts, PID, model config changes,
+        # emits idle notifications after end_turn, and exercises the persistent browser handoff socket.
+        persistent_fixture = """
+import json, os, socket, sys
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
+
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+def ask_handoff(sock_path, token, reason):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall((json.dumps({"token": token, "reason": reason}) + "\\n").encode())
+    data = s.recv(4096).decode().strip()
+    s.close()
+    return json.loads(data).get("accepted", False)
+
+counts = {"initialize": 0, "new": 0, "resume": 0, "set_config": 0, "prompt": 0}
+current_model = "neon"
+handoff_env = {}
+session_id = "agy-persist-1"
+
+def config_options():
+    return [
+        {"id": "native-model", "name": "model", "category": "model", "type": "select",
+         "currentValue": current_model,
+         "options": [{"value": "neon", "name": "Neon"}, {"value": "carbon", "name": "Carbon"}]},
+        {"id": "execution_mode", "name": "mode", "category": "mode", "type": "select",
+         "currentValue": "auto", "options": [{"value": "auto", "name": "Auto"}]},
+    ]
+
+while True:
+    msg = read()
+    method = msg.get("method")
+    if method == "initialize":
+        counts["initialize"] += 1
+        send(id=msg["id"], result={"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server"}})
+    elif method in ("session/new", "session/resume"):
+        counts["new" if method == "session/new" else "resume"] += 1
+        for srv in msg.get("params", {}).get("mcpServers") or []:
+            if srv.get("name") == "riptide_hermes_browser":
+                handoff_env = {e["name"]: e["value"] for e in srv.get("env") or []}
+        if method == "session/resume":
+            session_id = msg["params"]["sessionId"]
+        send(id=msg["id"], result={"sessionId": session_id, "configOptions": config_options()})
+    elif method == "session/set_config_option":
+        counts["set_config"] += 1
+        if msg["params"]["configId"] == "native-model":
+            current_model = msg["params"]["value"]
+        send(id=msg["id"], result={"configOptions": config_options()})
+    elif method == "session/prompt":
+        counts["prompt"] += 1
+        accepted = False
+        if "RIPTIDE_HANDOFF_SOCKET" in handoff_env:
+            accepted = ask_handoff(
+                handoff_env["RIPTIDE_HANDOFF_SOCKET"],
+                handoff_env["RIPTIDE_HANDOFF_TOKEN"],
+                f"Handoff turn {counts['prompt']}",
+            )
+        payload = json.dumps({
+            "pid": os.getpid(),
+            "model": current_model,
+            "counts": counts,
+            "handoff": accepted,
+            "sock": handoff_env.get("RIPTIDE_HANDOFF_SOCKET"),
+        })
+        send(method="session/update", params={
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": payload}},
+        })
+        send(id=msg["id"], result={"stopReason": "end_turn"})
+        # Emit an idle notification right after turn completion to ensure idle draining works.
+        send(method="session/update", params={
+            "sessionId": session_id,
+            "update": {"sessionUpdate": "available_commands_update", "availableCommands": []},
+        })
+"""
+        runtime_turn._ACP_POOL.close_all()
+        codex_runtime = SimpleNamespace(
+            _codex_developer_instructions=lambda _: "",
+            _close_codex_session=Mock(),
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _agent, turn, messages: messages.extend(turn.projected_messages) or True,
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=Mock(),
+            _transform_codex_reply=lambda _agent, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda _int, _msgs, **kw: kw,
+        )
+        history_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+
+        with tempfile.TemporaryDirectory() as workspace:
+            browser_spec = {
+                "name": "riptide_hermes_browser",
+                "command": "/usr/bin/python3",
+                "args": ["--profile", workspace],
+                "env": [],
+            }
+            config = {
+                "argv": [sys.executable, "-c", persistent_fixture],
+                "mcp_servers": [browser_spec],
+                "settings": {"model": "neon"},
+                "session_store": store,
+                "hermes_session_id": "hermes-persist",
+            }
+            bypass_flag = [False]
+            approval_mod = SimpleNamespace(is_approval_bypass_active=lambda: bypass_flag[0])
+            messages = []
+
+            def run_turn(turn_id, text):
+                deltas = []
+                handoff_reasons = []
+
+                def clarify(questions):
+                    handoff_reasons.append(questions[0]["question"])
+                    return {"outcome": "submitted", "answers": {"q0": "Browser handoff complete"}}
+
+                agent = SimpleNamespace(
+                    _fire_stream_delta=deltas.append,
+                    _interrupt_requested=False,
+                    _session_db=object(),
+                    clarify_callback=clarify,
+                )
+                messages.append({"role": "user", "content": text})
+                res = runtime_turn.run_selected_turn(agent, SimpleNamespace(
+                    turn_id=turn_id, user_message=text, messages=messages,
+                ))
+                return res, deltas, handoff_reasons
+
+            try:
+                with patch.dict(sys.modules, {
+                    "agent.codex_runtime": codex_runtime,
+                    "agent.codex_runtime_history_seed": history_seed,
+                    "tools.approval": approval_mod,
+                }):
+                    token = owner.CURRENT.set((workspace, config))
+                    try:
+                        # Turn 1: cold spawn + initialize + session/new + prompt
+                        res1, deltas1, ho1 = run_turn("t1", "first")
+                        self.assertTrue(res1["completed"])
+                        info1 = json.loads(res1["final_response"])
+                        self.assertEqual(info1["counts"], {"initialize": 1, "new": 1, "resume": 0, "set_config": 0, "prompt": 1})
+                        self.assertTrue(info1["handoff"])
+                        self.assertEqual(ho1, ["Handoff turn 1"])
+                        self.assertEqual("".join(deltas1), res1["final_response"])
+
+                        # Turn 2: warm hit on SAME subprocess PID, zero initialize/resume overhead, rebound callbacks
+                        res2, deltas2, ho2 = run_turn("t2", "second")
+                        self.assertTrue(res2["completed"])
+                        info2 = json.loads(res2["final_response"])
+                        self.assertEqual(info2["pid"], info1["pid"])
+                        self.assertEqual(info2["sock"], info1["sock"])
+                        self.assertEqual(info2["counts"], {"initialize": 1, "new": 1, "resume": 0, "set_config": 0, "prompt": 2})
+                        self.assertTrue(info2["handoff"])
+                        self.assertEqual(ho2, ["Handoff turn 2"])
+                        self.assertEqual("".join(deltas2), res2["final_response"])
+
+                        # Turn 3: model change applies session/set_config_option in-place on SAME subprocess PID
+                        config["settings"] = {"model": "carbon"}
+                        res3, _deltas3, ho3 = run_turn("t3", "third")
+                        self.assertTrue(res3["completed"])
+                        info3 = json.loads(res3["final_response"])
+                        self.assertEqual(info3["pid"], info1["pid"])
+                        self.assertEqual(info3["model"], "carbon")
+                        self.assertEqual(info3["counts"], {"initialize": 1, "new": 1, "resume": 0, "set_config": 1, "prompt": 3})
+                        self.assertEqual(ho3, ["Handoff turn 3"])
+
+                        # Turn 4: argv change invalidates parked worker and resumes cleanly on a new PID
+                        config["argv"] = [sys.executable, "-u", "-c", persistent_fixture]
+                        res4, _deltas4, _ho4 = run_turn("t4", "fourth")
+                        self.assertTrue(res4["completed"])
+                        info4 = json.loads(res4["final_response"])
+                        self.assertNotEqual(info4["pid"], info1["pid"])
+                        self.assertEqual(info4["counts"], {"initialize": 1, "new": 0, "resume": 1, "set_config": 1, "prompt": 1})
+                        self.assertFalse(Path(info1["sock"]).exists())
+
+                        # Kill parked worker between turns and confirm transparent recovery via session/resume
+                        parked = runtime_turn._ACP_POOL._entries["hermes-persist"]
+                        parked.process.process.terminate()
+                        parked.process.process.wait(timeout=3)
+                        res5, _deltas5, _ho5 = run_turn("t5", "fifth")
+                        self.assertTrue(res5["completed"])
+                        info5 = json.loads(res5["final_response"])
+                        self.assertNotEqual(info5["pid"], info4["pid"])
+                        self.assertEqual(info5["counts"], {"initialize": 1, "new": 0, "resume": 1, "set_config": 1, "prompt": 1})
+                    finally:
+                        owner.CURRENT.reset(token)
+            finally:
+                runtime_turn._ACP_POOL.close_all()
+            self.assertFalse(Path(info5["sock"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
