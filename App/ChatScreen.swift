@@ -24,6 +24,7 @@ struct ChatScreen: View {
     @State private var hermesPairingAttempt: HermesPairingAttempt?
     @State private var composerFocused = false
     @State private var showUsage = false
+    @State private var showQueueSheet = false
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -164,7 +165,48 @@ struct ChatScreen: View {
 
     private var awaitingHistory: Bool {
         let chat = chatState
-        return !chat.loaded && chat.error == nil && !chat.hasDisplayHistory && chat.permissions.isEmpty
+        guard !chat.hasDisplayHistory, chat.permissions.isEmpty, chat.error == nil else { return false }
+        guard !chat.loaded else { return false }
+        switch model.connectionPhase {
+        case .connecting, .reconnecting, .connected:
+            return true
+        case .idle:
+            return chat.loading || landing
+        case .offline:
+            return false
+        }
+    }
+
+    private var activeToolTitle: String? {
+        let activeCalls = chatState.transcript.activeToolCalls
+        let current = activeCalls.last { $0.status == nil || $0.status == "in_progress" || $0.status == "pending" }
+        guard let title = current?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return nil
+        }
+        return title
+    }
+
+    private var floatingStatus: FloatingTurnStatus? {
+        let chat = chatState
+        if chat.working {
+            return .working(label: activeToolTitle ?? "Working", startedAt: chat.turnStartedAt)
+        }
+        if !chat.loaded {
+            switch model.connectionPhase {
+            case .reconnecting(let attempt):
+                let label = attempt > 1 ? "Reconnecting (\(attempt))…" : "Reconnecting…"
+                return .reconnecting(label: label, retryable: true)
+            case .offline(let message):
+                let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (trimmed?.isEmpty == false) ? trimmed! : "Offline"
+                return .offline(label: label)
+            case .connecting:
+                return .syncing(label: "Syncing…")
+            case .idle, .connected:
+                return chat.loading ? .syncing(label: "Syncing…") : nil
+            }
+        }
+        return nil
     }
 
     private var disconnectedChat: WorkspaceChatID? {
@@ -197,51 +239,22 @@ struct ChatScreen: View {
         .toolbarRole(.editor)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                WorkspaceChatHeading(title: title, workspaceName: agentName)
-                    .accessibilityIdentifier("chat-heading")
+                ThreadHeaderBar(
+                    title: title,
+                    agentName: agentName,
+                    connectionStatus: workspace.connectionStatus(for: chatKey.workspace),
+                    modelBadge: chatState.modelName
+                )
+                .accessibilityIdentifier("chat-heading")
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    if let showSideChats {
-                        SideChatsButton(action: showSideChats)
-                    }
-                    if chatActionsAvailable {
-                        Button("Usage", systemImage: "gauge.with.dots.needle.67percent") {
-                            showModelPicker = false
-                            composerFocused = false
-                            showUsage = true
-                        }
-                        .accessibilityIdentifier("chat-usage")
-                        if showsVoiceSettingsAction {
-                            Button("Voice settings", systemImage: "waveform") {
-                                showModelPicker = false
-                                composerFocused = false
-                                showVoiceSettings = true
-                            }
-                            .accessibilityIdentifier("chat-voice-settings")
-                        }
-                        if chatState.transcript.hasCompletedToolCalls {
-                            ToolCallsMenuButton(showsCompletedCalls: $showsCompletedToolCalls)
-                        }
-                        FollowUpButton(chat: chatKey, title: title)
-                        if let remote = voiceRemote, remote.canOpenHermesScreen,
-                           let credential = remoteStore?.bearer(for: remote) {
-                            Button("Open Hermes browser", systemImage: "macwindow") {
-                                openBrowser(remote, credential: credential)
-                            }
-                            .accessibilityIdentifier("open-hermes-browser")
-                        }
-                        if workspace.supportsHermesGroups(model.target.id) {
-                            Button("Group chats", systemImage: "person.2") { workspace.showSidebar(.groups) }
-                        }
-                        WorkspaceSearchButton()
-                        Button("Open Inbox", systemImage: "tray") { workspace.showSidebar(.inbox) }
-                    }
-                } label: {
-                    Label("Chat actions", systemImage: "ellipsis.circle")
+                Button("New thread", systemImage: "square.and.pencil") {
+                    showModelPicker = false
+                    composerFocused = false
+                    workspace.presentNewThread(workspaceID: chatKey.workspace)
                 }
-                .disabled(!chatActionsAvailable && showSideChats == nil)
-                .accessibilityIdentifier("chat-actions")
+                .labelStyle(.iconOnly)
+                .accessibilityIdentifier("chat-new-thread")
                 if voiceRemote?.kind.supportsNativeVoicePairing == true {
                     Button("Call in this chat", systemImage: "phone") { startCall(in: chatKey) }
                         .labelStyle(.iconOnly)
@@ -265,7 +278,72 @@ struct ChatScreen: View {
                             Button("Voice settings", systemImage: "gearshape") { showVoiceSettings = true }
                         }
                 }
+                Menu {
+                    if let showSideChats {
+                        SideChatsButton(action: showSideChats)
+                    }
+                    let isPinned = workspace.isPinnedThread(chatKey)
+                    Button(isPinned ? "Unpin thread" : "Pin thread",
+                           systemImage: isPinned ? "pin.slash" : "pin") {
+                        workspace.togglePinnedThread(chatKey)
+                    }
+                    .accessibilityIdentifier("chat-pin-thread")
+                    let isSettled = workspace.isSettledThread(chatKey)
+                    Button(isSettled ? "Move to Active" : "Settle thread",
+                           systemImage: isSettled ? "arrow.uturn.backward.circle" : "checkmark.circle") {
+                        workspace.toggleSettledThread(chatKey)
+                    }
+                    .accessibilityIdentifier("chat-settle-thread")
+                    Button("Reconnect now", systemImage: "arrow.clockwise") {
+                        workspace.reconnectWorkspace(chatKey.workspace)
+                    }
+                    .accessibilityIdentifier("chat-reconnect")
+                    Divider()
+                    if chatActionsAvailable {
+                        Button("Usage", systemImage: "gauge.with.dots.needle.67percent") {
+                            showModelPicker = false
+                            composerFocused = false
+                            showUsage = true
+                        }
+                        .accessibilityIdentifier("chat-usage")
+                        if showsVoiceSettingsAction {
+                            Button("Voice settings", systemImage: "waveform") {
+                                showModelPicker = false
+                                composerFocused = false
+                                showVoiceSettings = true
+                            }
+                            .accessibilityIdentifier("chat-voice-settings")
+                        }
+                    }
+                    if chatState.displayTranscript.hasCompletedToolCalls {
+                        ToolCallsMenuButton(showsCompletedCalls: $showsCompletedToolCalls)
+                    }
+                    FollowUpButton(chat: chatKey, title: title)
+                    if chatActionsAvailable, let remote = voiceRemote, remote.canOpenHermesScreen,
+                       let credential = remoteStore?.bearer(for: remote) {
+                        Button("Open Hermes browser", systemImage: "macwindow") {
+                            openBrowser(remote, credential: credential)
+                        }
+                        .accessibilityIdentifier("open-hermes-browser")
+                    }
+                    if workspace.supportsHermesGroups(model.target.id) {
+                        Button("Group chats", systemImage: "person.2") { workspace.showSidebar(.groups) }
+                    }
+                    WorkspaceSearchButton()
+                    Button("Open Threads", systemImage: "tray") { workspace.showSidebar(.inbox) }
+                } label: {
+                    Label("Chat actions", systemImage: "ellipsis.circle")
+                }
+                .disabled(couldNotOpen)
+                .accessibilityIdentifier("chat-actions")
             }
+        }
+        .sheet(isPresented: $showQueueSheet) {
+            ChatQueueSheet(
+                model: model,
+                sessionID: chatKey.chat,
+                isSelected: isSelected
+            )
         }
         .sheet(isPresented: $pairingVoice) {
             if let voiceRemote, let remoteStore { PairNativeVoiceScreen(remote: voiceRemote, store: remoteStore) }
@@ -315,11 +393,11 @@ struct ChatScreen: View {
         } message: { Text(voiceError ?? "") }
         .task(id: openAttempt) {
             if let id = initialChatID, id != model.target.mainSessionID {
-                landing = true
+                landing = !chatState.hasDisplayHistory
                 couldNotOpen = false
                 let opened = await model.openSavedChat(id)
                 guard !Task.isCancelled else { return }
-                couldNotOpen = !opened
+                couldNotOpen = !opened && !chatState.hasDisplayHistory
             } else {
                 model.selectMain()
                 landing = false
@@ -372,7 +450,7 @@ struct ChatScreen: View {
         let selected = model.selected
         guard model.selectedID == sessionID, !selected.configuring, !selected.stopping,
               !selected.steering, !selected.sendingAttachmentDraft else { return false }
-        return (selected.loaded && !selected.loading) || model.canQueueWhileConnecting(in: sessionID)
+        return selected.loaded || model.canQueueWhileConnecting(in: sessionID)
     }
 
     private var chat: some View {
@@ -401,11 +479,15 @@ struct ChatScreen: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                ComposerQueue(messages: selected.queuedMessages, sendingID: selected.sendingQueuedID,
-                              waitingForConnection: !selected.loaded && !selected.queuePaused,
-                              paused: selected.queuePaused, canResume: isSelected && selected.loaded,
-                              remove: { model.removeQueuedMessage($0, in: chatKey.chat) },
-                              resume: { model.resumeQueue(in: chatKey.chat) })
+                FloatingWorkingControl(
+                    status: floatingStatus,
+                    queuedCount: selected.queuedMessages.count,
+                    showScrollToEnd: !pickerIsOpen && !viewport.follow.following,
+                    onRetryConnection: { Task { await model.reconnectNow() } },
+                    onOpenQueue: { showQueueSheet = true },
+                    onScrollToEnd: { viewport.jumpToLatest() }
+                )
+                .padding(.bottom, 8)
                 if let error = selected.steeringError, !selected.replyTimedOut {
                     Text(error)
                         .font(.footnote)
@@ -452,7 +534,8 @@ struct ChatScreen: View {
                         composerFocused = false
                         showUsage = true
                     } : nil,
-                    ready: selected.loaded || selected.hasDisplayHistory || model.canQueueWhileConnecting(in: chatKey.chat),
+                    ready: true,
+                    waitingForConnection: !selected.loaded,
                     canDictate: isSelected && selected.loaded,
                     canSubmit: canSubmit(in: chatKey.chat),
                     transcribe: dictationTranscriber,
@@ -470,7 +553,9 @@ struct ChatScreen: View {
     }
 
     private func visit() {
-        if chatActionsAvailable { workspace.visit(chatKey, title: title) }
+        if !landing && !couldNotOpen && isSelected && (chatState.loaded || chatState.hasDisplayHistory) {
+            workspace.visit(chatKey, title: title)
+        }
     }
 
     private struct BrowserHandoff: Identifiable {
@@ -524,18 +609,56 @@ struct ChatScreen: View {
         }
     }
 
+    private enum TranscriptBlock: Identifiable {
+        case entry(ChatEntry, position: Int)
+        case toolGroup(id: UUID, tools: [ToolActivity])
+
+        var id: UUID {
+            switch self {
+            case .entry(let entry, _): entry.id
+            case .toolGroup(let id, _): id
+            }
+        }
+    }
+
+    private func buildTranscriptBlocks(from entries: [ChatEntry]) -> (blocks: [TranscriptBlock], messageCount: Int) {
+        var blocks: [TranscriptBlock] = []
+        var messageCount = 0
+        var pendingToolID: UUID?
+        var pendingTools: [ToolActivity] = []
+
+        func flushTools() {
+            if let groupID = pendingToolID, !pendingTools.isEmpty {
+                blocks.append(.toolGroup(id: groupID, tools: pendingTools))
+            }
+            pendingToolID = nil
+            pendingTools.removeAll(keepingCapacity: true)
+        }
+
+        for entry in entries {
+            if case .tool(let activity) = entry.content {
+                if pendingToolID == nil { pendingToolID = entry.id }
+                pendingTools.append(activity)
+            } else {
+                flushTools()
+                if entry.isConversationMessage { messageCount += 1 }
+                blocks.append(.entry(entry, position: messageCount))
+            }
+        }
+        flushTools()
+        return (blocks, messageCount)
+    }
+
     private var transcript: some View {
         let chat = chatState
         let history = chat.displayTranscript
         let latestUserMessageID = history.latestUserMessageID
         let firstActiveOutputID = history.firstActiveOutputID
-        let entries = history.visibleEntries(showCompletedToolCalls: showsCompletedToolCalls)
+        let entries = history.visibleEntries(showCompletedToolCalls: true)
+        let built = buildTranscriptBlocks(from: entries)
+        let blocks = built.blocks
+        let messageCount = built.messageCount
         let calls = workspace.calls.records(in: chatKey)
-        var messageCount = 0
-        let positions = entries.map { entry in
-            if entry.isConversationMessage { messageCount += 1 }
-            return messageCount
-        }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
                 if chat.loaded && chat.transcript.entries.isEmpty && calls.isEmpty {
@@ -547,32 +670,46 @@ struct ChatScreen: View {
                         .accessibilityIdentifier("empty-chat")
                 }
                 ForEach(calls.filter { $0.anchor == .acpMessages(0) }) { ChatCallReceipt(record: $0) }
-                ForEach(Array(zip(entries, positions)), id: \.0.id) { entry, position in
-                    if entry.id == firstActiveOutputID, let startedAt = chat.turnStartedAt {
-                        WorkingTurnHeader(startedAt: startedAt)
-                    }
-                    switch entry.content {
-                    case .message(.user, let text):
-                        TranscriptUserMessage(text: text, photos: entry.photos,
-                                              receipt: entry.id == latestUserMessageID ? entry.receipt : nil,
-                                              timestamp: entry.timestamp)
-                    case .message(.assistant, let text):
-                        TranscriptAssistantMessage(
-                            text: text, photos: entry.photos,
-                            streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
-                                chat.transcript.latestAssistantEntryID == entry.id,
-                            imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
-                            openLink: { openURL($0) }, timestamp: entry.timestamp
+                ForEach(blocks) { block in
+                    switch block {
+                    case .toolGroup(let groupID, let tools):
+                        CollapsibleWorkLogGroup(
+                            tools: tools,
+                            isWorking: false,
+                            defaultExpanded: showsCompletedToolCalls
                         )
-                    case .tool(let activity):
-                        toolRow(activity)
-                    case .contextCompaction(let compaction):
-                        ContextCompactionLine(compaction: compaction)
-                    case .pairingReceipt(let name, let connected):
-                        AgentPairingReceipt(name: name, connected: connected)
-                    }
-                    if entry.isConversationMessage {
-                        ForEach(calls.filter { $0.anchor == .acpMessages(position) }) { ChatCallReceipt(record: $0) }
+                        .id("\(groupID.uuidString)-\(showsCompletedToolCalls)")
+                    case .entry(let entry, let position):
+                        if entry.id == firstActiveOutputID, let startedAt = chat.turnStartedAt {
+                            WorkingTurnHeader(startedAt: startedAt)
+                        }
+                        switch entry.content {
+                        case .message(.user, let text):
+                            TranscriptUserMessage(text: text, photos: entry.photos,
+                                                  receipt: entry.id == latestUserMessageID ? entry.receipt : nil,
+                                                  timestamp: entry.timestamp)
+                        case .message(.assistant, let text):
+                            TranscriptAssistantMessage(
+                                text: text, photos: entry.photos,
+                                streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
+                                    chat.transcript.latestAssistantEntryID == entry.id,
+                                imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
+                                openLink: { openURL($0) }, timestamp: entry.timestamp
+                            )
+                        case .tool(let activity):
+                            CollapsibleWorkLogGroup(
+                                tools: [activity],
+                                isWorking: false,
+                                defaultExpanded: showsCompletedToolCalls
+                            )
+                        case .contextCompaction(let compaction):
+                            ContextCompactionLine(compaction: compaction)
+                        case .pairingReceipt(let name, let connected):
+                            AgentPairingReceipt(name: name, connected: connected)
+                        }
+                        if entry.isConversationMessage {
+                            ForEach(calls.filter { $0.anchor == .acpMessages(position) }) { ChatCallReceipt(record: $0) }
+                        }
                     }
                 }
                 ForEach(calls.filter {
@@ -589,9 +726,59 @@ struct ChatScreen: View {
                     permissionCard(request)
                 }
                 if !chat.loading, let error = chat.error {
-                    Text(error).font(.footnote)
-                    if !chat.loaded {
-                        Button("Try again") { Task { await model.open(chatKey.chat) } }
+                    if chat.hasDisplayHistory {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(ChatTheme.muted)
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("Could not load conversation", systemImage: "wifi.slash")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ChatTheme.warning)
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(ChatTheme.muted)
+                            if !chat.loaded {
+                                Button("Try again") {
+                                    Task { await model.reconnectNow() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(ChatTheme.sidebarAccent)
+                                .foregroundStyle(ChatTheme.background)
+                            }
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(ChatTheme.warning.opacity(0.3), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                } else if !chat.loaded, !chat.loading, !landing, !chat.hasDisplayHistory, chat.permissions.isEmpty,
+                          case .offline = model.connectionPhase {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("Messages not cached", systemImage: "wifi.slash")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ChatTheme.ink)
+                        Text("Reconnect to load this conversation. You can still compose and queue a message below.")
+                            .font(.footnote)
+                            .foregroundStyle(ChatTheme.muted)
+                        Button("Retry connection") {
+                            Task { await model.reconnectNow() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(ChatTheme.sidebarAccent)
+                        .foregroundStyle(ChatTheme.background)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                            .allowsHitTesting(false)
                     }
                 }
                 if let notice = chat.notice {
@@ -603,51 +790,24 @@ struct ChatScreen: View {
                 if let compaction = chat.transcript.activeCompaction, !hasVisiblePairingRequest {
                     ContextCompactionLine(compaction: compaction)
                 } else if chat.working && !hasVisiblePairingRequest {
-                    let calls = chat.transcript.activeToolCalls
-                    let current = calls.last { $0.status == nil || $0.status == "in_progress" || $0.status == "pending" }
-                    LiveTurnActivity(
-                        currentTool: current.map { $0.title ?? "Tool call" },
-                        hasActivity: !calls.isEmpty
-                    ) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(calls, id: \.id) { toolRow($0) }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                    CollapsibleWorkLogGroup(
+                        tools: chat.transcript.activeToolCalls,
+                        isWorking: true
+                    )
                 }
             }
             .transcriptColumn()
         }
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("chat-transcript")
-        .transcriptViewport($viewport, chat: chatKey, composerFocused: composerFocused, showsJumpToLatest: !pickerIsOpen)
+        .transcriptViewport($viewport, chat: chatKey, composerFocused: composerFocused,
+                            showsJumpToLatest: !pickerIsOpen, showsBuiltInJumpToLatest: false)
         .transcriptTimestampReveal()
     }
 
     private var transcriptEndsWithRunningTool: Bool {
         guard let entry = chatState.transcript.entries.last, case .tool(let tool) = entry.content else { return false }
         return tool.status == "in_progress"
-    }
-
-    private func toolRow(_ activity: ToolActivity) -> some View {
-        let status = switch activity.status {
-        case "pending": "Queued"
-        case "in_progress": "Running"
-        case "completed": "Done"
-        case "failed": "Stopped"
-        default: activity.status ?? "Updated"
-        }
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: activity.status == "completed" ? "checkmark" : "terminal")
-                .accessibilityHidden(true)
-            Text(activity.title ?? "Tool").fontWeight(.medium)
-            Text("·").accessibilityHidden(true)
-            Text(status)
-        }
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("chat-tool-call")
     }
 
     @ViewBuilder
@@ -721,47 +881,273 @@ struct ChatScreen: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(spacing: 8))
         let shape = RoundedRectangle(cornerRadius: 14)
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 10) {
             Label("Approval requested", systemImage: "lock.shield.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(ChatTheme.attention)
-            Text(request.title).font(.subheadline).foregroundStyle(.secondary)
+            Text(request.title).font(.subheadline).foregroundStyle(ChatTheme.ink)
             actions {
                 ForEach(request.options.filter { ["allow_once", "reject_once"].contains($0.kind) }) { option in
-                    Button(option.name) { Task { await model.answer(request, optionID: option.id) } }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("approval-\(option.kind)")
+                    if option.kind == "allow_once" {
+                        Button(option.name) { Task { await model.answer(request, optionID: option.id) } }
+                            .buttonStyle(.borderedProminent)
+                            .tint(ChatTheme.sidebarAccent)
+                            .foregroundStyle(ChatTheme.background)
+                            .accessibilityIdentifier("approval-\(option.kind)")
+                    } else {
+                        Button(option.name) { Task { await model.answer(request, optionID: option.id) } }
+                            .buttonStyle(.bordered)
+                            .tint(ChatTheme.ink)
+                            .accessibilityIdentifier("approval-\(option.kind)")
+                    }
                 }
                 if !request.options.contains(where: { $0.kind == "reject_once" }) {
                     Button("Cancel request") { Task { await model.answer(request, optionID: nil) } }
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ChatTheme.muted)
                 }
             }
-            .font(.subheadline)
+            .font(.subheadline.weight(.medium))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background(ChatTheme.surface, in: shape)
-        .overlay { shape.strokeBorder(ChatTheme.border, lineWidth: 0.5) }
+        .overlay { shape.strokeBorder(ChatTheme.attention.opacity(0.35), lineWidth: 0.75) }
         .disabled(model.selected.stopping)
     }
 
     private func browserRequestCard(_ request: PermissionRequest, remote: RemoteProfile, credential: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let shape = RoundedRectangle(cornerRadius: 14)
+        return VStack(alignment: .leading, spacing: 10) {
             Label("Browser handoff", systemImage: "macwindow")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(ChatTheme.attention)
-            Text(request.title).font(.subheadline).foregroundStyle(.secondary)
-            Button("Open Hermes browser") { openBrowser(remote, credential: credential, request: request) }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("hermes-browser-request")
-            Button("Skip", role: .cancel) { Task { await model.answer(request, optionID: "skip") } }
-                .font(.subheadline)
+            Text(request.title).font(.subheadline).foregroundStyle(ChatTheme.ink)
+            HStack(spacing: 8) {
+                Button("Open Hermes browser") { openBrowser(remote, credential: credential, request: request) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ChatTheme.sidebarAccent)
+                    .foregroundStyle(ChatTheme.background)
+                    .accessibilityIdentifier("hermes-browser-request")
+                Button("Skip", role: .cancel) { Task { await model.answer(request, optionID: "skip") } }
+                    .buttonStyle(.bordered)
+                    .tint(ChatTheme.ink)
+            }
+            .font(.subheadline.weight(.medium))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .background(ChatTheme.surface, in: shape)
+        .overlay { shape.strokeBorder(ChatTheme.attention.opacity(0.35), lineWidth: 0.75) }
         .disabled(model.selected.stopping)
     }
 
+}
+
+private struct ChatQueueSheet: View {
+    let model: AgentChatModel
+    let sessionID: String
+    let isSelected: Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var hadMessages = false
+    @State private var steeringID: UUID?
+
+    private var chat: AgentChatModel.ChatState { model.state(for: sessionID) }
+    private var messages: [QueuedChatMessage] { chat.queuedMessages }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if messages.isEmpty {
+                    ContentUnavailableView(
+                        "No queued messages",
+                        systemImage: "text.append",
+                        description: Text("Messages sent while the agent is busy or connecting will appear here.")
+                    )
+                    .foregroundStyle(ChatTheme.muted)
+                } else {
+                    List {
+                        if !chat.loaded {
+                            Section {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(ChatTheme.attention)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Waiting for connection")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(ChatTheme.ink)
+                                        Text("Queued messages send automatically once connected.")
+                                            .font(.caption)
+                                            .foregroundStyle(ChatTheme.muted)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button("Retry") {
+                                        Task { await model.reconnectNow() }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(ChatTheme.sidebarAccent)
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("queue-retry-connection")
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .listRowBackground(ChatTheme.surface)
+                        } else if chat.queuePaused {
+                            Section {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Queue paused")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(ChatTheme.ink)
+                                        Text("Resume to continue delivering queued messages.")
+                                            .font(.caption)
+                                            .foregroundStyle(ChatTheme.muted)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button {
+                                        model.resumeQueue(in: sessionID)
+                                    } label: {
+                                        Text("Resume")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(ChatTheme.background)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(ChatTheme.sidebarAccent, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!isSelected)
+                                    .accessibilityIdentifier("queue-resume-button")
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .listRowBackground(ChatTheme.surface)
+                        }
+
+                        Section {
+                            ForEach(messages) { message in
+                                queueRow(message)
+                                    .listRowBackground(ChatTheme.surface)
+                                    .listRowSeparatorTint(ChatTheme.sidebarDivider)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        if chat.sendingQueuedID != message.id && steeringID != message.id {
+                                            Button(role: .destructive) {
+                                                model.removeQueuedMessage(message.id, in: sessionID)
+                                            } label: {
+                                                Label("Remove", systemImage: "trash")
+                                            }
+                                        }
+                                    }
+                            }
+                        } header: {
+                            Text(messages.count == 1 ? "1 message waiting" : "\(messages.count) messages waiting")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ChatTheme.muted)
+                                .textCase(nil)
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .background(ChatTheme.background.ignoresSafeArea())
+            .navigationTitle("Queued")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(ChatTheme.background)
+        .accessibilityIdentifier("chat-queue-sheet")
+        .onAppear {
+            if !messages.isEmpty { hadMessages = true }
+        }
+        .onChange(of: messages.count) { _, count in
+            if count > 0 {
+                hadMessages = true
+            } else if hadMessages {
+                dismiss()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queueRow(_ message: QueuedChatMessage) -> some View {
+        let isSending = chat.sendingQueuedID == message.id || steeringID == message.id
+        let canSendNow = isSelected && chat.loaded && !isSending && chat.sendingQueuedID == nil && steeringID == nil &&
+            (chat.queuePaused || !chat.working || (chat.canSteer && message.attachments.isEmpty))
+
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(message.displayText.isEmpty ? "Queued attachment" : message.displayText)
+                    .font(.subheadline)
+                    .foregroundStyle(ChatTheme.ink)
+                    .lineLimit(3)
+                if !message.attachments.isEmpty {
+                    Label(
+                        message.attachments.count == 1 ? "1 attachment" : "\(message.attachments.count) attachments",
+                        systemImage: "paperclip"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(ChatTheme.muted)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isSending {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(ChatTheme.sidebarAccent)
+            } else {
+                if canSendNow {
+                    Button {
+                        sendNow(message)
+                    } label: {
+                        Label("Send now", systemImage: "arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ChatTheme.background)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(ChatTheme.sidebarAccent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("queue-send-now-\(message.id.uuidString)")
+                }
+                Button(role: .destructive) {
+                    model.removeQueuedMessage(message.id, in: sessionID)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(ChatTheme.muted)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove queued message")
+                .accessibilityIdentifier("queue-remove-\(message.id.uuidString)")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func sendNow(_ message: QueuedChatMessage) {
+        if chat.queuePaused || !chat.working {
+            model.resumeQueue(in: sessionID)
+            return
+        }
+        guard chat.canSteer, message.attachments.isEmpty else { return }
+        steeringID = message.id
+        Task {
+            let sent = await model.steer(message.text, in: sessionID)
+            if sent {
+                model.removeQueuedMessage(message.id, in: sessionID)
+            }
+            steeringID = nil
+        }
+    }
 }

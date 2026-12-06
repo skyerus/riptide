@@ -3,9 +3,33 @@ import RiptideCore
 import SwiftUI
 
 enum WorkspaceTab: Hashable {
-    case inbox
+    case threads
     case agents
     case groups
+    case settings
+
+    static let inbox: WorkspaceTab = .threads
+}
+
+struct WorkspaceThreadItem: Identifiable, Equatable {
+    enum Shelf: Equatable { case attention, working, pinned, active, settled }
+
+    let id: WorkspaceChatID
+    let title: String
+    let agentName: String
+    let agentSymbol: String
+    let agentConnector: String
+    let isMainChat: Bool
+    let preview: String?
+    let lastActivityAt: Date?
+    let status: ThreadStatusPill.Kind?
+    let connectionStatus: HeaderConnectionStatus
+    let isPinned: Bool
+    let isSettled: Bool
+    let hasUnread: Bool
+    let queuedCount: Int
+    let attentionReason: AttentionReason?
+    let shelf: Shelf
 }
 
 struct WorkspaceRoute: Hashable {
@@ -104,10 +128,12 @@ final class WorkspaceState {
     var groupFixtures: [String: HermesGroupsClient] = [:]
     #endif
     var path: [WorkspaceRoute] = []
-    private(set) var sidebarTab: WorkspaceTab = .inbox
+    private(set) var sidebarTab: WorkspaceTab = .threads
     private(set) var inboxReset = 0
     var showingSwitcher = false
     var showingAlerts = false
+    var showingNewThread = false
+    var newThreadInitialWorkspaceID: String? = nil
     var sidebarRequested: WorkspaceTab?
     var alertsRequested = false
     private(set) var visibleChat: WorkspaceChatID? {
@@ -119,6 +145,8 @@ final class WorkspaceState {
     }
     private(set) var recent: [WorkspaceVisit]
     private(set) var favorites: [String]
+    private var pinnedThreads: [WorkspaceChatID]
+    private var settledThreads: Set<WorkspaceChatID>
     private(set) var demoPins: [String]
     private(set) var showDemoAgents: Bool
     private var savedAttention: [WorkspaceAttention]
@@ -149,6 +177,9 @@ final class WorkspaceState {
     private var seenACPCompletions: [WorkspaceChatID: Date] = [:]
     private var reportedCodexCompletion: [WorkspaceChatID: Date] = [:]
     @ObservationIgnored private var attemptedMainChatPreload = false
+    @ObservationIgnored private var backgroundedAt: Date?
+    @ObservationIgnored private var reachabilityMonitor: NetworkReachabilityMonitor?
+    @ObservationIgnored private var reachabilityTask: Task<Void, Never>?
     private(set) var sceneIsActive = true
     private(set) var observedApprovals = Set<WorkspaceAttention.ID>()
 
@@ -175,12 +206,22 @@ final class WorkspaceState {
                                                    from: defaults.data(forKey: "workspace.attention") ?? Data())) ?? []
         readRelayReplies = defaults.stringArray(forKey: "workspace.relay-read") ?? []
         favorites = defaults.stringArray(forKey: "workspace.favorites") ?? []
+        pinnedThreads = (try? JSONDecoder().decode([WorkspaceChatID].self,
+                                                   from: defaults.data(forKey: "workspace.pinned-threads") ?? Data())) ?? []
+        let storedSettled = (try? JSONDecoder().decode([WorkspaceChatID].self,
+                                                       from: defaults.data(forKey: "workspace.settled-threads") ?? Data())) ?? []
+        settledThreads = Set(storedSettled)
         codexMainChats = defaults.dictionary(forKey: "workspace.codex-main-chats") as? [String: String] ?? [:]
         let availableDemos = Set(roster.map(\.target.id))
         let storedPins = (try? JSONDecoder().decode([String].self, from: defaults.data(forKey: "roster.pinned") ?? Data()))
             ?? Array(roster.prefix(4).map(\.target.id))
         demoPins = storedPins.filter(availableDemos.contains)
         showDemoAgents = defaults.bool(forKey: "roster.show-demos")
+    }
+
+    deinit {
+        reachabilityTask?.cancel()
+        reachabilityMonitor?.stop()
     }
 
     var needsFirstAgent: Bool {
@@ -304,6 +345,436 @@ final class WorkspaceState {
     }
 
     var inboxRows: [WorkspaceAttention] { WorkspaceAttention.onePerChat(inbox) }
+
+    var needsAttentionCount: Int {
+        inboxRows.count { $0.reason == .approval || $0.reason == .input || $0.reason == .reply }
+    }
+
+    var lastOpenedChat: WorkspaceVisit? {
+        recent.first(where: { agent($0.id.workspace) != nil })
+    }
+
+    var connectionStatus: HeaderConnectionStatus {
+        let phases = remotes.profiles
+            .filter { $0.kind != .retiredCodex && $0.kind.chatProtocol == .acpV1 }
+            .compactMap { remoteModels[$0.id.uuidString]?.connectionPhase }
+        guard !phases.isEmpty else { return .connected }
+        if phases.contains(where: {
+            if case .reconnecting = $0 { return true }
+            return false
+        }) {
+            return .reconnecting
+        }
+        if phases.contains(.connecting) {
+            return .connecting
+        }
+        for phase in phases {
+            if case .offline(let reason) = phase {
+                return .offline(reason)
+            }
+        }
+        return .connected
+    }
+
+    func connectionStatus(for workspaceID: String) -> HeaderConnectionStatus {
+        guard let model = remoteModels[workspaceID] else { return .connected }
+        return Self.headerConnectionStatus(for: model.connectionPhase)
+    }
+
+    private static func headerConnectionStatus(for phase: ConnectionPhase) -> HeaderConnectionStatus {
+        switch phase {
+        case .idle, .connected:
+            .connected
+        case .connecting:
+            .connecting
+        case .reconnecting:
+            .reconnecting
+        case .offline(let reason):
+            .offline(reason)
+        }
+    }
+
+    func presentNewThread(workspaceID: String? = nil) {
+        newThreadInitialWorkspaceID = workspaceID
+            ?? path.last?.workspace
+            ?? lastOpenedChat?.id.workspace
+            ?? recent.first?.id.workspace
+            ?? rosterAgents().first?.id
+        showingNewThread = true
+    }
+
+    func isPinnedThread(_ chat: WorkspaceChatID) -> Bool {
+        pinnedThreads.contains(chat)
+    }
+
+    func togglePinnedThread(_ chat: WorkspaceChatID) {
+        if let index = pinnedThreads.firstIndex(of: chat) {
+            pinnedThreads.remove(at: index)
+        } else {
+            pinnedThreads.insert(chat, at: 0)
+            if settledThreads.remove(chat) != nil {
+                persistSettledThreads()
+            }
+        }
+        persistPinnedThreads()
+    }
+
+    func isSettledThread(_ chat: WorkspaceChatID) -> Bool {
+        settledThreads.contains(chat)
+    }
+
+    func setSettledThread(_ chat: WorkspaceChatID, settled: Bool) {
+        if settled {
+            let inserted = settledThreads.insert(chat).inserted
+            if inserted { persistSettledThreads() }
+            clear(chat, reason: .reply)
+            clear(chat, reason: .followUp)
+        } else if settledThreads.remove(chat) != nil {
+            persistSettledThreads()
+        }
+    }
+
+    func toggleSettledThread(_ chat: WorkspaceChatID) {
+        setSettledThread(chat, settled: !isSettledThread(chat))
+    }
+
+    func warmAllWorkspaces() {
+        startReachabilityMonitorIfNeeded()
+        let profiles = remotes.profiles.filter { $0.kind != .retiredCodex && $0.kind.chatProtocol == .acpV1 }
+        for profile in profiles {
+            guard let bearer = remotes.bearer(for: profile),
+                  let model = configuredModel(profile, bearer: bearer) else { continue }
+            model.setSceneActive(sceneIsActive)
+            switch model.connectionPhase {
+            case .connected, .connecting:
+                continue
+            case .idle, .reconnecting, .offline:
+                Task { await model.warmUp() }
+            }
+        }
+    }
+
+    func handleSceneActiveChanged(_ active: Bool) {
+        if !active {
+            if backgroundedAt == nil { backgroundedAt = .now }
+            setSceneActive(false)
+            return
+        }
+        setSceneActive(true)
+        startReachabilityMonitorIfNeeded()
+        guard let since = backgroundedAt else {
+            warmAllWorkspaces()
+            return
+        }
+        backgroundedAt = nil
+        for profile in remotes.profiles where profile.kind != .retiredCodex && profile.kind.chatProtocol == .acpV1 {
+            if remoteModels[profile.id.uuidString] == nil,
+               let bearer = remotes.bearer(for: profile),
+               let model = configuredModel(profile, bearer: bearer) {
+                model.setSceneActive(true)
+            }
+        }
+        guard let wakeup = AppWakeupKind.classify(backgroundedAt: since) else { return }
+        for model in remoteModels.values {
+            Task { await model.handleForegroundWakeup(wakeup) }
+        }
+    }
+
+    func reconnectAllWorkspaces() {
+        startReachabilityMonitorIfNeeded()
+        let profiles = remotes.profiles.filter { $0.kind != .retiredCodex && $0.kind.chatProtocol == .acpV1 }
+        for profile in profiles {
+            let id = profile.id.uuidString
+            if let model = remoteModels[id] {
+                model.setSceneActive(sceneIsActive)
+                Task { await model.reconnectNow() }
+            } else if let bearer = remotes.bearer(for: profile),
+                      let model = configuredModel(profile, bearer: bearer) {
+                model.setSceneActive(sceneIsActive)
+                Task { await model.warmUp() }
+            }
+        }
+    }
+
+    func reconnectWorkspace(_ workspaceID: String) {
+        startReachabilityMonitorIfNeeded()
+        if let model = remoteModels[workspaceID] {
+            model.setSceneActive(sceneIsActive)
+            Task { await model.reconnectNow() }
+        } else if let profile = profile(workspaceID),
+                  profile.kind != .retiredCodex,
+                  profile.kind.chatProtocol == .acpV1,
+                  let bearer = remotes.bearer(for: profile),
+                  let model = configuredModel(profile, bearer: bearer) {
+            model.setSceneActive(sceneIsActive)
+            Task { await model.warmUp() }
+        }
+    }
+
+    func createAndOpenThread(in workspaceID: String, initialPrompt: String?, useMainChat: Bool) async -> Bool {
+        let trimmedPrompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptToSend = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt : nil
+
+        if useMainChat {
+            guard agent(workspaceID) != nil else { return false }
+            openMainChat(workspaceID)
+            if let prompt = promptToSend, let model = agentChatModel(for: workspaceID) {
+                let mainID = model.target.mainSessionID
+                model.selectMain()
+                if !model.isLoaded(mainID) && profile(workspaceID) == nil {
+                    await model.showMain()
+                }
+                if !model.submit(prompt) && !model.enqueue(prompt, in: mainID) {
+                    drafts[WorkspaceChatID(workspace: workspaceID, chat: mainID)] = prompt
+                }
+            }
+            return true
+        }
+
+        guard let model = agentChatModel(for: workspaceID) else { return false }
+        let isOpenClaw = profile(workspaceID)?.kind == .openClaw
+        guard let chatID = await model.createSideChat(openClaw: isOpenClaw) else { return false }
+        open(workspaceID, chat: chatID)
+        if let prompt = promptToSend {
+            await model.open(chatID)
+            if !model.submit(prompt) && !model.enqueue(prompt, in: chatID) {
+                drafts[WorkspaceChatID(workspace: workspaceID, chat: chatID)] = prompt
+            }
+        }
+        return true
+    }
+
+    func clearLocalCaches() {
+        WorkspaceSnapshotCache.clearAllCaches()
+        for profile in remotes.profiles {
+            ChatHistoryCache(workspace: profile.id.uuidString).removeWorkspace()
+        }
+    }
+
+    func totalLocalCacheBytes() -> Int64 {
+        WorkspaceSnapshotCache.totalCacheBytes()
+    }
+
+    func cachedThreadCount() -> Int {
+        WorkspaceSnapshotCache.cachedChatCount()
+    }
+
+    var threadItems: [WorkspaceThreadItem] {
+        let visibleAgents = rosterAgents().filter { $0.id != WorkspaceRoute.codexConnector.workspace }
+        let agentByID = Dictionary(uniqueKeysWithValues: visibleAgents.map { ($0.id, $0) })
+        let modelsByID = Dictionary(uniqueKeysWithValues: models.map { ($0.target.id, $0) })
+        let attentionByChat = Dictionary(uniqueKeysWithValues: inboxRows.map { ($0.chat, $0) })
+        let recentByChat = Dictionary(uniqueKeysWithValues: recent.map { ($0.id, $0) })
+        let recentOrder = Dictionary(uniqueKeysWithValues: recent.enumerated().map { ($0.element.id, $0.offset) })
+
+        var orderedChatIDs: [WorkspaceChatID] = []
+        var seenChats = Set<WorkspaceChatID>()
+        func addChat(_ id: WorkspaceChatID) {
+            guard agentByID[id.workspace] != nil, !isCodexArchived(id), seenChats.insert(id).inserted else { return }
+            orderedChatIDs.append(id)
+        }
+
+        // Always include each visible agent's Main Chat.
+        for agent in visibleAgents {
+            if let mainID = mainChatID(for: agent.id) {
+                addChat(WorkspaceChatID(workspace: agent.id, chat: mainID))
+            }
+        }
+        // Include all known/cached ACP sessions.
+        for model in models where agentByID[model.target.id] != nil {
+            for session in model.sessions {
+                addChat(WorkspaceChatID(workspace: model.target.id, chat: session.id))
+            }
+        }
+        // Include all recent chats.
+        for visit in recent {
+            addChat(visit.id)
+        }
+        // Include all inbox attention chats.
+        for row in inboxRows {
+            addChat(row.chat)
+        }
+        // Include all Codex chats.
+        for (workspaceID, chats) in codexChats where agentByID[workspaceID] != nil {
+            for chat in chats {
+                addChat(WorkspaceChatID(workspace: workspaceID, chat: chat.id))
+            }
+        }
+
+        var items: [WorkspaceThreadItem] = []
+        items.reserveCapacity(orderedChatIDs.count)
+
+        for chatID in orderedChatIDs {
+            guard let agent = agentByID[chatID.workspace] else { continue }
+            let model = modelsByID[agent.id]
+            let chatState = model?.state(for: chatID.chat)
+            let codexSummary = codexChatSummary(for: chatID)
+            let attention = attentionByChat[chatID]
+            let isMain = isMainChat(chatID)
+
+            let title: String
+            if isMain {
+                title = "Main Chat"
+            } else {
+                title = codexSummary?.title
+                    ?? model?.sessions.first(where: { $0.id == chatID.chat })?.title
+                    ?? recentByChat[chatID]?.title
+                    ?? attention?.title
+                    ?? model?.title(for: chatID.chat)
+                    ?? "Untitled chat"
+            }
+
+            let modelActivity = model?.lastActivityDate(for: chatID.chat)
+            let lastActivityAt = [modelActivity, codexSummary?.updatedAt, attention?.date]
+                .compactMap(\.self)
+                .max()
+
+            let modelPreview = model?.cachedPreview(for: chatID.chat)
+            let preview: String?
+            if let attention, attention.reason == .reply,
+               attention.notificationBody != attention.reason.title,
+               modelPreview == nil || attention.date > (modelActivity ?? .distantPast) {
+                preview = attention.notificationBody
+            } else if let modelPreview {
+                preview = modelPreview
+            } else if let attention {
+                preview = attention.notificationBody
+            } else {
+                preview = nil
+            }
+
+            let connStatus = connectionStatus(for: agent.id)
+            let isPinned = isPinnedThread(chatID)
+            let isSettled = isSettledThread(chatID)
+            let hasUnread = attention?.reason == .reply
+            let queuedCount = chatState?.queuedMessages.count ?? 0
+
+            let hasApproval = attention?.reason == .approval
+                || chatState?.permissions.isEmpty == false
+                || codexSummary?.status == .approval
+            let needsInput = attention?.reason == .input
+                || codexSummary?.status == .input
+            let isWorking = chatState?.working == true
+                || runningCodexChats.contains(chatID)
+                || codexSummary?.status == .active
+            let isLoaded = chatState?.loaded == true || (model == nil && agent.connector == "Demo")
+
+            let status: ThreadStatusPill.Kind?
+            if hasApproval {
+                status = .approval
+            } else if needsInput {
+                status = .input
+            } else if isWorking {
+                status = .working(chatState?.turnStartedAt)
+            } else if queuedCount > 0 {
+                status = .queued(queuedCount)
+            } else if !isLoaded {
+                switch connStatus {
+                case .connecting: status = .connecting
+                case .reconnecting: status = .reconnecting
+                case .offline: status = .offline
+                case .connected: status = hasUnread ? .done : nil
+                }
+            } else if hasUnread {
+                status = .done
+            } else {
+                status = nil
+            }
+
+            let hasFollowUpOrUnread = (attention?.reason == .followUp || hasUnread) && !isSettled
+            let shelf: WorkspaceThreadItem.Shelf
+            if hasApproval || needsInput || hasFollowUpOrUnread {
+                shelf = .attention
+            } else if isWorking {
+                shelf = .working
+            } else if isPinned && !isSettled {
+                shelf = .pinned
+            } else if isSettled {
+                shelf = .settled
+            } else {
+                shelf = .active
+            }
+
+            items.append(WorkspaceThreadItem(
+                id: chatID,
+                title: title,
+                agentName: agent.name,
+                agentSymbol: agent.symbol,
+                agentConnector: agent.connector,
+                isMainChat: isMain,
+                preview: preview,
+                lastActivityAt: lastActivityAt,
+                status: status,
+                connectionStatus: connStatus,
+                isPinned: isPinned,
+                isSettled: isSettled,
+                hasUnread: hasUnread,
+                queuedCount: queuedCount,
+                attentionReason: attention?.reason,
+                shelf: shelf
+            ))
+        }
+
+        items.sort { lhs, rhs in
+            let leftRank = Self.shelfSortRank(lhs.shelf)
+            let rightRank = Self.shelfSortRank(rhs.shelf)
+            if leftRank != rightRank { return leftRank < rightRank }
+
+            let leftDate = lhs.lastActivityAt ?? .distantPast
+            let rightDate = rhs.lastActivityAt ?? .distantPast
+            if leftDate != rightDate { return leftDate > rightDate }
+
+            let leftVisit = recentOrder[lhs.id] ?? Int.max
+            let rightVisit = recentOrder[rhs.id] ?? Int.max
+            if leftVisit != rightVisit { return leftVisit < rightVisit }
+
+            if lhs.agentName != rhs.agentName {
+                return lhs.agentName.localizedStandardCompare(rhs.agentName) == .orderedAscending
+            }
+            if lhs.isMainChat != rhs.isMainChat { return lhs.isMainChat }
+            if lhs.title != rhs.title {
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
+            if lhs.id.workspace != rhs.id.workspace { return lhs.id.workspace < rhs.id.workspace }
+            return lhs.id.chat < rhs.id.chat
+        }
+
+        return items
+    }
+
+    private static func shelfSortRank(_ shelf: WorkspaceThreadItem.Shelf) -> Int {
+        switch shelf {
+        case .attention: 0
+        case .working: 1
+        case .pinned: 2
+        case .active: 3
+        case .settled: 4
+        }
+    }
+
+    private func startReachabilityMonitorIfNeeded() {
+        guard reachabilityMonitor == nil else { return }
+        let monitor = NetworkReachabilityMonitor()
+        reachabilityMonitor = monitor
+        monitor.start()
+        reachabilityTask = Task { [weak self] in
+            for await _ in monitor.restoredEvents {
+                guard let self, !Task.isCancelled else { break }
+                await self.handleNetworkRestored()
+            }
+        }
+    }
+
+    private func handleNetworkRestored() async {
+        let activeModels = Array(remoteModels.values)
+        await withTaskGroup(of: Void.self) { group in
+            for model in activeModels {
+                group.addTask {
+                    await model.handleNetworkRestored()
+                }
+            }
+        }
+    }
 
     var liveChats: [WorkspaceVisit] {
         var locations = runningCodexChats
@@ -586,6 +1057,14 @@ final class WorkspaceState {
         relayedInbox = entries
         clearedRelayEvents.formIntersection(entries.map(\.receipt))
         if sceneIsActive, let visibleChat { acknowledgeRelayReply(visibleChat) }
+        for entry in entries where agent(entry.workspace) != nil
+            && !readRelayReplies.contains(entry.receipt)
+            && !clearedRelayEvents.contains(entry.receipt)
+            && (entry.reason == .approval || entry.reason == .input || entry.reason == .reply) {
+            if isSettledThread(entry.locator) {
+                setSettledThread(entry.locator, settled: false)
+            }
+        }
     }
 
     func expireRelayInbox(now: Date = .now) {
@@ -597,8 +1076,9 @@ final class WorkspaceState {
         if let existing = remoteModels[id] { return existing }
         guard let main = profile.mainSessionID else { return nil }
         let target = AgentTarget(id: id, name: profile.name, mainSessionID: main, cwd: profile.workspace)
-        let cache = profile.kind == .hermes && profile.sshHostFingerprint != nil ? ChatHistoryCache(workspace: id) : nil
-        let model = AgentChatModel(target: target, historyCache: cache, recentSideChats: { [weak self] in
+        let historyCache = profile.kind == .hermes && profile.sshHostFingerprint != nil ? ChatHistoryCache(workspace: id) : nil
+        let snapshotCache = WorkspaceSnapshotCache(workspace: id)
+        let model = AgentChatModel(target: target, historyCache: historyCache, snapshotCache: snapshotCache, recentSideChats: { [weak self] in
             self?.recent.filter { $0.id.workspace == id && $0.id.chat != main }.map { ($0.id.chat, $0.title) } ?? []
         }, connect: { [remotes, avatars] in
             profile.makeACPClient(credential: bearer, onDisplayName: { [weak remotes] name in
@@ -608,6 +1088,7 @@ final class WorkspaceState {
                 await avatars?.applyProfilePhoto(data, revision: revision, for: id)
             }) ?? ACPClient(transport: UnavailableWorkspaceTransport())
         })
+        model.setSceneActive(sceneIsActive)
         remoteModels[id] = model
         return model
     }
@@ -766,6 +1247,9 @@ final class WorkspaceState {
             persistRecent()
         }
         clear(chat, reason: .reply)
+        if isSettledThread(chat) {
+            setSettledThread(chat, settled: false)
+        }
     }
 
     func leave(_ chat: WorkspaceChatID) {
@@ -775,6 +1259,7 @@ final class WorkspaceState {
     func setSceneActive(_ active: Bool) {
         sceneIsActive = active
         if let current = visibleChat?.workspace { remoteModels[current]?.setConnectionInUse(active) }
+        for model in remoteModels.values { model.setSceneActive(active) }
     }
 
     func isFollowing(_ chat: WorkspaceChatID) -> Bool {
@@ -805,6 +1290,13 @@ final class WorkspaceState {
             model.disconnect()
             model.removeCachedHistory()
         } else { ChatHistoryCache(workspace: workspaceID).removeWorkspace() }
+        WorkspaceSnapshotCache(workspace: workspaceID).removeWorkspace()
+        let pinnedCount = pinnedThreads.count
+        pinnedThreads.removeAll { $0.workspace == workspaceID }
+        if pinnedThreads.count != pinnedCount { persistPinnedThreads() }
+        let settledCount = settledThreads.count
+        settledThreads = settledThreads.filter { $0.workspace != workspaceID }
+        if settledThreads.count != settledCount { persistSettledThreads() }
         try? avatars.removePhoto(for: workspaceID)
         if path.contains(where: { $0.workspace == workspaceID }) { showSidebar(.agents) }
         for key in codexRecency.filter({ $0.workspace == workspaceID }) {
@@ -971,7 +1463,11 @@ final class WorkspaceState {
         let snapshot = approvalIDs
         let added = snapshot.subtracting(observedApprovals)
         observedApprovals = snapshot
-        return inbox.filter { added.contains($0.id) }
+        let newItems = inbox.filter { added.contains($0.id) }
+        for entry in newItems where isSettledThread(entry.chat) {
+            setSettledThread(entry.chat, settled: false)
+        }
+        return newItems
     }
 
     private func codexCompleted(_ chat: WorkspaceChatID, title: String, reply: String) -> WorkspaceAttention? {
@@ -1045,6 +1541,9 @@ final class WorkspaceState {
               !(sceneIsActive && visibleChat == chat && !showingSwitcher && !showingAlerts) else { return nil }
         let entry = WorkspaceAttention(chat: chat, title: String(title.prefix(180)), reason: .reply, date: date,
                                        replyText: reply)
+        if isSettledThread(chat) {
+            setSettledThread(chat, settled: false)
+        }
         store(entry)
         return entry
     }
@@ -1064,6 +1563,14 @@ final class WorkspaceState {
 
     private func persistAttention() {
         if let data = try? JSONEncoder().encode(savedAttention) { defaults.set(data, forKey: "workspace.attention") }
+    }
+
+    private func persistPinnedThreads() {
+        if let data = try? JSONEncoder().encode(pinnedThreads) { defaults.set(data, forKey: "workspace.pinned-threads") }
+    }
+
+    private func persistSettledThreads() {
+        if let data = try? JSONEncoder().encode(Array(settledThreads)) { defaults.set(data, forKey: "workspace.settled-threads") }
     }
 
     private func acknowledgeRelayReply(_ chat: WorkspaceChatID) {

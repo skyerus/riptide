@@ -141,6 +141,49 @@ public actor ACPClient {
 
     deinit { reader?.cancel(); emit.finish() }
 
+    public func warmInitialize() async throws {
+        _ = try await initialize()
+    }
+
+    public func probeLiveness(timeout: Duration = .seconds(3)) async -> Bool {
+        guard !disconnected else { return false }
+        let wasInitialized = initialization != nil
+        let capabilities: JSON
+        do {
+            capabilities = try await withProbeTimeout(timeout) {
+                try await self.initialize()
+            }
+        } catch {
+            return false
+        }
+        // If initialize() itself just completed a live round-trip on this call, the socket is alive.
+        if !wasInitialized {
+            return !disconnected
+        }
+        let method: String
+        if case .object? = capabilities["sessionCapabilities"]?["list"] {
+            method = "session/list"
+        } else {
+            method = "_riptide/ping"
+        }
+        do {
+            _ = try await call(method, [:], timeout: timeout, timeoutError: ProbeTimeoutError())
+            return !disconnected
+        } catch is ProbeTimeoutError {
+            return false
+        } catch ACPError.disconnected, ACPError.fastResumeDisconnected {
+            return false
+        } catch is CancellationError {
+            return false
+        } catch ACPError.methodUnavailable, ACPError.sessionListUnavailable,
+                ACPError.invalidParameters, ACPError.rejected, ACPError.malformedResponse {
+            // Receiving a JSON-RPC error from the peer proves the transport is alive.
+            return !disconnected
+        } catch {
+            return false
+        }
+    }
+
     public func canLoadSessions() async throws -> Bool {
         try await initialize()["loadSession"] == .boolean(true)
     }
@@ -565,17 +608,41 @@ public actor ACPClient {
         return try await handshake.value
     }
 
+    private struct ProbeTimeoutError: Error {}
+
+    private func withProbeTimeout<T: Sendable>(
+        _ timeout: Duration,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                try await operation()
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw ProbeTimeoutError()
+            }
+            guard let first = try await group.next() else {
+                throw ProbeTimeoutError()
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
     private func call(_ method: String, _ params: JSON,
+                      timeout: Duration = .seconds(25),
+                      timeoutError: (any Error)? = nil,
                       onWritten: (@Sendable () async -> Void)? = nil) async throws -> JSON {
         try Task.checkCancellation()
         guard !disconnected else { throw ACPError.disconnected }
         nextID += 1
         let id = JSON.integer(nextID)
-        let timeout: Task<Void, Never>? = method == "session/prompt" ? nil : Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(25)) } catch { return }
-            await self?.fail(id, error: ACPError.rejected("The agent did not respond in time."))
+        let timeoutTask: Task<Void, Never>? = method == "session/prompt" ? nil : Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            await self?.fail(id, error: timeoutError ?? ACPError.rejected("The agent did not respond in time."))
         }
-        defer { timeout?.cancel() }
+        defer { timeoutTask?.cancel() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 pending[id] = continuation

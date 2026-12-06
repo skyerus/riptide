@@ -1,7 +1,7 @@
 import Foundation
 
-public struct SessionConfigOption: Identifiable, Equatable, Sendable {
-    public enum Category: String, Sendable {
+public struct SessionConfigOption: Identifiable, Codable, Equatable, Sendable {
+    public enum Category: String, Codable, Sendable {
         case model
         case modelConfig = "model_config"
         case thoughtLevel = "thought_level"
@@ -10,11 +10,18 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
         case executionRuntime = "execution_runtime"
     }
 
-    public struct Choice: Identifiable, Equatable, Sendable {
+    public struct Choice: Identifiable, Codable, Equatable, Sendable {
         public let id: String
         public let name: String
         public let description: String?
         public let group: String?
+
+        public init(id: String, name: String, description: String? = nil, group: String? = nil) {
+            self.id = id
+            self.name = name
+            self.description = description
+            self.group = group
+        }
     }
 
     public let id: String
@@ -23,6 +30,30 @@ public struct SessionConfigOption: Identifiable, Equatable, Sendable {
     public let currentValue: String
     public let choices: [Choice]
     var isBoolean = false
+
+    public init(id: String, name: String, category: Category, currentValue: String, choices: [Choice],
+                isBoolean: Bool = false) {
+        self.id = id
+        self.name = name
+        self.category = category
+        self.currentValue = currentValue
+        self.choices = choices
+        self.isBoolean = isBoolean
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, category, currentValue, choices, isBoolean
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        category = try container.decode(Category.self, forKey: .category)
+        currentValue = try container.decode(String.self, forKey: .currentValue)
+        choices = try container.decode([Choice].self, forKey: .choices)
+        isBoolean = try container.decodeIfPresent(Bool.self, forKey: .isBoolean) ?? false
+    }
 
     public var currentName: String? {
         currentChoice?.name ?? Self.fallbackName(currentValue, category: category)

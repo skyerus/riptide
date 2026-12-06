@@ -36,6 +36,7 @@ struct ChatComposer: View {
     var usageRoute: ChatUsageRoute? = nil
     var onOpenUsage: (() -> Void)? = nil
     var ready = true
+    var waitingForConnection = false
     let canDictate: Bool
     let canSubmit: Bool
     let transcribe: DictationTranscriber?
@@ -62,12 +63,31 @@ struct ChatComposer: View {
     }
 
     var body: some View {
-        let compact = submission != .send && draft.isEmpty && attachments.isEmpty && (codexTools?.selected.isEmpty ?? true)
+        let hasDraft = ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
+        let compact = submission != .send && !hasDraft
             && !editorFocus && !modelPickerVisible && !dynamicTypeSize.isAccessibilitySize
         VStack(spacing: 0) {
             if !modelPickerVisible, let error = settings.error {
                 Text(error).font(.footnote).foregroundStyle(ChatTheme.warning)
                     .padding(.horizontal, ChatTheme.gutter)
+            }
+            if waitingForConnection && hasDraft && !modelPickerVisible {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ChatTheme.attention)
+                        .accessibilityHidden(true)
+                    Text("Queued until connected — sends automatically")
+                        .font(.caption)
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, ChatTheme.gutter + 6)
+                .padding(.bottom, 2)
+                .frame(maxWidth: ChatTheme.readingWidth, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("composer-waiting-for-connection")
             }
             MessageComposer(
                 focused: $editorFocus, prompt: prompt, editorIdentifier: fieldID, editorEnabled: ready,

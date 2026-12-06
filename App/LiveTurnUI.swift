@@ -6,10 +6,11 @@ import UIKit.UIGestureRecognizerSubclass
 extension View {
     func transcriptViewport(_ viewport: Binding<TranscriptViewport>, chat: WorkspaceChatID? = nil,
                             composerFocused: Bool, shortContentAlignment: UnitPoint = .top,
-                            showsJumpToLatest: Bool = true) -> some View {
+                            showsJumpToLatest: Bool = true,
+                            showsBuiltInJumpToLatest: Bool = true) -> some View {
         modifier(TranscriptViewportModifier(viewport: viewport, chat: chat, composerFocused: composerFocused,
                                             shortContentAlignment: shortContentAlignment,
-                                            showsJumpToLatest: showsJumpToLatest))
+                                            showsJumpToLatest: showsJumpToLatest && showsBuiltInJumpToLatest))
     }
 
     func transcriptColumn() -> some View {
@@ -338,32 +339,57 @@ struct LiveTurnActivity<Details: View>: View {
     }
 }
 
-private struct ActivityShimmer: View {
+struct ActivityShimmer: View {
     let title: String
+    var baseColor: Color? = nil
+    var highlightColor: Color = ChatTheme.ink
+    var highlightTint: Color? = nil
+    var cadence: TimeInterval = 4.0
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var began = Date.now
 
     var body: some View {
-        Text(title)
-            .lineLimit(1)
-            .overlay {
-                if !reduceMotion {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-                        let elapsed = max(0, context.date.timeIntervalSince(began) - 0.6)
-                        let sweep = min(1, elapsed.truncatingRemainder(dividingBy: 4))
-                        let center = -0.3 + 1.6 * sweep
-                        LinearGradient(
-                            colors: [.clear, ChatTheme.ink, .clear],
-                            startPoint: UnitPoint(x: center - 0.22, y: 0.5),
-                            endPoint: UnitPoint(x: center + 0.22, y: 0.5)
-                        )
-                    }
-                    .mask { Text(title).lineLimit(1) }
-                    .accessibilityHidden(true)
-                    .allowsHitTesting(false)
-                }
+        let baseText = Text(title).lineLimit(1)
+        Group {
+            if let baseColor {
+                baseText.foregroundStyle(baseColor)
+            } else {
+                baseText
             }
-            .onChange(of: title) { began = .now }
+        }
+        .overlay {
+            if !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    let elapsed = max(0, context.date.timeIntervalSince(began) - 0.6)
+                    let sweep = min(1, elapsed.truncatingRemainder(dividingBy: max(1.2, cadence)))
+                    let center = -0.3 + 1.6 * sweep
+                    LinearGradient(
+                        colors: gradientColors,
+                        startPoint: UnitPoint(x: center - 0.24, y: 0.5),
+                        endPoint: UnitPoint(x: center + 0.24, y: 0.5)
+                    )
+                }
+                .mask { Text(title).lineLimit(1) }
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: title) { began = .now }
+    }
+
+    private var gradientColors: [Color] {
+        if let highlightTint {
+            return [.clear, highlightTint.opacity(0.65), highlightColor, highlightTint.opacity(0.65), .clear]
+        }
+        return [.clear, highlightColor, .clear]
+    }
+}
+
+enum TurnDurationFormat {
+    static func narrow(from start: Date, to now: Date) -> String {
+        let elapsed = Duration.seconds(max(0, now.timeIntervalSince(start).rounded(.down)))
+        return elapsed.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow))
     }
 }
 
@@ -458,6 +484,402 @@ struct CodexActivityList: View {
             case .planning: "list.bullet"
             case .summary: "text.alignleft"
             }
+        }
+    }
+}
+
+struct CollapsibleWorkLogGroup: View {
+    let tools: [ToolActivity]
+    let isWorking: Bool
+    @State private var expanded: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(tools: [ToolActivity], isWorking: Bool = false, defaultExpanded: Bool = false) {
+        self.tools = tools
+        self.isWorking = isWorking
+        _expanded = State(initialValue: defaultExpanded)
+    }
+
+    private var activeTool: ToolActivity? {
+        tools.last { $0.status == "in_progress" || $0.status == nil }
+            ?? tools.last { $0.status == "pending" }
+    }
+
+    private var hasFailure: Bool {
+        tools.contains { $0.status == "failed" }
+    }
+
+    private var summaryTitle: String {
+        if isWorking {
+            if let runningTitle = activeTool?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !runningTitle.isEmpty {
+                return runningTitle
+            }
+            return tools.isEmpty ? "Working…" : usedToolsLabel
+        }
+        return usedToolsLabel
+    }
+
+    private var usedToolsLabel: String {
+        tools.count == 1 ? "Used 1 tool" : "Used \(tools.count) tools"
+    }
+
+    var body: some View {
+        if !tools.isEmpty || isWorking {
+            VStack(alignment: .leading, spacing: 8) {
+                disclosurePill
+                if expanded {
+                    expandedCard
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var disclosurePill: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                expanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 7) {
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(ChatTheme.sidebarAccent)
+                        .accessibilityHidden(true)
+                    ActivityShimmer(
+                        title: summaryTitle,
+                        baseColor: ChatTheme.muted,
+                        highlightColor: ChatTheme.ink,
+                        highlightTint: ChatTheme.sidebarAccent,
+                        cadence: 2.8
+                    )
+                    .font(.footnote.weight(.medium))
+                } else {
+                    Image(systemName: hasFailure ? "xmark.circle" : "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(hasFailure ? ChatTheme.warning : ChatTheme.sidebarAccent)
+                        .accessibilityHidden(true)
+                    Text(summaryTitle)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ChatTheme.ink)
+                        .lineLimit(1)
+                }
+
+                if isWorking && tools.count > 1 {
+                    Text("\(tools.count)")
+                        .font(.caption2.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(ChatTheme.muted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(ChatTheme.raised, in: Capsule())
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ChatTheme.muted)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .frame(minHeight: 32)
+            .background(ChatTheme.surface, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(summaryTitle)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        .accessibilityHint(expanded ? "Hides tool activity" : "Shows tool activity")
+        .accessibilityIdentifier("collapsible-work-log-group")
+    }
+
+    private var expandedCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 12)
+        return VStack(alignment: .leading, spacing: 0) {
+            if tools.isEmpty {
+                Text("No tool calls yet")
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.muted)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(Array(tools.enumerated()), id: \.element.id) { index, tool in
+                    if index > 0 {
+                        Divider()
+                            .overlay(ChatTheme.sidebarDivider)
+                            .padding(.leading, 34)
+                            .accessibilityHidden(true)
+                    }
+                    toolRow(tool)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ChatTheme.surface, in: shape)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityIdentifier("collapsible-work-log-list")
+    }
+
+    private func toolRow(_ tool: ToolActivity) -> some View {
+        let status = statusLabel(for: tool)
+        return HStack(alignment: .center, spacing: 8) {
+            statusIcon(for: tool)
+                .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
+
+            Text(tool.title ?? "Tool")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(tool.status == "failed" ? ChatTheme.warning : ChatTheme.ink)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text(status)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(statusColor(for: tool))
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("chat-tool-call")
+    }
+
+    @ViewBuilder
+    private func statusIcon(for tool: ToolActivity) -> some View {
+        switch tool.status {
+        case "completed":
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ChatTheme.sidebarAccent)
+        case "failed":
+            Image(systemName: "xmark.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ChatTheme.warning)
+        case "pending":
+            Image(systemName: "clock")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ChatTheme.attention)
+        case "in_progress":
+            ProgressView()
+                .controlSize(.mini)
+                .tint(ChatTheme.sidebarAccent)
+        case nil:
+            if isWorking {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(ChatTheme.sidebarAccent)
+            } else {
+                Image(systemName: "terminal")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ChatTheme.muted)
+            }
+        default:
+            Image(systemName: "terminal")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
+        }
+    }
+
+    private func statusLabel(for tool: ToolActivity) -> String {
+        switch tool.status {
+        case "pending": "Queued"
+        case "in_progress": "Running"
+        case "completed": "Done"
+        case "failed": "Failed"
+        case nil: isWorking ? "Running" : "Updated"
+        case let other?: other.capitalized
+        }
+    }
+
+    private func statusColor(for tool: ToolActivity) -> Color {
+        switch tool.status {
+        case "completed": ChatTheme.sidebarAccent
+        case "failed": ChatTheme.warning
+        case "pending": ChatTheme.attention
+        case "in_progress": ChatTheme.sidebarAccent
+        default: ChatTheme.muted
+        }
+    }
+}
+
+struct ThreadStatusPill: View {
+    enum Kind: Equatable, Sendable {
+        case approval
+        case input
+        case working(Date?)
+        case done
+        case queued(Int)
+        case connecting
+        case reconnecting
+        case offline
+        case failed
+    }
+
+    let kind: Kind
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 5) {
+            icon
+            label
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(foregroundColor)
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(backgroundColor, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(borderColor, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("thread-status-pill")
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        switch kind {
+        case .approval:
+            Image(systemName: "lock.shield.fill")
+                .accessibilityHidden(true)
+        case .input:
+            Image(systemName: "text.bubble.fill")
+                .accessibilityHidden(true)
+        case .working:
+            workingDot
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .accessibilityHidden(true)
+        case .queued:
+            Image(systemName: "text.append")
+                .foregroundStyle(ChatTheme.sidebarAccent)
+                .accessibilityHidden(true)
+        case .connecting:
+            ProgressView()
+                .controlSize(.mini)
+                .tint(ChatTheme.muted)
+                .accessibilityHidden(true)
+        case .reconnecting:
+            ProgressView()
+                .controlSize(.mini)
+                .tint(ChatTheme.attention)
+                .accessibilityHidden(true)
+        case .offline:
+            Image(systemName: "wifi.slash")
+                .accessibilityHidden(true)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private var workingDot: some View {
+        let dot = Circle()
+            .fill(ChatTheme.sidebarAccent)
+            .frame(width: 6, height: 6)
+        Group {
+            if reduceMotion {
+                dot
+            } else {
+                dot.phaseAnimator([false, true]) { content, dim in
+                    content.opacity(dim ? 0.35 : 1)
+                } animation: { _ in
+                    .easeInOut(duration: 0.85)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var label: some View {
+        switch kind {
+        case .approval:
+            Text("Approval")
+        case .input:
+            Text("Input needed")
+        case .working(let startedAt):
+            if let startedAt {
+                TimelineView(.periodic(from: startedAt, by: 1)) { timeline in
+                    Text("Working · \(TurnDurationFormat.narrow(from: startedAt, to: timeline.date))")
+                        .monospacedDigit()
+                }
+            } else {
+                Text("Working")
+            }
+        case .done:
+            Text("Done")
+        case .queued(let count):
+            Text("\(count) queued")
+                .monospacedDigit()
+        case .connecting:
+            Text("Connecting")
+        case .reconnecting:
+            Text("Reconnecting")
+        case .offline:
+            Text("Offline")
+        case .failed:
+            Text("Failed")
+        }
+    }
+
+    private var foregroundColor: Color {
+        switch kind {
+        case .approval, .input, .reconnecting:
+            ChatTheme.attention
+        case .working, .done:
+            ChatTheme.sidebarAccent
+        case .queued:
+            ChatTheme.ink
+        case .connecting, .offline:
+            ChatTheme.muted
+        case .failed:
+            ChatTheme.warning
+        }
+    }
+
+    private var backgroundColor: Color {
+        switch kind {
+        case .approval, .input, .reconnecting:
+            ChatTheme.attention.opacity(0.14)
+        case .working, .done:
+            ChatTheme.sidebarAccent.opacity(0.14)
+        case .queued:
+            ChatTheme.raised
+        case .connecting, .offline:
+            ChatTheme.inset
+        case .failed:
+            ChatTheme.warning.opacity(0.14)
+        }
+    }
+
+    private var borderColor: Color {
+        switch kind {
+        case .approval, .input, .reconnecting:
+            ChatTheme.attention.opacity(0.30)
+        case .working, .done:
+            ChatTheme.sidebarAccent.opacity(0.30)
+        case .queued, .connecting, .offline:
+            ChatTheme.border
+        case .failed:
+            ChatTheme.warning.opacity(0.32)
         }
     }
 }

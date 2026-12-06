@@ -67,7 +67,8 @@ final class SSHACPTransport: ACPTransport {
         self.maximumFrameBytes = maximumFrameBytes
         let startup = Task<(parent: any Channel, session: any Channel, frames: SSHFrameReader), any Error> {
             let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
-                .connectTimeout(.seconds(10))
+                .connectTimeout(.seconds(6))
+                .channelOption(ChannelOptions.tcpOption(.tcp_nodelay), value: 1)
                 .channelInitializer { channel in
                     channel.eventLoop.makeCompletedFuture {
                         let handler = NIOSSHHandler(
@@ -85,10 +86,10 @@ final class SSHACPTransport: ACPTransport {
                 // Kernel keepalives can preserve the SSH socket while app code is suspended.
                 _ = bootstrap
                     .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
-                    .channelOption(ChannelOptions.tcpOption(.init(rawValue: TCP_KEEPALIVE)), value: 60)
+                    .channelOption(ChannelOptions.tcpOption(.init(rawValue: TCP_KEEPALIVE)), value: 15)
             }
             let parent = try await bootstrap.connect(host: host, port: port).get()
-            let deadline = parent.eventLoop.scheduleTask(in: .seconds(12)) { parent.close(promise: nil) }
+            let deadline = parent.eventLoop.scheduleTask(in: .seconds(8)) { parent.close(promise: nil) }
             defer { deadline.cancel() }
             do {
                 try Task.checkCancellation()

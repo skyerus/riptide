@@ -35,7 +35,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
     }
 
     public fileprivate(set) var id = UUID()
-    fileprivate var messageID: String?
+    var messageID: String?
     public fileprivate(set) var content: Content
     public fileprivate(set) var photos: [TranscriptPhoto] = []
     public fileprivate(set) var receipt: MessageReceipt?
@@ -109,6 +109,41 @@ public struct Transcript: Equatable, Sendable {
 
     fileprivate var latestAssistantText: String? {
         lastMessage(includingProgress: false)?.assistantSummary
+    }
+
+    fileprivate var latestConversationPreview: String? {
+        for entry in entries.reversed() where entry.isConversationMessage {
+            if let summary = entry.assistantSummary, let preview = WorkspaceAttention.preview(summary) {
+                return preview
+            }
+            if case .message(.user, let text) = entry.content, let preview = WorkspaceAttention.preview(text) {
+                return preview
+            }
+        }
+        return nil
+    }
+
+    fileprivate var latestActivityTimestamp: Date? {
+        entries.compactMap(\.timestamp).max()
+    }
+
+    mutating func appendCachedMessage(id: UUID, messageID: String?, role: ChatRole, text: String, timestamp: Date?) {
+        let index = entries.count
+        openMessage = nil
+        if let messageID { messageIndices[messageID] = index }
+        if role == .user { latestPromptIndex = index }
+        var entry = ChatEntry(
+            messageID: messageID,
+            content: .message(role, text),
+            receipt: role == .user ? .delivered : nil,
+            timestamp: timestamp
+        )
+        entry.id = id
+        entries.append(entry)
+        if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let latestPromptIndex, index > latestPromptIndex {
+            markPromptSeen()
+        }
     }
 
     fileprivate func containsReplyPreview(_ preview: String) -> Bool {
@@ -397,6 +432,8 @@ public final class AgentChatModel {
     public private(set) var completedReplies: [String: CompletedReply] = [:]
     public private(set) var pendingApprovalSince: [String: Date] = [:]
     public private(set) var workingChats = Set<String>()
+    public private(set) var connectionPhase: ConnectionPhase = .idle
+    public private(set) var lastSyncedAt: Date?
     private var newlyCreatedOpenClawKeys: [String: String] = [:]
     private var unlistedNewChats = Set<String>()
     @ObservationIgnored private var client: ACPClient?
@@ -404,10 +441,16 @@ public final class AgentChatModel {
     @ObservationIgnored private var observer: Task<Void, Never>?
     @ObservationIgnored private var connectionInUse = false
     @ObservationIgnored private var voiceConnectionInUse = false
+    @ObservationIgnored private var sceneActive = true
+    @ObservationIgnored private var autoReconnectActive = false
+    @ObservationIgnored private var reconnectAttempt = 0
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var idleTimeout: Duration?
     @ObservationIgnored private var idleDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var idleTask: Task<Void, Never>?
     @ObservationIgnored private var historyCache: ChatHistoryCache?
+    @ObservationIgnored private var snapshotCache: WorkspaceSnapshotCache?
+    @ObservationIgnored private var cachedSessionMetadata: [String: CachedSessionSummary] = [:]
     @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
     @ObservationIgnored private var liveEventsDuringLoad: [String: [ACPEvent]] = [:]
     @ObservationIgnored private var openings: [String: Task<Void, Never>] = [:]
@@ -540,33 +583,40 @@ public final class AgentChatModel {
         }
     }
 
-    public init(target: AgentTarget, client: ACPClient) {
+    public init(target: AgentTarget, client: ACPClient, snapshotCache: WorkspaceSnapshotCache? = nil) {
         self.target = target
         self.client = client
+        self.snapshotCache = snapshotCache
         selectedID = target.mainSessionID
+        hydrateFromSnapshotCache()
     }
 
     public init(target: AgentTarget, idleTimeout: Duration = .seconds(3_600), historyCache: ChatHistoryCache? = nil,
+                snapshotCache: WorkspaceSnapshotCache? = nil,
                 recentSideChats: @escaping @MainActor () -> [(id: String, title: String)] = { [] },
                 connect: @escaping @Sendable () -> ACPClient) {
         self.target = target
         selectedID = target.mainSessionID
         self.idleTimeout = idleTimeout
         self.historyCache = historyCache
+        self.snapshotCache = snapshotCache
         self.recentSideChats = recentSideChats
         makeClient = connect
+        hydrateFromSnapshotCache()
     }
 
     public init(target: AgentTarget, unavailable message: String) {
         self.target = target
         selectedID = target.mainSessionID
         client = nil
+        connectionPhase = .offline(message)
         chats[selectedID, default: ChatState()].error = message
     }
 
     deinit {
         observer?.cancel()
         idleTask?.cancel()
+        reconnectTask?.cancel()
     }
 
     public var selected: ChatState { state(for: selectedID) }
@@ -576,14 +626,180 @@ public final class AgentChatModel {
     public func removeCachedHistory() {
         historyCache?.removeWorkspace()
         historyCache = nil
+        snapshotCache?.removeWorkspace()
+        cachedSessionMetadata.removeAll()
+    }
+
+    public func cachedPreview(for sessionID: String) -> String? {
+        if let preview = chats[sessionID]?.availableHistory.latestConversationPreview {
+            return preview
+        }
+        if let preview = completedReplies[sessionID]?.preview {
+            return preview
+        }
+        if let preview = cachedSessionMetadata[sessionID]?.lastMessagePreview {
+            return preview
+        }
+        if let cached = snapshotCache?.loadTranscript(for: sessionID),
+           let last = cached.messages.last(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            return WorkspaceAttention.preview(last.text)
+        }
+        return nil
+    }
+
+    public func lastActivityDate(for sessionID: String) -> Date? {
+        let liveDate = chats[sessionID]?.availableHistory.latestActivityTimestamp
+        let replyDate = completedReplies[sessionID]?.date
+        let cachedDate = cachedSessionMetadata[sessionID]?.lastActivityAt
+        return [liveDate, replyDate, cachedDate].compactMap(\.self).max()
+    }
+
+    public func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        if !active {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
+    }
+
+    public func warmUp() async {
+        guard !Task.isCancelled else { return }
+        hydrateCachedTranscript(for: target.mainSessionID)
+        if selectedID != target.mainSessionID {
+            hydrateCachedTranscript(for: selectedID)
+        }
+        autoReconnectActive = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        if !connectionPhase.isConnected {
+            connectionPhase = reconnectAttempt > 0 ? .reconnecting(attempt: reconnectAttempt) : .connecting
+        }
+        guard let client = connectIfNeeded() else {
+            connectionPhase = .offline(selected.error)
+            return
+        }
+        do {
+            try await client.warmInitialize()
+        } catch {
+            guard self.client === client else { return }
+            if !Task.isCancelled {
+                let message = error.localizedDescription
+                chats[target.mainSessionID, default: ChatState()].error = message
+                if makeClient != nil {
+                    observer?.cancel()
+                    clearConnection(expired: false, reason: message)
+                    await client.close()
+                    if sceneActive { scheduleAutoReconnect() }
+                } else {
+                    connectionPhase = .offline(message)
+                }
+            }
+            return
+        }
+        guard self.client === client, !Task.isCancelled else { return }
+        let mainTask = beginOpening(target.mainSessionID)
+        let activeSideTask: Task<Void, Never>? =
+            selectedID != target.mainSessionID && (listsChat(selectedID) || hasCachedSnapshot(for: selectedID))
+            ? beginOpening(selectedID)
+            : nil
+        let catalogTask = Task { await self.refreshSessions(maximumPages: 2) }
+        await mainTask?.value
+        await activeSideTask?.value
+        await catalogTask.value
+        guard self.client === client, !Task.isCancelled else { return }
+        if chats[target.mainSessionID]?.loaded == true || chats[selectedID]?.loaded == true {
+            reconnectAttempt = 0
+            connectionPhase = .connected
+            lastSyncedAt = .now
+        } else {
+            let reason = chats[target.mainSessionID]?.error ?? chats[selectedID]?.error ?? listError
+            connectionPhase = .offline(reason)
+            if makeClient != nil, sceneActive { scheduleAutoReconnect() }
+        }
+    }
+
+    public func handleForegroundWakeup(_ kind: AppWakeupKind) async {
+        guard !Task.isCancelled else { return }
+        sceneActive = true
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        switch kind {
+        case .reconnect:
+            if hasActiveWorkOrApprovals, let existing = client {
+                let alive = await existing.probeLiveness(timeout: .seconds(3))
+                guard self.client === existing, !Task.isCancelled else { return }
+                if alive {
+                    connectionPhase = .connected
+                    return
+                }
+            }
+            if makeClient != nil {
+                recycleConnection()
+            }
+            await warmUp()
+        case .probe:
+            if let existing = client {
+                let alive = await existing.probeLiveness(timeout: .seconds(3))
+                guard self.client === existing, !Task.isCancelled else { return }
+                if !alive {
+                    if makeClient != nil {
+                        recycleConnection()
+                        await warmUp()
+                    } else {
+                        clearConnection(expired: false)
+                    }
+                    return
+                }
+                connectionPhase = .connected
+                if chats[selectedID]?.loaded != true {
+                    await open(selectedID)
+                } else if sessions.isEmpty {
+                    await refreshSessions(maximumPages: 2)
+                }
+            } else if makeClient != nil {
+                await warmUp()
+            }
+        }
+    }
+
+    public func handleNetworkRestored() async {
+        guard !Task.isCancelled else { return }
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        switch connectionPhase {
+        case .offline, .reconnecting:
+            await reconnectNow()
+        case .idle where makeClient != nil && (connectionInUse || autoReconnectActive):
+            await reconnectNow()
+        case .idle, .connecting, .connected:
+            break
+        }
+    }
+
+    public func reconnectNow() async {
+        guard !Task.isCancelled else { return }
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        autoReconnectActive = true
+        if makeClient != nil {
+            recycleConnection()
+        }
+        await warmUp()
     }
 
     public func disconnect() {
+        autoReconnectActive = false
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
         for task in openings.values { task.cancel() }
         catalogRefresh?.task.cancel()
         observer?.cancel()
         let previous = client
-        clearConnection()
+        clearConnection(expired: true)
         if let previous { Task { await previous.close() } }
     }
 
@@ -644,10 +860,8 @@ public final class AgentChatModel {
 
     public func prepareToOpen(_ sessionID: String) {
         guard makeClient != nil else { return }
-        if chats[sessionID]?.hasDisplayHistory != true, let cached = historyCache?.read(sessionID) {
-            showCachedHistory(cached, in: sessionID)
-        }
-        guard sessionID == target.mainSessionID || listsChat(sessionID) else { return }
+        hydrateCachedTranscript(for: sessionID)
+        guard sessionID == target.mainSessionID || listsChat(sessionID) || hasCachedSnapshot(for: sessionID) else { return }
         _ = beginOpening(sessionID)
     }
 
@@ -667,37 +881,202 @@ public final class AgentChatModel {
     }
 
     public func open(_ sessionID: String) async {
-        if makeClient != nil, sessionID != target.mainSessionID, !listsChat(sessionID) { return }
+        if makeClient != nil, sessionID != target.mainSessionID, !listsChat(sessionID), !hasCachedSnapshot(for: sessionID) { return }
+        hydrateCachedTranscript(for: sessionID)
         selectedID = sessionID
         await beginOpening(sessionID)?.value
     }
 
     public func openSavedChat(_ sessionID: String) async -> Bool {
         guard !Task.isCancelled else { return false }
-        if !listsChat(sessionID) {
-            if chats[sessionID]?.loaded != true {
-                if chats[sessionID]?.hasDisplayHistory != true, let cached = historyCache?.read(sessionID) {
-                    showCachedHistory(cached, in: sessionID)
-                }
-                if chats[sessionID]?.hasDisplayHistory == true { selectedID = sessionID }
-            }
-            // Adopt an in-flight catalog connection, or keep the one used to look up this chat.
+        let known = sessionID == target.mainSessionID || listsChat(sessionID) || hasCachedSnapshot(for: sessionID)
+        if known {
+            hydrateCachedTranscript(for: sessionID)
+            selectedID = sessionID
             guard connectIfNeeded() != nil else { return false }
+            let loadTask = beginOpening(sessionID)
+            if !listsChat(sessionID) {
+                Task { await self.refreshSessions() }
+            }
+            await loadTask?.value
+            if chats[sessionID]?.loaded == true { return true }
+            guard !Task.isCancelled else { return false }
             await refreshSessions()
+            guard !Task.isCancelled, listsChat(sessionID) else { return false }
+            await beginOpening(sessionID)?.value
+            return chats[sessionID]?.loaded == true
         }
+        // Adopt an in-flight catalog connection, or keep the one used to look up this chat.
+        guard connectIfNeeded() != nil else { return false }
+        await refreshSessions()
         guard !Task.isCancelled, listsChat(sessionID) else { return false }
         await open(sessionID)
-        return true
+        return chats[sessionID]?.loaded == true
     }
 
     private func listsChat(_ sessionID: String) -> Bool {
         sessions.contains { $0.id == sessionID && (makeClient == nil || $0.cwd == target.cwd) }
     }
 
+    private func hasCachedSnapshot(for sessionID: String) -> Bool {
+        if chats[sessionID]?.hasDisplayHistory == true { return true }
+        if cachedSessionMetadata[sessionID] != nil { return true }
+        if snapshotCache?.hasTranscript(for: sessionID) == true { return true }
+        if historyCache?.modifiedAt(sessionID) != nil { return true }
+        return false
+    }
+
+    private var hasActiveWorkOrApprovals: Bool {
+        creatingChat || chats.values.contains {
+            $0.working || $0.preparingPrompt || $0.steering || $0.configuring || !$0.permissions.isEmpty
+        }
+    }
+
+    private func hydrateFromSnapshotCache() {
+        guard let snapshotCache else { return }
+        if let shell = snapshotCache.loadShell() {
+            let scoped = makeClient == nil
+                ? shell.sessions
+                : shell.sessions.filter { $0.cwd == target.cwd || $0.cwd == nil }
+            sessions = scoped.map(\.sessionSummary)
+            cachedSessionMetadata = Dictionary(uniqueKeysWithValues: shell.sessions.map { ($0.id, $0) })
+            lastSyncedAt = shell.updatedAt
+            if !shell.lastConfigOptions.isEmpty || shell.lastModelName != nil {
+                var main = chats[target.mainSessionID] ?? ChatState()
+                if !shell.lastConfigOptions.isEmpty { main.configOptions = shell.lastConfigOptions }
+                if let modelName = shell.lastModelName { main.reportedModelName = modelName }
+                chats[target.mainSessionID] = main
+            }
+        }
+        hydrateCachedTranscript(for: target.mainSessionID)
+    }
+
+    private func hydrateCachedTranscript(for sessionID: String) {
+        guard chats[sessionID]?.loaded != true, chats[sessionID]?.hasDisplayHistory != true else { return }
+        let fastHistory = historyCache?.read(sessionID)
+        let fastDate = historyCache?.modifiedAt(sessionID)
+        let snapshot = snapshotCache?.loadTranscript(for: sessionID)
+        if let fastHistory, snapshot == nil || (fastDate ?? .distantPast) >= (snapshot?.savedAt ?? .distantPast) {
+            showCachedHistory(fastHistory, in: sessionID)
+            return
+        }
+        if let snapshot {
+            showSnapshotTranscript(snapshot, in: sessionID)
+            return
+        }
+        if let fastHistory {
+            showCachedHistory(fastHistory, in: sessionID)
+        }
+    }
+
+    private func showSnapshotTranscript(_ snapshot: CachedChatTranscript, in sessionID: String) {
+        var transcript = snapshot.makeTranscript()
+        guard !transcript.entries.isEmpty else { return }
+        transcript.restorePhotos(from: photoStore, in: sessionID)
+        chats[sessionID, default: ChatState()].provisionalTranscript = transcript
+    }
+
+    private func persistTranscriptSnapshot(for sessionID: String) {
+        guard let snapshotCache, let chat = chats[sessionID] else { return }
+        let transcript = chat.transcript
+        guard !transcript.entries.isEmpty else { return }
+        let now = Date.now
+        snapshotCache.saveTranscript(transcript, for: sessionID, savedAt: now)
+        let existing = cachedSessionMetadata[sessionID]
+        let session = sessions.first { $0.id == sessionID }
+        let title = session?.title
+            ?? (sessionID == target.mainSessionID ? "Main Chat" : existing?.title ?? "Untitled chat")
+        let cwd = session?.cwd ?? existing?.cwd ?? target.cwd
+        let nativeKey = session?.nativeSessionKey ?? existing?.nativeSessionKey
+        let activityDate = [
+            transcript.latestActivityTimestamp,
+            completedReplies[sessionID]?.date,
+            existing?.lastActivityAt
+        ].compactMap(\.self).max() ?? now
+        let preview = transcript.latestConversationPreview
+            ?? completedReplies[sessionID]?.preview
+            ?? existing?.lastMessagePreview
+        cachedSessionMetadata[sessionID] = CachedSessionSummary(
+            id: sessionID,
+            title: title,
+            cwd: cwd,
+            nativeSessionKey: nativeKey,
+            lastActivityAt: activityDate,
+            lastMessagePreview: preview
+        )
+    }
+
+    private func persistShellSnapshot() {
+        guard let snapshotCache else { return }
+        let cachedSessions: [CachedSessionSummary] = sessions.map { session in
+            let existing = cachedSessionMetadata[session.id]
+            let liveChat = chats[session.id]
+            let activityDate = [
+                liveChat?.availableHistory.latestActivityTimestamp,
+                completedReplies[session.id]?.date,
+                existing?.lastActivityAt
+            ].compactMap(\.self).max()
+            let preview = liveChat?.availableHistory.latestConversationPreview
+                ?? completedReplies[session.id]?.preview
+                ?? existing?.lastMessagePreview
+            let summary = CachedSessionSummary(
+                id: session.id,
+                title: session.title,
+                cwd: session.cwd,
+                nativeSessionKey: session.nativeSessionKey ?? existing?.nativeSessionKey,
+                lastActivityAt: activityDate,
+                lastMessagePreview: preview
+            )
+            cachedSessionMetadata[session.id] = summary
+            return summary
+        }
+        let main = chats[target.mainSessionID]
+        let snapshot = WorkspaceShellSnapshot(
+            sessions: cachedSessions,
+            lastModelName: main?.modelName,
+            lastConfigOptions: main?.configOptions ?? [],
+            updatedAt: lastSyncedAt ?? .now
+        )
+        snapshotCache.saveShell(snapshot)
+    }
+
+    private func recycleConnection() {
+        for task in openings.values { task.cancel() }
+        openings.removeAll()
+        catalogRefresh?.task.cancel()
+        catalogRefresh = nil
+        refreshingList = false
+        observer?.cancel()
+        let stale = client
+        clearConnection(expired: false, suppressError: true)
+        if let stale { Task { await stale.close() } }
+    }
+
+    private func scheduleAutoReconnect() {
+        guard makeClient != nil, sceneActive, reconnectTask == nil else { return }
+        reconnectAttempt += 1
+        let attempt = reconnectAttempt
+        connectionPhase = .reconnecting(attempt: attempt)
+        let delay = ReconnectBackoff.delay(forAttempt: attempt)
+        reconnectTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.sceneActive else { return }
+            self.reconnectTask = nil
+            await self.warmUp()
+        }
+    }
+
     private func connectIfNeeded() -> ACPClient? {
         expireIdleConnection()
         guard let connection = client ?? catalogRefresh?.client ?? makeClient?() else { return nil }
         client = connection
+        if !connectionPhase.isConnected && !connectionPhase.isConnectingOrReconnecting {
+            connectionPhase = .connecting
+        }
         observe(connection)
         return connection
     }
@@ -721,9 +1100,7 @@ public final class AgentChatModel {
         guard chats[sessionID]?.loaded != true, chats[sessionID]?.loading != true else { return }
         guard let client = connectIfNeeded() else { return }
         let cached = historyCache?.read(sessionID)
-        if let cached, chats[sessionID]?.hasDisplayHistory != true {
-            showCachedHistory(cached, in: sessionID)
-        }
+        hydrateCachedTranscript(for: sessionID)
         chats[sessionID, default: ChatState()].loading = true
         chats[sessionID]?.error = nil
         liveEventsDuringLoad[sessionID] = []
@@ -753,13 +1130,18 @@ public final class AgentChatModel {
             preview?.cancel()
             if self.client === client {
                 observer?.cancel()
-                clearConnection()
+                clearConnection(expired: false, suppressError: true)
             }
             Task { await client.close() }
             await load(sessionID, allowFastResume: false)
         } catch {
             guard self.client === client else { return }
-            if !Task.isCancelled { chats[sessionID]?.error = error.localizedDescription }
+            if !Task.isCancelled {
+                chats[sessionID]?.error = error.localizedDescription
+                if !chats.values.contains(where: \.loaded) {
+                    connectionPhase = .offline(error.localizedDescription)
+                }
+            }
             if makeClient != nil, !chats.values.contains(where: \.loaded),
                !chats.contains(where: { $0.key != sessionID && $0.value.loading }) {
                 await client.close()
@@ -825,6 +1207,9 @@ public final class AgentChatModel {
                     guard chat.id != target.mainSessionID, !indexed.contains(chat.id) else { return nil }
                     return SessionSummary(id: chat.id, title: chat.title, cwd: target.cwd)
                 }
+                lastSyncedAt = .now
+                if self.client === lookup, !connectionPhase.isConnected { connectionPhase = .connected }
+                persistShellSnapshot()
                 return true
             }
             let listed = try await lookup.sessions(maximumPages: maximumPages)
@@ -835,6 +1220,9 @@ public final class AgentChatModel {
             sessions = scoped + sessions.filter {
                 !indexed.contains($0.id) && (maximumPages != nil || unlistedNewChats.contains($0.id))
             }
+            lastSyncedAt = .now
+            if self.client === lookup, !connectionPhase.isConnected { connectionPhase = .connected }
+            persistShellSnapshot()
             return true
         } catch {
             if !Task.isCancelled { listError = error.localizedDescription }
@@ -903,6 +1291,7 @@ public final class AgentChatModel {
             sessions.removeAll { $0.id == sessionID }
             sessions.insert(SessionSummary(id: sessionID, title: "Untitled chat", cwd: target.cwd,
                                            nativeSessionKey: opened.nativeSessionKey), at: 0)
+            persistShellSnapshot()
             return sessionID
         } catch {
             listError = error.localizedDescription
@@ -924,6 +1313,7 @@ public final class AgentChatModel {
             guard self.client === client, let current = chats[sessionID] else { return }
             // A usage notification can be applied before the configuration reply reaches this task.
             chats[sessionID]?.setConfiguration(options, preservingContext: current.contextRevision != chat.contextRevision)
+            if sessionID == target.mainSessionID { persistShellSnapshot() }
         } catch {
             chats[sessionID]?.configError = error.localizedDescription
         }
@@ -988,6 +1378,9 @@ public final class AgentChatModel {
                        let preview = WorkspaceAttention.preview(reply) {
                         completedReplies[sessionID] = CompletedReply(date: .now, preview: preview)
                     }
+                    lastSyncedAt = .now
+                    persistTranscriptSnapshot(for: sessionID)
+                    persistShellSnapshot()
                 case "cancelled": chats[sessionID]?.notice = "Reply stopped."
                 case "max_tokens": chats[sessionID]?.notice = "The agent reached its reply limit."
                 default: chats[sessionID]?.notice = "The agent ended this turn early."
@@ -1086,15 +1479,20 @@ public final class AgentChatModel {
               !text.isEmpty || !attachments.isEmpty else { return false }
         var message = QueuedChatMessage(text: text, attachments: attachments)
         message.waitingForConnection = waitingForConnection
-        chats[sessionID]?.queuedMessages.append(message)
+        chats[sessionID, default: ChatState()].queuedMessages.append(message)
         chats[sessionID]?.steeringError = nil
-        drainQueue(in: sessionID)
+        if waitingForConnection, chats[sessionID]?.loading != true, openings[sessionID] == nil {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            Task { await self.open(sessionID) }
+        } else {
+            drainQueue(in: sessionID)
+        }
         return true
     }
 
     public func canQueueWhileConnecting(in sessionID: String) -> Bool {
         makeClient != nil && sessionID == selectedID && chats[sessionID]?.loaded != true
-            && chats[sessionID]?.loading == true && (sessionID == target.mainSessionID || listsChat(sessionID))
     }
 
     public func removeQueuedMessage(_ id: UUID, in sessionID: String) {
@@ -1251,6 +1649,9 @@ public final class AgentChatModel {
             }
             guard let self, self.makeClient != nil, self.client === client, !Task.isCancelled else { return }
             self.clearConnection()
+            if self.sceneActive && (self.connectionInUse || self.autoReconnectActive) {
+                self.scheduleAutoReconnect()
+            }
         }
     }
 
@@ -1282,9 +1683,14 @@ public final class AgentChatModel {
         Task { await client.close() }
     }
 
-    private func clearConnection(expired: Bool = false) {
+    private func clearConnection(expired: Bool = false, reason: String? = nil, suppressError: Bool = false) {
         client = nil
         observer = nil
+        if expired {
+            connectionPhase = .idle
+        } else if !suppressError {
+            connectionPhase = .offline(reason ?? ACPError.disconnected.localizedDescription)
+        }
         scheduleIdleExpiration()
         pendingApprovalSince.removeAll()
         workingChats.removeAll()
@@ -1294,11 +1700,18 @@ public final class AgentChatModel {
         newlyCreatedOpenClawKeys.removeAll()
         for id in Array(chats.keys) {
             guard var chat = chats[id] else { continue }
+            if !chat.transcript.entries.isEmpty {
+                var preserved = chat.transcript
+                preserved.finishPrompt()
+                chat.provisionalTranscript = preserved
+            }
             if chat.loaded {
                 chat.connectionLost = true
-                if !expired && !chat.hasDisplayHistory { chat.error = ACPError.disconnected.localizedDescription }
-            } else if chat.loading && chat.error == nil {
-                chat.error = ACPError.disconnected.localizedDescription
+                if !expired && !suppressError && !chat.hasDisplayHistory {
+                    chat.error = reason ?? ACPError.disconnected.localizedDescription
+                }
+            } else if chat.loading && !suppressError && chat.error == nil {
+                chat.error = reason ?? ACPError.disconnected.localizedDescription
             }
             chat.queuePaused = !chat.queuedMessages.isEmpty &&
                 (chat.queuePaused || chat.working || chat.queuedMessages.contains { !$0.waitingForConnection })
@@ -1332,8 +1745,13 @@ public final class AgentChatModel {
         switch event {
         case .message, .photo, .assistantProgress:
             attachmentDeliveries.removeValue(forKey: sessionID)?()
-        case .turnActivity:
+        case .turnActivity(_, let working, _):
             recordWorkingState(sessionID)
+            if !working {
+                lastSyncedAt = .now
+                persistTranscriptSnapshot(for: sessionID)
+                persistShellSnapshot()
+            }
             drainQueue(in: sessionID)
         case .permission, .permissionClosed:
             recordApprovalState(sessionID)
@@ -1353,6 +1771,9 @@ public final class AgentChatModel {
     }
 
     private func markLoaded(_ opened: OpenedSession) {
+        reconnectAttempt = 0
+        connectionPhase = .connected
+        lastSyncedAt = .now
         var chat = chats[opened.id] ?? ChatState()
         let previous = chat.availableHistory
         chat.transcript = Transcript()
@@ -1377,11 +1798,16 @@ public final class AgentChatModel {
         chat.supportsUsage = opened.supportsUsage
         chat.loaded = true
         chat.connectionLost = false
+        if !chat.queuedMessages.isEmpty, chat.queuedMessages.allSatisfy(\.waitingForConnection) {
+            chat.queuePaused = false
+        }
         chats[opened.id] = chat
         recordWorkingState(opened.id)
         recordApprovalState(opened.id)
         for event in liveEventsDuringLoad.removeValue(forKey: opened.id) ?? [] { receiveLive(event) }
         chats[opened.id]?.loading = false
+        persistTranscriptSnapshot(for: opened.id)
+        persistShellSnapshot()
         drainQueue(in: opened.id)
     }
 }

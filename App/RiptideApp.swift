@@ -57,6 +57,7 @@ struct RiptideApp: App {
             }
         }
         #endif
+        state.warmAllWorkspaces()
         _workspace = State(initialValue: state)
     }
 
@@ -72,7 +73,10 @@ struct RiptideApp: App {
             .defaultAppStorage(preferences)
             .preferredColorScheme(.dark)
             .tint(ChatTheme.accent)
-            .task { await seedBusyInbox() }
+            .task {
+                workspace.warmAllWorkspaces()
+                await seedBusyInbox()
+            }
         }
     }
 

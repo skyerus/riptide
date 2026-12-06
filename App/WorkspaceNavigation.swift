@@ -8,6 +8,7 @@ struct WorkspaceNavigation: View {
     @State private var sideChatsAgent: WorkspaceAgent?
     @State private var drawerSelection: WorkspaceRoute?
     @State private var switcherSelection: WorkspaceRoute?
+    @State private var newThreadFromSwitcher = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,17 +50,30 @@ struct WorkspaceNavigation: View {
                 switcherSelection = nil
                 if let chat = route.chat { workspace.open(route.workspace, chat: chat) }
                 else { workspace.openMainChat(route.workspace) }
+            } else if newThreadFromSwitcher {
+                newThreadFromSwitcher = false
+                workspace.presentNewThread()
             } else if let tab = workspace.sidebarRequested {
                 workspace.sidebarRequested = nil
                 workspace.showSidebar(tab)
             }
             else if workspace.alertsRequested { workspace.alertsRequested = false; workspace.showingAlerts = true }
         }) {
-            WorkspaceSwitcher(select: { route in
-                switcherSelection = route
-                workspace.showingSwitcher = false
-            })
+            WorkspaceSwitcher(
+                select: { route in
+                    switcherSelection = route
+                    workspace.showingSwitcher = false
+                },
+                startNewThread: {
+                    newThreadFromSwitcher = true
+                    workspace.showingSwitcher = false
+                }
+            )
             .environment(workspace)
+        }
+        .sheet(isPresented: $workspace.showingNewThread) {
+            NewThreadSheet(initialWorkspaceID: workspace.newThreadInitialWorkspaceID)
+                .environment(workspace)
         }
         .sheet(item: $sideChatsAgent, onDismiss: {
             if let selection = drawerSelection, workspace.path.last?.workspace == selection.workspace {
@@ -84,7 +98,7 @@ struct WorkspaceNavigation: View {
             if workspace.path.isEmpty, let chat = workspace.visibleChat { workspace.leave(chat) }
         }
         .onChange(of: scenePhase, initial: true) {
-            workspace.setSceneActive(scenePhase == .active)
+            workspace.handleSceneActiveChanged(scenePhase == .active)
             if scenePhase == .active {
                 workspace.notifyAttention = { [weak workspace, weak alerts] entry in
                     guard let workspace, let alerts else { return }
@@ -97,7 +111,7 @@ struct WorkspaceNavigation: View {
                         let chat = notification.chat
                         workspace.open(chat.workspace, chat: chat.chat)
                     } else {
-                        workspace.showSidebar(.inbox)
+                        workspace.showSidebar(.threads)
                     }
                 }
                 alerts.activate()
@@ -105,9 +119,6 @@ struct WorkspaceNavigation: View {
         }
         .onChange(of: workspace.remotes.profiles.map(\.id)) {
             if scenePhase == .active { alerts.activate() }
-        }
-        .task(id: scenePhase) {
-            if scenePhase == .active { await workspace.preloadRecentMainChat() }
         }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
@@ -200,9 +211,12 @@ struct WorkspaceSwitcherButton: View {
                 if let previous = workspace.previousWorkspace {
                     Button("Back to \(previous.name)", systemImage: "arrow.uturn.backward") { workspace.openMainChat(previous.id) }
                 }
-                Button("Open Inbox", systemImage: "tray") { workspace.showSidebar(.inbox) }
+                Button("New thread", systemImage: "square.and.pencil") { workspace.presentNewThread() }
+                Divider()
+                Button("Open Threads", systemImage: "bubble.left.and.text.bubble.right") { workspace.showSidebar(.threads) }
                 Button("Open Agents", systemImage: "person.crop.circle") { workspace.showSidebar(.agents) }
                 Button("Open Group chats", systemImage: "person.2") { workspace.showSidebar(.groups) }
+                Button("Open Settings", systemImage: "gearshape") { workspace.showSidebar(.settings) }
             }
     }
 }
@@ -283,14 +297,17 @@ struct WorkspaceTabBar: View {
     }
 
     private func tabs(expand: Bool) -> some View {
-        let waiting = workspace.inboxRows.count
-        return HStack(spacing: 3) {
-            tab(.inbox, title: "Inbox", symbol: "tray", selectedSymbol: "tray.fill",
+        let waiting = workspace.needsAttentionCount
+        return HStack(spacing: 2) {
+            tab(.threads, title: "Threads", symbol: "bubble.left.and.text.bubble.right",
+                selectedSymbol: "bubble.left.and.text.bubble.right.fill",
                 identifier: "sidebar-inbox", expand: expand, waiting: waiting)
             tab(.agents, title: "Agents", symbol: "person.crop.circle", selectedSymbol: "person.crop.circle.fill",
                 identifier: "sidebar-agents", expand: expand)
             tab(.groups, title: "Groups", symbol: "person.2", selectedSymbol: "person.2.fill",
                 identifier: "sidebar-group-chats", expand: expand)
+            tab(.settings, title: "Settings", symbol: "gearshape", selectedSymbol: "gearshape.fill",
+                identifier: "sidebar-settings", expand: expand)
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: selected)
     }
@@ -305,7 +322,8 @@ struct WorkspaceTabBar: View {
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: isSelected ? selectedSymbol : symbol)
-                    .font(.system(size: 19, weight: .medium))
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(isSelected ? ChatTheme.sidebarAccent : ChatTheme.ink.opacity(0.76))
                     .frame(width: 28, height: 22)
                     .overlay(alignment: .trailing) {
                         if let waiting, waiting > 0 {
@@ -320,16 +338,22 @@ struct WorkspaceTabBar: View {
                     }
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.footnote.weight(.medium))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.ink.opacity(0.76))
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.ink.opacity(0.76))
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .frame(minWidth: 44, maxWidth: expand ? .infinity : nil, minHeight: 49)
             .background {
                 if isSelected {
-                    Capsule().fill(.black.opacity(0.54))
+                    Capsule()
+                        .fill(.black.opacity(0.54))
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.24), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
                         .matchedGeometryEffect(id: "selected-workspace-tab", in: selection)
                         .transition(.identity)
                 }
@@ -347,6 +371,7 @@ struct WorkspaceTabBar: View {
 
 private struct WorkspaceSwitcher: View {
     let select: (WorkspaceRoute) -> Void
+    let startNewThread: () -> Void
     @Environment(WorkspaceState.self) private var workspace
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
@@ -403,15 +428,22 @@ private struct WorkspaceSwitcher: View {
         NavigationStack {
             List {
                 if query.isEmpty {
+                    Button {
+                        startNewThread()
+                    } label: {
+                        Label("New thread", systemImage: "square.and.pencil")
+                            .foregroundStyle(ChatTheme.sidebarAccent)
+                    }
+                    .accessibilityIdentifier("switcher-new-thread")
                     if !workspace.remotes.codexConnections.isEmpty {
                         Button("Codex projects", systemImage: "folder") { select(.codexConnector) }
                             .accessibilityIdentifier("switcher-codex-projects")
                     }
                     Button {
-                        workspace.sidebarRequested = .inbox
+                        workspace.sidebarRequested = .threads
                         dismiss()
                     } label: {
-                        Label("Inbox", systemImage: "tray")
+                        Label("Threads", systemImage: "bubble.left.and.text.bubble.right")
                     }
                     .accessibilityIdentifier("switcher-inbox")
                     Button {
@@ -428,6 +460,13 @@ private struct WorkspaceSwitcher: View {
                         Label("Group chats", systemImage: "person.2")
                     }
                     .accessibilityIdentifier("switcher-group-chats")
+                    Button {
+                        workspace.sidebarRequested = .settings
+                        dismiss()
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                    .accessibilityIdentifier("switcher-settings")
                 }
                 if parsed.isEmpty { liveSection(names: names) }
                 if parsed.isEmpty && !matchingChats.isEmpty { chats(matchingChats, names: names, recent: true) }
