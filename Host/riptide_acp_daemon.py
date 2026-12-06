@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Persistent warm-worker ACP daemon for low-latency Riptide SSH reconnects.
+
+Keeps one pre-booted, gateway-connected ACP subprocess per configured profile
+behind a mode-0600 Unix domain socket. Reconnecting clients attach in <1 ms
+instead of cold-spawning Python/Hermes on every SSH connection, and clean
+`_riptide/session/resume` requests whose checkpoint matches an unchanged live
+session are served directly from memory.
+"""
+
+import argparse
+import asyncio
+from contextlib import suppress
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import struct
+import sys
+import time
+
+
+DEFAULT_SOCKET = Path("/run/riptide-acp/daemon.sock")
+MAX_FRAME = 2 * 1024 * 1024
+RESUME_CACHE_TTL_SECONDS = 300.0
+REPLENISH_DELAY_SECONDS = 1.0
+IDLE_RECYCLE_SECONDS = 7200.0
+
+_MUTATING_SESSION_METHODS = frozenset({
+    "session/prompt",
+    "session/set_config_option",
+    "session/set_mode",
+    "session/cancel",
+    "_riptide/session/steer",
+})
+
+
+def _rpc_id(value):
+    return isinstance(value, (str, int)) and not isinstance(value, bool)
+
+
+def _canonical_hash(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _peer_uid(writer):
+    sock = writer.get_extra_info("socket")
+    if sock is None or not hasattr(socket, "SO_PEERCRED"):
+        return None
+    try:
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, uid, _ = struct.unpack("3i", creds)
+        return uid
+    except OSError:
+        return None
+
+
+def load_config(path):
+    """Load owner-controlled allowlisted `(workspace, command)` profiles."""
+    info = path.stat()
+    if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+        raise ValueError("ACP daemon config must be a regular file owned by the service account (no group/other write).")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
+        raise ValueError("ACP daemon config must contain a 'profiles' list.")
+    profiles = []
+    seen = set()
+    for item in raw["profiles"]:
+        if not isinstance(item, dict):
+            raise ValueError("Each profile entry must be an object.")
+        workspace = item.get("workspace")
+        command = item.get("command")
+        if (not isinstance(workspace, str) or not os.path.isabs(workspace)
+                or not isinstance(command, list) or not command
+                or not all(isinstance(arg, str) and arg for arg in command)
+                or not os.path.isabs(command[0])):
+            raise ValueError("Each profile must have an absolute workspace and absolute command.")
+        key = (workspace, tuple(command))
+        if key not in seen:
+            seen.add(key)
+            profiles.append(key)
+    return profiles
+
+
+class ACPWorker:
+    """One persistent ACP stdio subprocess that can be attached, detached, and parked."""
+
+    def __init__(self, workspace, command, on_exit=None):
+        self.workspace = workspace
+        self.command = tuple(command)
+        self.key = (workspace, self.command)
+        self._on_exit = on_exit
+        self.process = None
+        self.reader_task = None
+        self.attached_writer = None
+        self.attached = False
+        self.unparkable = False
+        self.warm_gateway = False
+        self.last_used_at = time.monotonic()
+        self.in_flight = {}  # id -> (method, meta)
+        self.active_prompts = set()
+        self.pending_server_requests = set()
+        # (session_id, cwd, mcp_hash, rows, digest) -> (cached_at, result_dict)
+        self.resume_cache = {}
+        self._closed = False
+
+    async def start(self):
+        self.process = await asyncio.create_subprocess_exec(
+            *self.command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            cwd=self.workspace,
+            limit=MAX_FRAME,
+        )
+        self.reader_task = asyncio.create_task(self._read_loop())
+
+    def is_alive(self):
+        return (not self._closed and self.process is not None
+                and self.process.returncode is None
+                and self.reader_task is not None and not self.reader_task.done())
+
+    def can_park(self):
+        return (self.is_alive() and not self.unparkable
+                and not self.in_flight and not self.active_prompts
+                and not self.pending_server_requests)
+
+    def invalidate_session(self, session_id):
+        if not session_id:
+            return
+        stale = [key for key in self.resume_cache if key[0] == session_id]
+        for key in stale:
+            self.resume_cache.pop(key, None)
+
+    def attach(self, writer):
+        self.attached_writer = writer
+        self.attached = True
+        self.last_used_at = time.monotonic()
+
+    def detach(self):
+        self.attached_writer = None
+        self.attached = False
+        self.last_used_at = time.monotonic()
+
+    def lookup_cached_resume(self, packet):
+        """Return a cached `_riptide/session/resume` response line if the session is unchanged."""
+        if not self.is_alive():
+            return None
+        params = packet.get("params")
+        if not isinstance(params, dict):
+            return None
+        session_id = params.get("sessionId")
+        cwd = params.get("cwd")
+        checkpoint = params.get("checkpoint")
+        if (not isinstance(session_id, str) or not isinstance(cwd, str)
+                or not isinstance(checkpoint, dict)):
+            return None
+        rows = checkpoint.get("rows")
+        digest = checkpoint.get("digest")
+        if type(rows) is not int or not isinstance(digest, str):
+            return None
+        mcp_hash = _canonical_hash(params.get("mcpServers") or [])
+        cache_key = (session_id, cwd, mcp_hash, rows, digest)
+        entry = self.resume_cache.get(cache_key)
+        if entry is None:
+            return None
+        cached_at, result = entry
+        if time.monotonic() - cached_at > RESUME_CACHE_TTL_SECONDS:
+            self.resume_cache.pop(cache_key, None)
+            return None
+        response = {"jsonrpc": "2.0", "id": packet["id"], "result": result}
+        return json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
+
+    async def forward_from_client(self, line):
+        """Forward one JSON-RPC line from the attached client to the worker subprocess."""
+        if not self.is_alive() or self.process.stdin is None:
+            raise ConnectionError("ACP worker is not running.")
+        self.last_used_at = time.monotonic()
+        try:
+            packet = json.loads(line)
+        except ValueError:
+            packet = None
+
+        if isinstance(packet, dict):
+            method = packet.get("method")
+            req_id = packet.get("id")
+            if isinstance(method, str) and _rpc_id(req_id):
+                if method == "_riptide/session/resume":
+                    cached_line = self.lookup_cached_resume(packet)
+                    if cached_line is not None:
+                        writer = self.attached_writer
+                        if writer is not None and not writer.is_closing():
+                            writer.write(cached_line)
+                            await writer.drain()
+                        return
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                session_id = params.get("sessionId") if isinstance(params.get("sessionId"), str) else None
+                if method in _MUTATING_SESSION_METHODS:
+                    self.invalidate_session(session_id)
+                if method == "session/prompt" and session_id:
+                    self.active_prompts.add(session_id)
+                meta = None
+                if method == "_riptide/session/resume" and session_id and isinstance(params.get("cwd"), str):
+                    meta = (session_id, params["cwd"], _canonical_hash(params.get("mcpServers") or []), False)
+                elif method == "session/prompt" and session_id:
+                    meta = session_id
+                self.in_flight[req_id] = (method, meta)
+            elif "method" not in packet and _rpc_id(req_id):
+                # Client replied to a server-initiated JSON-RPC request (e.g. permission prompt).
+                self.pending_server_requests.discard(req_id)
+
+        self.process.stdin.write(line)
+        await self.process.stdin.drain()
+
+    async def _read_loop(self):
+        try:
+            assert self.process is not None and self.process.stdout is not None
+            while line := await self.process.stdout.readline():
+                self._observe_upstream(line)
+                writer = self.attached_writer
+                if writer is not None and not writer.is_closing():
+                    try:
+                        writer.write(line)
+                        await writer.drain()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        self.attached_writer = None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.unparkable = True
+        finally:
+            writer = self.attached_writer
+            if writer is not None and not writer.is_closing():
+                with suppress(Exception):
+                    writer.close()
+            self.attached_writer = None
+            if self._on_exit is not None:
+                self._on_exit(self)
+
+    def _observe_upstream(self, line):
+        try:
+            packet = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(packet, dict):
+            return
+        method = packet.get("method")
+        req_id = packet.get("id")
+
+        if method == "session/update":
+            params = packet.get("params")
+            if isinstance(params, dict):
+                session_id = params.get("sessionId")
+                if isinstance(session_id, str):
+                    self.invalidate_session(session_id)
+                    # If a live update arrived mid-resume, mark that in-flight resume dirty so we don't cache it.
+                    for inflight_id, (inflight_method, meta) in list(self.in_flight.items()):
+                        if inflight_method == "_riptide/session/resume" and meta and meta[0] == session_id:
+                            self.in_flight[inflight_id] = (inflight_method, (meta[0], meta[1], meta[2], True))
+            return
+
+        if isinstance(method, str) and _rpc_id(req_id):
+            # Server-initiated request (such as session/request_permission).
+            params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+            session_id = params.get("sessionId") if isinstance(params.get("sessionId"), str) else None
+            self.invalidate_session(session_id)
+            if self.attached:
+                self.pending_server_requests.add(req_id)
+            else:
+                # No client can answer a permission request received while parked; retire worker.
+                self.unparkable = True
+                if self.process is not None and self.process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        self.process.terminate()
+            return
+
+        if "method" not in packet and _rpc_id(req_id) and req_id in self.in_flight:
+            inflight_method, meta = self.in_flight.pop(req_id)
+            if inflight_method == "session/prompt" and isinstance(meta, str):
+                self.active_prompts.discard(meta)
+            elif inflight_method == "_riptide/session/resume" and meta is not None:
+                session_id, cwd, mcp_hash, saw_live_update = meta
+                result = packet.get("result")
+                if isinstance(result, dict) and not saw_live_update and not self.pending_server_requests:
+                    self.warm_gateway = True
+                    checkpoint = result.get("checkpoint")
+                    if (isinstance(checkpoint, dict) and type(checkpoint.get("rows")) is int
+                            and isinstance(checkpoint.get("digest"), str)):
+                        self.invalidate_session(session_id)
+                        cached_result = {**result, "reuseHistory": True}
+                        cache_key = (session_id, cwd, mcp_hash, checkpoint["rows"], checkpoint["digest"])
+                        self.resume_cache[cache_key] = (time.monotonic(), cached_result)
+                else:
+                    self.invalidate_session(session_id)
+            elif inflight_method == "session/list" and isinstance(packet.get("result"), dict):
+                self.warm_gateway = True
+
+    async def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.attached_writer = None
+        self.attached = False
+        if self.reader_task is not None:
+            self.reader_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self.reader_task
+            self.reader_task = None
+        if self.process is not None:
+            if self.process.stdin is not None:
+                with suppress(Exception):
+                    self.process.stdin.close()
+            if self.process.returncode is None:
+                with suppress(ProcessLookupError):
+                    self.process.terminate()
+                try:
+                    await asyncio.wait_for(self.process.wait(), timeout=2.0)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        self.process.kill()
+                    with suppress(Exception):
+                        await self.process.wait()
+
+
+class ACPDaemon:
+    """Manages warm standby and parked ACP workers across all configured profiles."""
+
+    def __init__(self, socket_path, profiles=None, *, enforce_allowlist=False,
+                 replenish_delay=REPLENISH_DELAY_SECONDS, audio_probe_fn=None):
+        self.socket_path = Path(socket_path)
+        self.profiles = list(profiles or [])
+        self.allowlist = set(self.profiles) if enforce_allowlist else None
+        self.replenish_delay = replenish_delay
+        self._audio_probe_fn = audio_probe_fn
+        self._audio_caps_cache = {}  # (talk_config, screen_home, command) -> (dictation, call)
+        self.pool = {}  # key -> ACPWorker (one warm/parked worker per profile)
+        self._active = set()
+        self._replenish_tasks = {}
+        self._server = None
+        self._sweeper_task = None
+        self._stopping = False
+
+    def _allowed(self, key):
+        workspace, command = key
+        if (not isinstance(workspace, str) or not os.path.isabs(workspace)
+                or not os.path.isdir(workspace)
+                or not command or not all(isinstance(arg, str) and arg for arg in command)
+                or not os.path.isabs(command[0])):
+            return False
+        if self.allowlist is not None:
+            return key in self.allowlist
+        return True
+
+    def _on_worker_exit(self, worker):
+        if self.pool.get(worker.key) is worker:
+            self.pool.pop(worker.key, None)
+            if not self._stopping and (self.allowlist is None or worker.key in self.allowlist):
+                self._schedule_replenish(worker.key, delay=self.replenish_delay)
+
+    def _schedule_replenish(self, key, delay=None):
+        if self._stopping:
+            return
+        existing = self._replenish_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+        wait = self.replenish_delay if delay is None else delay
+        self._replenish_tasks[key] = asyncio.create_task(self._replenish(key, wait))
+
+    async def _replenish(self, key, delay):
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._stopping or key in self.pool:
+                return
+            workspace, command = key
+            if not os.path.isdir(workspace):
+                return
+            worker = ACPWorker(workspace, command, on_exit=self._on_worker_exit)
+            await worker.start()
+            if self._stopping or key in self.pool or not worker.is_alive():
+                await worker.close()
+                return
+            self.pool[key] = worker
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            self._replenish_tasks.pop(key, None)
+
+    async def acquire(self, key):
+        worker = self.pool.pop(key, None)
+        if worker is not None and worker.is_alive():
+            self._active.add(worker)
+            # Replenish a fresh warm standby after a short grace period so we don't compete
+            # with the active connection's immediate initialize/resume burst.
+            self._schedule_replenish(key, delay=self.replenish_delay)
+            return worker, True
+        if worker is not None:
+            asyncio.create_task(worker.close())
+        workspace, command = key
+        fresh = ACPWorker(workspace, command, on_exit=self._on_worker_exit)
+        await fresh.start()
+        self._active.add(fresh)
+        self._schedule_replenish(key, delay=self.replenish_delay)
+        return fresh, False
+
+    async def release(self, worker):
+        self._active.discard(worker)
+        worker.detach()
+        if self._stopping or not worker.can_park():
+            await worker.close()
+            if not self._stopping and (self.allowlist is None or worker.key in self.allowlist):
+                self._schedule_replenish(worker.key, delay=self.replenish_delay)
+            return
+        existing = self.pool.get(worker.key)
+        if existing is not None and existing is not worker:
+            # Prefer keeping the worker that already opened a gateway WebSocket & resume cache.
+            if worker.warm_gateway or not existing.warm_gateway:
+                self.pool[worker.key] = worker
+                await existing.close()
+            else:
+                await worker.close()
+        else:
+            self.pool[worker.key] = worker
+
+    async def _resolve_audio_capabilities(self, talk_config, screen_home, command):
+        if not talk_config:
+            return None
+        cache_key = (talk_config, screen_home, tuple(command))
+        if cache_key in self._audio_caps_cache:
+            return self._audio_caps_cache[cache_key]
+        if self._audio_probe_fn is not None:
+            result = await asyncio.to_thread(self._audio_probe_fn, talk_config, screen_home, list(command))
+        else:
+            from ssh_acp import antigravity_audio_capabilities, antigravity_gateway
+            def _probe():
+                route = antigravity_gateway(talk_config, screen_home, list(command))
+                return antigravity_audio_capabilities(route)
+            result = await asyncio.to_thread(_probe)
+        self._audio_caps_cache[cache_key] = result
+        return result
+
+    async def _handle_client(self, reader, writer):
+        worker = None
+        try:
+            uid = _peer_uid(writer)
+            if uid is not None and uid != os.geteuid():
+                return
+            header_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not header_line:
+                return
+            header = json.loads(header_line)
+            if not isinstance(header, dict):
+                return
+            op = header.get("operation", "attach")
+            if op == "health":
+                reply = {
+                    "ok": True,
+                    "warmProfiles": len(self.pool),
+                    "activeClients": len(self._active),
+                }
+                writer.write(json.dumps(reply, separators=(",", ":")).encode("utf-8") + b"\n")
+                await writer.drain()
+                return
+            if op != "attach":
+                writer.write(json.dumps({"ok": False, "error": "unsupported_operation"}).encode("utf-8") + b"\n")
+                await writer.drain()
+                return
+            workspace = header.get("workspace")
+            command = header.get("command")
+            if not isinstance(workspace, str) or not isinstance(command, list):
+                writer.write(json.dumps({"ok": False, "error": "invalid_request"}).encode("utf-8") + b"\n")
+                await writer.drain()
+                return
+            key = (workspace, tuple(command))
+            if not self._allowed(key):
+                writer.write(json.dumps({"ok": False, "error": "unauthorized_profile"}).encode("utf-8") + b"\n")
+                await writer.drain()
+                return
+            worker, was_warm = await self.acquire(key)
+            worker.attach(writer)
+            handshake = {"ok": True, "warm": was_warm, "warmGateway": worker.warm_gateway}
+            talk_config = header.get("hermesTalkConfig")
+            screen_home = header.get("hermesScreenHome")
+            if isinstance(talk_config, str) and talk_config:
+                cache_key = (talk_config, screen_home if isinstance(screen_home, str) else None, tuple(command))
+                if cache_key in self._audio_caps_cache:
+                    dictation, call = self._audio_caps_cache[cache_key]
+                    handshake["audioCapabilities"] = [bool(dictation), bool(call)]
+                else:
+                    # Populate in background so this attach stays <1ms; ssh_acp handles its own async probe.
+                    asyncio.create_task(self._resolve_audio_capabilities(
+                        talk_config, screen_home if isinstance(screen_home, str) else None, command
+                    ))
+            writer.write(json.dumps(handshake, separators=(",", ":")).encode("utf-8") + b"\n")
+            await writer.drain()
+
+            while line := await reader.readline():
+                await worker.forward_from_client(line)
+        except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError, ConnectionError, TimeoutError, ValueError, OSError):
+            pass
+        finally:
+            if worker is not None:
+                await self.release(worker)
+            with suppress(Exception):
+                writer.close()
+                await writer.wait_closed()
+
+    async def _sweep_idle_workers(self):
+        try:
+            while not self._stopping:
+                await asyncio.sleep(300)
+                now = time.monotonic()
+                for key, worker in list(self.pool.items()):
+                    if not worker.is_alive() or (now - worker.last_used_at > IDLE_RECYCLE_SECONDS):
+                        if self.pool.get(key) is worker:
+                            self.pool.pop(key, None)
+                            await worker.close()
+                            if not self._stopping and (self.allowlist is None or key in self.allowlist):
+                                self._schedule_replenish(key, delay=0.2)
+        except asyncio.CancelledError:
+            pass
+
+    async def start(self):
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(FileNotFoundError):
+            self.socket_path.unlink()
+        old_umask = os.umask(0o077)
+        try:
+            self._server = await asyncio.start_unix_server(
+                self._handle_client,
+                path=str(self.socket_path),
+                limit=MAX_FRAME,
+            )
+            os.chmod(self.socket_path, 0o600)
+        finally:
+            os.umask(old_umask)
+        self._sweeper_task = asyncio.create_task(self._sweep_idle_workers())
+        # Pre-warm configured profiles with gentle staggering so startup never spikes CPU.
+        for index, key in enumerate(self.profiles):
+            self._schedule_replenish(key, delay=0.35 * index)
+
+    async def serve_forever(self):
+        await self.start()
+        assert self._server is not None
+        async with self._server:
+            await self._server.serve_forever()
+
+    async def stop(self):
+        self._stopping = True
+        if self._sweeper_task is not None:
+            self._sweeper_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._sweeper_task
+        for task in list(self._replenish_tasks.values()):
+            task.cancel()
+        if self._replenish_tasks:
+            await asyncio.gather(*self._replenish_tasks.values(), return_exceptions=True)
+        self._replenish_tasks.clear()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+        workers = list(self.pool.values()) + list(self._active)
+        self.pool.clear()
+        self._active.clear()
+        if workers:
+            await asyncio.gather(*(w.close() for w in workers), return_exceptions=True)
+        with suppress(FileNotFoundError):
+            self.socket_path.unlink()
+
+
+async def _run_daemon(socket_path, config_path):
+    profiles = load_config(config_path) if config_path is not None else []
+    daemon = ACPDaemon(
+        socket_path,
+        profiles=profiles,
+        enforce_allowlist=config_path is not None,
+    )
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+    await daemon.start()
+    try:
+        await stop_event.wait()
+    finally:
+        await daemon.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    parser.add_argument("--config", type=Path, default=None)
+    args = parser.parse_args()
+    if not args.socket.is_absolute():
+        parser.error("--socket must be an absolute path.")
+    if args.config is not None and not args.config.is_absolute():
+        parser.error("--config must be an absolute path.")
+    asyncio.run(_run_daemon(args.socket, args.config))
+
+
+if __name__ == "__main__":
+    main()

@@ -2,17 +2,11 @@ import SwiftUI
 
 enum FloatingTurnStatus: Equatable, Sendable {
     case working(label: String, startedAt: Date?)
-    case syncing(label: String)
     case reconnecting(label: String, retryable: Bool)
     case offline(label: String)
 
     fileprivate var isWorking: Bool {
         if case .working = self { return true }
-        return false
-    }
-
-    fileprivate var isSyncing: Bool {
-        if case .syncing = self { return true }
         return false
     }
 
@@ -22,7 +16,7 @@ enum FloatingTurnStatus: Equatable, Sendable {
             retryable
         case .offline:
             true
-        case .working, .syncing:
+        case .working:
             false
         }
     }
@@ -31,8 +25,6 @@ enum FloatingTurnStatus: Equatable, Sendable {
         switch self {
         case .working(let label, _):
             label.isEmpty ? "Working" : label
-        case .syncing(let label):
-            label.isEmpty ? "Syncing" : label
         case .reconnecting(let label, _):
             label.isEmpty ? "Reconnecting" : label
         case .offline(let label):
@@ -42,7 +34,6 @@ enum FloatingTurnStatus: Equatable, Sendable {
 }
 
 struct FloatingWorkingControl: View {
-    private static let syncingShowDelay: Duration = .milliseconds(800)
     private static let controlHeight: CGFloat = 38
 
     let status: FloatingTurnStatus?
@@ -53,22 +44,9 @@ struct FloatingWorkingControl: View {
     let onScrollToEnd: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var syncingRevealed = false
-
-    private var isSyncing: Bool {
-        status?.isSyncing == true
-    }
-
-    private var visibleStatus: FloatingTurnStatus? {
-        guard let status else { return nil }
-        if status.isSyncing {
-            return syncingRevealed ? status : nil
-        }
-        return status
-    }
 
     private var hasCapsule: Bool {
-        visibleStatus != nil || queuedCount > 0
+        status != nil || queuedCount > 0
     }
 
     private var hasAnyControl: Bool {
@@ -95,25 +73,8 @@ struct FloatingWorkingControl: View {
                 .padding(.horizontal, ChatTheme.gutter)
                 .frame(maxWidth: ChatTheme.readingWidth)
                 .animation(motionAnimation, value: showScrollToEnd)
-                .animation(motionAnimation, value: visibleStatus)
+                .animation(motionAnimation, value: status)
                 .animation(motionAnimation, value: queuedCount > 0)
-            }
-        }
-        .task(id: isSyncing) {
-            guard isSyncing else {
-                syncingRevealed = false
-                return
-            }
-
-            do {
-                try await Task.sleep(for: Self.syncingShowDelay)
-            } catch {
-                return
-            }
-
-            guard !Task.isCancelled, isSyncing else { return }
-            withAnimation(motionAnimation) {
-                syncingRevealed = true
             }
         }
     }
@@ -134,11 +95,11 @@ struct FloatingWorkingControl: View {
 
     private var capsuleView: some View {
         HStack(spacing: 0) {
-            if let activeStatus = visibleStatus {
+            if let activeStatus = status {
                 statusSegment(activeStatus)
             }
             if queuedCount > 0 {
-                if visibleStatus != nil {
+                if status != nil {
                     segmentDivider
                 }
                 queuedSegment
@@ -185,16 +146,6 @@ struct FloatingWorkingControl: View {
                         }
                         .fixedSize(horizontal: true, vertical: false)
                     }
-
-                case .syncing(let label):
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(ChatTheme.muted)
-                        .accessibilityHidden(true)
-                    Text(label.isEmpty ? "Syncing…" : label)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(ChatTheme.ink)
-                        .lineLimit(1)
 
                 case .reconnecting(let label, let retryable):
                     if retryable {

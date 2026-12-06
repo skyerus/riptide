@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -362,20 +363,96 @@ def admitted(packet, workspace, pending, session_settings=None):
     return True
 
 
+DEFAULT_DAEMON_SOCKET = Path("/run/riptide-acp/daemon.sock")
+
+
+class _DaemonAgent:
+    """Thin adapter exposing a Unix-socket daemon attachment with subprocess-like pipes."""
+
+    is_daemon = True
+
+    def __init__(self, reader, writer):
+        self.stdout = reader
+        self.stdin = writer
+        self.returncode = None
+
+    async def close(self):
+        try:
+            self.stdin.close()
+            await self.stdin.wait_closed()
+        except Exception:
+            pass
+
+
+async def _connect_daemon(socket_path, workspace, command, *, talk_config=None, screen_home=None):
+    if socket_path is None:
+        return None, None
+    path = Path(socket_path)
+    try:
+        info = path.stat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return None, None
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(str(path), limit=MAX_FRAME),
+            timeout=1.0,
+        )
+    except (OSError, TimeoutError):
+        return None, None
+    try:
+        payload = {"operation": "attach", "workspace": workspace, "command": list(command)}
+        if talk_config is not None:
+            payload["hermesTalkConfig"] = str(talk_config)
+        if screen_home is not None:
+            payload["hermesScreenHome"] = str(screen_home)
+        writer.write(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+        reply = json.loads(line) if line else None
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            raise ValueError("Daemon declined attach.")
+        caps = reply.get("audioCapabilities")
+        audio_caps = (bool(caps[0]), bool(caps[1])) if isinstance(caps, list) and len(caps) == 2 else None
+        return _DaemonAgent(reader, writer), audio_caps
+    except Exception:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return None, None
+
+
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
                 profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                antigravity_call_enabled=False, usage_config=None):
+                antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None,
+                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
+    agent = None
+    daemon_audio_caps = None
     try:
-        agent = await asyncio.create_subprocess_exec(
-            *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            cwd=workspace, limit=MAX_FRAME,
-        )
+        if daemon_socket is not None:
+            agent, daemon_audio_caps = await _connect_daemon(
+                daemon_socket, workspace, command,
+                talk_config=hermes_talk_config, screen_home=hermes_screen_home,
+            )
+        if agent is None:
+            agent = await asyncio.create_subprocess_exec(
+                *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                cwd=workspace, limit=MAX_FRAME,
+            )
     except BaseException:
         stdin.close()
         raise
+    if daemon_audio_caps is not None:
+        antigravity_dictation_enabled, antigravity_call_enabled = daemon_audio_caps
+        audio_probe_task = None
+    else:
+        audio_probe_task = (
+            asyncio.create_task(asyncio.to_thread(antigravity_audio_probe))
+            if antigravity_audio_probe is not None else None
+        )
     connectors = [browser_mcp] if browser_mcp else []
     if pairing_config is not None:
         connectors.append({
@@ -444,12 +521,19 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
                 }).encode() + b"\n")
 
     async def from_agent():
+        nonlocal antigravity_dictation_enabled, antigravity_call_enabled, audio_probe_task
         while line := await agent.stdout.readline():
             packet = json.loads(line)
             if packet.get("method") == PROFILE_UPDATE:
                 continue
             request_id = packet.get("id")
             if rpc_id(request_id) and "method" not in packet and request_id == initialize_id:
+                if audio_probe_task is not None:
+                    try:
+                        antigravity_dictation_enabled, antigravity_call_enabled = await audio_probe_task
+                    except Exception:
+                        antigravity_dictation_enabled, antigravity_call_enabled = False, False
+                    audio_probe_task = None
                 if advertise_host_capabilities(packet, dictation_enabled=dictation_enabled,
                                                antigravity_dictation_enabled=antigravity_dictation_enabled,
                                                antigravity_call_enabled=antigravity_call_enabled,
@@ -497,19 +581,25 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             task.result()
     finally:
         stdin.close()
+        if audio_probe_task is not None:
+            audio_probe_task.cancel()
         for task in pumps:
             task.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
-        agent.stdin.close()
-        if agent.returncode is None:
-            try:
-                await asyncio.wait_for(agent.wait(), timeout=2)
-            except TimeoutError:
+        await asyncio.gather(*pumps, *( [audio_probe_task] if audio_probe_task is not None else [] ),
+                             return_exceptions=True)
+        if getattr(agent, "is_daemon", False):
+            await agent.close()
+        else:
+            agent.stdin.close()
+            if agent.returncode is None:
                 try:
-                    agent.kill()
-                except ProcessLookupError:
-                    pass
-                await agent.wait()
+                    await asyncio.wait_for(agent.wait(), timeout=2)
+                except TimeoutError:
+                    try:
+                        agent.kill()
+                    except ProcessLookupError:
+                        pass
+                    await agent.wait()
 
 
 if __name__ == "__main__":
@@ -531,6 +621,8 @@ if __name__ == "__main__":
     parser.add_argument("--usage-account")
     parser.add_argument("--usage-command")
     parser.add_argument("--usage-name")
+    parser.add_argument("--daemon-socket", type=Path, default=DEFAULT_DAEMON_SOCKET)
+    parser.add_argument("--no-daemon", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -654,7 +746,7 @@ if __name__ == "__main__":
         route = antigravity_gateway(
             args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command
         )
-        antigravity_dictation_enabled, antigravity_call_enabled = antigravity_audio_capabilities(route)
+        audio_probe = (lambda: antigravity_audio_capabilities(route)) if route is not None else None
         usage_config = UsageConfig(
             provider=args.usage_provider,
             source_url=args.usage_source,
@@ -671,8 +763,10 @@ if __name__ == "__main__":
         asyncio.run(serve(args.workspace, command, browser_mcp, args.attention_socket,
                           args.pairing_config, args.agent_profile_state, attention_scope,
                           dictation_enabled=bool(args.codex_dictation_auth),
-                          antigravity_dictation_enabled=antigravity_dictation_enabled,
-                          antigravity_call_enabled=antigravity_call_enabled,
-                          usage_config=usage_config if usage_config.enabled else None))
+                          antigravity_audio_probe=audio_probe,
+                          usage_config=usage_config if usage_config.enabled else None,
+                          daemon_socket=None if args.no_daemon else args.daemon_socket,
+                          hermes_talk_config=args.hermes_talk_config,
+                          hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None))
     except (OSError, ValueError):
         parser.exit(1, "The ACP transport closed.\n")

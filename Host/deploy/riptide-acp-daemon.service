@@ -1,0 +1,17 @@
+[Unit]
+Description=Riptide persistent warm ACP worker daemon
+After=network-online.target hermes-gateway.service
+
+[Service]
+Type=simple
+UMask=0077
+RuntimeDirectory=riptide-acp
+RuntimeDirectoryMode=0700
+EnvironmentFile=/etc/riptide/acp-daemon.env
+ExecStart=/usr/bin/python3 -B ${RIPTIDE_ACP_DAEMON_RELEASE}/Host/riptide_acp_daemon.py --socket /run/riptide-acp/daemon.sock --config /etc/riptide/acp-daemon.json
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Install or update the versioned Riptide persistent ACP daemon on a VPS."""
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import time
+
+DEPLOY = Path(__file__).resolve().parent
+UNIT_TEMPLATE = DEPLOY / "riptide-acp-daemon.service"
+DEFAULT_AUTHORIZED_KEYS = Path("/root/.ssh/authorized_keys")
+DEFAULT_CONFIG = Path("/etc/riptide/acp-daemon.json")
+DEFAULT_ENV = Path("/etc/riptide/acp-daemon.env")
+DEFAULT_UNIT_TARGET = Path("/etc/systemd/system/riptide-acp-daemon.service")
+DEFAULT_SOCKET = Path("/run/riptide-acp/daemon.sock")
+
+_COMMAND_OPTION = re.compile(r'command="((?:[^"\\]|\\.)*)"')
+
+
+def extract_profiles_from_authorized_keys(text):
+    """Extract unique `(workspace, command)` profiles from restricted `ssh_acp.py` keys."""
+    profiles = []
+    seen = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _COMMAND_OPTION.search(line)
+        if not match:
+            continue
+        raw_command = match.group(1).replace(r'\"', '"').replace(r"\\", "\\")
+        try:
+            argv = shlex.split(raw_command)
+        except ValueError:
+            continue
+        if not any(Path(token).name == "ssh_acp.py" for token in argv):
+            continue
+        if "--" not in argv or "--workspace" not in argv:
+            continue
+        sep = argv.index("--")
+        prefix = argv[:sep]
+        agent_command = argv[sep + 1:]
+        if not agent_command or not os.path.isabs(agent_command[0]):
+            continue
+        ws_index = prefix.index("--workspace")
+        if ws_index + 1 >= len(prefix):
+            continue
+        workspace = prefix[ws_index + 1]
+        if not os.path.isabs(workspace):
+            continue
+        key = (workspace, tuple(agent_command))
+        if key not in seen:
+            seen.add(key)
+            profiles.append({"workspace": workspace, "command": list(agent_command)})
+    return profiles
+
+
+def _write_mode_0600(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+async def _health_check(socket_path):
+    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(socket_path)), timeout=2.0)
+    try:
+        writer.write(b'{"operation":"health"}\n')
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+        return json.loads(line) if line else None
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+def wait_for_health(socket_path, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            reply = asyncio.run(_health_check(socket_path))
+            if isinstance(reply, dict) and reply.get("ok") is True:
+                return reply
+        except Exception as exc:
+            last_error = exc
+        time.sleep(0.2)
+    raise RuntimeError(f"riptide-acp-daemon did not become healthy at {socket_path}: {last_error}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-dir", type=Path, required=True,
+                        help="Versioned Riptide release directory containing Host/riptide_acp_daemon.py")
+    parser.add_argument("--authorized-keys", type=Path, default=DEFAULT_AUTHORIZED_KEYS)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV)
+    parser.add_argument("--unit-target", type=Path, default=DEFAULT_UNIT_TARGET)
+    parser.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    args = parser.parse_args()
+
+    release_dir = args.release_dir.resolve(strict=True)
+    daemon_script = release_dir / "Host" / "riptide_acp_daemon.py"
+    if not daemon_script.is_file():
+        parser.exit(1, f"Missing daemon script: {daemon_script}\n")
+    compile(daemon_script.read_bytes(), str(daemon_script), "exec")
+
+    profiles = extract_profiles_from_authorized_keys(args.authorized_keys.read_text(encoding="utf-8"))
+    if not profiles:
+        parser.exit(1, f"No ssh_acp.py profiles found in {args.authorized_keys}\n")
+
+    _write_mode_0600(args.config, json.dumps({"profiles": profiles}, indent=2) + "\n")
+    _write_mode_0600(args.env_file, f"RIPTIDE_ACP_DAEMON_RELEASE={release_dir}\n")
+    shutil.copyfile(UNIT_TEMPLATE, args.unit_target)
+    os.chmod(args.unit_target, 0o644)
+
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "riptide-acp-daemon.service"], check=True)
+    subprocess.run(["systemctl", "restart", "riptide-acp-daemon.service"], check=True)
+
+    health = wait_for_health(args.socket)
+    print(f"riptide-acp-daemon active ({len(profiles)} allowlisted profiles, health={health})")
+
+
+if __name__ == "__main__":
+    main()

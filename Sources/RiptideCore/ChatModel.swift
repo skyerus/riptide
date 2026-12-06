@@ -146,6 +146,27 @@ public struct Transcript: Equatable, Sendable {
         }
     }
 
+    mutating func appendCachedTool(id: UUID, activity: ToolActivity) {
+        let index = entries.count
+        openMessage = nil
+        toolIndices[activity.id] = index
+        var entry = ChatEntry(content: .tool(activity))
+        entry.id = id
+        entries.append(entry)
+        if let latestPromptIndex, index > latestPromptIndex {
+            markPromptSeen()
+        }
+    }
+
+    mutating func appendCachedCompaction(id: UUID, compaction: ContextCompaction) {
+        guard !completedCompactionIDs.contains(compaction.id) else { return }
+        openMessage = nil
+        completedCompactionIDs.insert(compaction.id)
+        var entry = ChatEntry(content: .contextCompaction(compaction))
+        entry.id = id
+        entries.append(entry)
+    }
+
     fileprivate func containsReplyPreview(_ preview: String) -> Bool {
         entries.reversed().contains { entry in
             guard !entry.isAssistantProgress, let text = entry.assistantSummary else { return false }
@@ -175,11 +196,23 @@ public struct Transcript: Equatable, Sendable {
         return display
     }
 
-    fileprivate mutating func appendRecent(_ recent: Transcript, in sessionID: String) {
+    private func matchesExistingConversationEntry(_ entry: ChatEntry) -> Bool {
+        guard case .message(let recentRole, let recentText) = entry.content else { return false }
+        let truncated = recentText.unicodeScalars.count == 8192
+        return entries.contains { existing in
+            guard !existing.isAssistantProgress, existing.photos == entry.photos,
+                  case .message(let existingRole, let existingText) = existing.content,
+                  existingRole == recentRole else { return false }
+            if existingText == recentText { return true }
+            return truncated && existingText.hasPrefix(recentText)
+        }
+    }
+
+    mutating func appendRecent(_ recent: Transcript, in sessionID: String) {
         // Recent history is a bounded list of messages that can overlap the cached tail.
         let anchor = recent.entries.lastIndex { entry in
             if let id = entry.messageID, messageIndices[id] != nil { return true }
-            return entries.contains { $0.messageID == nil && $0.content == entry.content && $0.photos == entry.photos }
+            return matchesExistingConversationEntry(entry)
         }
         let afterAnchor = anchor.map { recent.entries.index(after: $0) } ?? recent.entries.startIndex
         let lastStoredRow = messageIndices.keys.compactMap(Int64.init).max()
@@ -189,6 +222,7 @@ public struct Transcript: Equatable, Sendable {
                 if messageIndices[id] != nil { continue }
                 if let row = Int64(id), let lastStoredRow, row <= lastStoredRow { continue }
             }
+            if matchesExistingConversationEntry(entry) { continue }
             openMessage = nil
             if !text.isEmpty || entry.photos.isEmpty {
                 apply(.message(sessionID: sessionID, messageID: entry.messageID, role: role, text: text,
@@ -212,6 +246,18 @@ public struct Transcript: Equatable, Sendable {
         }
         for (toolID, index) in toolIndices {
             if let old = previous.toolIndices[toolID] { entries[index].id = previous.entries[old].id }
+        }
+        var previousCompactions: [String: UUID] = [:]
+        for entry in previous.entries {
+            if case .contextCompaction(let compaction) = entry.content {
+                previousCompactions[compaction.id] = entry.id
+            }
+        }
+        for index in entries.indices {
+            if case .contextCompaction(let compaction) = entries[index].content,
+               let oldID = previousCompactions[compaction.id] {
+                entries[index].id = oldID
+            }
         }
         // Hermes replay and optimistic messages can omit IDs. Match equal rows in transcript order.
         let used = Set(entries.map(\.id))
@@ -697,22 +743,31 @@ public final class AgentChatModel {
             return
         }
         guard self.client === client, !Task.isCancelled else { return }
-        let mainTask = beginOpening(target.mainSessionID)
-        let activeSideTask: Task<Void, Never>? =
+        // Prioritize the chat the user is currently viewing so it finishes loading without
+        // contending against background session-list queries on the same stdio pipe.
+        let primaryID: String =
             selectedID != target.mainSessionID && (listsChat(selectedID) || hasCachedSnapshot(for: selectedID))
-            ? beginOpening(selectedID)
-            : nil
-        let catalogTask = Task { await self.refreshSessions(maximumPages: 2) }
-        await mainTask?.value
-        await activeSideTask?.value
-        await catalogTask.value
+            ? selectedID
+            : target.mainSessionID
+        await beginOpening(primaryID)?.value
         guard self.client === client, !Task.isCancelled else { return }
-        if chats[target.mainSessionID]?.loaded == true || chats[selectedID]?.loaded == true {
+        if chats[primaryID]?.loaded == true {
             reconnectAttempt = 0
             connectionPhase = .connected
             lastSyncedAt = .now
+            // Load the main chat (if a side chat was primary) and refresh the thread catalog
+            // in the background after the active chat is already live.
+            let secondaryMainID = primaryID != target.mainSessionID ? target.mainSessionID : nil
+            Task { [weak self] in
+                guard let self, self.client === client, !Task.isCancelled else { return }
+                if let secondaryMainID {
+                    await self.beginOpening(secondaryMainID)?.value
+                }
+                guard self.client === client, !Task.isCancelled else { return }
+                await self.refreshSessions(maximumPages: 2)
+            }
         } else {
-            let reason = chats[target.mainSessionID]?.error ?? chats[selectedID]?.error ?? listError
+            let reason = chats[primaryID]?.error ?? chats[target.mainSessionID]?.error ?? listError
             connectionPhase = .offline(reason)
             if makeClient != nil, sceneActive { scheduleAutoReconnect() }
         }
@@ -724,42 +779,35 @@ public final class AgentChatModel {
         reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
-        switch kind {
-        case .reconnect:
-            if hasActiveWorkOrApprovals, let existing = client {
-                let alive = await existing.probeLiveness(timeout: .seconds(3))
-                guard self.client === existing, !Task.isCancelled else { return }
-                if alive {
-                    connectionPhase = .connected
-                    return
-                }
-            }
-            if makeClient != nil {
-                recycleConnection()
-            }
-            await warmUp()
-        case .probe:
-            if let existing = client {
-                let alive = await existing.probeLiveness(timeout: .seconds(3))
-                guard self.client === existing, !Task.isCancelled else { return }
-                if !alive {
-                    if makeClient != nil {
-                        recycleConnection()
-                        await warmUp()
-                    } else {
-                        clearConnection(expired: false)
-                    }
-                    return
-                }
+        // Match T3 Code's mobile resume strategy: probe an existing socket first instead of
+        // blindly tearing down a warm SSH/Hermes session. A socket that answers has delivered
+        // every earlier update; a socket that fails or times out is recycled immediately.
+        if let existing = client {
+            let alive = await existing.probeLiveness(timeout: .seconds(2))
+            guard self.client === existing, !Task.isCancelled else { return }
+            if alive {
                 connectionPhase = .connected
                 if chats[selectedID]?.loaded != true {
                     await open(selectedID)
-                } else if sessions.isEmpty {
-                    await refreshSessions(maximumPages: 2)
                 }
-            } else if makeClient != nil {
-                await warmUp()
+                if kind == .reconnect || sessions.isEmpty {
+                    Task { [weak self] in
+                        guard let self, self.client === existing, !Task.isCancelled else { return }
+                        await self.refreshSessions(maximumPages: 2)
+                    }
+                }
+                return
             }
+            if makeClient != nil {
+                recycleConnection()
+                await warmUp()
+            } else {
+                clearConnection(expired: false)
+            }
+            return
+        }
+        if makeClient != nil {
+            await warmUp()
         }
     }
 
@@ -976,12 +1024,11 @@ public final class AgentChatModel {
         chats[sessionID, default: ChatState()].provisionalTranscript = transcript
     }
 
-    private func persistTranscriptSnapshot(for sessionID: String) {
+    private func persistTranscriptSnapshot(for sessionID: String, savedAt: Date = .now) {
         guard let snapshotCache, let chat = chats[sessionID] else { return }
         let transcript = chat.transcript
         guard !transcript.entries.isEmpty else { return }
-        let now = Date.now
-        snapshotCache.saveTranscript(transcript, for: sessionID, savedAt: now)
+        snapshotCache.saveTranscript(transcript, for: sessionID, savedAt: savedAt)
         let existing = cachedSessionMetadata[sessionID]
         let session = sessions.first { $0.id == sessionID }
         let title = session?.title
@@ -992,7 +1039,7 @@ public final class AgentChatModel {
             transcript.latestActivityTimestamp,
             completedReplies[sessionID]?.date,
             existing?.lastActivityAt
-        ].compactMap(\.self).max() ?? now
+        ].compactMap(\.self).max() ?? savedAt
         let preview = transcript.latestConversationPreview
             ?? completedReplies[sessionID]?.preview
             ?? existing?.lastMessagePreview
@@ -1121,10 +1168,13 @@ public final class AgentChatModel {
         do {
             let opened = try await client.load(sessionID: sessionID, cwd: cwd, cachedHistory: cached, fastResume: fastResume)
             guard self.client === client else { return }
-            markLoaded(opened)
             if let snapshot = opened.historySnapshot, snapshot.checkpoint != cached?.checkpoint {
                 historyCache?.write(snapshot, chat: sessionID)
             }
+            let snapshotSavedAt = opened.historySnapshot != nil
+                ? (historyCache?.modifiedAt(sessionID) ?? .now)
+                : .now
+            markLoaded(opened, snapshotSavedAt: snapshotSavedAt)
         } catch ACPError.fastResumeDisconnected where makeClient != nil && !Task.isCancelled {
             guard self.client === client || self.client == nil else { return }
             preview?.cancel()
@@ -1162,12 +1212,18 @@ public final class AgentChatModel {
         var recent = Transcript()
         for event in events { recent.apply(event) }
         var transcript = chat.availableHistory
+        let countBefore = transcript.entries.count
         transcript.appendRecent(recent, in: sessionID)
-        transcript.restorePhotos(from: photoStore, in: sessionID)
+        let adoptedPreview: Bool
         if let preview = chat.notificationReply,
            transcript.adoptReplyPreview(preview.entry, complete: preview.complete, keepFullText: true) {
             chat.notificationReply = nil
+            adoptedPreview = true
+        } else {
+            adoptedPreview = false
         }
+        guard transcript.entries.count != countBefore || adoptedPreview else { return }
+        transcript.restorePhotos(from: photoStore, in: sessionID)
         chat.provisionalTranscript = transcript
         chats[sessionID] = chat
     }
@@ -1770,7 +1826,7 @@ public final class AgentChatModel {
         else if pendingApprovalSince[sessionID] == nil { pendingApprovalSince[sessionID] = .now }
     }
 
-    private func markLoaded(_ opened: OpenedSession) {
+    private func markLoaded(_ opened: OpenedSession, snapshotSavedAt: Date = .now) {
         reconnectAttempt = 0
         connectionPhase = .connected
         lastSyncedAt = .now
@@ -1806,7 +1862,7 @@ public final class AgentChatModel {
         recordApprovalState(opened.id)
         for event in liveEventsDuringLoad.removeValue(forKey: opened.id) ?? [] { receiveLive(event) }
         chats[opened.id]?.loading = false
-        persistTranscriptSnapshot(for: opened.id)
+        persistTranscriptSnapshot(for: opened.id, savedAt: snapshotSavedAt)
         persistShellSnapshot()
         drainQueue(in: opened.id)
     }

@@ -30,10 +30,16 @@ public enum ChatRole: String, Codable, Sendable {
     case user, assistant
 }
 
-public struct ToolActivity: Sendable, Equatable {
+public struct ToolActivity: Codable, Sendable, Equatable {
     public let id: String
     public let title: String?
     public let status: String?
+
+    public init(id: String, title: String?, status: String?) {
+        self.id = id
+        self.title = title
+        self.status = status
+    }
 }
 
 public struct PermissionRequest: Identifiable, Sendable, Equatable {
@@ -145,12 +151,11 @@ public actor ACPClient {
         _ = try await initialize()
     }
 
-    public func probeLiveness(timeout: Duration = .seconds(3)) async -> Bool {
+    public func probeLiveness(timeout: Duration = .seconds(2)) async -> Bool {
         guard !disconnected else { return false }
         let wasInitialized = initialization != nil
-        let capabilities: JSON
         do {
-            capabilities = try await withProbeTimeout(timeout) {
+            _ = try await withProbeTimeout(timeout) {
                 try await self.initialize()
             }
         } catch {
@@ -160,14 +165,10 @@ public actor ACPClient {
         if !wasInitialized {
             return !disconnected
         }
-        let method: String
-        if case .object? = capabilities["sessionCapabilities"]?["list"] {
-            method = "session/list"
-        } else {
-            method = "_riptide/ping"
-        }
+        // Always probe with lightweight `_riptide/ping` instead of `session/list` so we verify
+        // socket & host liveness in one cheap round-trip without querying the session catalog DB.
         do {
-            _ = try await call(method, [:], timeout: timeout, timeoutError: ProbeTimeoutError())
+            _ = try await call("_riptide/ping", [:], timeout: timeout, timeoutError: ProbeTimeoutError())
             return !disconnected
         } catch is ProbeTimeoutError {
             return false

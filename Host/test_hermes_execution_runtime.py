@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -14,7 +15,7 @@ package = importlib.util.module_from_spec(spec)
 package.__path__ = [str(MODULES)]
 sys.modules[package.__name__] = package
 
-from riptide_execution_test import antigravity_session, owner, turn as runtime_turn
+from riptide_execution_test import antigravity_session, owner, transport as runtime_transport, turn as runtime_turn
 from riptide_execution_test.transport import ACPFailure, ACPProcess, TurnOutput, approval_reply
 from riptide_execution_test.turn import _prompt_blocks
 
@@ -754,6 +755,46 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
                 ])
             # Socket directory is cleaned up after context exit
             self.assertFalse(Path(sock_path).exists())
+
+    def test_discover_models_serves_stale_cache_without_blocking(self):
+        runtime_transport._MODEL_CATALOG_CACHE.clear()
+        runtime_transport._MODEL_CATALOG_REFRESHING.clear()
+        calls = []
+        refreshed = []
+
+        def fake_fetch(argv, workspace, settings):
+            calls.append((argv, workspace, settings))
+            if len(calls) == 1:
+                return {"model": {"id": "model", "category": "model", "currentValue": "neon"}}
+            refreshed.append(True)
+            return {"model": {"id": "model", "category": "model", "currentValue": "carbon"}}
+
+        with patch.object(runtime_transport, "_fetch_models", side_effect=fake_fetch):
+            first = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
+            self.assertEqual(first["model"]["currentValue"], "neon")
+            self.assertEqual(len(calls), 1)
+
+            # Warm cache hit does not re-fetch.
+            second = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
+            self.assertEqual(second["model"]["currentValue"], "neon")
+            self.assertEqual(len(calls), 1)
+
+            # Force cache entry stale; caller gets cached value immediately while background refreshes.
+            key = (("agy", "acp"), "/workspace", ())
+            runtime_transport._MODEL_CATALOG_CACHE[key] = (
+                time.monotonic() - runtime_transport.MODEL_CATALOG_TTL_SECONDS - 5,
+                first,
+            )
+            stale = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
+            self.assertEqual(stale["model"]["currentValue"], "neon")
+            deadline = time.monotonic() + 2
+            while not refreshed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(refreshed)
+            updated = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
+            self.assertEqual(updated["model"]["currentValue"], "carbon")
+        runtime_transport._MODEL_CATALOG_CACHE.clear()
+        runtime_transport._MODEL_CATALOG_REFRESHING.clear()
 
 
 if __name__ == "__main__":

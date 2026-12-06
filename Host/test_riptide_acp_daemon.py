@@ -1,0 +1,243 @@
+import asyncio
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+HOST = Path(__file__).resolve().parent
+if str(HOST) not in sys.path:
+    sys.path.insert(0, str(HOST))
+
+from riptide_acp_daemon import ACPDaemon, load_config
+import ssh_acp
+
+ENABLE_DAEMON_SPEC = importlib.util.spec_from_file_location(
+    "enable_acp_daemon", HOST / "deploy" / "enable-acp-daemon.py"
+)
+enable_acp_daemon = importlib.util.module_from_spec(ENABLE_DAEMON_SPEC)
+ENABLE_DAEMON_SPEC.loader.exec_module(enable_acp_daemon)
+
+
+FAKE_AGENT = """
+import json, os, sys
+
+resume_calls = 0
+pid = os.getpid()
+
+for raw in sys.stdin:
+    pkt = json.loads(raw)
+    req_id = pkt.get("id")
+    method = pkt.get("method")
+    params = pkt.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "fake-acp", "version": str(pid)},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "_meta": {"app.riptide.fastResume": 1},
+                },
+            },
+        }), flush=True)
+    elif method == "_riptide/session/resume":
+        resume_calls += 1
+        sid = params["sessionId"]
+        cp = params.get("checkpoint") or {}
+        expected = {"rows": 2, "digest": "a" * 64}
+        reuse = cp == expected
+        if not reuse:
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "_riptide/session/history",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}}},
+            }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {
+                "checkpoint": expected,
+                "reuseHistory": reuse,
+                "configOptions": [],
+                "resumeCalls": resume_calls,
+                "pid": pid,
+            },
+        }), flush=True)
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "reply"}}},
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}), flush=True)
+    elif method == "test/emit_async_update":
+        sid = params["sessionId"]
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}}), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "away"}}},
+        }), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not found"}}), flush=True)
+"""
+
+
+class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="riptide-daemon-test-")
+        self.root = Path(self.tmpdir.name)
+        self.script = self.root / "fake_agent.py"
+        self.script.write_text(FAKE_AGENT, encoding="utf-8")
+        self.sock = self.root / "daemon.sock"
+        self.command = [sys.executable, "-u", str(self.script)]
+
+    async def asyncTearDown(self):
+        self.tmpdir.cleanup()
+
+    async def _attach(self, *, command=None, workspace=None, talk_config=None):
+        reader, writer = await asyncio.open_unix_connection(str(self.sock))
+        payload = {
+            "operation": "attach",
+            "workspace": str(workspace or self.root),
+            "command": list(command or self.command),
+        }
+        if talk_config:
+            payload["hermesTalkConfig"] = talk_config
+        writer.write(json.dumps(payload).encode() + b"\n")
+        await writer.drain()
+        handshake = json.loads(await reader.readline())
+        return reader, writer, handshake
+
+    async def _rpc(self, reader, writer, req_id, method, params):
+        writer.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}).encode() + b"\n")
+        await writer.drain()
+        notifications = []
+        while True:
+            msg = json.loads(await reader.readline())
+            if "id" in msg and msg["id"] == req_id and "method" not in msg:
+                return msg, notifications
+            notifications.append(msg)
+
+    async def test_prewarms_parks_reuses_worker_and_caches_clean_resume(self):
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[(str(self.root), tuple(self.command))],
+            enforce_allowlist=True,
+            replenish_delay=0.05,
+            audio_probe_fn=lambda *_: (True, False),
+        )
+        await daemon.start()
+        try:
+            # Wait for startup pre-warm
+            for _ in range(50):
+                if (str(self.root), tuple(self.command)) in daemon.pool:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIn((str(self.root), tuple(self.command)), daemon.pool)
+
+            # 1st client attaches to pre-warmed worker
+            r1, w1, hs1 = await self._attach(talk_config="/tmp/talk.json")
+            self.assertTrue(hs1["ok"])
+            self.assertTrue(hs1["warm"])
+            init1, _ = await self._rpc(r1, w1, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            pid1 = init1["result"]["agentInfo"]["version"]
+
+            # Cold checkpoint resume goes upstream and populates daemon resume cache
+            res1, notifs1 = await self._rpc(r1, w1, 2, "_riptide/session/resume", {
+                "sessionId": "main", "cwd": str(self.root), "mcpServers": [],
+            })
+            self.assertEqual(res1["result"]["resumeCalls"], 1)
+            self.assertFalse(res1["result"]["reuseHistory"])
+            self.assertEqual(len(notifs1), 1)
+            cp = res1["result"]["checkpoint"]
+
+            # Disconnect cleanly -> worker is parked (keeping same PID + gateway + resume cache!)
+            w1.close()
+            await w1.wait_closed()
+            await asyncio.sleep(0.05)
+
+            # 2nd client reconnects -> gets SAME parked PID, cached audio caps, and <1ms cached resume!
+            r2, w2, hs2 = await self._attach(talk_config="/tmp/talk.json")
+            self.assertTrue(hs2["ok"])
+            self.assertTrue(hs2["warm"])
+            self.assertTrue(hs2["warmGateway"])
+            self.assertEqual(hs2.get("audioCapabilities"), [True, False])
+
+            init2, _ = await self._rpc(r2, w2, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            self.assertEqual(init2["result"]["agentInfo"]["version"], pid1)
+
+            res2, notifs2 = await self._rpc(r2, w2, 2, "_riptide/session/resume", {
+                "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+            })
+            # Served straight from daemon memory: resumeCalls is STILL 1 (never hit upstream!), reuseHistory=True!
+            self.assertEqual(res2["result"]["resumeCalls"], 1)
+            self.assertTrue(res2["result"]["reuseHistory"])
+            self.assertEqual(notifs2, [])
+
+            # Mutating session via prompt invalidates cached resume
+            prompt_res, _ = await self._rpc(r2, w2, 3, "session/prompt", {
+                "sessionId": "main", "prompt": [{"type": "text", "text": "hi"}],
+            })
+            self.assertEqual(prompt_res["result"]["stopReason"], "end_turn")
+
+            res3, _ = await self._rpc(r2, w2, 4, "_riptide/session/resume", {
+                "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+            })
+            # Cache was invalidated by prompt, so this went upstream -> resumeCalls == 2!
+            self.assertEqual(res3["result"]["resumeCalls"], 2)
+
+            w2.close()
+            await w2.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_allowlist_rejects_unauthorized_commands_and_ssh_acp_helper_connects(self):
+        cfg = self.root / "acp-daemon.json"
+        cfg.write_text(json.dumps({
+            "profiles": [{"workspace": str(self.root), "command": self.command}],
+        }), encoding="utf-8")
+        os.chmod(cfg, 0o600)
+        profiles = load_config(cfg)
+        daemon = ACPDaemon(self.sock, profiles=profiles, enforce_allowlist=True, replenish_delay=0.05)
+        await daemon.start()
+        try:
+            # Unauthorized command is rejected
+            r_bad, w_bad, hs_bad = await self._attach(command=["/bin/echo", "nope"])
+            self.assertFalse(hs_bad["ok"])
+            self.assertEqual(hs_bad["error"], "unauthorized_profile")
+            w_bad.close()
+            await w_bad.wait_closed()
+
+            # ssh_acp._connect_daemon connects cleanly to allowlisted profile
+            agent, _ = await ssh_acp._connect_daemon(self.sock, str(self.root), self.command)
+            self.assertIsNotNone(agent)
+            self.assertTrue(agent.is_daemon)
+            await agent.close()
+
+            # Missing socket cleanly returns (None, None) for fallback
+            missing, _ = await ssh_acp._connect_daemon(self.root / "missing.sock", str(self.root), self.command)
+            self.assertIsNone(missing)
+        finally:
+            await daemon.stop()
+
+    def test_extract_profiles_from_authorized_keys(self):
+        sample = '\n'.join([
+            'restrict,command="/usr/bin/python3 /opt/Host/ssh_acp.py --workspace /root/.hermes -- /root/.local/bin/hermes-acp" ssh-ed25519 AAAA iphone',
+            'restrict,command="/usr/bin/python3 /opt/Host/ssh_acp.py --workspace /root/.hermes -- /root/.local/bin/hermes-acp" ssh-ed25519 BBBB sim',
+            'restrict,command="/usr/bin/python3 /opt/Host/ssh_acp.py --workspace /root/.hermes/profiles/rack/workspace -- /root/.local/bin/hermes -p rack acp" ssh-ed25519 CCCC rack',
+            'restrict,command="/usr/bin/python3 /opt/Host/ssh_acp.py --attention-socket /run/att.sock --notification-device 1234 --workspace /root/.hermes" ssh-ed25519 DDDD notif',
+        ])
+        profiles = enable_acp_daemon.extract_profiles_from_authorized_keys(sample)
+        self.assertEqual(profiles, [
+            {"workspace": "/root/.hermes", "command": ["/root/.local/bin/hermes-acp"]},
+            {"workspace": "/root/.hermes/profiles/rack/workspace", "command": ["/root/.local/bin/hermes", "-p", "rack", "acp"]},
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()

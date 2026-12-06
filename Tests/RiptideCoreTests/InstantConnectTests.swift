@@ -109,15 +109,17 @@ struct InstantConnectTests {
 
         cache.saveTranscript(transcript, for: target.mainSessionID, savedAt: syncedAt)
         let restored = try #require(cache.loadTranscript(for: target.mainSessionID))
+        #expect(restored.entries.count == 3)
         #expect(restored.messages.count == 2)
         #expect(restored.messages.map(\.role) == [.user, .assistant])
         #expect(restored.messages.map(\.text) == ["Status?", "All green."])
         #expect(restored.messages.map(\.timestamp) == [firstDate, secondDate])
 
         let hydrated = restored.makeTranscript()
-        #expect(hydrated.entries.map(\.id) == restored.messages.map(\.id))
-        #expect(hydrated.entries.map(\.timestamp) == [firstDate, secondDate])
+        #expect(hydrated.entries.map(\.id) == restored.entries.map(\.id))
+        #expect(hydrated.entries.map(\.content) == transcript.entries.map(\.content))
         #expect(hydrated.entries.first?.receipt == .seen)
+        #expect(hydrated.hasCompletedToolCalls)
 
         #expect(WorkspaceSnapshotCache.cachedChatCount(root: root) == 1)
         #expect(WorkspaceSnapshotCache.totalCacheBytes(root: root) > 0)
@@ -259,12 +261,19 @@ struct InstantConnectTests {
         #expect(clients.withLock { $0.count } == 1)
         #expect(model.selected.displayTranscript.entries.map(\.content) == [.message(.assistant, "First connection")])
 
-        // Short background (< 10s -> .probe) on healthy socket keeps existing client!
+        // Short background (< 10s -> .probe) on healthy socket keeps existing warm client!
         await model.handleForegroundWakeup(.probe)
         #expect(model.connectionPhase == .connected)
         #expect(clients.withLock { $0.count } == 1)
 
-        // Long background (>= 10s -> .reconnect) recycles stale socket while keeping history visible, then reconnects!
+        // Long background (>= 10s -> .reconnect) ALSO probes first and keeps a live SSH/Hermes socket!
+        await model.handleForegroundWakeup(.reconnect)
+        #expect(model.connectionPhase == .connected)
+        #expect(clients.withLock { $0.count } == 1)
+        #expect(model.selected.displayTranscript.entries.map(\.content) == [.message(.assistant, "First connection")])
+
+        // Once the existing socket actually drops/hangs, foreground wakeup recycles & reconnects cleanly!
+        await first.setBehavior(.hangAfterInit)
         await model.handleForegroundWakeup(.reconnect)
         #expect(model.connectionPhase == .connected)
         #expect(model.selected.loaded)
@@ -325,6 +334,35 @@ struct InstantConnectTests {
         model.disconnect()
     }
 
+    @Test func recentPreviewDoesNotDuplicateCachedMessagesWithDifferentMessageIDs() {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var cached = Transcript()
+        cached.apply(.message(sessionID: "s1", messageID: "live-uuid-1", role: .user, text: "Check status"))
+        cached.apply(.tool(sessionID: "s1", activity: ToolActivity(id: "t-1", title: "Run tests", status: "completed")))
+        cached.apply(.message(sessionID: "s1", messageID: "live-uuid-2", role: .assistant, text: "All green."))
+
+        let cache = WorkspaceSnapshotCache(workspace: target.id, root: root)
+        cache.saveTranscript(cached, for: "s1")
+        var restored = cache.loadTranscript(for: "s1")!.makeTranscript()
+        let beforeEntries = restored.entries
+
+        // Simulate `_riptide/session/recent` returning integer row_ids for the same already-cached messages.
+        var recent = Transcript()
+        recent.apply(.message(sessionID: "s1", messageID: "101", role: .user, text: "Check status"))
+        recent.apply(.message(sessionID: "s1", messageID: "102", role: .assistant, text: "All green."))
+        restored.appendRecent(recent, in: "s1")
+
+        #expect(restored.entries == beforeEntries)
+
+        // When a genuinely new message arrives after the cached tail, only the new message is appended.
+        recent.apply(.message(sessionID: "s1", messageID: "103", role: .assistant, text: "Follow-up ready."))
+        restored.appendRecent(recent, in: "s1")
+        #expect(restored.entries.count == beforeEntries.count + 1)
+        #expect(restored.entries.last?.content == .message(.assistant, "Follow-up ready."))
+    }
+
     private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
@@ -344,7 +382,7 @@ private actor ProbeTestTransport: ACPTransport {
     nonisolated let incoming: AsyncThrowingStream<Data, any Error>
     private let output: AsyncThrowingStream<Data, any Error>.Continuation
     private let supportsList: Bool
-    private let behavior: Behavior
+    private var behavior: Behavior
     private let mainText: String
 
     init(supportsList: Bool, behavior: Behavior, mainText: String = "Hello from probe transport") {
@@ -352,6 +390,10 @@ private actor ProbeTestTransport: ACPTransport {
         self.behavior = behavior
         self.mainText = mainText
         (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    func setBehavior(_ behavior: Behavior) {
+        self.behavior = behavior
     }
 
     func close() async {

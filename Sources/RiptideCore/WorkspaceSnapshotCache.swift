@@ -76,49 +76,117 @@ public struct CachedTranscriptMessage: Identifiable, Codable, Equatable, Sendabl
     }
 }
 
+public enum CachedTranscriptEntry: Identifiable, Codable, Equatable, Sendable {
+    case message(CachedTranscriptMessage)
+    case tool(id: UUID, activity: ToolActivity)
+    case contextCompaction(id: UUID, compaction: ContextCompaction)
+
+    public var id: UUID {
+        switch self {
+        case .message(let message): message.id
+        case .tool(let id, _): id
+        case .contextCompaction(let id, _): id
+        }
+    }
+
+    public var isMessage: Bool {
+        if case .message = self { return true }
+        return false
+    }
+}
+
 public struct CachedChatTranscript: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
     public static let defaultMaxMessages = 120
 
     public let schemaVersion: Int
-    public let messages: [CachedTranscriptMessage]
+    public let entries: [CachedTranscriptEntry]
     public let savedAt: Date
+
+    public var messages: [CachedTranscriptMessage] {
+        entries.compactMap { entry in
+            if case .message(let message) = entry { return message }
+            return nil
+        }
+    }
+
+    public init(
+        entries: [CachedTranscriptEntry],
+        savedAt: Date = .now,
+        schemaVersion: Int = CachedChatTranscript.currentSchemaVersion
+    ) {
+        self.schemaVersion = schemaVersion
+        self.entries = entries
+        self.savedAt = savedAt
+    }
 
     public init(
         messages: [CachedTranscriptMessage],
         savedAt: Date = .now,
         schemaVersion: Int = CachedChatTranscript.currentSchemaVersion
     ) {
-        self.schemaVersion = schemaVersion
-        self.messages = messages
-        self.savedAt = savedAt
+        self.init(
+            entries: messages.map(CachedTranscriptEntry.message),
+            savedAt: savedAt,
+            schemaVersion: schemaVersion
+        )
     }
 
     public init(transcript: Transcript, maxMessages: Int = CachedChatTranscript.defaultMaxMessages, savedAt: Date = .now) {
-        let conversation = transcript.entries.compactMap { entry -> CachedTranscriptMessage? in
-            guard entry.isConversationMessage, case .message(let role, let text) = entry.content else { return nil }
-            return CachedTranscriptMessage(
-                id: entry.id,
-                messageID: entry.messageID,
-                role: role,
-                text: text,
-                timestamp: entry.timestamp
-            )
+        let mapped: [CachedTranscriptEntry] = transcript.entries.compactMap { entry in
+            switch entry.content {
+            case .message(let role, let text):
+                guard entry.isConversationMessage else { return nil }
+                return .message(CachedTranscriptMessage(
+                    id: entry.id,
+                    messageID: entry.messageID,
+                    role: role,
+                    text: text,
+                    timestamp: entry.timestamp
+                ))
+            case .tool(let activity):
+                return .tool(id: entry.id, activity: activity)
+            case .contextCompaction(let compaction):
+                return .contextCompaction(id: entry.id, compaction: compaction)
+            case .pairingReceipt:
+                return nil
+            }
         }
-        let bounded = maxMessages > 0 ? Array(conversation.suffix(maxMessages)) : []
-        self.init(messages: bounded, savedAt: savedAt)
+        guard maxMessages > 0 else {
+            self.init(entries: [], savedAt: savedAt)
+            return
+        }
+        // Keep the recent tail containing at most `maxMessages` conversation messages,
+        // preserving any interleaved tool-call groups and context compactions.
+        var remainingMessages = maxMessages
+        var startIndex = mapped.endIndex
+        for index in mapped.indices.reversed() {
+            if mapped[index].isMessage {
+                if remainingMessages == 0 { break }
+                remainingMessages -= 1
+            }
+            startIndex = index
+        }
+        self.init(entries: Array(mapped[startIndex...]), savedAt: savedAt)
     }
 
     public func makeTranscript() -> Transcript {
         var transcript = Transcript()
-        for message in messages {
-            transcript.appendCachedMessage(
-                id: message.id,
-                messageID: message.messageID,
-                role: message.role,
-                text: message.text,
-                timestamp: message.timestamp
-            )
+        for entry in entries {
+            switch entry {
+            case .message(let message):
+                transcript.appendCachedMessage(
+                    id: message.id,
+                    messageID: message.messageID,
+                    role: message.role,
+                    text: message.text,
+                    timestamp: message.timestamp
+                )
+            case .tool(let id, let activity):
+                transcript.appendCachedTool(id: id, activity: activity)
+            case .contextCompaction(let id, let compaction):
+                transcript.appendCachedCompaction(id: id, compaction: compaction)
+            }
         }
         return transcript
     }
@@ -195,7 +263,7 @@ public struct WorkspaceSnapshotCache: Sendable {
 
     public func saveTranscript(_ snapshot: CachedChatTranscript, for sessionID: String) {
         let url = chatFile(sessionID)
-        guard !snapshot.messages.isEmpty else {
+        guard !snapshot.entries.isEmpty else {
             try? FileManager.default.removeItem(at: url)
             return
         }
@@ -293,11 +361,11 @@ public struct WorkspaceSnapshotCache: Sendable {
         if let data = try? encoder.encode(snapshot), data.count <= maxChatBytes {
             return data
         }
-        // Progressively drop older messages so long chats still cache their recent tail within 512 KB.
-        var count = snapshot.messages.count / 2
+        // Progressively drop older entries so long chats still cache their recent tail within 512 KB.
+        var count = snapshot.entries.count / 2
         while count > 0 {
             let trimmed = CachedChatTranscript(
-                messages: Array(snapshot.messages.suffix(count)),
+                entries: Array(snapshot.entries.suffix(count)),
                 savedAt: snapshot.savedAt,
                 schemaVersion: snapshot.schemaVersion
             )

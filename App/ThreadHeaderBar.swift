@@ -5,6 +5,7 @@ struct ThreadHeaderBar: View {
     let agentName: String
     var connectionStatus: HeaderConnectionStatus = .connected
     var modelBadge: String? = nil
+    var statusLabel: String? = nil
     var onTap: (() -> Void)? = nil
 
     private var trimmedModelBadge: String? {
@@ -13,7 +14,16 @@ struct ThreadHeaderBar: View {
         return trimmed
     }
 
+    private var trimmedStatusLabel: String? {
+        guard let trimmed = statusLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
     private var accessibilityDescription: String {
+        if let status = trimmedStatusLabel {
+            return "\(agentName), \(status)"
+        }
         var parts = [agentName]
         if let badge = trimmedModelBadge {
             parts.append(badge)
@@ -34,22 +44,30 @@ struct ThreadHeaderBar: View {
                 ConnectionStatusDot(status: connectionStatus)
                     .accessibilityHidden(true)
 
-                Text(agentName)
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.muted)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-
-                if let badge = trimmedModelBadge {
-                    Text("·")
-                        .font(.caption)
-                        .foregroundStyle(ChatTheme.muted.opacity(0.7))
-                        .accessibilityHidden(true)
-                    Text(badge)
+                if let status = trimmedStatusLabel {
+                    Text(status)
                         .font(.caption)
                         .foregroundStyle(ChatTheme.muted)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                } else {
+                    Text(agentName)
+                        .font(.caption)
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
+                    if let badge = trimmedModelBadge {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(ChatTheme.muted.opacity(0.7))
+                            .accessibilityHidden(true)
+                        Text(badge)
+                            .font(.caption)
+                            .foregroundStyle(ChatTheme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
         }

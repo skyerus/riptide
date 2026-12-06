@@ -1,14 +1,13 @@
 """Own a whole agent turn using standard ACP v1 over stdio."""
 
 from contextlib import suppress
-from functools import lru_cache
 import hashlib
 import json
 import os
 from queue import Empty, Full, Queue
 import signal
 import subprocess
-from threading import Thread
+from threading import Lock, Thread
 import time
 
 
@@ -37,17 +36,59 @@ def model_options(session):
     }
 
 
-def discover_models(argv, workspace, settings):
-    # Catalog lookups never submit a prompt. Cache them across the drawer's
-    # open, write response and config-change notification.
-    return _discover_models(tuple(argv), workspace, tuple(sorted(settings.items())), int(time.monotonic() // 120))
+MODEL_CATALOG_TTL_SECONDS = 900
+MODEL_CATALOG_MAX_ENTRIES = 32
+_MODEL_CATALOG_LOCK = Lock()
+_MODEL_CATALOG_CACHE = {}
+_MODEL_CATALOG_REFRESHING = set()
 
 
-@lru_cache(maxsize=32)
-def _discover_models(argv, workspace, settings, _period):
+def _fetch_models(argv, workspace, settings):
     with ACPProcess(argv, workspace, lambda: False, lambda _: None, lambda _: None, timeout=8) as process:
         session = process.open_session([])
         return model_options(process.configure_models(session, dict(settings), allow_missing=True))
+
+
+def _store_model_catalog(key, value):
+    with _MODEL_CATALOG_LOCK:
+        _MODEL_CATALOG_CACHE[key] = (time.monotonic(), value)
+        while len(_MODEL_CATALOG_CACHE) > MODEL_CATALOG_MAX_ENTRIES:
+            oldest_key = min(_MODEL_CATALOG_CACHE, key=lambda item: _MODEL_CATALOG_CACHE[item][0])
+            _MODEL_CATALOG_CACHE.pop(oldest_key, None)
+
+
+def _refresh_models_in_background(key):
+    argv, workspace, settings = key
+    try:
+        fresh = _fetch_models(argv, workspace, settings)
+        _store_model_catalog(key, fresh)
+    except (ACPFailure, OSError):
+        pass
+    finally:
+        with _MODEL_CATALOG_LOCK:
+            _MODEL_CATALOG_REFRESHING.discard(key)
+
+
+def discover_models(argv, workspace, settings):
+    # Catalog lookups never submit a prompt. Serve cached results immediately with
+    # stale-while-revalidate so session resume never blocks on a cold `agy acp` boot.
+    key = (tuple(argv), workspace, tuple(sorted(settings.items())))
+    now = time.monotonic()
+    should_refresh = False
+    with _MODEL_CATALOG_LOCK:
+        entry = _MODEL_CATALOG_CACHE.get(key)
+        if entry is not None:
+            cached_at, cached_value = entry
+            if now - cached_at >= MODEL_CATALOG_TTL_SECONDS and key not in _MODEL_CATALOG_REFRESHING:
+                _MODEL_CATALOG_REFRESHING.add(key)
+                should_refresh = True
+    if entry is not None:
+        if should_refresh:
+            Thread(target=_refresh_models_in_background, args=(key,), daemon=True).start()
+        return cached_value
+    fresh = _fetch_models(key[0], workspace, key[2])
+    _store_model_catalog(key, fresh)
+    return fresh
 
 
 def approval_reply(options, decision):

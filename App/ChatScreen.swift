@@ -25,6 +25,8 @@ struct ChatScreen: View {
     @State private var composerFocused = false
     @State private var showUsage = false
     @State private var showQueueSheet = false
+    @State private var delayedHeaderStatus: String?
+    @State private var delayedHeaderStatusShownAt: ContinuousClock.Instant?
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -191,22 +193,36 @@ struct ChatScreen: View {
         if chat.working {
             return .working(label: activeToolTitle ?? "Working", startedAt: chat.turnStartedAt)
         }
-        if !chat.loaded {
-            switch model.connectionPhase {
-            case .reconnecting(let attempt):
-                let label = attempt > 1 ? "Reconnecting (\(attempt))…" : "Reconnecting…"
-                return .reconnecting(label: label, retryable: true)
-            case .offline(let message):
-                let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let label = (trimmed?.isEmpty == false) ? trimmed! : "Offline"
-                return .offline(label: label)
-            case .connecting:
-                return .syncing(label: "Syncing…")
-            case .idle, .connected:
-                return chat.loading ? .syncing(label: "Syncing…") : nil
-            }
+        // Match T3 Code: transient connecting/reconnecting/syncing states stay in the header
+        // subtitle so the composer area never jumps. Only genuine offline failures float here.
+        if !chat.loaded, case .offline(let message) = model.connectionPhase {
+            let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = (trimmed?.isEmpty == false) ? trimmed! : "Offline"
+            return .offline(label: label)
         }
         return nil
+    }
+
+    private var rawHeaderStatusLabel: String? {
+        let chat = chatState
+        guard !chat.loaded else { return nil }
+        switch model.connectionPhase {
+        case .reconnecting(let attempt):
+            return attempt > 1 ? "Retrying connection…" : "Reconnecting…"
+        case .connecting:
+            if chat.connectionLost { return "Reconnecting…" }
+            return chat.hasDisplayHistory ? "Syncing messages…" : "Loading messages…"
+        case .connected, .idle:
+            guard chat.loading else { return nil }
+            return chat.hasDisplayHistory ? "Syncing messages…" : "Loading messages…"
+        case .offline:
+            return nil
+        }
+    }
+
+    private struct HeaderStatusKey: Equatable {
+        let chat: WorkspaceChatID
+        let label: String?
     }
 
     private var disconnectedChat: WorkspaceChatID? {
@@ -243,7 +259,8 @@ struct ChatScreen: View {
                     title: title,
                     agentName: agentName,
                     connectionStatus: workspace.connectionStatus(for: chatKey.workspace),
-                    modelBadge: chatState.modelName
+                    modelBadge: chatState.modelName,
+                    statusLabel: delayedHeaderStatus
                 )
                 .accessibilityIdentifier("chat-heading")
             }
@@ -416,6 +433,32 @@ struct ChatScreen: View {
         .onChange(of: chatState.compactionRevision) {
             if chatState.compactionRevision > 0, chatState.context == nil {
                 workspace.clearReportedContext(for: chatKey)
+            }
+        }
+        .onChange(of: chatKey) {
+            delayedHeaderStatus = nil
+            delayedHeaderStatusShownAt = nil
+        }
+        .task(id: HeaderStatusKey(chat: chatKey, label: rawHeaderStatusLabel)) {
+            let target = rawHeaderStatusLabel
+            let delay: Duration = .milliseconds(400)
+            if let target {
+                if delayedHeaderStatus == nil {
+                    do { try await Task.sleep(for: delay) } catch { return }
+                    guard !Task.isCancelled else { return }
+                }
+                delayedHeaderStatus = target
+                delayedHeaderStatusShownAt = ContinuousClock.now
+            } else if delayedHeaderStatus != nil {
+                if let shownAt = delayedHeaderStatusShownAt {
+                    let elapsed = shownAt.duration(to: ContinuousClock.now)
+                    if elapsed < delay {
+                        do { try await Task.sleep(for: delay - elapsed) } catch { return }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                delayedHeaderStatus = nil
+                delayedHeaderStatusShownAt = nil
             }
         }
         .task(id: disconnectedChat) {

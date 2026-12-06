@@ -438,10 +438,21 @@ final class WorkspaceState {
         setSettledThread(chat, settled: !isSettledThread(chat))
     }
 
+    private func prioritizedRemoteProfiles() -> [RemoteProfile] {
+        let activeWorkspace = visibleChat?.workspace ?? path.last?.workspace
+        let recentWorkspace = lastOpenedChat?.id.workspace
+        let profiles = remotes.profiles.filter { $0.kind != .retiredCodex && $0.kind.chatProtocol == .acpV1 }
+        return profiles.sorted { lhs, rhs in
+            let leftRank = lhs.id.uuidString == activeWorkspace ? 0 : (lhs.id.uuidString == recentWorkspace ? 1 : 2)
+            let rightRank = rhs.id.uuidString == activeWorkspace ? 0 : (rhs.id.uuidString == recentWorkspace ? 1 : 2)
+            return leftRank < rightRank
+        }
+    }
+
     func warmAllWorkspaces() {
         startReachabilityMonitorIfNeeded()
-        let profiles = remotes.profiles.filter { $0.kind != .retiredCodex && $0.kind.chatProtocol == .acpV1 }
-        for profile in profiles {
+        let profiles = prioritizedRemoteProfiles()
+        for (index, profile) in profiles.enumerated() {
             guard let bearer = remotes.bearer(for: profile),
                   let model = configuredModel(profile, bearer: bearer) else { continue }
             model.setSceneActive(sceneIsActive)
@@ -449,7 +460,15 @@ final class WorkspaceState {
             case .connected, .connecting:
                 continue
             case .idle, .reconnecting, .offline:
-                Task { await model.warmUp() }
+                Task {
+                    // Let the active/most-recent workspace start its SSH & Hermes handshake first
+                    // so multiple paired agents on the same VPS do not compete for cold-boot CPU.
+                    if index > 0 {
+                        try? await Task.sleep(for: .milliseconds(250 * index))
+                    }
+                    guard !Task.isCancelled else { return }
+                    await model.warmUp()
+                }
             }
         }
     }
@@ -467,16 +486,27 @@ final class WorkspaceState {
             return
         }
         backgroundedAt = nil
-        for profile in remotes.profiles where profile.kind != .retiredCodex && profile.kind.chatProtocol == .acpV1 {
-            if remoteModels[profile.id.uuidString] == nil,
-               let bearer = remotes.bearer(for: profile),
-               let model = configuredModel(profile, bearer: bearer) {
+        let profiles = prioritizedRemoteProfiles()
+        var orderedModels: [AgentChatModel] = []
+        for profile in profiles {
+            let id = profile.id.uuidString
+            if let existing = remoteModels[id] {
+                orderedModels.append(existing)
+            } else if let bearer = remotes.bearer(for: profile),
+                      let model = configuredModel(profile, bearer: bearer) {
                 model.setSceneActive(true)
+                orderedModels.append(model)
             }
         }
         guard let wakeup = AppWakeupKind.classify(backgroundedAt: since) else { return }
-        for model in remoteModels.values {
-            Task { await model.handleForegroundWakeup(wakeup) }
+        for (index, model) in orderedModels.enumerated() {
+            Task {
+                if index > 0 {
+                    try? await Task.sleep(for: .milliseconds(250 * index))
+                }
+                guard !Task.isCancelled else { return }
+                await model.handleForegroundWakeup(wakeup)
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 import Foundation
 
-public struct ContextCompaction: Equatable, Identifiable, Sendable {
-    public enum State: Equatable, Sendable {
+public struct ContextCompaction: Codable, Equatable, Identifiable, Sendable {
+    public enum State: Codable, Equatable, Sendable {
         case running(since: Date)
         case completed(elapsed: TimeInterval?)
         case failed(message: String?)
