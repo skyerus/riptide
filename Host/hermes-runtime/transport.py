@@ -41,6 +41,71 @@ MODEL_CATALOG_MAX_ENTRIES = 32
 _MODEL_CATALOG_LOCK = Lock()
 _MODEL_CATALOG_CACHE = {}
 _MODEL_CATALOG_REFRESHING = set()
+_MODEL_CATALOG_DISK_LOADED = False
+
+
+def _disk_cache_path():
+    return os.path.join(os.path.expanduser("~"), ".hermes", ".riptide-antigravity-models-cache.json")
+
+
+def _disk_key_str(key):
+    argv, settings = key
+    return hashlib.sha256(json.dumps([list(argv), [list(pair) for pair in settings]], separators=(",", ":")).encode()).hexdigest()
+
+
+def _load_disk_catalog_locked():
+    global _MODEL_CATALOG_DISK_LOADED
+    if _MODEL_CATALOG_DISK_LOADED:
+        return
+    _MODEL_CATALOG_DISK_LOADED = True
+    path = _disk_cache_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        if not isinstance(raw, dict):
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        for entry in raw.values():
+            if not isinstance(entry, dict):
+                continue
+            argv = entry.get("argv")
+            settings = entry.get("settings")
+            value = entry.get("value")
+            saved_wall = entry.get("saved_at", 0)
+            if not isinstance(argv, list) or not isinstance(settings, list) or not isinstance(value, dict):
+                continue
+            key = (tuple(argv), tuple(tuple(pair) for pair in settings))
+            age = max(0.0, now_wall - float(saved_wall))
+            _MODEL_CATALOG_CACHE[key] = (now_mono - age, value)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _save_disk_catalog_locked():
+    path = _disk_cache_path()
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    payload = {}
+    for key, (cached_at, value) in _MODEL_CATALOG_CACHE.items():
+        argv, settings = key
+        payload[_disk_key_str(key)] = {
+            "argv": list(argv),
+            "settings": [list(pair) for pair in settings],
+            "saved_at": now_wall - max(0.0, now_mono - cached_at),
+            "value": value,
+        }
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        with suppress(OSError):
+            os.unlink(tmp)
 
 
 def _fetch_models(argv, workspace, settings):
@@ -55,10 +120,11 @@ def _store_model_catalog(key, value):
         while len(_MODEL_CATALOG_CACHE) > MODEL_CATALOG_MAX_ENTRIES:
             oldest_key = min(_MODEL_CATALOG_CACHE, key=lambda item: _MODEL_CATALOG_CACHE[item][0])
             _MODEL_CATALOG_CACHE.pop(oldest_key, None)
+        _save_disk_catalog_locked()
 
 
-def _refresh_models_in_background(key):
-    argv, workspace, settings = key
+def _refresh_models_in_background(key, workspace):
+    argv, settings = key
     try:
         fresh = _fetch_models(argv, workspace, settings)
         _store_model_catalog(key, fresh)
@@ -70,12 +136,14 @@ def _refresh_models_in_background(key):
 
 
 def discover_models(argv, workspace, settings):
-    # Catalog lookups never submit a prompt. Serve cached results immediately with
-    # stale-while-revalidate so session resume never blocks on a cold `agy acp` boot.
-    key = (tuple(argv), workspace, tuple(sorted(settings.items())))
+    # Catalog lookups never submit a prompt. Key by (argv, settings) — Antigravity's
+    # model catalog is account-wide, not per workspace directory — and serve cached
+    # results immediately (including across gateway restarts) with stale-while-revalidate.
+    key = (tuple(argv), tuple(sorted(settings.items())))
     now = time.monotonic()
     should_refresh = False
     with _MODEL_CATALOG_LOCK:
+        _load_disk_catalog_locked()
         entry = _MODEL_CATALOG_CACHE.get(key)
         if entry is not None:
             cached_at, cached_value = entry
@@ -84,9 +152,9 @@ def discover_models(argv, workspace, settings):
                 should_refresh = True
     if entry is not None:
         if should_refresh:
-            Thread(target=_refresh_models_in_background, args=(key,), daemon=True).start()
+            Thread(target=_refresh_models_in_background, args=(key, workspace), daemon=True).start()
         return cached_value
-    fresh = _fetch_models(key[0], workspace, key[2])
+    fresh = _fetch_models(key[0], workspace, key[1])
     _store_model_catalog(key, fresh)
     return fresh
 

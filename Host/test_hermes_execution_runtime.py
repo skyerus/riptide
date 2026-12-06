@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -759,6 +760,7 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
     def test_discover_models_serves_stale_cache_without_blocking(self):
         runtime_transport._MODEL_CATALOG_CACHE.clear()
         runtime_transport._MODEL_CATALOG_REFRESHING.clear()
+        runtime_transport._MODEL_CATALOG_DISK_LOADED = True
         calls = []
         refreshed = []
 
@@ -769,18 +771,20 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
             refreshed.append(True)
             return {"model": {"id": "model", "category": "model", "currentValue": "carbon"}}
 
-        with patch.object(runtime_transport, "_fetch_models", side_effect=fake_fetch):
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                patch.object(runtime_transport, "_disk_cache_path", return_value=os.path.join(tmpdir, "cache.json")), \
+                patch.object(runtime_transport, "_fetch_models", side_effect=fake_fetch):
             first = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
             self.assertEqual(first["model"]["currentValue"], "neon")
             self.assertEqual(len(calls), 1)
 
-            # Warm cache hit does not re-fetch.
-            second = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
+            # Warm cache hit across a DIFFERENT workspace directory does not re-fetch!
+            second = runtime_transport.discover_models(["agy", "acp"], "/other-workspace", {})
             self.assertEqual(second["model"]["currentValue"], "neon")
             self.assertEqual(len(calls), 1)
 
             # Force cache entry stale; caller gets cached value immediately while background refreshes.
-            key = (("agy", "acp"), "/workspace", ())
+            key = (("agy", "acp"), ())
             runtime_transport._MODEL_CATALOG_CACHE[key] = (
                 time.monotonic() - runtime_transport.MODEL_CATALOG_TTL_SECONDS - 5,
                 first,
@@ -793,8 +797,16 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(refreshed)
             updated = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
             self.assertEqual(updated["model"]["currentValue"], "carbon")
+
+            # Disk persistence survives a fresh gateway process restart (cleared memory cache).
+            runtime_transport._MODEL_CATALOG_CACHE.clear()
+            runtime_transport._MODEL_CATALOG_DISK_LOADED = False
+            reloaded = runtime_transport.discover_models(["agy", "acp"], "/workspace", {})
+            self.assertEqual(reloaded["model"]["currentValue"], "carbon")
+            self.assertEqual(len(calls), 2)
         runtime_transport._MODEL_CATALOG_CACHE.clear()
         runtime_transport._MODEL_CATALOG_REFRESHING.clear()
+        runtime_transport._MODEL_CATALOG_DISK_LOADED = False
 
 
 if __name__ == "__main__":

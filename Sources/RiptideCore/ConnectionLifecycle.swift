@@ -14,6 +14,11 @@ public enum ConnectionPhase: Equatable, Sendable {
         return false
     }
 
+    public var isOffline: Bool {
+        if case .offline = self { return true }
+        return false
+    }
+
     public var isConnectingOrReconnecting: Bool {
         switch self {
         case .connecting, .reconnecting:

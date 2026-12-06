@@ -57,7 +57,6 @@ struct RiptideApp: App {
             }
         }
         #endif
-        state.warmAllWorkspaces()
         _workspace = State(initialValue: state)
     }
 

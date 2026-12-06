@@ -26,7 +26,7 @@ import time
 DEFAULT_SOCKET = Path("/run/riptide-acp/daemon.sock")
 MAX_FRAME = 2 * 1024 * 1024
 RESUME_CACHE_TTL_SECONDS = 300.0
-REPLENISH_DELAY_SECONDS = 1.0
+REPLENISH_DELAY_SECONDS = 8.0
 IDLE_RECYCLE_SECONDS = 7200.0
 
 _MUTATING_SESSION_METHODS = frozenset({
@@ -365,6 +365,7 @@ class ACPDaemon:
         self.pool = {}  # key -> ACPWorker (one warm/parked worker per profile)
         self._active = set()
         self._replenish_tasks = {}
+        self._replenish_sem = asyncio.Semaphore(1)
         self._server = None
         self._sweeper_task = None
         self._stopping = False
@@ -395,21 +396,66 @@ class ACPDaemon:
         wait = self.replenish_delay if delay is None else delay
         self._replenish_tasks[key] = asyncio.create_task(self._replenish(key, wait))
 
+    async def _prewarm_gateway(self, worker):
+        """Send one lightweight initialize + session/list to warm Python imports and gateway WS."""
+        if not worker.is_alive() or worker.process.stdin is None:
+            return
+        try:
+            init_req = json.dumps({
+                "jsonrpc": "2.0", "id": "__daemon_prewarm_init__", "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"_meta": {"app.riptide.assistantProgress": True, "app.riptide.fastResume": True}},
+                    "clientInfo": {"name": "riptide-daemon", "version": "1"},
+                },
+            }, separators=(",", ":")).encode("utf-8") + b"\n"
+            worker.in_flight["__daemon_prewarm_init__"] = ("initialize", None)
+            worker.process.stdin.write(init_req)
+            await worker.process.stdin.drain()
+            # Give the subprocess a brief moment to boot and answer initialize before listing.
+            for _ in range(100):
+                if not worker.is_alive() or self._stopping or "__daemon_prewarm_init__" not in worker.in_flight:
+                    break
+                await asyncio.sleep(0.05)
+            worker.in_flight.pop("__daemon_prewarm_init__", None)
+            if not worker.is_alive() or self._stopping:
+                return
+            list_req = json.dumps({
+                "jsonrpc": "2.0", "id": "__daemon_prewarm_list__", "method": "session/list", "params": {},
+            }, separators=(",", ":")).encode("utf-8") + b"\n"
+            worker.in_flight["__daemon_prewarm_list__"] = ("session/list", None)
+            worker.process.stdin.write(list_req)
+            await worker.process.stdin.drain()
+            for _ in range(40):
+                if not worker.is_alive() or self._stopping or "__daemon_prewarm_list__" not in worker.in_flight:
+                    break
+                await asyncio.sleep(0.05)
+            worker.in_flight.pop("__daemon_prewarm_list__", None)
+        except Exception:
+            worker.in_flight.pop("__daemon_prewarm_list__", None)
+
     async def _replenish(self, key, delay):
         try:
             if delay > 0:
                 await asyncio.sleep(delay)
-            if self._stopping or key in self.pool:
-                return
-            workspace, command = key
-            if not os.path.isdir(workspace):
-                return
-            worker = ACPWorker(workspace, command, on_exit=self._on_worker_exit)
-            await worker.start()
-            if self._stopping or key in self.pool or not worker.is_alive():
-                await worker.close()
-                return
-            self.pool[key] = worker
+            # Serialize standby worker spawns so multiple profiles never saturate VPS CPU at once.
+            async with self._replenish_sem:
+                if self._stopping or key in self.pool:
+                    return
+                workspace, command = key
+                if not os.path.isdir(workspace):
+                    return
+                worker = ACPWorker(workspace, command, on_exit=self._on_worker_exit)
+                try:
+                    await worker.start()
+                    await self._prewarm_gateway(worker)
+                except BaseException:
+                    await worker.close()
+                    raise
+                if self._stopping or key in self.pool or not worker.is_alive():
+                    await worker.close()
+                    return
+                self.pool[key] = worker
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -566,9 +612,9 @@ class ACPDaemon:
         finally:
             os.umask(old_umask)
         self._sweeper_task = asyncio.create_task(self._sweep_idle_workers())
-        # Pre-warm configured profiles with gentle staggering so startup never spikes CPU.
+        # Pre-warm configured profiles one at a time via _replenish_sem so startup stays smooth.
         for index, key in enumerate(self.profiles):
-            self._schedule_replenish(key, delay=0.35 * index)
+            self._schedule_replenish(key, delay=0.1 * index)
 
     async def serve_forever(self):
         await self.start()

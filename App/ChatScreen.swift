@@ -578,7 +578,7 @@ struct ChatScreen: View {
                         showUsage = true
                     } : nil,
                     ready: true,
-                    waitingForConnection: !selected.loaded,
+                    waitingForConnection: !selected.loaded && model.connectionPhase.isOffline,
                     canDictate: isSelected && (selected.loaded || OnDeviceSpeechTranscriber.isAvailable),
                     canSubmit: canSubmit(in: chatKey.chat),
                     transcribe: dictationTranscriber,

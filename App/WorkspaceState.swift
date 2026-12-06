@@ -180,6 +180,8 @@ final class WorkspaceState {
     @ObservationIgnored private var backgroundedAt: Date?
     @ObservationIgnored private var reachabilityMonitor: NetworkReachabilityMonitor?
     @ObservationIgnored private var reachabilityTask: Task<Void, Never>?
+    @ObservationIgnored private var warmTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeupTask: Task<Void, Never>?
     private(set) var sceneIsActive = true
     private(set) var observedApprovals = Set<WorkspaceAttention.ID>()
 
@@ -451,8 +453,12 @@ final class WorkspaceState {
 
     func warmAllWorkspaces() {
         startReachabilityMonitorIfNeeded()
+        if let warmTask, !warmTask.isCancelled {
+            return
+        }
         let profiles = prioritizedRemoteProfiles()
-        for (index, profile) in profiles.enumerated() {
+        var pendingModels: [AgentChatModel] = []
+        for profile in profiles {
             guard let bearer = remotes.bearer(for: profile),
                   let model = configuredModel(profile, bearer: bearer) else { continue }
             model.setSceneActive(sceneIsActive)
@@ -460,15 +466,22 @@ final class WorkspaceState {
             case .connected, .connecting:
                 continue
             case .idle, .reconnecting, .offline:
-                Task {
-                    // Let the active/most-recent workspace start its SSH & Hermes handshake first
-                    // so multiple paired agents on the same VPS do not compete for cold-boot CPU.
-                    if index > 0 {
-                        try? await Task.sleep(for: .milliseconds(250 * index))
-                    }
+                pendingModels.append(model)
+            }
+        }
+        guard !pendingModels.isEmpty else { return }
+        warmTask = Task { [weak self] in
+            defer { self?.warmTask = nil }
+            // Warm the active/most-recent workspace first with 100% dedicated network and VPS CPU,
+            // then warm remaining workspaces serially so multiple paired agents never stampede.
+            for (index, model) in pendingModels.enumerated() {
+                guard !Task.isCancelled else { return }
+                if index > 0 {
+                    try? await Task.sleep(for: .milliseconds(150))
                     guard !Task.isCancelled else { return }
-                    await model.warmUp()
                 }
+                if case .connected = model.connectionPhase { continue }
+                await model.warmUp()
             }
         }
     }
@@ -476,6 +489,10 @@ final class WorkspaceState {
     func handleSceneActiveChanged(_ active: Bool) {
         if !active {
             if backgroundedAt == nil { backgroundedAt = .now }
+            warmTask?.cancel()
+            warmTask = nil
+            wakeupTask?.cancel()
+            wakeupTask = nil
             setSceneActive(false)
             return
         }
@@ -499,12 +516,15 @@ final class WorkspaceState {
             }
         }
         guard let wakeup = AppWakeupKind.classify(backgroundedAt: since) else { return }
-        for (index, model) in orderedModels.enumerated() {
-            Task {
-                if index > 0 {
-                    try? await Task.sleep(for: .milliseconds(250 * index))
-                }
+        wakeupTask?.cancel()
+        wakeupTask = Task { [weak self] in
+            defer { self?.wakeupTask = nil }
+            for (index, model) in orderedModels.enumerated() {
                 guard !Task.isCancelled else { return }
+                if index > 0 {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled else { return }
+                }
                 await model.handleForegroundWakeup(wakeup)
             }
         }
