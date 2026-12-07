@@ -5,8 +5,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import tempfile
 
 HOST = Path(__file__).resolve().parents[1]
 PIN = "8fc0374447313e276f6b9a2764bfc750190c966a"
@@ -25,6 +27,71 @@ MODULES = HOST / "hermes-runtime"
 def git(repo, *args, check=True):
     return subprocess.run(["git", "-C", str(repo), *map(str, args)], check=check,
                           text=True, stdout=subprocess.PIPE, stderr=None if check else subprocess.DEVNULL)
+
+
+_PATCH_TARGET_RE = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
+
+
+def _patch_targets(patch_path):
+    return list(dict.fromkeys(_PATCH_TARGET_RE.findall(patch_path.read_text(encoding="utf-8"))))
+
+
+def _resolve_pending_patches(source, staged_patches):
+    """Determine which staged patches still need to be applied, handling stacked edits cleanly."""
+    # Fast path: if every patch either reverses cleanly or applies cleanly without ambiguity.
+    pending = []
+    ambiguous = []
+    for patch in staged_patches:
+        if git(source, "apply", "--reverse", "--check", patch, check=False).returncode == 0:
+            continue
+        if git(source, "apply", "--check", patch, check=False).returncode == 0:
+            pending.append(patch)
+        else:
+            ambiguous.append(patch)
+    if not ambiguous:
+        return pending
+
+    # Stacked-patch verification: when a later patch modifies lines touched by an earlier patch,
+    # single-patch `--reverse --check` fails on the earlier patch even though both are applied.
+    # Replay each touched file's patches sequentially from PIN in a scratch directory to prove
+    # which prefix is already present in `source`.
+    by_file = {}
+    for patch in staged_patches:
+        for rel in _patch_targets(patch):
+            by_file.setdefault(rel, []).append(patch)
+
+    applied_patches = set()
+    needed_patches = set()
+    with tempfile.TemporaryDirectory(prefix="riptide-patch-verify-") as tmp:
+        scratch = Path(tmp)
+        for rel, file_patches in by_file.items():
+            current = (source / rel).read_bytes() if (source / rel).exists() else None
+            base_proc = git(source, "show", f"{PIN}:{rel}", check=False)
+            scratch_file = scratch / rel
+            scratch_file.parent.mkdir(parents=True, exist_ok=True)
+            if base_proc.returncode == 0:
+                scratch_file.write_bytes(base_proc.stdout.encode("utf-8"))
+            elif scratch_file.exists():
+                scratch_file.unlink()
+            matched_idx = 0 if (scratch_file.exists() and scratch_file.read_bytes() == current) else None
+            for idx, patch in enumerate(file_patches, start=1):
+                res = subprocess.run(
+                    ["git", "apply", "--include", rel, str(patch)],
+                    cwd=scratch, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                if res.returncode != 0:
+                    raise ValueError(f"Compat patch {patch.name} failed to apply to {rel}: {res.stderr.strip()}")
+                if scratch_file.exists() and scratch_file.read_bytes() == current:
+                    matched_idx = idx
+            if matched_idx is None:
+                raise ValueError(f"Hermes checkout file {rel} does not match any known patch state.")
+            applied_patches.update(file_patches[:matched_idx])
+            needed_patches.update(file_patches[matched_idx:])
+
+    conflict = applied_patches & needed_patches
+    if conflict:
+        raise ValueError(f"Inconsistent Hermes patch state for {[p.name for p in conflict]}.")
+    return [patch for patch in staged_patches if patch in needed_patches]
 
 
 def install(source, releases, owned_codex_voice=False):
@@ -53,15 +120,16 @@ def install(source, releases, owned_codex_voice=False):
         MCP_CONFLICT_BUSY_FALLBACK_PATCH,
     )
     patches = (*base_patches, VOICE_PATCH) if owned_codex_voice else base_patches
-    pending = []
+    staged_patches = []
     for patch in patches:
         staged_patch = release / patch.name
         if staged_patch.exists() and staged_patch.read_bytes() != patch.read_bytes():
             raise ValueError("The staged release has a different compatibility patch.")
         shutil.copyfile(patch, staged_patch)
-        if git(source, "apply", "--reverse", "--check", staged_patch, check=False).returncode != 0:
-            git(source, "apply", "--check", staged_patch)
-            pending.append(staged_patch)
+        staged_patches.append(staged_patch)
+    pending = _resolve_pending_patches(source, staged_patches)
+    if len(pending) == 1:
+        git(source, "apply", "--check", pending[0])
     target = source / "agent" / module.name
     if target.is_symlink() and target.resolve() != module:
         existing = target.resolve()
@@ -75,8 +143,8 @@ def install(source, releases, owned_codex_voice=False):
         target.symlink_to(module, target_is_directory=True)
     if not target.is_symlink() or target.resolve() != module:
         raise ValueError("An unrecognized local execution module already exists.")
-    if pending:
-        git(source, "apply", *pending)
+    for staged_patch in pending:
+        git(source, "apply", staged_patch)
     print("Patched Hermes checkout:", source, flush=True)
     print("Versioned execution adapter:", release, flush=True)
 
