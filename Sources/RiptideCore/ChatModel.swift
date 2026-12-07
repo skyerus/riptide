@@ -930,6 +930,19 @@ public final class AgentChatModel {
         }
     }
 
+    /// Mark a disconnected model as reconnecting before an externally coordinated host
+    /// handshake (`probeOrReplace`) starts so view-driven `open()` hooks (`disconnectedChat`)
+    /// cannot open a competing channel that gets cancelled milliseconds later.
+    /// Live `.connected` models stay untouched so healthy sockets never flicker.
+    public func markCoordinatedReconnectPending() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        autoReconnectActive = true
+        if !connectionPhase.isConnected {
+            connectionPhase = .reconnecting(attempt: max(1, reconnectAttempt))
+        }
+    }
+
     /// Prepare for an externally coordinated host reconnect (e.g. shared SSH mux rebuild)
     /// without opening a channel yet, preventing view-driven `open()` races from consuming
     /// a warm daemon worker right before `warmUp()` runs.

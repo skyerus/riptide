@@ -524,6 +524,9 @@ final class WorkspaceState {
             }
         }
         guard !pending.isEmpty else { return }
+        for item in pending {
+            item.model.markCoordinatedReconnectPending()
+        }
         warmTask = Task { [weak self] in
             defer { self?.warmTask = nil }
             guard let self else { return }
@@ -634,6 +637,13 @@ final class WorkspaceState {
             }
         }
         guard let wakeup = AppWakeupKind.classify(backgroundedAt: since) else { return }
+        // Synchronously mark disconnected models as reconnecting before the async host probe/dial
+        // starts so ChatScreen.disconnectedChat cannot fire a competing `model.open()` on the same
+        // frame (which would steal and then kill the daemon's warm worker when `prepareForHostReconnect`
+        // cancels it milliseconds later). Already-connected models keep `.connected` with zero flicker.
+        for item in ordered {
+            item.model.markCoordinatedReconnectPending()
+        }
         wakeupTask?.cancel()
         wakeupTask = Task { [weak self] in
             defer { self?.wakeupTask = nil }
@@ -1014,6 +1024,7 @@ final class WorkspaceState {
     }
 
     private func handleNetworkRestored() async {
+        guard wakeupTask == nil, warmTask == nil else { return }
         let activeModels = Array(remoteModels.values)
         await withTaskGroup(of: Void.self) { group in
             for model in activeModels {

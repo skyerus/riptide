@@ -412,6 +412,38 @@ struct InstantConnectTests {
         model.disconnect()
     }
 
+    @Test func coordinatedReconnectPendingBlocksOfflineRaceWithoutFlickeringConnectedModel() async throws {
+        let transport = ProbeTestTransport(supportsList: true, behavior: .respond, mainText: "Live")
+        let connectCount = Mutex(0)
+        let model = AgentChatModel(target: target) {
+            connectCount.withLock { $0 += 1 }
+            return ACPClient(transport: transport)
+        }
+
+        // Before connecting (idle / offline), marking coordinated reconnect pending transitions
+        // connectionPhase to .reconnecting immediately without opening a transport yet.
+        #expect(!model.connectionPhase.isConnectingOrReconnecting)
+        model.markCoordinatedReconnectPending()
+        #expect(model.connectionPhase.isConnectingOrReconnecting)
+        #expect(connectCount.withLock { $0 } == 0)
+
+        // Once connected, markCoordinatedReconnectPending leaves .connected untouched (zero flicker).
+        await model.warmUp()
+        #expect(model.connectionPhase == .connected)
+        #expect(connectCount.withLock { $0 } == 1)
+        model.markCoordinatedReconnectPending()
+        #expect(model.connectionPhase == .connected)
+        #expect(connectCount.withLock { $0 } == 1)
+
+        // After disconnect (simulating iOS suspending and dropping socket in background),
+        // markCoordinatedReconnectPending transitions back to .reconnecting synchronously.
+        model.disconnect()
+        #expect(!model.connectionPhase.isConnected)
+        model.markCoordinatedReconnectPending()
+        #expect(model.connectionPhase.isConnectingOrReconnecting)
+        #expect(connectCount.withLock { $0 } == 1)
+    }
+
     private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)

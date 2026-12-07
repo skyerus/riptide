@@ -3,8 +3,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 
 HOST = Path(__file__).resolve().parent
@@ -99,6 +101,10 @@ for raw in sys.stdin:
             "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 4200, "size": 200000}},
         }), flush=True)
     elif method == "session/list":
+        delay = float(params.get("_testDelay", 0.0) or 0.0)
+        if delay > 0:
+            import time
+            time.sleep(delay)
         print(json.dumps({
             "jsonrpc": "2.0", "id": req_id,
             "result": {"sessions": [{"sessionId": "main", "cwd": os.getcwd(), "title": "Main Chat"}]},
@@ -365,6 +371,165 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 w1.close()
                 await w1.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_sqlite_heartbeat_does_not_invalidate_resume_cache_but_session_write_and_lease_do(self):
+        db_file = self.root / "state.db"
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.executescript("""
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    message_count INTEGER,
+                    transcript_revision INTEGER,
+                    model TEXT,
+                    model_config TEXT,
+                    title TEXT,
+                    ended_at REAL,
+                    last_activity_at REAL,
+                    session_key TEXT
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT,
+                    content TEXT
+                );
+                CREATE TABLE gateway_heartbeats (
+                    id TEXT PRIMARY KEY,
+                    ts REAL
+                );
+                CREATE TABLE session_turn_leases (
+                    conversation_id TEXT PRIMARY KEY,
+                    holder TEXT,
+                    acquired_at REAL,
+                    expires_at REAL
+                );
+                INSERT INTO sessions VALUES ('main', 2, 1, 'gpt', '{}', 'Main Chat', NULL, 100.0, 'key:main');
+                INSERT INTO messages (session_id, role, content) VALUES ('main', 'user', 'hi'), ('main', 'assistant', 'hello');
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+
+        key = (str(self.root), tuple(self.command))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.05,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                if key in daemon.pool:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIn(key, daemon.pool)
+
+            r1, w1, _ = await self._attach()
+            try:
+                cp = {"rows": 2, "digest": "a" * 64}
+                # Unrelated heartbeat write modifies state.db mtime/size, NOT the 'main' session.
+                conn = sqlite3.connect(str(db_file))
+                conn.execute("INSERT INTO gateway_heartbeats VALUES ('hb1', ?)", (time.time(),))
+                conn.commit()
+                conn.close()
+
+                res1, _ = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                # Still served from prewarm cache (resumeCalls == 1)!
+                self.assertEqual(res1["result"]["resumeCalls"], 1)
+                self.assertTrue(res1["result"]["reuseHistory"])
+
+                # Active turn lease MUST invalidate cache and hit Hermes live.
+                conn = sqlite3.connect(str(db_file))
+                conn.execute(
+                    "INSERT INTO session_turn_leases VALUES ('key:main', 'worker', ?, ?)",
+                    (time.time(), time.time() + 60.0),
+                )
+                conn.commit()
+                conn.close()
+
+                res2, _ = await self._rpc(r1, w1, 2, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res2["result"]["resumeCalls"], 2)
+
+                # Clear lease and re-populate cache cleanly.
+                conn = sqlite3.connect(str(db_file))
+                conn.execute("DELETE FROM session_turn_leases")
+                conn.commit()
+                conn.close()
+                res3, _ = await self._rpc(r1, w1, 3, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res3["result"]["resumeCalls"], 3)
+
+                # New message inserted into 'main' MUST invalidate cache.
+                conn = sqlite3.connect(str(db_file))
+                conn.execute("INSERT INTO messages (session_id, role, content) VALUES ('main', 'user', 'new')")
+                conn.execute("UPDATE sessions SET message_count = 3 WHERE id = 'main'")
+                conn.commit()
+                conn.close()
+
+                res4, _ = await self._rpc(r1, w1, 4, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res4["result"]["resumeCalls"], 4)
+            finally:
+                w1.close()
+                await w1.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_disconnect_during_readonly_rpc_drains_and_parks_for_immediate_reuse(self):
+        key = (str(self.root), tuple(self.command))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=5.0,  # Long delay so only the drained worker can satisfy client 2!
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                if key in daemon.pool:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIn(key, daemon.pool)
+
+            # Client 1 attaches, checks PID, starts a read-only session/list that takes 120ms,
+            # then disconnects immediately while it is still in flight.
+            r1, w1, hs1 = await self._attach()
+            self.assertTrue(hs1["warm"])
+            init1, _ = await self._rpc(r1, w1, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            pid1 = init1["result"]["agentInfo"]["version"]
+
+            w1.write(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/list",
+                "params": {"cwd": str(self.root), "_testDelay": 0.12},
+            }).encode() + b"\n")
+            await w1.drain()
+            await asyncio.sleep(0.02)
+            w1.close()
+            await w1.wait_closed()
+            await asyncio.sleep(0.01)
+
+            # Client 2 attaches immediately while the worker is still draining.
+            # Daemon waits briefly (~100ms) for the read-only drain instead of cold-booting!
+            r2, w2, hs2 = await self._attach()
+            try:
+                self.assertTrue(hs2["ok"])
+                self.assertTrue(hs2["warm"])
+                init2, _ = await self._rpc(r2, w2, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+                self.assertEqual(init2["result"]["agentInfo"]["version"], pid1)
+            finally:
+                w2.close()
+                await w2.wait_closed()
         finally:
             await daemon.stop()
 
