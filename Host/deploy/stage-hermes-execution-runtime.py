@@ -51,17 +51,17 @@ def _resolve_pending_patches(source, staged_patches):
     if not ambiguous:
         return pending
 
-    # Stacked-patch verification: when a later patch modifies lines touched by an earlier patch,
-    # single-patch `--reverse --check` fails on the earlier patch even though both are applied.
-    # Replay each touched file's patches sequentially from PIN in a scratch directory to prove
-    # which prefix is already present in `source`.
+    # Stacked-patch verification: only replay files touched by ambiguous patches (where a later
+    # patch modified lines touched by an earlier patch, so single-patch `--reverse --check` fails).
+    ambiguous_files = {rel for patch in ambiguous for rel in _patch_targets(patch)}
     by_file = {}
     for patch in staged_patches:
         for rel in _patch_targets(patch):
-            by_file.setdefault(rel, []).append(patch)
+            if rel in ambiguous_files:
+                by_file.setdefault(rel, []).append(patch)
 
-    applied_patches = set()
-    needed_patches = set()
+    resolved_applied = set(p for p in staged_patches if p not in pending and p not in ambiguous)
+    resolved_needed = set(pending)
     with tempfile.TemporaryDirectory(prefix="riptide-patch-verify-") as tmp:
         scratch = Path(tmp)
         for rel, file_patches in by_file.items():
@@ -85,13 +85,17 @@ def _resolve_pending_patches(source, staged_patches):
                     matched_idx = idx
             if matched_idx is None:
                 raise ValueError(f"Hermes checkout file {rel} does not match any known patch state.")
-            applied_patches.update(file_patches[:matched_idx])
-            needed_patches.update(file_patches[matched_idx:])
+            for p in file_patches[:matched_idx]:
+                if p in ambiguous:
+                    resolved_applied.add(p)
+            for p in file_patches[matched_idx:]:
+                if p in ambiguous:
+                    resolved_needed.add(p)
 
-    conflict = applied_patches & needed_patches
-    if conflict:
-        raise ValueError(f"Inconsistent Hermes patch state for {[p.name for p in conflict]}.")
-    return [patch for patch in staged_patches if patch in needed_patches]
+    unresolved = [p for p in ambiguous if p not in resolved_applied and p not in resolved_needed]
+    if unresolved or (resolved_applied & resolved_needed):
+        raise ValueError(f"Inconsistent Hermes patch state for {[p.name for p in unresolved or (resolved_applied & resolved_needed)]}.")
+    return [patch for patch in staged_patches if patch in resolved_needed]
 
 
 def install(source, releases, owned_codex_voice=False):
