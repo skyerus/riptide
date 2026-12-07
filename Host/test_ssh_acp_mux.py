@@ -218,6 +218,132 @@ class SSHACPMuxTests(unittest.IsolatedAsyncioTestCase):
                         p.unlink(missing_ok=True)
                     sock_path.parent.rmdir()
 
+    async def test_daemon_websocket_mux_end_to_end_and_auth_hardening(self):
+        import socket as sock_mod
+        import websockets
+        from riptide_acp_daemon import ACPDaemon
+
+        with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            ws_port = probe.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws1 = root / "ws1"
+            ws1.mkdir()
+            agent1 = root / "agent1.py"
+            agent1.write_text(FAKE_AGENT)
+
+            priv1, pub1 = _make_keypair()
+            priv_bad, pub_bad = _make_keypair()
+            host_dir = Path(__file__).resolve().parent
+            ssh_acp_path = host_dir / "ssh_acp.py"
+            cmd1 = [sys.executable, str(agent1), "ws-agent-one"]
+            sock_path = Path(tempfile.mkdtemp(prefix="riptide-ws-mux-", dir="/tmp")) / "d.sock"
+            full = [sys.executable, str(ssh_acp_path), "--workspace", str(ws1),
+                    "--daemon-socket", str(sock_path), "--", *cmd1]
+            quoted = shlex.join(full).replace('"', r'\"')
+            auth_keys = root / "authorized_keys"
+            auth_keys.write_text(f'restrict,command="{quoted}" {pub1} ws-profile-1\n', encoding="utf-8")
+            os.chmod(auth_keys, 0o600)
+
+            advertised = "wss://riptide.example.com/mux"
+            daemon = ACPDaemon(
+                sock_path,
+                profiles=[(str(ws1), tuple(cmd1))],
+                enforce_allowlist=True,
+                replenish_delay=60.0,
+                ws_listen_host="127.0.0.1",
+                ws_listen_port=ws_port,
+                ws_mux_url=advertised,
+                authorized_keys_path=auth_keys,
+            )
+            await daemon.start()
+            try:
+                # 1. Wrong path is rejected immediately
+                async with websockets.connect(f"ws://127.0.0.1:{ws_port}/wrong") as bad_ws:
+                    with self.assertRaises(websockets.exceptions.ConnectionClosed) as ctx:
+                        await asyncio.wait_for(bad_ws.recv(), timeout=2.0)
+                    self.assertEqual(ctx.exception.code, 1008)
+
+                # 2. Repeated invalid auth attempts abort the socket
+                async with websockets.connect(f"ws://127.0.0.1:{ws_port}/mux") as unauth_ws:
+                    hello = json.loads(await asyncio.wait_for(unauth_ws.recv(), timeout=2.0))
+                    self.assertEqual(hello["mux"], "hello")
+                    self.assertEqual(hello["wsMuxUrl"], advertised)
+                    for idx in range(3):
+                        bad_sig = _sign(priv_bad, hello["challenge"], f"bad{idx}", str(ws1))
+                        await unauth_ws.send(json.dumps({
+                            "mux": "open", "ch": f"bad{idx}", "workspace": str(ws1),
+                            "publicKey": pub_bad, "signature": bad_sig,
+                        }))
+                        err = json.loads(await asyncio.wait_for(unauth_ws.recv(), timeout=2.0))
+                        self.assertEqual(err["mux"], "error")
+                    with self.assertRaises(websockets.exceptions.ConnectionClosed):
+                        await asyncio.wait_for(unauth_ws.recv(), timeout=2.0)
+
+                # 3. Valid Ed25519 open + pipelined initialize + ping/pong works end-to-end
+                async with websockets.connect(f"ws://127.0.0.1:{ws_port}/mux") as ws:
+                    hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    self.assertEqual(hello["mux"], "hello")
+                    self.assertTrue(hello["pipelining"])
+                    self.assertEqual(hello["wsMuxUrl"], advertised)
+                    challenge = hello["challenge"]
+
+                    await ws.send(json.dumps({
+                        "mux": "open", "ch": "c1", "workspace": str(ws1),
+                        "publicKey": pub1, "signature": _sign(priv1, challenge, "c1", str(ws1)),
+                    }))
+                    await ws.send(json.dumps({
+                        "mux": "data", "ch": "c1",
+                        "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                "params": {"protocolVersion": 1, "clientCapabilities": {}}},
+                    }))
+
+                    got_opened = False
+                    got_init = None
+                    for _ in range(2):
+                        frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                        if frame.get("mux") == "opened" and frame.get("ch") == "c1":
+                            got_opened = True
+                        elif frame.get("mux") == "data" and frame.get("ch") == "c1":
+                            got_init = frame["msg"]["result"]
+                    self.assertTrue(got_opened)
+                    self.assertIsNotNone(got_init)
+                    self.assertEqual(got_init["agentInfo"]["name"], "ws-agent-one")
+
+                    await ws.send(json.dumps({"mux": "ping", "id": "p1"}))
+                    pong = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    self.assertEqual(pong, {"mux": "pong", "id": "p1"})
+            finally:
+                await daemon.stop()
+                if sock_path.parent.exists():
+                    for p in sock_path.parent.iterdir():
+                        p.unlink(missing_ok=True)
+                    sock_path.parent.rmdir()
+
+    def test_validate_ws_mux_url_and_caddy_block(self):
+        import importlib.util
+        import ssh_acp_mux
+
+        self.assertEqual(
+            ssh_acp_mux.validate_ws_mux_url("wss://riptide.sablehouse.studio/mux"),
+            "wss://riptide.sablehouse.studio/mux",
+        )
+        self.assertIsNone(ssh_acp_mux.validate_ws_mux_url("ws://riptide.sablehouse.studio/mux"))
+        self.assertIsNone(ssh_acp_mux.validate_ws_mux_url("https://riptide.sablehouse.studio/mux"))
+        self.assertIsNone(ssh_acp_mux.validate_ws_mux_url("wss://user:pass@riptide.sablehouse.studio/mux"))
+
+        deploy_path = Path(__file__).resolve().parent / "deploy" / "enable-acp-daemon.py"
+        spec = importlib.util.spec_from_file_location("enable_acp_daemon", deploy_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        block = mod.render_caddy_ws_block("riptide.sablehouse.studio", 8789)
+        self.assertIn("riptide.sablehouse.studio {", block)
+        self.assertIn("reverse_proxy 127.0.0.1:8789 {", block)
+        self.assertIn("handle /mux {", block)
+        self.assertIn("respond 404", block)
+
 
 if __name__ == "__main__":
     unittest.main()

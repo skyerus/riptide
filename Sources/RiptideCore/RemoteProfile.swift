@@ -135,6 +135,22 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         return await hostPool.prepareHost(for: hostKey, identity: identity)
     }
 
+    public func probeOrReplaceSSHHost(
+        credential: String,
+        replacementDelay: Duration = .milliseconds(150),
+        probeTimeout: Duration = .milliseconds(1500),
+        hostPool: SSHHostPool = .shared
+    ) async -> HostWakeupResult {
+        guard let hostKey = sshHostKey,
+              let identity = SSHDeviceIdentity(privateCredential: credential) else { return .failed }
+        return await hostPool.probeOrReplaceHost(
+            for: hostKey,
+            using: identity,
+            replacementDelay: replacementDelay,
+            probeTimeout: probeTimeout
+        )
+    }
+
     public func makeACPClient(credential: String,
                               hostPool: SSHHostPool = .shared,
                               onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,

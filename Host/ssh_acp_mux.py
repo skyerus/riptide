@@ -17,6 +17,7 @@ import secrets
 import shlex
 import stat
 import sys
+from urllib.parse import urlparse
 
 import ssh_acp
 
@@ -24,6 +25,23 @@ import ssh_acp
 MUX_VERSION = 1
 MAX_MUX_CHANNELS = 32
 MAX_MUX_FRAME = ssh_acp.MAX_FRAME + 8192
+DEFAULT_WS_AUTH_TIMEOUT_SECONDS = 10.0
+DEFAULT_WS_MAX_AUTH_FAILURES = 3
+
+
+def validate_ws_mux_url(url: object) -> str | None:
+    """Validate an advertised `wss://` multiplexed endpoint URL."""
+    if not isinstance(url, str):
+        return None
+    candidate = url.strip()
+    if not candidate or len(candidate) > 512 or any(ch.isspace() for ch in candidate):
+        return None
+    parsed = urlparse(candidate)
+    if (parsed.scheme != "wss" or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.fragment):
+        return None
+    return candidate
 
 _CRYPTO_IMPORTS = None
 
@@ -154,8 +172,19 @@ class _MuxChannel:
         self.closed_by_client = False
 
 
-async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=None, writer=None):
-    """Run the multiplexed ACP server loop over stdio (or injected asyncio streams for tests)."""
+async def serve_mux(
+    authorized_keys_path: Path,
+    *,
+    daemon_socket=None,
+    reader=None,
+    writer=None,
+    ws_mux_url: str | None = None,
+    require_auth_timeout: float | None = None,
+    max_auth_failures: int = DEFAULT_WS_MAX_AUTH_FAILURES,
+    send_frame=None,
+    on_abort=None,
+):
+    """Run the multiplexed ACP server loop over stdio, WebSocket adapter, or test streams."""
     loop = asyncio.get_running_loop()
     owned_stdin = None
     if reader is None:
@@ -166,7 +195,9 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
 
     def send_raw(payload: bytes):
         try:
-            if writer is not None:
+            if send_frame is not None:
+                send_frame(payload)
+            elif writer is not None:
                 writer.write(payload)
             else:
                 sys.stdout.buffer.write(payload)
@@ -185,8 +216,30 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
     pending_open_tasks: dict[str, asyncio.Task] = {}
     open_tasks: set[asyncio.Task] = set()
     closing = False
+    authenticated = require_auth_timeout is None
+    auth_event = asyncio.Event()
+    if authenticated:
+        auth_event.set()
+    auth_failures = 0
+    abort_event = asyncio.Event()
+
+    def trigger_abort(reason: str):
+        if not abort_event.is_set():
+            abort_event.set()
+            if on_abort is not None:
+                with suppress(Exception):
+                    on_abort(reason)
+
+    def note_auth_failure():
+        nonlocal auth_failures
+        if require_auth_timeout is None:
+            return
+        auth_failures += 1
+        if auth_failures >= max(1, max_auth_failures):
+            trigger_abort("auth_failures")
 
     async def open_channel(frame: dict, ch: str, queue: asyncio.Queue[bytes]):
+        nonlocal authenticated
         workspace = frame.get("workspace")
         pub_key = frame.get("publicKey")
         signature = frame.get("signature")
@@ -195,16 +248,21 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
             if not isinstance(workspace, str) or not isinstance(pub_key, str) or not isinstance(signature, str):
                 send_control({"mux": "error", "ch": ch, "code": "invalid_request",
                               "message": "Missing channel authentication fields."})
+                note_auth_failure()
                 return
             entry = keys_cache.lookup(pub_key)
             if entry is None or entry.workspace != workspace:
                 send_control({"mux": "error", "ch": ch, "code": "unauthorized",
                               "message": "This device key is not authorized for that workspace."})
+                note_auth_failure()
                 return
             if not verify_mux_signature(pub_key, challenge, ch, workspace, signature):
                 send_control({"mux": "error", "ch": ch, "code": "unauthorized",
                               "message": "Channel challenge signature verification failed."})
+                note_auth_failure()
                 return
+            authenticated = True
+            auth_event.set()
 
             try:
                 parsed = parser.parse_args(list(entry.cli_args))
@@ -265,11 +323,37 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
             pending_open_tasks.pop(ch, None)
 
     crypto_warm = None
+    auth_watchdog = None
     try:
-        send_control({"mux": "hello", "version": MUX_VERSION, "challenge": challenge, "pipelining": True})
+        hello_payload = {"mux": "hello", "version": MUX_VERSION, "challenge": challenge, "pipelining": True}
+        valid_ws_url = validate_ws_mux_url(ws_mux_url)
+        if valid_ws_url is not None:
+            hello_payload["wsMuxUrl"] = valid_ws_url
+        send_control(hello_payload)
         # Warm Ed25519 verification imports concurrently while `hello` is in flight over the network.
         crypto_warm = asyncio.create_task(asyncio.to_thread(_load_crypto))
-        while line := await reader.readline():
+        if require_auth_timeout is not None:
+            async def _watch_auth():
+                try:
+                    await asyncio.wait_for(auth_event.wait(), timeout=require_auth_timeout)
+                except TimeoutError:
+                    trigger_abort("auth_timeout")
+            auth_watchdog = asyncio.create_task(_watch_auth())
+        while not abort_event.is_set():
+            read_task = asyncio.create_task(reader.readline())
+            abort_wait = asyncio.create_task(abort_event.wait())
+            done, pending = await asyncio.wait(
+                {read_task, abort_wait}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+            if abort_event.is_set() or read_task not in done:
+                break
+            line = read_task.result()
+            if not line:
+                break
             if len(line) > MAX_MUX_FRAME or not line.endswith(b"\n"):
                 break
             try:
@@ -280,7 +364,8 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
                 break
             op = frame.get("mux")
             if op == "ping":
-                send_control({"mux": "pong", "id": frame.get("id")})
+                if authenticated:
+                    send_control({"mux": "pong", "id": frame.get("id")})
             elif op == "open":
                 ch = frame.get("ch")
                 if not isinstance(ch, str) or not _CHANNEL_ID.fullmatch(ch):
@@ -336,6 +421,10 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
                 break
     finally:
         closing = True
+        if auth_watchdog is not None:
+            auth_watchdog.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await auth_watchdog
         pending_opens = list(open_tasks)
         open_tasks.clear()
         for task in pending_opens:
@@ -350,3 +439,94 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
             await asyncio.gather(*(record.task for record in active), return_exceptions=True)
         if owned_stdin is not None:
             owned_stdin.close()
+
+
+class _WebSocketLineReader:
+    def __init__(self, queue: asyncio.Queue[bytes]):
+        self._queue = queue
+
+    async def readline(self) -> bytes:
+        return await self._queue.get()
+
+
+async def serve_mux_websocket(
+    websocket,
+    authorized_keys_path: Path,
+    *,
+    daemon_socket=None,
+    ws_mux_url: str | None = None,
+    require_auth_timeout: float = DEFAULT_WS_AUTH_TIMEOUT_SECONDS,
+    max_auth_failures: int = DEFAULT_WS_MAX_AUTH_FAILURES,
+):
+    """Bridge one WebSocket connection into `serve_mux` using Ed25519 per-channel auth."""
+    in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
+    out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=512)
+    reader = _WebSocketLineReader(in_queue)
+    abort_reason: list[str] = []
+
+    def enqueue_outbound(payload: bytes):
+        frame = payload.rstrip(b"\r\n")
+        if not frame:
+            return
+        try:
+            out_queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            abort_reason.append("outbound_overflow")
+
+    def on_abort(reason: str):
+        abort_reason.append(reason)
+        with suppress(asyncio.QueueFull):
+            in_queue.put_nowait(b"")
+
+    async def pump_inbound():
+        try:
+            async for message in websocket:
+                raw = message.encode("utf-8") if isinstance(message, str) else bytes(message)
+                if len(raw) > MAX_MUX_FRAME or b"\n" in raw:
+                    break
+                await in_queue.put(raw + b"\n")
+        except Exception:
+            pass
+        finally:
+            with suppress(asyncio.QueueFull):
+                in_queue.put_nowait(b"")
+
+    async def pump_outbound():
+        try:
+            while True:
+                item = await out_queue.get()
+                if item is None:
+                    break
+                await websocket.send(item.decode("utf-8"))
+        except Exception:
+            with suppress(asyncio.QueueFull):
+                in_queue.put_nowait(b"")
+
+    inbound_task = asyncio.create_task(pump_inbound())
+    outbound_task = asyncio.create_task(pump_outbound())
+    try:
+        await serve_mux(
+            authorized_keys_path,
+            daemon_socket=daemon_socket,
+            reader=reader,
+            ws_mux_url=ws_mux_url,
+            require_auth_timeout=require_auth_timeout,
+            max_auth_failures=max_auth_failures,
+            send_frame=enqueue_outbound,
+            on_abort=on_abort,
+        )
+    finally:
+        inbound_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await inbound_task
+        with suppress(asyncio.QueueFull):
+            out_queue.put_nowait(None)
+        try:
+            await asyncio.wait_for(outbound_task, timeout=1.0)
+        except (TimeoutError, asyncio.CancelledError, Exception):
+            outbound_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await outbound_task
+        code = 1008 if abort_reason else 1000
+        with suppress(Exception):
+            await websocket.close(code=code)

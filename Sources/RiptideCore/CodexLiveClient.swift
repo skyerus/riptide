@@ -1906,9 +1906,11 @@ final class RemoteWebSocketTransport: JSONMessageTransport {
     private let socket: URLSessionWebSocketTask
     private let reader: Task<Void, Never>
 
-    init(url: URL, bearer: String? = nil, maximumMessageSize: Int = 1024 * 1024) {
+    init(url: URL, bearer: String? = nil, maximumMessageSize: Int = 1024 * 1024,
+         requestTimeout: TimeInterval = 12, waitsForConnectivity: Bool = false) {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForRequest = requestTimeout
+        config.waitsForConnectivity = waitsForConnectivity
         let session = URLSession(configuration: config, delegate: NoRemoteRedirects(), delegateQueue: nil)
         var request = URLRequest(url: url)
         if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
@@ -1944,6 +1946,7 @@ final class RemoteWebSocketTransport: JSONMessageTransport {
     func close() async {
         reader.cancel()
         socket.cancel(with: .goingAway, reason: nil)
+        session.invalidateAndCancel()
     }
 
     func send(_ message: Data) async throws {

@@ -32,9 +32,53 @@ public enum SSHHostMuxError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum HostWakeupResult: Equatable, Sendable {
+    case alive
+    case replaced
+    case failed
+}
+
+public protocol SSHHostWSMuxStore: Sendable {
+    func url(for hostKey: SSHHostKey) -> URL?
+    func setURL(_ url: URL?, for hostKey: SSHHostKey)
+}
+
+public final class UserDefaultsSSHHostWSMuxStore: SSHHostWSMuxStore, @unchecked Sendable {
+    private let defaults: UserDefaults
+    private let prefix: String
+
+    public init(defaults: UserDefaults = .standard, prefix: String = "app.riptide.wsMuxURL.v1.") {
+        self.defaults = defaults
+        self.prefix = prefix
+    }
+
+    private func storageKey(for hostKey: SSHHostKey) -> String {
+        "\(prefix)\(hostKey.host):\(hostKey.port):\(hostKey.username):\(hostKey.fingerprint)"
+    }
+
+    public func url(for hostKey: SSHHostKey) -> URL? {
+        guard let raw = defaults.string(forKey: storageKey(for: hostKey)) else { return nil }
+        return SSHHostMultiplexer.validateWSMuxURL(raw)
+    }
+
+    public func setURL(_ url: URL?, for hostKey: SSHHostKey) {
+        let key = storageKey(for: hostKey)
+        if let url = SSHHostMultiplexer.validateWSMuxURL(url?.absoluteString) {
+            defaults.set(url.absoluteString, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}
+
 public protocol SSHHostMuxTransportFactory: Sendable {
     func makeMuxTransport(for key: SSHHostKey, identity: SSHDeviceIdentity) -> any ACPTransport
     func makeDirectTransport(for key: SSHHostKey, identity: SSHDeviceIdentity) -> any ACPTransport
+    func makeWebSocketMuxTransport(for url: URL) -> (any ACPTransport)?
+}
+
+public extension SSHHostMuxTransportFactory {
+    func makeWebSocketMuxTransport(for url: URL) -> (any ACPTransport)? { nil }
 }
 
 private struct UnavailableMuxTransport: ACPTransport {
@@ -44,6 +88,16 @@ private struct UnavailableMuxTransport: ACPTransport {
 
 struct DefaultSSHHostMuxTransportFactory: SSHHostMuxTransportFactory {
     static let maxMuxFrameBytes = 2 * 1024 * 1024 + 8192
+
+    func makeWebSocketMuxTransport(for url: URL) -> (any ACPTransport)? {
+        RemoteWebSocketTransport(
+            url: url,
+            bearer: nil,
+            maximumMessageSize: Self.maxMuxFrameBytes,
+            requestTimeout: 5,
+            waitsForConnectivity: false
+        )
+    }
 
     func makeMuxTransport(for key: SSHHostKey, identity: SSHDeviceIdentity) -> any ACPTransport {
         guard let pin = SSHHostPin(key.fingerprint) else {
@@ -75,15 +129,18 @@ struct DefaultSSHHostMuxTransportFactory: SSHHostMuxTransportFactory {
     }
 }
 
-/// Maintains a single shared `riptide-acp-mux` SSH connection to a host and
-/// multiplexes multiple authenticated virtual `ACPTransport` channels over it.
+/// Maintains a single shared `riptide-acp-mux` connection (preferring persistent WSS when
+/// advertised by a pinned SSH handshake, with automatic SSH fallback) and multiplexes
+/// multiple Ed25519-authenticated virtual `ACPTransport` channels over it.
 public actor SSHHostMultiplexer {
     private struct ActiveConnection {
         let id: UUID
         let transport: any ACPTransport
         let challenge: String
         let supportsPipelining: Bool
+        let viaWebSocket: Bool
         let reader: Task<Void, Never>
+        let watchdog: Task<Void, Never>
     }
 
     private struct EstablishedHandshake {
@@ -91,11 +148,16 @@ public actor SSHHostMultiplexer {
         let transport: any ACPTransport
         let challenge: String
         let supportsPipelining: Bool
+        let viaWebSocket: Bool
+        let advertisedWSMuxURL: URL?
         let frameReader: MuxFrameReader
     }
 
     public let hostKey: SSHHostKey
     private let factory: any SSHHostMuxTransportFactory
+    private let wsMuxStore: (any SSHHostWSMuxStore)?
+    private let silentSocketThreshold: Duration
+    private let silentSocketPingTimeout: Duration
     private var connection: ActiveConnection?
     private var connectTask: Task<ActiveConnection, any Error>?
     private var muxUnsupported = false
@@ -104,19 +166,57 @@ public actor SSHHostMultiplexer {
     private var pendingPings: [String: CheckedContinuation<Void, any Error>] = [:]
     private var nextSeq = 0
     private var consecutiveChannelErrors = 0
+    private var inboundFrameCount: UInt64 = 0
+    private var awaitingInboundSince: ContinuousClock.Instant?
+    private var awaitingInboundBaseline: UInt64 = 0
+    private var silentProbeInFlight = false
 
-    public init(hostKey: SSHHostKey, factory: any SSHHostMuxTransportFactory) {
+    public init(
+        hostKey: SSHHostKey,
+        factory: any SSHHostMuxTransportFactory,
+        wsMuxStore: (any SSHHostWSMuxStore)? = nil,
+        silentSocketThreshold: Duration = .milliseconds(1500),
+        silentSocketPingTimeout: Duration = .milliseconds(1500)
+    ) {
         self.hostKey = hostKey
         self.factory = factory
+        self.wsMuxStore = wsMuxStore
+        self.silentSocketThreshold = silentSocketThreshold
+        self.silentSocketPingTimeout = silentSocketPingTimeout
     }
 
-    init(hostKey: SSHHostKey) {
+    init(hostKey: SSHHostKey, wsMuxStore: (any SSHHostWSMuxStore)? = UserDefaultsSSHHostWSMuxStore()) {
         self.hostKey = hostKey
         self.factory = DefaultSSHHostMuxTransportFactory()
+        self.wsMuxStore = wsMuxStore
+        self.silentSocketThreshold = .milliseconds(1500)
+        self.silentSocketPingTimeout = .milliseconds(1500)
+    }
+
+    public static func validateWSMuxURL(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 512,
+              let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "wss",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil, components.fragment == nil,
+              let url = components.url else {
+            return nil
+        }
+        return url
     }
 
     public var isConnected: Bool {
         connection != nil
+    }
+
+    public var isUsingWebSocket: Bool {
+        connection?.viaWebSocket == true
+    }
+
+    public var cachedWSMuxURL: URL? {
+        wsMuxStore?.url(for: hostKey)
     }
 
     public var isMuxUnsupported: Bool {
@@ -214,6 +314,133 @@ public actor SSHHostMultiplexer {
 
     public func probeLiveness(timeout: Duration = .seconds(2)) async -> Bool {
         guard let conn = connection else { return false }
+        let alive = await sendPing(on: conn, timeout: timeout)
+        if !alive, connection?.id == conn.id {
+            await resetConnection(expectedID: conn.id, error: SSHHostMuxError.disconnected)
+        }
+        return alive
+    }
+
+    /// T3 Code-style foreground wakeup probe with speculative parallel replacement.
+    ///
+    /// Pings the existing mux socket immediately; if no `pong` arrives within
+    /// `replacementDelay` (typically 75–150 ms), dials a fresh replacement connection
+    /// in parallel while continuing to listen for the old `pong`. Whichever finishes
+    /// first wins: a live socket stays untouched with zero reconnect overhead, while
+    /// a dead iOS socket swaps atomically to the already-connected replacement.
+    public func probeOrReplace(
+        using identity: SSHDeviceIdentity,
+        replacementDelay: Duration = .milliseconds(150),
+        probeTimeout: Duration = .milliseconds(1500)
+    ) async -> HostWakeupResult {
+        if muxUnsupported { return .failed }
+        guard let existing = connection else {
+            do {
+                _ = try await ensureConnected(using: identity)
+                return connection != nil ? .replaced : .failed
+            } catch {
+                return .failed
+            }
+        }
+        let existingID = existing.id
+
+        enum RaceEvent {
+            case ping(Bool)
+            case replacementDue
+            case replacement(Result<EstablishedHandshake, any Error>)
+        }
+
+        var pingFinished = false
+        var replacementStarted = false
+        var replacementFinished = false
+        var outcome: HostWakeupResult = .failed
+
+        await withTaskGroup(of: RaceEvent.self) { group in
+            group.addTask { [weak self] in
+                guard let self else { return .ping(false) }
+                return .ping(await self.sendPing(on: existing, timeout: probeTimeout))
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(for: replacementDelay)
+                    return .replacementDue
+                } catch {
+                    return .replacementDue
+                }
+            }
+
+            func startReplacementIfNeeded() {
+                guard !replacementStarted else { return }
+                replacementStarted = true
+                group.addTask { [weak self] in
+                    guard let self else { return .replacement(.failure(SSHHostMuxError.disconnected)) }
+                    do {
+                        let handshake = try await self.dialHandshake(using: identity)
+                        if Task.isCancelled {
+                            await handshake.transport.close()
+                            return .replacement(.failure(CancellationError()))
+                        }
+                        return .replacement(.success(handshake))
+                    } catch {
+                        return .replacement(.failure(error))
+                    }
+                }
+            }
+
+            while let event = await group.next() {
+                switch event {
+                case .replacementDue:
+                    if !pingFinished {
+                        startReplacementIfNeeded()
+                    }
+                case .ping(let alive):
+                    pingFinished = true
+                    if alive, connection?.id == existingID {
+                        outcome = .alive
+                        group.cancelAll()
+                        return
+                    }
+                    // Existing socket failed early — start replacement immediately without
+                    // waiting for `replacementDelay`.
+                    if !replacementStarted {
+                        startReplacementIfNeeded()
+                    } else if replacementFinished {
+                        outcome = .failed
+                        group.cancelAll()
+                        return
+                    }
+                case .replacement(.success(let handshake)):
+                    replacementFinished = true
+                    if outcome == .alive {
+                        await handshake.transport.close()
+                        continue
+                    }
+                    await replaceConnection(replacing: existingID, with: handshake)
+                    outcome = .replaced
+                    group.cancelAll()
+                    return
+                case .replacement(.failure(let error)):
+                    replacementFinished = true
+                    if case SSHHostMuxError.unsupported = error {
+                        muxUnsupported = true
+                    }
+                    if pingFinished {
+                        outcome = .failed
+                        group.cancelAll()
+                        return
+                    }
+                }
+            }
+        }
+
+        if outcome == .failed, connection?.id == existingID {
+            await resetConnection(expectedID: existingID, error: SSHHostMuxError.disconnected)
+        }
+        return outcome
+    }
+
+    private func sendPing(on conn: ActiveConnection, timeout: Duration) async -> Bool {
+        guard connection?.id == conn.id else { return false }
         nextSeq += 1
         let pingID = "p\(nextSeq)"
         let encoded: Data
@@ -224,26 +451,29 @@ public actor SSHHostMultiplexer {
         }
 
         do {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                pendingPings[pingID] = continuation
-                Task { [weak self] in
-                    guard let self else { return }
-                    do {
-                        try await conn.transport.send(encoded)
-                    } catch {
-                        await self.failPendingPing(pingID, error: error)
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    pendingPings[pingID] = continuation
+                    Task { [weak self] in
+                        guard let self else { return }
+                        do {
+                            try await conn.transport.send(encoded)
+                        } catch {
+                            await self.failPendingPing(pingID, error: error)
+                        }
+                    }
+                    Task { [weak self] in
+                        try? await Task.sleep(for: timeout)
+                        await self?.failPendingPing(pingID, error: SSHHostMuxError.timeout)
                     }
                 }
+            } onCancel: {
                 Task { [weak self] in
-                    try? await Task.sleep(for: timeout)
-                    await self?.failPendingPing(pingID, error: SSHHostMuxError.timeout)
+                    await self?.failPendingPing(pingID, error: CancellationError())
                 }
             }
             return connection?.id == conn.id
         } catch {
-            if connection?.id == conn.id {
-                await resetConnection(expectedID: conn.id, error: SSHHostMuxError.disconnected)
-            }
             return false
         }
     }
@@ -275,6 +505,10 @@ public actor SSHHostMultiplexer {
         envelope.append(UInt8(ascii: "}"))
         do {
             try await conn.transport.send(envelope)
+            if awaitingInboundSince == nil {
+                awaitingInboundSince = .now
+                awaitingInboundBaseline = inboundFrameCount
+            }
         } catch {
             await resetConnection(expectedID: conn.id, error: error)
             throw error
@@ -292,11 +526,24 @@ public actor SSHHostMultiplexer {
         }
     }
 
+    private func replaceConnection(replacing staleID: UUID, with handshake: EstablishedHandshake) async {
+        if let existing = connection, existing.id == staleID {
+            await resetConnection(expectedID: staleID, error: SSHHostMuxError.disconnected)
+        }
+        _ = installConnection(from: handshake)
+    }
+
     private func installConnection(from handshake: EstablishedHandshake) -> ActiveConnection {
         if let connection {
             let extra = handshake.transport
             Task { await extra.close() }
             return connection
+        }
+        if !handshake.viaWebSocket {
+            // Pin-verified SSH mux hello is authoritative for discovering or retiring the host's WSS mux URL.
+            wsMuxStore?.setURL(handshake.advertisedWSMuxURL, for: hostKey)
+        } else if let advertised = handshake.advertisedWSMuxURL {
+            wsMuxStore?.setURL(advertised, for: hostKey)
         }
         let connID = handshake.id
         let frameReader = handshake.frameReader
@@ -310,16 +557,124 @@ public actor SSHHostMultiplexer {
                 await self?.resetConnection(expectedID: connID, error: error)
             }
         }
+        let checkInterval = silentSocketThreshold
+        let watchdog = Task { [weak self] in
+            let tick = checkInterval < .milliseconds(500) ? checkInterval : .milliseconds(500)
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: tick)
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                await self.checkSilentSocket(connectionID: connID)
+            }
+        }
         let established = ActiveConnection(
             id: connID,
             transport: handshake.transport,
             challenge: handshake.challenge,
             supportsPipelining: handshake.supportsPipelining,
-            reader: reader
+            viaWebSocket: handshake.viaWebSocket,
+            reader: reader,
+            watchdog: watchdog
         )
         connection = established
         consecutiveChannelErrors = 0
+        inboundFrameCount = 0
+        awaitingInboundSince = nil
+        awaitingInboundBaseline = 0
+        silentProbeInFlight = false
         return established
+    }
+
+    private func checkSilentSocket(connectionID: UUID) async {
+        guard let conn = connection, conn.id == connectionID,
+              !silentProbeInFlight, !channels.isEmpty,
+              let since = awaitingInboundSince,
+              inboundFrameCount == awaitingInboundBaseline,
+              since.duration(to: .now) >= silentSocketThreshold else {
+            return
+        }
+        silentProbeInFlight = true
+        defer { silentProbeInFlight = false }
+        let alive = await sendPing(on: conn, timeout: silentSocketPingTimeout)
+        guard connection?.id == connectionID else { return }
+        if alive {
+            // Transport answered `pong` (e.g. agent is busy thinking); clear silence marker
+            // until the next outbound request so we never spam pings.
+            awaitingInboundSince = nil
+        } else {
+            await resetConnection(expectedID: connectionID, error: SSHHostMuxError.disconnected)
+        }
+    }
+
+    private func dialHandshake(using identity: SSHDeviceIdentity) async throws -> EstablishedHandshake {
+        let factory = self.factory
+        let hostKey = self.hostKey
+
+        // Fast path: if this pinned SSH host previously advertised a `wss://` mux URL,
+        // connect over TLS 1.3 + WebSocket first (~60–120 ms vs ~1.3 s SSH) and fall back
+        // to SSH automatically on any error or timeout.
+        if let wsURL = wsMuxStore?.url(for: hostKey),
+           let wsTransport = factory.makeWebSocketMuxTransport(for: wsURL) {
+            if let wsHandshake = try? await performHelloHandshake(
+                transport: wsTransport,
+                timeout: .milliseconds(3500),
+                viaWebSocket: true
+            ) {
+                return wsHandshake
+            }
+            await wsTransport.close()
+        }
+
+        let sshTransport = factory.makeMuxTransport(for: hostKey, identity: identity)
+        return try await performHelloHandshake(
+            transport: sshTransport,
+            timeout: .seconds(8),
+            viaWebSocket: false
+        )
+    }
+
+    private func performHelloHandshake(
+        transport: any ACPTransport,
+        timeout: Duration,
+        viaWebSocket: Bool
+    ) async throws -> EstablishedHandshake {
+        let frameReader = MuxFrameReader(transport.incoming)
+        let helloData: Data
+        do {
+            guard let firstFrame = try await Self.nextFrameWithTimeout(timeout: timeout, reader: frameReader) else {
+                await transport.close()
+                throw viaWebSocket ? SSHHostMuxError.disconnected : SSHHostMuxError.unsupported
+            }
+            helloData = firstFrame
+        } catch SSHACPError.channelRejected {
+            await transport.close()
+            throw SSHHostMuxError.unsupported
+        } catch {
+            await transport.close()
+            throw error
+        }
+
+        guard let hello = (try? JSONSerialization.jsonObject(with: helloData)) as? [String: Any],
+              hello["mux"] as? String == "hello",
+              let version = hello["version"] as? Int, version == 1,
+              let challenge = hello["challenge"] as? String, !challenge.isEmpty else {
+            await transport.close()
+            throw viaWebSocket ? SSHHostMuxError.disconnected : SSHHostMuxError.unsupported
+        }
+        let supportsPipelining = hello["pipelining"] as? Bool ?? false
+        let advertisedWSMuxURL = Self.validateWSMuxURL(hello["wsMuxUrl"] as? String)
+        return EstablishedHandshake(
+            id: UUID(),
+            transport: transport,
+            challenge: challenge,
+            supportsPipelining: supportsPipelining,
+            viaWebSocket: viaWebSocket,
+            advertisedWSMuxURL: advertisedWSMuxURL,
+            frameReader: frameReader
+        )
     }
 
     private func ensureConnected(using identity: SSHDeviceIdentity) async throws -> ActiveConnection {
@@ -329,45 +684,9 @@ public actor SSHHostMultiplexer {
         if let connectTask {
             return try await connectTask.value
         }
-        let factory = self.factory
-        let hostKey = self.hostKey
         let task = Task<ActiveConnection, any Error> { [weak self] in
-            let transport = factory.makeMuxTransport(for: hostKey, identity: identity)
-            let frameReader = MuxFrameReader(transport.incoming)
-            let helloData: Data
-            do {
-                guard let firstFrame = try await Self.nextFrameWithTimeout(timeout: .seconds(8), reader: frameReader) else {
-                    await transport.close()
-                    throw SSHHostMuxError.unsupported
-                }
-                helloData = firstFrame
-            } catch SSHACPError.channelRejected {
-                await transport.close()
-                throw SSHHostMuxError.unsupported
-            } catch {
-                await transport.close()
-                throw error
-            }
-
-            guard let hello = (try? JSONSerialization.jsonObject(with: helloData)) as? [String: Any],
-                  hello["mux"] as? String == "hello",
-                  let version = hello["version"] as? Int, version == 1,
-                  let challenge = hello["challenge"] as? String, !challenge.isEmpty else {
-                await transport.close()
-                throw SSHHostMuxError.unsupported
-            }
-            let supportsPipelining = hello["pipelining"] as? Bool ?? false
-            let handshake = EstablishedHandshake(
-                id: UUID(),
-                transport: transport,
-                challenge: challenge,
-                supportsPipelining: supportsPipelining,
-                frameReader: frameReader
-            )
-            guard let self else {
-                await transport.close()
-                throw SSHHostMuxError.disconnected
-            }
+            guard let self else { throw SSHHostMuxError.disconnected }
+            let handshake = try await self.dialHandshake(using: identity)
             return await self.installConnection(from: handshake)
         }
         connectTask = task
@@ -416,6 +735,8 @@ public actor SSHHostMultiplexer {
                   let msg = envelope["msg"],
                   let continuation = channels[ch],
                   let payload = try? JSONSerialization.data(withJSONObject: msg) else { return }
+            inboundFrameCount &+= 1
+            awaitingInboundSince = nil
             consecutiveChannelErrors = 0
             continuation.yield(payload)
         case "opened":
@@ -444,6 +765,8 @@ public actor SSHHostMultiplexer {
                 channels.removeValue(forKey: ch)?.finish()
             }
         case "pong":
+            inboundFrameCount &+= 1
+            awaitingInboundSince = nil
             if let id = envelope["id"] as? String {
                 pendingPings.removeValue(forKey: id)?.resume()
             }
@@ -464,6 +787,9 @@ public actor SSHHostMultiplexer {
         guard let conn = connection, conn.id == expectedID else { return }
         connection = nil
         consecutiveChannelErrors = 0
+        awaitingInboundSince = nil
+        silentProbeInFlight = false
+        conn.watchdog.cancel()
         conn.reader.cancel()
         let activeChannels = channels
         channels.removeAll()
@@ -629,17 +955,22 @@ public actor SSHHostPool {
     public static let shared = SSHHostPool()
 
     private let factory: any SSHHostMuxTransportFactory
+    private let wsMuxStore: (any SSHHostWSMuxStore)?
     private var multiplexers: [SSHHostKey: SSHHostMultiplexer] = [:]
 
-    public init(factory: (any SSHHostMuxTransportFactory)? = nil) {
+    public init(
+        factory: (any SSHHostMuxTransportFactory)? = nil,
+        wsMuxStore: (any SSHHostWSMuxStore)? = nil
+    ) {
         self.factory = factory ?? DefaultSSHHostMuxTransportFactory()
+        self.wsMuxStore = wsMuxStore ?? (factory == nil ? UserDefaultsSSHHostWSMuxStore() : nil)
     }
 
     public func multiplexer(for key: SSHHostKey) -> SSHHostMultiplexer {
         if let existing = multiplexers[key] {
             return existing
         }
-        let created = SSHHostMultiplexer(hostKey: key, factory: factory)
+        let created = SSHHostMultiplexer(hostKey: key, factory: factory, wsMuxStore: wsMuxStore)
         multiplexers[key] = created
         return created
     }
@@ -669,6 +1000,20 @@ public actor SSHHostPool {
     public func probeHostLiveness(for key: SSHHostKey, timeout: Duration = .seconds(2)) async -> Bool {
         guard let mux = multiplexers[key] else { return false }
         return await mux.probeLiveness(timeout: timeout)
+    }
+
+    public func probeOrReplaceHost(
+        for key: SSHHostKey,
+        using identity: SSHDeviceIdentity,
+        replacementDelay: Duration = .milliseconds(150),
+        probeTimeout: Duration = .milliseconds(1500)
+    ) async -> HostWakeupResult {
+        let mux = multiplexer(for: key)
+        return await mux.probeOrReplace(
+            using: identity,
+            replacementDelay: replacementDelay,
+            probeTimeout: probeTimeout
+        )
     }
 
     public func isMuxSupported(for key: SSHHostKey) async -> Bool {
