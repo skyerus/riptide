@@ -36,9 +36,20 @@ def load_profile_config(home: Path) -> dict[str, Any]:
     if not cfg_path.is_file():
         return {}
     try:
+        raw = cfg_path.read_text("utf-8")
+    except OSError:
+        return {}
+    try:
+        from utils import fast_safe_load  # type: ignore[import-not-found]
+
+        data = fast_safe_load(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    try:
         import yaml  # type: ignore[import-untyped]
 
-        data = yaml.safe_load(cfg_path.read_text("utf-8"))
+        data = yaml.safe_load(raw)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
