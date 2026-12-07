@@ -9,7 +9,7 @@
  
  from acp.schema import (
      AvailableCommand, AvailableCommandsUpdate, SessionConfigOptionSelect, SessionConfigSelectOption,
-@@ -148,18 +150,35 @@ async def session_config_options(client, session_id, models, info, mode_id):
+@@ -147,20 +149,38 @@ async def session_config_options(client, session_id, models, info, mode_id):
      return options
  
  
