@@ -886,7 +886,7 @@ public final class AgentChatModel {
         // blindly tearing down a warm SSH/Hermes session. A socket that answers has delivered
         // every earlier update; a socket that fails or times out is recycled immediately.
         if let existing = client {
-            let probeTimeout: Duration = kind == .reconnect ? .milliseconds(350) : .milliseconds(750)
+            let probeTimeout: Duration = kind == .reconnect ? .milliseconds(500) : .milliseconds(850)
             let alive = await existing.probeLiveness(timeout: probeTimeout)
             guard self.client === existing, !Task.isCancelled else { return }
             if alive {

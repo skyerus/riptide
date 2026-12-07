@@ -254,6 +254,12 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
             else:
                 send_control({"mux": "error", "ch": ch, "code": "channel_failed",
                               "message": "The ACP channel could not start."})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if not closing:
+                send_control({"mux": "error", "ch": ch, "code": "channel_failed",
+                              "message": "The ACP channel could not start."})
         finally:
             pending_queues.pop(ch, None)
             pending_open_tasks.pop(ch, None)
