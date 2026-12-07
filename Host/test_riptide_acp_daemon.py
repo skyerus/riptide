@@ -319,6 +319,25 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await daemon.stop()
 
+    async def test_audio_capabilities_string_paths_do_not_crash_and_cache(self):
+        key = (str(self.root), tuple(self.command))
+        missing_cfg = str(self.root / "missing-gateway.json")
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.05,
+            profile_meta={key: {"talk_config": missing_cfg, "screen_home": str(self.root)}},
+        )
+        await daemon.start()
+        try:
+            # Should cleanly convert string paths to Path and return (False, False) without AttributeError
+            result = await daemon._resolve_audio_capabilities(missing_cfg, str(self.root), self.command)
+            self.assertEqual(result, (False, False))
+            self.assertEqual(daemon._audio_caps_cache[(missing_cfg, str(self.root), tuple(self.command))], (False, False))
+        finally:
+            await daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

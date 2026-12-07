@@ -142,6 +142,22 @@ public struct Transcript: Equatable, Sendable {
         entries.compactMap(\.timestamp).max()
     }
 
+    /// Timestamp of the first user prompt in the current unanswered turn, if any.
+    fileprivate var pendingUserTurnTimestamp: Date? {
+        var earliest: Date?
+        for entry in entries.reversed() where entry.isConversationMessage {
+            switch entry.content {
+            case .message(.assistant, _):
+                return earliest
+            case .message(.user, _):
+                if let timestamp = entry.timestamp { earliest = timestamp }
+            default:
+                continue
+            }
+        }
+        return earliest
+    }
+
     mutating func appendCachedMessage(id: UUID, messageID: String?, role: ChatRole, text: String, timestamp: Date?) {
         let index = entries.count
         openMessage = nil
@@ -554,6 +570,9 @@ public final class AgentChatModel {
         public fileprivate(set) var loaded = false
         public fileprivate(set) var connectionLost = false
         public fileprivate(set) var turnStartedAt: Date?
+        fileprivate var preservedTurnStartedAt: Date?
+        fileprivate var preservedSteerAdmissionID: String?
+        fileprivate var turnStartIsAuthoritative = false
         fileprivate var submittingPrompt = false
         fileprivate var agentWorking = false
         fileprivate var steerAdmissionID: String?
@@ -593,21 +612,53 @@ public final class AgentChatModel {
             if !preservingContext, previousModel != nil, previousModel != contextModel { context = nil }
         }
 
+        fileprivate func inferredPendingTurnStart(now: Date = .now) -> Date? {
+            guard let candidate = availableHistory.pendingUserTurnTimestamp else { return nil }
+            let age = now.timeIntervalSince(candidate)
+            guard age >= -60 && age <= 86_400 else { return nil }
+            return min(candidate, now)
+        }
+
         fileprivate mutating func receive(_ event: ACPEvent, replaying: Bool = false) {
             switch event {
-            case .turnActivity(_, let active, let admissionID):
+            case .turnActivity(_, let active, let admissionID, let startedAt):
                 let wasWorking = working
                 agentWorking = active
                 steerAdmissionID = admissionID
-                guard wasWorking != working else { return }
-                turnStartedAt = working ? .now : nil
                 if working {
+                    if let startedAt {
+                        let clamped = min(startedAt, .now)
+                        turnStartedAt = clamped
+                        preservedTurnStartedAt = clamped
+                        preservedSteerAdmissionID = admissionID
+                        turnStartIsAuthoritative = true
+                    } else if !wasWorking {
+                        let restored: Date?
+                        if let preserved = preservedTurnStartedAt,
+                           admissionID == nil || preservedSteerAdmissionID == nil || preservedSteerAdmissionID == admissionID {
+                            restored = preserved
+                        } else {
+                            restored = inferredPendingTurnStart()
+                        }
+                        let resolved = min(restored ?? .now, .now)
+                        turnStartedAt = resolved
+                        preservedTurnStartedAt = resolved
+                        preservedSteerAdmissionID = admissionID
+                        turnStartIsAuthoritative = false
+                    }
+                    guard !wasWorking else { return }
                     guard !replaying else { return }
                     replyTimedOut = false
                     uncertainFollowUp = nil
                     transcript.beginObservedTurn()
+                } else {
+                    turnStartedAt = nil
+                    preservedTurnStartedAt = nil
+                    preservedSteerAdmissionID = nil
+                    turnStartIsAuthoritative = false
+                    guard wasWorking else { return }
+                    transcript.finishPrompt()
                 }
-                else { transcript.finishPrompt() }
             case .replyTimedOut:
                 replyTimedOut = true
                 queuePaused = !queuedMessages.isEmpty
@@ -835,7 +886,8 @@ public final class AgentChatModel {
         // blindly tearing down a warm SSH/Hermes session. A socket that answers has delivered
         // every earlier update; a socket that fails or times out is recycled immediately.
         if let existing = client {
-            let alive = await existing.probeLiveness(timeout: .seconds(2))
+            let probeTimeout: Duration = kind == .reconnect ? .milliseconds(350) : .milliseconds(750)
+            let alive = await existing.probeLiveness(timeout: probeTimeout)
             guard self.client === existing, !Task.isCancelled else { return }
             if alive {
                 connectionPhase = .connected
@@ -876,6 +928,20 @@ public final class AgentChatModel {
         case .idle, .connecting, .connected:
             break
         }
+    }
+
+    /// Prepare for an externally coordinated host reconnect (e.g. shared SSH mux rebuild)
+    /// without opening a channel yet, preventing view-driven `open()` races from consuming
+    /// a warm daemon worker right before `warmUp()` runs.
+    public func prepareForHostReconnect() {
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        autoReconnectActive = true
+        if makeClient != nil {
+            recycleConnection()
+        }
+        connectionPhase = .reconnecting(attempt: 1)
     }
 
     public func reconnectNow() async {
@@ -1727,8 +1793,12 @@ public final class AgentChatModel {
         }
         observe(client)
         chats[sessionID]?.transcript.addPrompt(text, photos: photos)
+        let turnStart = Date.now
         chats[sessionID]?.submittingPrompt = true
-        chats[sessionID]?.turnStartedAt = .now
+        chats[sessionID]?.turnStartedAt = turnStart
+        chats[sessionID]?.preservedTurnStartedAt = turnStart
+        chats[sessionID]?.preservedSteerAdmissionID = nil
+        chats[sessionID]?.turnStartIsAuthoritative = false
         recordWorkingState(sessionID)
         chats[sessionID]?.plan = []
         chats[sessionID]?.error = nil
@@ -1750,6 +1820,9 @@ public final class AgentChatModel {
         chat.stopping = false
         if !chat.working {
             chat.turnStartedAt = nil
+            chat.preservedTurnStartedAt = nil
+            chat.preservedSteerAdmissionID = nil
+            chat.turnStartIsAuthoritative = false
             chat.transcript.finishPrompt()
         }
         if !advanceQueue, !chat.queuedMessages.isEmpty { chat.queuePaused = true }
@@ -1873,6 +1946,14 @@ public final class AgentChatModel {
             chat.context = nil
             chat.loading = false
             chat.loaded = false
+            if chat.working, let startedAt = chat.turnStartedAt ?? chat.preservedTurnStartedAt {
+                chat.preservedTurnStartedAt = startedAt
+                chat.preservedSteerAdmissionID = chat.steerAdmissionID ?? chat.preservedSteerAdmissionID
+            } else if !chat.connectionLost {
+                chat.preservedTurnStartedAt = nil
+                chat.preservedSteerAdmissionID = nil
+            }
+            chat.turnStartIsAuthoritative = false
             chat.submittingPrompt = false
             chat.sendingAttachmentDraft = false
             chat.agentWorking = false
@@ -1899,7 +1980,7 @@ public final class AgentChatModel {
         switch event {
         case .message, .photo, .assistantProgress:
             attachmentDeliveries.removeValue(forKey: sessionID)?()
-        case .turnActivity(_, let working, _):
+        case .turnActivity(_, let working, _, _):
             recordWorkingState(sessionID)
             if !working {
                 if prompts[sessionID] == nil,
@@ -1966,7 +2047,14 @@ public final class AgentChatModel {
             chat.notificationReply = nil
         }
         hydratedHistoryCheckpoints.removeValue(forKey: opened.id)
-        if chat.agentWorking { chat.transcript.beginObservedTurn() }
+        if chat.agentWorking {
+            chat.transcript.beginObservedTurn()
+            if !chat.turnStartIsAuthoritative, chat.preservedTurnStartedAt == nil,
+               let inferred = chat.inferredPendingTurnStart() {
+                chat.turnStartedAt = inferred
+                chat.preservedTurnStartedAt = inferred
+            }
+        }
         if let options = opened.configOptions { chat.configOptions = options }
         chat.reportedModelName = opened.reportedModelName
         chat.acceptsImages = opened.acceptsImages
@@ -1984,6 +2072,11 @@ public final class AgentChatModel {
         recordWorkingState(opened.id)
         recordApprovalState(opened.id)
         for event in liveEventsDuringLoad.removeValue(forKey: opened.id) ?? [] { receiveLive(event) }
+        if chats[opened.id]?.working != true {
+            chats[opened.id]?.preservedTurnStartedAt = nil
+            chats[opened.id]?.preservedSteerAdmissionID = nil
+            chats[opened.id]?.turnStartIsAuthoritative = false
+        }
         chats[opened.id]?.loading = false
         if let newReply = chats[opened.id]?.transcript.latestAssistantReply {
             let changedFromTranscript = previousHadHistory
