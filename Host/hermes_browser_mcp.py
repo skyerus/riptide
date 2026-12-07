@@ -27,9 +27,36 @@ HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
 HANDOFF_BRIDGE_TIMEOUT = 300
 
 
+def _profile_signet_credential_name(home):
+    home = Path(home)
+    slug = home.name if home.parent.name == "profiles" and home.name else "main"
+    default_cred = f"signet-{''.join(c if (c.isalnum() or c in '._-') else '-' for c in slug)}"
+    cfg = home / "config.yaml"
+    if cfg.is_file():
+        try:
+            text = cfg.read_text("utf-8", errors="replace")
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("SIGNET_TOKEN_CREDENTIAL:"):
+                    val = stripped.split(":", 1)[1].strip().strip("'\"")
+                    if val:
+                        return val
+        except OSError:
+            pass
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir and (Path(cred_dir) / default_cred).is_file():
+        return default_cred
+    if (Path("/etc/credstore.encrypted") / f"{default_cred}.cred").is_file():
+        return default_cred
+    return None
+
+
 def connector(python, source, home, *, signet_reviewed_input=None):
     args = [str(Path(__file__).resolve()), "--hermes-source", str(source), "--profile", str(home)]
-    use_signet = (Path(home) / "signet.token").is_file() if signet_reviewed_input is None else bool(signet_reviewed_input)
+    if signet_reviewed_input is None:
+        use_signet = (Path(home) / "signet.token").is_file() or _profile_signet_credential_name(home) is not None
+    else:
+        use_signet = bool(signet_reviewed_input)
     if use_signet:
         args.append("--signet-reviewed-input")
     return {"name": SERVER, "command": str(python), "args": args, "env": []}
@@ -158,6 +185,28 @@ class SignetBrowserClient:
         tok = os.environ.get("SIGNET_TOKEN", "").strip()
         if tok:
             return tok
+        cred_name = os.environ.get("SIGNET_TOKEN_CREDENTIAL", "").strip()
+        if not cred_name and self.token_file:
+            cred_name = _profile_signet_credential_name(self.token_file.parent) or ""
+        if cred_name:
+            cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+            if cred_dir:
+                p = Path(cred_dir) / cred_name
+                if p.is_file():
+                    val = p.read_text("utf-8").strip()
+                    if val:
+                        return val
+            try:
+                src_dir = "/opt/agent-signet/src"
+                if Path(src_dir).is_dir() and src_dir not in sys.path:
+                    sys.path.insert(0, src_dir)
+                from agent_signet.token_store import resolve_agent_token
+
+                val = resolve_agent_token({**os.environ, "SIGNET_TOKEN_CREDENTIAL": cred_name})
+                if val:
+                    return val
+            except Exception:
+                pass
         if self.token_file and self.token_file.is_file():
             return self.token_file.read_text("utf-8").strip()
         return ""

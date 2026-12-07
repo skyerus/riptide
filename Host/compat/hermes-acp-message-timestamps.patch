@@ -1,10 +1,9 @@
 diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
-index a1a7d11..5031dca 100644
 --- a/acp_adapter/gateway_server.py
 +++ b/acp_adapter/gateway_server.py
-@@ -31,7 +31,8 @@ _RIPTIDE_FAST_RESUME = "app.riptide.fastResume"
-
- def _history_checkpoint(rows, checkpoint, generated_images=False):
+@@ -30,7 +30,8 @@ _RIPTIDE_FAST_RESUME = "app.riptide.fastResume"
+ 
+ def _history_checkpoint(rows, checkpoint):
      """Only append deltas after an exact stored prefix and at a turn boundary."""
 -    digest = hashlib.sha256()
 +    # Older checkpoints hold rows projected without message dates or stable IDs.
@@ -12,35 +11,35 @@ index a1a7d11..5031dca 100644
      count = checkpoint.get("rows", -1)
      expected = checkpoint.get("digest")
      reused = False
-@@ -282,6 +283,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
-
+@@ -262,6 +263,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+ 
      async def _riptide_recent_history(self, params):
          from acp_adapter.catalog import logical_session_id
 +        from acp_adapter.server import _riptide_message_history_meta
          if (set(params) != {"sessionId", "cwd"} or not isinstance(params["sessionId"], str)
                  or not isinstance(params["cwd"], str)):
              raise acp.RequestError.invalid_params()
-@@ -297,8 +299,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -275,8 +277,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             role, text = row.get("role"), row.get("text")
+             if row.get("row_kind") == "message" and role in ("user", "assistant") and isinstance(text, str):
                  kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
-                 update = {"sessionUpdate": kind, "messageId": str(row["row_id"]),
-                           "content": {"type": "text", "text": text[:8192]}}
-+                metadata = _riptide_message_history_meta(row)
-                 if self._generated_images and role == "assistant" and (ref := stored_image_id(row)):
--                    update["_meta"] = {GENERATED_IMAGE: ref}
-+                    metadata[GENERATED_IMAGE] = ref
-+                if metadata:
+-                updates.append({"sessionUpdate": kind, "messageId": str(row["row_id"]),
+-                                "content": {"type": "text", "text": text[:8192]}})
++                update = {"sessionUpdate": kind, "messageId": str(row["row_id"]),
++                          "content": {"type": "text", "text": text[:8192]}}
++                if metadata := _riptide_message_history_meta(row):
 +                    update["_meta"] = metadata
-                 updates.append(update)
++                updates.append(update)
          return {"updates": updates}
-
+ 
+     async def _riptide_resume(self, params):
 diff --git a/acp_adapter/server.py b/acp_adapter/server.py
-index 6ea286b..736785b 100644
 --- a/acp_adapter/server.py
 +++ b/acp_adapter/server.py
-@@ -117,6 +117,17 @@ def _history_tool_call_name_args(tool_call: dict[str, Any]) -> tuple[str, dict[s
+@@ -116,16 +116,29 @@ def _history_tool_call_name_args(tool_call: dict[str, Any]) -> tuple[str, dict[s
      return name, coerce_tool_args(raw_args)
-
-
+ 
+ 
 +def _riptide_message_history_meta(row: dict[str, Any]) -> dict:
 +    metadata = {}
 +    timestamp = row.get("timestamp")
@@ -52,26 +51,23 @@ index 6ea286b..736785b 100644
 +    return metadata
 +
 +
- def _history_message_chunk(role: str, message: dict[str, Any], *, generated_images=False) -> UserMessageChunk | AgentMessageChunk | None:
+ def _history_message_chunk(role: str, message: dict[str, Any]) -> UserMessageChunk | AgentMessageChunk | None:
      text = _flatten_history_text(message.get("content"))
      if not text or (role == "assistant" and is_legacy_image_view_text(text)):
-@@ -124,10 +135,13 @@ def _history_message_chunk(role: str, message: dict[str, Any], *, generated_imag
+         return None
      if role == "assistant":
          text = legacy_image_generation_notice(text) or text
      cls, session_update = _HISTORY_CHUNK_TYPES[role]
 +    metadata = _history_summary_meta(message, text) or {}
-+    if generated_images and role == "assistant" and (ref := stored_image_id(message)):
-+        metadata[GENERATED_IMAGE] = ref
 +    metadata.update(_riptide_message_history_meta(message))
      return cls(
          session_update=session_update, content=TextContentBlock(type="text", text=text),
--        field_meta=({GENERATED_IMAGE: ref} if generated_images and role == "assistant" and (ref := stored_image_id(message))
--                    else _history_summary_meta(message, text)),
+-        field_meta=_history_summary_meta(message, text),
 +        field_meta=metadata or None,
      )
-
-
-@@ -160,7 +174,7 @@ def _user_history_updates(message: dict[str, Any]):
+ 
+ 
+@@ -158,7 +171,7 @@ def _user_history_updates(message: dict[str, Any]):
              yield UserMessageChunk(
                  session_update="user_message_chunk",
                  content=TextContentBlock(type="text", text=text),

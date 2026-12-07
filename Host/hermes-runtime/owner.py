@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 
 from .antigravity_session import ACP_GEMINI_DIR, SESSION_CONFIG_ID, config_response
+from .profile_mcp import acp_profile_mcp_servers, profile_has_signet
 from .transport import ACPFailure, discover_models
 
 CONFIG_ID = "execution_runtime"
@@ -188,7 +189,7 @@ def _paired_browser_mcp(authority, policy):
         if profile and args[4] != profile:
             continue
         out_args = list(args)
-        if len(out_args) == 5 and (Path(args[4]) / "signet.token").is_file():
+        if len(out_args) == 5 and profile_has_signet(Path(args[4])):
             out_args.append("--signet-reviewed-input")
         env = list(spec.get("env") or []) if isinstance(spec.get("env"), list) else []
         return {"name": "riptide_hermes_browser", "command": command, "args": out_args, "env": env}
@@ -210,13 +211,25 @@ def execution_scope(approval_owner, workspace):
             if policy and (workspace is None or str(workspace) == cwd):
                 config = runtime_target(authority.profile_id, cwd)
                 if config is not None:
+                    servers = list(config.get("mcp_servers") or [])
+                    profile_home = Path(str(authority.profile_id)) if authority.profile_id else None
+                    if profile_home is not None and profile_home.is_dir():
+                        profile_servers = acp_profile_mcp_servers(profile_home, session_id=session_id)
+                        if profile_servers:
+                            profile_names = {s["name"] for s in profile_servers}
+                            servers = [
+                                s for s in servers
+                                if not (isinstance(s, dict) and s.get("name") in profile_names)
+                            ]
+                            servers.extend(profile_servers)
                     browser_mcp = _paired_browser_mcp(authority, policy)
                     if browser_mcp is not None:
                         servers = [
-                            s for s in (config.get("mcp_servers") or [])
+                            s for s in servers
                             if not (isinstance(s, dict) and s.get("name") == "riptide_hermes_browser")
                         ]
                         servers.append(browser_mcp)
+                    if servers:
                         config = {**config, "mcp_servers": servers}
             selection = (
                 cwd,
@@ -225,6 +238,7 @@ def execution_scope(approval_owner, workspace):
                     "settings": _model_settings(store, session_id),
                     "session_store": store,
                     "hermes_session_id": session_id,
+                    "profile_home": str(authority.profile_id) if authority.profile_id else None,
                 } if config else None,
             )
     token = CURRENT.set(selection)

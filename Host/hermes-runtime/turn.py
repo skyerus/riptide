@@ -20,6 +20,7 @@ from .antigravity_session import (
     turns_after_reply, write_binding,
 )
 from .owner import CURRENT, acp_argv
+from .profile_mcp import hydrate_signet_turn_context, profile_signet_env
 from .transport import ACPFailure, ACPProcess, TurnOutput
 
 
@@ -111,15 +112,11 @@ def _browser_profile_from_servers(mcp_servers):
     return None
 
 
-def _browser_signet_env(mcp_servers):
-    profile = _browser_profile_from_servers(mcp_servers)
+def _browser_signet_env(mcp_servers, profile_home=None):
+    profile = _browser_profile_from_servers(mcp_servers) or profile_home
     if not profile:
         return {}
-    env = {"SIGNET_BROWSER_SCOPE": profile}
-    tok = Path(profile) / "signet.token"
-    if tok.is_file():
-        env["SIGNET_TOKEN_FILE"] = str(tok)
-    return env
+    return profile_signet_env(Path(profile))
 
 
 class _PersistentBrowserHandoffBridge:
@@ -420,7 +417,13 @@ def run_selected_turn(agent, state):
         bypass = _approval_bypass_active()
         argv = acp_argv(config["argv"], bypass=bypass)
         touch = lambda description: _touch_activity(agent, description)
-        extra_env = _browser_signet_env(mcp_servers)
+        profile_home = config.get("profile_home")
+        extra_env = _browser_signet_env(mcp_servers, profile_home=profile_home)
+        if profile_home:
+            hydrate_signet_turn_context(
+                agent, state.messages, state.api_message,
+                home=Path(profile_home), session_id=hermes_session_id,
+            )
         acp_kwargs = {"activity": touch, "skip_permissions": bypass}
         if extra_env:
             acp_kwargs["extra_env"] = extra_env

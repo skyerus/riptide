@@ -145,8 +145,14 @@ final class WorkspaceState {
     }
     private(set) var recent: [WorkspaceVisit]
     private(set) var favorites: [String]
+    private struct TimestampEntry: Codable {
+        let chat: WorkspaceChatID
+        let date: Date
+    }
     private var pinnedThreads: [WorkspaceChatID]
     private var settledThreads: Set<WorkspaceChatID>
+    private var settledAt: [WorkspaceChatID: Date]
+    private var lastSeenAt: [WorkspaceChatID: Date]
     private(set) var demoPins: [String]
     private(set) var showDemoAgents: Bool
     private var savedAttention: [WorkspaceAttention]
@@ -213,6 +219,12 @@ final class WorkspaceState {
         let storedSettled = (try? JSONDecoder().decode([WorkspaceChatID].self,
                                                        from: defaults.data(forKey: "workspace.settled-threads") ?? Data())) ?? []
         settledThreads = Set(storedSettled)
+        let storedSettledAt = (try? JSONDecoder().decode([TimestampEntry].self,
+                                                         from: defaults.data(forKey: "workspace.settled-at") ?? Data())) ?? []
+        settledAt = Dictionary(uniqueKeysWithValues: storedSettledAt.map { ($0.chat, $0.date) })
+        let storedLastSeenAt = (try? JSONDecoder().decode([TimestampEntry].self,
+                                                          from: defaults.data(forKey: "workspace.last-seen-at") ?? Data())) ?? []
+        lastSeenAt = Dictionary(uniqueKeysWithValues: storedLastSeenAt.map { ($0.chat, $0.date) })
         codexMainChats = defaults.dictionary(forKey: "workspace.codex-main-chats") as? [String: String] ?? [:]
         let availableDemos = Set(roster.map(\.target.id))
         let storedPins = (try? JSONDecoder().decode([String].self, from: defaults.data(forKey: "roster.pinned") ?? Data()))
@@ -429,11 +441,35 @@ final class WorkspaceState {
         if settled {
             let inserted = settledThreads.insert(chat).inserted
             if inserted { persistSettledThreads() }
+            let mark = max(Date.now, currentActivityDate(for: chat) ?? .distantPast)
+            settledAt[chat] = mark
+            lastSeenAt[chat] = max(lastSeenAt[chat] ?? .distantPast, mark)
+            persistSettledAt()
+            persistLastSeenAt()
             clear(chat, reason: .reply)
             clear(chat, reason: .followUp)
-        } else if settledThreads.remove(chat) != nil {
-            persistSettledThreads()
+        } else {
+            if settledThreads.remove(chat) != nil {
+                persistSettledThreads()
+            }
+            if settledAt.removeValue(forKey: chat) != nil {
+                persistSettledAt()
+            }
         }
+    }
+
+    private func currentActivityDate(for chat: WorkspaceChatID) -> Date? {
+        let modelDate = models.first(where: { $0.target.id == chat.workspace })?.lastActivityDate(for: chat.chat)
+        let codexDate = codexChatSummary(for: chat)?.updatedAt
+        let attentionDate = inboxRows.first(where: { $0.chat == chat })?.date
+        return [modelDate, codexDate, attentionDate].compactMap(\.self).max()
+    }
+
+    private func markChatSeen(_ chat: WorkspaceChatID, at date: Date? = nil) {
+        let mark = max(date ?? .now, currentActivityDate(for: chat) ?? .distantPast)
+        if let existing = lastSeenAt[chat], existing >= mark { return }
+        lastSeenAt[chat] = mark
+        persistLastSeenAt()
     }
 
     func toggleSettledThread(_ chat: WorkspaceChatID) {
@@ -965,6 +1001,49 @@ final class WorkspaceState {
         return result
     }
 
+    var acpActivitySignal: [WorkspaceChatID: Date] {
+        var result: [WorkspaceChatID: Date] = [:]
+        for model in models {
+            var sessionIDs = Set(model.sessions.map(\.id))
+            sessionIDs.insert(model.target.mainSessionID)
+            for sessionID in sessionIDs {
+                if let date = model.lastActivityDate(for: sessionID) {
+                    result[.init(workspace: model.target.id, chat: sessionID)] = date
+                }
+            }
+        }
+        return result
+    }
+
+    func syncACPActivity() {
+        for model in models where agent(model.target.id)?.connector != "Demo" {
+            var sessionIDs = Set(model.sessions.map(\.id))
+            sessionIDs.insert(model.target.mainSessionID)
+            for sessionID in sessionIDs {
+                let chat = WorkspaceChatID(workspace: model.target.id, chat: sessionID)
+                let activityDate = model.lastActivityDate(for: sessionID)
+                if isSettledThread(chat),
+                   let settledDate = settledAt[chat],
+                   let activityDate,
+                   activityDate > settledDate.addingTimeInterval(1) {
+                    setSettledThread(chat, settled: false)
+                }
+                guard let reply = model.latestAssistantReplyInfo(for: sessionID),
+                      let replyDate = reply.date else { continue }
+                if sceneIsActive && visibleChat == chat && !showingSwitcher && !showingAlerts {
+                    markChatSeen(chat, at: replyDate)
+                    continue
+                }
+                if let seenDate = lastSeenAt[chat], replyDate > seenDate.addingTimeInterval(1) {
+                    let alreadyRecorded = savedAttention.first(where: { $0.chat == chat && $0.reason == .reply })
+                    if alreadyRecorded == nil || replyDate > (alreadyRecorded?.date ?? .distantPast).addingTimeInterval(1) {
+                        _ = recordReply(chat, title: model.title(for: sessionID), date: replyDate, reply: reply.preview)
+                    }
+                }
+            }
+        }
+    }
+
     private var models: [AgentChatModel] { roster + Array(remoteModels.values) }
 
     func agent(_ id: String) -> WorkspaceAgent? { agents.first { $0.id == id } }
@@ -1016,10 +1095,27 @@ final class WorkspaceState {
         guard let profile = profile(notification.chat.workspace), profile.kind == .hermes,
               profile.sshHostFingerprint != nil,
               let model = agentChatModel(for: notification.chat.workspace) else { return }
+        let replyText: String?
         if let locator = notification.replyLocator, let fullReply = NotificationReplyStore.shared?.read(locator) {
             model.preloadReplyPreview(fullReply, receivedAt: notification.date, in: notification.chat.chat, complete: true)
+            replyText = fullReply
         } else if let preview = notification.replyPreview {
             model.preloadReplyPreview(preview, receivedAt: notification.date, in: notification.chat.chat)
+            replyText = preview
+        } else {
+            replyText = nil
+        }
+        if let replyText,
+           notification.date > (lastSeenAt[notification.chat] ?? .distantPast).addingTimeInterval(1) {
+            if isSettledThread(notification.chat),
+               notification.date > (settledAt[notification.chat] ?? .distantPast).addingTimeInterval(1) {
+                setSettledThread(notification.chat, settled: false)
+            }
+            let existing = savedAttention.first(where: { $0.chat == notification.chat && $0.reason == .reply })
+            if existing == nil || notification.date > (existing?.date ?? .distantPast).addingTimeInterval(1) {
+                _ = recordReply(notification.chat, title: displayName(for: notification.chat),
+                                date: notification.date, reply: replyText)
+            }
         }
     }
 
@@ -1402,13 +1498,17 @@ final class WorkspaceState {
             persistRecent()
         }
         clear(chat, reason: .reply)
+        markChatSeen(chat)
         if isSettledThread(chat) {
             setSettledThread(chat, settled: false)
         }
     }
 
     func leave(_ chat: WorkspaceChatID) {
-        if visibleChat == chat { visibleChat = nil }
+        if visibleChat == chat {
+            markChatSeen(chat)
+            visibleChat = nil
+        }
     }
 
     func setSceneActive(_ active: Bool) {
@@ -1452,6 +1552,12 @@ final class WorkspaceState {
         let settledCount = settledThreads.count
         settledThreads = settledThreads.filter { $0.workspace != workspaceID }
         if settledThreads.count != settledCount { persistSettledThreads() }
+        let settledAtCount = settledAt.count
+        settledAt = settledAt.filter { $0.key.workspace != workspaceID }
+        if settledAt.count != settledAtCount { persistSettledAt() }
+        let lastSeenCount = lastSeenAt.count
+        lastSeenAt = lastSeenAt.filter { $0.key.workspace != workspaceID }
+        if lastSeenAt.count != lastSeenCount { persistLastSeenAt() }
         try? avatars.removePhoto(for: workspaceID)
         if path.contains(where: { $0.workspace == workspaceID }) { showSidebar(.agents) }
         for key in codexRecency.filter({ $0.workspace == workspaceID }) {
@@ -1606,6 +1712,9 @@ final class WorkspaceState {
         var changed: [WorkspaceAttention] = []
         for (chat, reply) in completions where seenACPCompletions[chat] != reply.date {
             seenACPCompletions[chat] = reply.date
+            if let seenDate = lastSeenAt[chat], reply.date <= seenDate.addingTimeInterval(1) {
+                continue
+            }
             if let model = models.first(where: { $0.target.id == chat.workspace }),
                let entry = recordReply(chat, title: model.title(for: chat.chat), date: reply.date, reply: reply.preview) {
                 changed.append(entry)
@@ -1726,6 +1835,16 @@ final class WorkspaceState {
 
     private func persistSettledThreads() {
         if let data = try? JSONEncoder().encode(Array(settledThreads)) { defaults.set(data, forKey: "workspace.settled-threads") }
+    }
+
+    private func persistSettledAt() {
+        let entries = settledAt.map { TimestampEntry(chat: $0.key, date: $0.value) }
+        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: "workspace.settled-at") }
+    }
+
+    private func persistLastSeenAt() {
+        let entries = lastSeenAt.map { TimestampEntry(chat: $0.key, date: $0.value) }
+        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: "workspace.last-seen-at") }
     }
 
     private func acknowledgeRelayReply(_ chat: WorkspaceChatID) {

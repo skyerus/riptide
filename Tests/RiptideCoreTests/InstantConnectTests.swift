@@ -363,6 +363,55 @@ struct InstantConnectTests {
         #expect(restored.entries.last?.content == .message(.assistant, "Follow-up ready."))
     }
 
+    @Test func serverSideCronReplyUpdatesActivityTimestampAndCompletedReplies() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let oldDate = Date(timeIntervalSince1970: 1_796_558_000) // ~20h earlier
+        let newDate = Date(timeIntervalSince1970: 1_796_630_691) // fresh cron reply
+
+        // Seed yesterday's cached transcript + shell snapshot
+        let mainID = target.mainSessionID
+        let cache = WorkspaceSnapshotCache(workspace: target.id, root: root)
+        var oldTranscript = Transcript()
+        oldTranscript.apply(.message(sessionID: mainID, messageID: "100", role: .assistant, text: "Yesterday status.", timestamp: oldDate))
+        cache.saveTranscript(oldTranscript, for: mainID, savedAt: oldDate)
+        cache.saveShell(WorkspaceShellSnapshot(
+            sessions: [CachedSessionSummary(id: mainID, title: "Main Chat", cwd: target.cwd, lastActivityAt: oldDate, lastMessagePreview: "Yesterday status.")],
+            updatedAt: oldDate
+        ))
+
+        let transport = ServerCronReplyTransport(mainSessionID: mainID, cwd: target.cwd, oldDate: oldDate, newDate: newDate)
+        let model = AgentChatModel(
+            target: target,
+            snapshotCache: cache,
+            connect: { ACPClient(transport: transport) }
+        )
+
+        // Before connecting, cache shows yesterday's timestamp
+        #expect(model.lastActivityDate(for: mainID) == oldDate)
+
+        // Warm up -> loads updated server transcript containing today's cron delivery
+        await model.warmUp()
+        try await waitUntil { model.isLoaded(mainID) }
+        try await waitUntil { model.sessions.contains(where: { $0.id == "side-1" }) }
+
+        // Activity timestamp advances to the fresh server timestamp (not stuck at 20h ago!)
+        let updatedActivity = try #require(model.lastActivityDate(for: mainID))
+        #expect(abs(updatedActivity.timeIntervalSince(newDate)) < 1)
+
+        // Completed reply is recorded so WorkspaceState un-settles the thread & surfaces it in Needs you
+        let completed = try #require(model.completedReplies[mainID])
+        #expect(completed.preview == "Weekly reconciliation blocked.")
+        #expect(abs(completed.date.timeIntervalSince(newDate)) < 1)
+
+        // Side session's updatedAt from session/list is parsed and exposed
+        let sideActivity = try #require(model.lastActivityDate(for: "side-1"))
+        #expect(abs(sideActivity.timeIntervalSince(newDate)) < 1)
+
+        model.disconnect()
+    }
+
     private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
@@ -435,5 +484,74 @@ private actor ProbeTestTransport: ACPTransport {
 
     private func emit(_ packet: JSON) throws {
         output.yield(try JSONEncoder().encode(packet))
+    }
+}
+
+private actor ServerCronReplyTransport: ACPTransport {
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private let mainSessionID: String
+    private let cwd: String
+    private let oldDate: Date
+    private let newDate: Date
+
+    init(mainSessionID: String, cwd: String, oldDate: Date, newDate: Date) {
+        self.mainSessionID = mainSessionID
+        self.cwd = cwd
+        self.oldDate = oldDate
+        self.newDate = newDate
+        (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    func close() async { output.finish() }
+
+    func send(_ message: Data) async throws {
+        let request = try JSONDecoder().decode(JSON.self, from: message)
+        guard let id = request["id"], let method = request["method"]?.string else { return }
+        switch method {
+        case "initialize":
+            try emit(.reply(id, result: [
+                "protocolVersion": .integer(1),
+                "agentCapabilities": [
+                    "loadSession": .boolean(true),
+                    "sessionCapabilities": ["list": [:]],
+                ],
+            ]))
+        case "session/list":
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            try emit(.reply(id, result: [
+                "sessions": .array([
+                    ["sessionId": .string(mainSessionID), "title": .string("Main Chat"), "cwd": .string(cwd), "updatedAt": .string(iso.string(from: newDate))],
+                    ["sessionId": .string("side-1"), "title": .string("Cron Side"), "cwd": .string(cwd), "updatedAt": .string(iso.string(from: newDate))],
+                ]),
+            ]))
+        case "session/load":
+            try emit(.notification("session/update", params: [
+                "sessionId": .string(mainSessionID),
+                "update": [
+                    "sessionUpdate": .string("agent_message_chunk"),
+                    "messageId": .string("100"),
+                    "content": ["type": .string("text"), "text": .string("Yesterday status.")],
+                    "_meta": ["app.riptide.messageTimestamp": .number(oldDate.timeIntervalSince1970)],
+                ],
+            ]))
+            try emit(.notification("session/update", params: [
+                "sessionId": .string(mainSessionID),
+                "update": [
+                    "sessionUpdate": .string("agent_message_chunk"),
+                    "messageId": .string("200"),
+                    "content": ["type": .string("text"), "text": .string("Weekly reconciliation blocked.")],
+                    "_meta": ["app.riptide.messageTimestamp": .number(newDate.timeIntervalSince1970)],
+                ],
+            ]))
+            try emit(.reply(id, result: [:]))
+        default:
+            try emit(.reply(id, result: [:]))
+        }
+    }
+
+    private func emit(_ value: JSON) throws {
+        output.yield(try JSONEncoder().encode(value))
     }
 }

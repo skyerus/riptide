@@ -17,12 +17,14 @@ public struct SessionSummary: Identifiable, Sendable, Equatable {
     public let title: String
     public let cwd: String?
     public let nativeSessionKey: String?
+    public let updatedAt: Date?
 
-    init(id: String, title: String, cwd: String?, nativeSessionKey: String? = nil) {
+    public init(id: String, title: String, cwd: String?, nativeSessionKey: String? = nil, updatedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.cwd = cwd
         self.nativeSessionKey = nativeSessionKey
+        self.updatedAt = updatedAt
     }
 }
 
@@ -241,7 +243,8 @@ public actor ACPClient {
                 if seenSessions.insert(id).inserted {
                     sessions.append(SessionSummary(
                         id: id, title: entry["title"]?.string ?? "Untitled chat", cwd: entry["cwd"]?.string,
-                        nativeSessionKey: entry["_meta"]?["sessionKey"]?.string
+                        nativeSessionKey: entry["_meta"]?["sessionKey"]?.string,
+                        updatedAt: Self.sessionUpdatedAt(entry["updatedAt"] ?? entry["updated_at"])
                     ))
                 }
             }
@@ -742,6 +745,17 @@ public actor ACPClient {
         }
         guard seconds.isFinite, (0..<253_402_300_800).contains(seconds) else { return nil }
         return Date(timeIntervalSince1970: seconds)
+    }
+
+    private static func sessionUpdatedAt(_ value: JSON?) -> Date? {
+        if let numeric = messageTimestamp(value) { return numeric }
+        guard let raw = value?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: raw) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: raw)
     }
 
     private static func event(_ update: JSON, sessionID: String, replaying: Bool) -> ACPEvent? {
