@@ -23,7 +23,7 @@ struct ChatHistorySnapshot: Codable, Sendable {
 
 public struct ChatHistoryCache: Sendable {
     private let directory: URL
-    private static let byteLimit = 1_048_576
+    private static let byteLimit = 8 * 1_048_576
     private static let chatLimit = 8
 
     public init(workspace: String, root: URL = URL.cachesDirectory.appending(path: "ACPChatHistory-v1")) {

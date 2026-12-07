@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 
 DEPLOY = Path(__file__).resolve().parent
@@ -58,6 +59,80 @@ def extract_profiles_from_authorized_keys(text):
         if key not in seen:
             seen.add(key)
             profiles.append({"workspace": workspace, "command": list(agent_command)})
+    return profiles
+
+
+def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
+    """Extract allowlisted profiles plus deterministic prewarm metadata from `authorized_keys`."""
+    base_dir = Path(host_dir).resolve() if host_dir is not None else DEPLOY.parent
+    if str(base_dir) not in sys.path:
+        sys.path.insert(0, str(base_dir))
+    import ssh_acp
+
+    parser = ssh_acp.build_parser()
+    profiles = []
+    seen = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _COMMAND_OPTION.search(line)
+        if not match:
+            continue
+        raw_command = match.group(1).replace(r'\"', '"').replace(r"\\", "\\")
+        try:
+            argv = shlex.split(raw_command)
+        except ValueError:
+            continue
+        script_idx = next((idx for idx, token in enumerate(argv) if Path(token).name == "ssh_acp.py"), None)
+        if script_idx is None or "--" not in argv[script_idx + 1:]:
+            continue
+        cli_tail = argv[script_idx + 1:]
+        sep = cli_tail.index("--")
+        prefix = cli_tail[:sep]
+        agent_command = cli_tail[sep + 1:]
+        if "--notification-device" in prefix or "--workspace" not in prefix:
+            continue
+        if not agent_command or not os.path.isabs(agent_command[0]):
+            continue
+        ws_index = prefix.index("--workspace")
+        if ws_index + 1 >= len(prefix):
+            continue
+        workspace = prefix[ws_index + 1]
+        if not os.path.isabs(workspace):
+            continue
+        key = (workspace, tuple(agent_command))
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = {"workspace": workspace, "command": list(agent_command)}
+        try:
+            parsed = parser.parse_args(list(cli_tail))
+            py_exe = argv[0] if script_idx > 0 and os.path.isabs(argv[0]) else sys.executable
+            browser_mcp = None
+            if parsed.hermes_browser_mcp and parsed.hermes_screen:
+                python_path, source_path = map(Path, parsed.hermes_browser_mcp)
+                home_path = Path(parsed.hermes_screen[0])
+                if (python_path.is_absolute() and source_path.is_absolute()
+                        and source_path.is_dir() and home_path.is_absolute() and home_path.is_dir()):
+                    from hermes_browser_mcp import connector as browser_connector
+                    browser_mcp = browser_connector(python_path, source_path, home_path.resolve())
+            connectors = ssh_acp.build_connectors(
+                browser_mcp=browser_mcp,
+                pairing_config=parsed.pairing_config,
+                profile_state=parsed.agent_profile_state,
+                workspace=workspace,
+                python_executable=py_exe,
+                host_dir=base_dir,
+            )
+            entry["prewarmMcpServers"] = connectors
+            if parsed.hermes_talk_config is not None:
+                entry["hermesTalkConfig"] = str(parsed.hermes_talk_config)
+            if parsed.hermes_screen is not None:
+                entry["hermesScreenHome"] = str(parsed.hermes_screen[0])
+        except (SystemExit, ValueError, OSError):
+            pass
+        profiles.append(entry)
     return profiles
 
 
@@ -121,7 +196,10 @@ def main():
         parser.exit(1, f"Missing daemon script: {daemon_script}\n")
     compile(daemon_script.read_bytes(), str(daemon_script), "exec")
 
-    profiles = extract_profiles_from_authorized_keys(args.authorized_keys.read_text(encoding="utf-8"))
+    profiles = extract_profile_configs_from_authorized_keys(
+        args.authorized_keys.read_text(encoding="utf-8"),
+        host_dir=release_dir / "Host",
+    )
     if not profiles:
         parser.exit(1, f"No ssh_acp.py profiles found in {args.authorized_keys}\n")
 

@@ -309,6 +309,42 @@ final class WorkspaceAlerts {
         await work.value
     }
 
+    private struct PushRegistrationReceipt: Codable, Equatable {
+        let tokenHash: String
+        let environment: String
+        let policy: AttentionPolicy
+        let preloadKeyHash: String
+        let registeredAt: Date
+
+        func matches(_ other: PushRegistrationReceipt) -> Bool {
+            tokenHash == other.tokenHash
+                && environment == other.environment
+                && policy == other.policy
+                && preloadKeyHash == other.preloadKeyHash
+        }
+    }
+
+    private static let pushReceiptsKey = "alerts.hermes-push-receipts"
+    private static let pushReceiptRefreshInterval: TimeInterval = 24 * 60 * 60
+
+    private func loadPushReceipts() -> [String: PushRegistrationReceipt] {
+        guard let data = defaults.data(forKey: Self.pushReceiptsKey),
+              let decoded = try? JSONDecoder().decode([String: PushRegistrationReceipt].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func savePushReceipts(_ receipts: [String: PushRegistrationReceipt]) {
+        if let data = try? JSONEncoder().encode(receipts) {
+            defaults.set(data, forKey: Self.pushReceiptsKey)
+        }
+    }
+
+    private static func sha256Hex(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     private func writePushRegistration() async {
         guard let environment = pushEnvironment else { pushEnabled = false; return }
         let current = revision
@@ -336,6 +372,16 @@ final class WorkspaceAlerts {
             return
         }
         let hermesToken = relay == nil ? remoteToken : nil
+        let tokenHash = Self.sha256Hex(hermesToken ?? "")
+        let now = Date()
+        var receipts = loadPushReceipts()
+        var receiptsChanged = false
+        let activeIDs = Set(profiles.map { $0.id.uuidString })
+        let pruned = receipts.filter { activeIDs.contains($0.key) }
+        if pruned.count != receipts.count {
+            receipts = pruned
+            receiptsChanged = true
+        }
         var registered = Set<String>()
         for profile in profiles {
             guard revision == current else { return }
@@ -348,12 +394,31 @@ final class WorkspaceAlerts {
                 preloads?.removeWorkspace(profile.id)
                 preloadKey = nil
             }
+            let profileID = profile.id.uuidString
+            let desired = PushRegistrationReceipt(
+                tokenHash: tokenHash,
+                environment: environment,
+                policy: value,
+                preloadKeyHash: Self.sha256Hex(preloadKey ?? ""),
+                registeredAt: now
+            )
+            if let existing = receipts[profileID],
+               existing.matches(desired),
+               now.timeIntervalSince(existing.registeredAt) < Self.pushReceiptRefreshInterval {
+                if hermesToken != nil { registered.insert(profileID) }
+                continue
+            }
             do {
                 try await profile.registerHermesNotifications(credential: credential, token: hermesToken,
                                                                environment: environment, policy: value,
                                                                replyPreloadKey: preloadKey)
-                if hermesToken != nil { registered.insert(profile.id.uuidString) }
+                receipts[profileID] = desired
+                receiptsChanged = true
+                if hermesToken != nil { registered.insert(profileID) }
             } catch { continue }
+        }
+        if receiptsChanged {
+            savePushReceipts(receipts)
         }
         guard revision == current else { return }
         pushWorkspaces = registered

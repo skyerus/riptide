@@ -7,13 +7,20 @@ private actor FakeMuxServerState {
     var muxConnectCount = 0
     var directConnectCount = 0
     var supportsMux: Bool
+    var advertisesPipelining: Bool
     var rejectPing = false
     var openedChannels: [String: (workspace: String, publicKey: String)] = [:]
     var closedChannels: [String] = []
     var receivedPings: [String] = []
+    var receivedMethods: [String] = []
 
-    init(supportsMux: Bool = true) {
+    init(supportsMux: Bool = true, advertisesPipelining: Bool = false) {
         self.supportsMux = supportsMux
+        self.advertisesPipelining = advertisesPipelining
+    }
+
+    func recordMethod(_ method: String) {
+        receivedMethods.append(method)
     }
 
     func incrementMux() -> Int {
@@ -61,11 +68,15 @@ private final class FakeMuxServerTransport: ACPTransport {
         Task {
             let supported = await state.supportsMux
             if supported {
-                let hello = try! JSONSerialization.data(withJSONObject: [
+                var helloObj: [String: Any] = [
                     "mux": "hello",
                     "version": 1,
                     "challenge": challenge,
-                ])
+                ]
+                if await state.advertisesPipelining {
+                    helloObj["pipelining"] = true
+                }
+                let hello = try! JSONSerialization.data(withJSONObject: helloObj)
                 cont.yield(hello)
             } else {
                 cont.finish(throwing: SSHACPError.channelRejected)
@@ -110,13 +121,34 @@ private final class FakeMuxServerTransport: ACPTransport {
             guard let ch = frame["ch"] as? String,
                   let msg = frame["msg"] as? [String: Any] else { return }
             let id = msg["id"] ?? 0
+            let method = msg["method"] as? String ?? ""
+            await state.recordMethod(method)
+            let pipelining = await state.advertisesPipelining
+            let result: [String: Any]
+            if method == "initialize" && pipelining {
+                result = [
+                    "protocolVersion": 1,
+                    "agentCapabilities": [
+                        "loadSession": true,
+                        "_meta": ["app.riptide.fastResume": 1],
+                    ],
+                ]
+            } else if method == "_riptide/session/resume" && pipelining {
+                result = [
+                    "checkpoint": ["rows": 2, "digest": String(repeating: "a", count: 64)],
+                    "reuseHistory": false,
+                    "configOptions": [],
+                ]
+            } else {
+                result = ["echoChannel": ch, "method": method]
+            }
             let reply = try JSONSerialization.data(withJSONObject: [
                 "mux": "data",
                 "ch": ch,
                 "msg": [
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": ["echoChannel": ch, "method": msg["method"] ?? ""],
+                    "result": result,
                 ],
             ])
             emit.yield(reply)
@@ -283,5 +315,43 @@ struct SSHHostMultiplexerTests {
         #expect(result["directFallback"] as? Bool == true)
         #expect(await pool.isMuxSupported(for: hostKey) == false)
         #expect(await state.directConnectCount == 1)
+    }
+
+    @Test("Prepares shared host once and pipelines open + initialize + fast resume")
+    func preparesHostAndPipelinesInitAndFastResume() async throws {
+        let id1 = SSHDeviceIdentity()
+        let id2 = SSHDeviceIdentity()
+        let state = FakeMuxServerState(supportsMux: true, advertisesPipelining: true)
+        let factory = FakeMuxTransportFactory(
+            state: state,
+            authorizedKeys: [
+                id1.publicKey: "/ws/one",
+                id2.publicKey: "/ws/two",
+            ]
+        )
+        let hostKey = SSHHostKey(host: "169.58.118.175", port: 22, username: "root", fingerprint: "SHA256:pipe")
+        let pool = SSHHostPool(factory: factory)
+
+        #expect(await pool.prepareHost(for: hostKey, identity: id1) == true)
+        #expect(await state.muxConnectCount == 1)
+
+        let t1 = pool.channelTransport(hostKey: hostKey, profileID: "p1", workspace: "/ws/one", identity: id1)
+        let t2 = pool.channelTransport(hostKey: hostKey, profileID: "p2", workspace: "/ws/two", identity: id2)
+        let c1 = ACPClient(transport: t1, restrictedSSH: true, requestsFastResume: true)
+        let c2 = ACPClient(transport: t2, restrictedSSH: true, requestsFastResume: true)
+
+        #expect(await c1.supportsInitializationPipelining() == true)
+        #expect(await c2.supportsInitializationPipelining() == true)
+
+        async let o1 = c1.load(sessionID: "s1", cwd: "/ws/one", cachedHistory: nil, fastResume: true)
+        async let o2 = c2.load(sessionID: "s2", cwd: "/ws/two", cachedHistory: nil, fastResume: true)
+        let (opened1, opened2) = try await (o1, o2)
+        #expect(opened1.id == "s1")
+        #expect(opened2.id == "s2")
+        #expect(await state.muxConnectCount == 1)
+        #expect(await state.directConnectCount == 0)
+        let methods = await state.receivedMethods
+        #expect(methods.filter { $0 == "initialize" }.count == 2)
+        #expect(methods.filter { $0 == "_riptide/session/resume" }.count == 2)
     }
 }

@@ -511,6 +511,8 @@ public final class AgentChatModel {
     @ObservationIgnored private var idleTask: Task<Void, Never>?
     @ObservationIgnored private var historyCache: ChatHistoryCache?
     @ObservationIgnored private var snapshotCache: WorkspaceSnapshotCache?
+    @ObservationIgnored private var cachedHistorySnapshots: [String: ChatHistorySnapshot] = [:]
+    @ObservationIgnored private var hydratedHistoryCheckpoints: [String: ChatHistoryCheckpoint] = [:]
     private var cachedSessionMetadata: [String: CachedSessionSummary] = [:]
     @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
     @ObservationIgnored private var liveEventsDuringLoad: [String: [ACPEvent]] = [:]
@@ -687,6 +689,8 @@ public final class AgentChatModel {
     public func removeCachedHistory() {
         historyCache?.removeWorkspace()
         historyCache = nil
+        cachedHistorySnapshots.removeAll()
+        hydratedHistoryCheckpoints.removeAll()
         snapshotCache?.removeWorkspace()
         cachedSessionMetadata.removeAll()
     }
@@ -748,23 +752,26 @@ public final class AgentChatModel {
             connectionPhase = .offline(selected.error)
             return
         }
-        do {
-            try await client.warmInitialize()
-        } catch {
-            guard self.client === client else { return }
-            if !Task.isCancelled {
-                let message = error.localizedDescription
-                chats[target.mainSessionID, default: ChatState()].error = message
-                if makeClient != nil {
-                    observer?.cancel()
-                    clearConnection(expired: false, reason: message)
-                    await client.close()
-                    if sceneActive { scheduleAutoReconnect() }
-                } else {
-                    connectionPhase = .offline(message)
+        let pipelinesInit = await client.supportsInitializationPipelining()
+        if !pipelinesInit {
+            do {
+                try await client.warmInitialize()
+            } catch {
+                guard self.client === client else { return }
+                if !Task.isCancelled {
+                    let message = error.localizedDescription
+                    chats[target.mainSessionID, default: ChatState()].error = message
+                    if makeClient != nil {
+                        observer?.cancel()
+                        clearConnection(expired: false, reason: message)
+                        await client.close()
+                        if sceneActive { scheduleAutoReconnect() }
+                    } else {
+                        connectionPhase = .offline(message)
+                    }
                 }
+                return
             }
-            return
         }
         guard self.client === client, !Task.isCancelled else { return }
         // Prioritize the chat the user is currently viewing so it finishes loading without
@@ -1056,9 +1063,18 @@ public final class AgentChatModel {
         hydrateCachedTranscript(for: target.mainSessionID)
     }
 
+    private func readCachedHistory(_ sessionID: String) -> ChatHistorySnapshot? {
+        if let existing = cachedHistorySnapshots[sessionID] {
+            return existing
+        }
+        guard let loaded = historyCache?.read(sessionID) else { return nil }
+        cachedHistorySnapshots[sessionID] = loaded
+        return loaded
+    }
+
     private func hydrateCachedTranscript(for sessionID: String) {
         guard chats[sessionID]?.loaded != true, chats[sessionID]?.hasDisplayHistory != true else { return }
-        let fastHistory = historyCache?.read(sessionID)
+        let fastHistory = readCachedHistory(sessionID)
         let fastDate = historyCache?.modifiedAt(sessionID)
         let snapshot = snapshotCache?.loadTranscript(for: sessionID)
         if let fastHistory, snapshot == nil || (fastDate ?? .distantPast) >= (snapshot?.savedAt ?? .distantPast) {
@@ -1078,6 +1094,7 @@ public final class AgentChatModel {
         var transcript = snapshot.makeTranscript()
         guard !transcript.entries.isEmpty else { return }
         transcript.restorePhotos(from: photoStore, in: sessionID)
+        hydratedHistoryCheckpoints.removeValue(forKey: sessionID)
         chats[sessionID, default: ChatState()].provisionalTranscript = transcript
     }
 
@@ -1206,7 +1223,7 @@ public final class AgentChatModel {
         expireIdleConnection()
         guard chats[sessionID]?.loaded != true, chats[sessionID]?.loading != true else { return }
         guard let client = connectIfNeeded() else { return }
-        let cached = historyCache?.read(sessionID)
+        let cached = readCachedHistory(sessionID)
         hydrateCachedTranscript(for: sessionID)
         chats[sessionID, default: ChatState()].loading = true
         chats[sessionID]?.error = nil
@@ -1219,17 +1236,35 @@ public final class AgentChatModel {
         }
         let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
         let fastResume = allowFastResume && historyCache != nil
+        // Delay the provisional recent-history fetch briefly so fast daemon-cached resumes
+        // (<100ms) never emit a redundant `_riptide/session/recent` RPC to the gateway.
         let preview = fastResume ? Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, !Task.isCancelled, self.client === client, chats[sessionID]?.loading == true else { return }
             guard let events = try? await client.recentHistory(sessionID: sessionID, cwd: cwd),
-                  let self, !Task.isCancelled, self.client === client, chats[sessionID]?.loading == true else { return }
+                  !Task.isCancelled, self.client === client, chats[sessionID]?.loading == true else { return }
             showRecentHistory(events, in: sessionID)
         } : nil
         defer { preview?.cancel() }
+        let canReuseHydratedTranscript =
+            cached != nil
+            && hydratedHistoryCheckpoints[sessionID] == cached?.checkpoint
+            && chats[sessionID]?.provisionalTranscript != nil
+            && chats[sessionID]?.notificationReply == nil
         do {
-            let opened = try await client.load(sessionID: sessionID, cwd: cwd, cachedHistory: cached, fastResume: fastResume)
+            let opened = try await client.load(
+                sessionID: sessionID,
+                cwd: cwd,
+                cachedHistory: cached,
+                fastResume: fastResume,
+                skipEventDecodingWhenUnchanged: canReuseHydratedTranscript
+            )
             guard self.client === client else { return }
-            if let snapshot = opened.historySnapshot, snapshot.checkpoint != cached?.checkpoint {
-                historyCache?.write(snapshot, chat: sessionID)
+            if let snapshot = opened.historySnapshot {
+                cachedHistorySnapshots[sessionID] = snapshot
+                if snapshot.checkpoint != cached?.checkpoint {
+                    historyCache?.write(snapshot, chat: sessionID)
+                }
             }
             let snapshotSavedAt = opened.historySnapshot != nil
                 ? (historyCache?.modifiedAt(sessionID) ?? .now)
@@ -1264,6 +1299,7 @@ public final class AgentChatModel {
         for event in ACPClient.historyEvents(cached.updates, sessionID: sessionID) { transcript.apply(event) }
         guard !transcript.entries.isEmpty else { return }
         transcript.restorePhotos(from: photoStore, in: sessionID)
+        hydratedHistoryCheckpoints[sessionID] = cached.checkpoint
         chats[sessionID, default: ChatState()].provisionalTranscript = transcript
     }
 
@@ -1284,6 +1320,7 @@ public final class AgentChatModel {
         }
         guard transcript.entries.count != countBefore || adoptedPreview else { return }
         transcript.restorePhotos(from: photoStore, in: sessionID)
+        hydratedHistoryCheckpoints.removeValue(forKey: sessionID)
         chat.provisionalTranscript = transcript
         chats[sessionID] = chat
     }
@@ -1813,6 +1850,7 @@ public final class AgentChatModel {
         prompts.removeAll()
         attachmentDeliveries.removeAll()
         liveEventsDuringLoad.removeAll()
+        hydratedHistoryCheckpoints.removeAll()
         newlyCreatedOpenClawKeys.removeAll()
         for id in Array(chats.keys) {
             guard var chat = chats[id] else { continue }
@@ -1902,17 +1940,32 @@ public final class AgentChatModel {
         let previousReply = previous.latestAssistantReply
         let previousHadHistory = !previous.entries.isEmpty
         let previousCachedPreview = cachedSessionMetadata[opened.id]?.lastMessagePreview
-        chat.transcript = Transcript()
-        chat.provisionalTranscript = nil
-        chat.replyTimedOut = false
-        for event in opened.events { chat.receive(event, replaying: true) }
-        if !chat.replyTimedOut { chat.uncertainFollowUp = nil }
-        chat.transcript.restorePhotos(from: photoStore, in: opened.id)
-        chat.transcript.preserveEntryIDs(from: previous)
-        if let preview = chat.notificationReply {
-            _ = chat.transcript.adoptReplyPreview(preview.entry, complete: preview.complete)
+        let reusedHydratedTranscript =
+            opened.reusedCachedHistoryUnchanged
+            && opened.events.isEmpty
+            && opened.historySnapshot != nil
+            && hydratedHistoryCheckpoints[opened.id] == opened.historySnapshot?.checkpoint
+            && chat.provisionalTranscript != nil
+            && chat.notificationReply == nil
+        if reusedHydratedTranscript, let hydrated = chat.provisionalTranscript {
+            chat.transcript = hydrated
+            chat.provisionalTranscript = nil
+            chat.replyTimedOut = false
+            chat.uncertainFollowUp = nil
+        } else {
+            chat.transcript = Transcript()
+            chat.provisionalTranscript = nil
+            chat.replyTimedOut = false
+            for event in opened.events { chat.receive(event, replaying: true) }
+            if !chat.replyTimedOut { chat.uncertainFollowUp = nil }
+            chat.transcript.restorePhotos(from: photoStore, in: opened.id)
+            chat.transcript.preserveEntryIDs(from: previous)
+            if let preview = chat.notificationReply {
+                _ = chat.transcript.adoptReplyPreview(preview.entry, complete: preview.complete)
+            }
+            chat.notificationReply = nil
         }
-        chat.notificationReply = nil
+        hydratedHistoryCheckpoints.removeValue(forKey: opened.id)
         if chat.agentWorking { chat.transcript.beginObservedTurn() }
         if let options = opened.configOptions { chat.configOptions = options }
         chat.reportedModelName = opened.reportedModelName
@@ -1946,7 +1999,9 @@ public final class AgentChatModel {
                 completedReplies[opened.id] = CompletedReply(date: replyDate, preview: newReply.preview)
             }
         }
-        persistTranscriptSnapshot(for: opened.id, savedAt: snapshotSavedAt)
+        if !reusedHydratedTranscript || snapshotCache?.hasTranscript(for: opened.id) != true {
+            persistTranscriptSnapshot(for: opened.id, savedAt: snapshotSavedAt)
+        }
         persistShellSnapshot()
         drainQueue(in: opened.id)
     }
