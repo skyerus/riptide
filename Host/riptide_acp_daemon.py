@@ -24,7 +24,11 @@ import time
 
 
 DEFAULT_SOCKET = Path("/run/riptide-acp/daemon.sock")
+DEFAULT_AUTHORIZED_KEYS = Path("/root/.ssh/authorized_keys")
+DEFAULT_WS_LISTEN_HOST = "127.0.0.1"
+MAX_WS_CLIENTS = 64
 MAX_FRAME = 2 * 1024 * 1024
+MAX_MUX_FRAME = MAX_FRAME + 8192
 RESUME_CACHE_TTL_SECONDS = 7200.0
 REPLENISH_DELAY_SECONDS = 2.0
 UNPARKABLE_REPLENISH_DELAY_SECONDS = 0.5
@@ -130,8 +134,8 @@ def _peer_uid(writer):
         return None
 
 
-def load_config_details(path):
-    """Load owner-controlled allowlisted `(workspace, command)` profiles and optional prewarm metadata."""
+def load_daemon_config(path):
+    """Load allowlisted profiles, prewarm metadata, and optional loopback WSS mux settings."""
     info = path.stat()
     if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
         raise ValueError("ACP daemon config must be a regular file owned by the service account (no group/other write).")
@@ -164,6 +168,27 @@ def load_config_details(path):
                 meta["screen_home"] = item["hermesScreenHome"]
             if meta:
                 profile_meta[key] = meta
+    ws_settings = {}
+    ws_port = raw.get("wsListenPort")
+    if ws_port is not None:
+        if type(ws_port) is not int or not (1024 <= ws_port <= 65535):
+            raise ValueError("wsListenPort must be an integer between 1024 and 65535.")
+        ws_host = raw.get("wsListenHost", DEFAULT_WS_LISTEN_HOST)
+        if ws_host not in ("127.0.0.1", "::1"):
+            raise ValueError("wsListenHost must be a loopback address (127.0.0.1 or ::1).")
+        ws_settings["listen_host"] = ws_host
+        ws_settings["listen_port"] = ws_port
+        if isinstance(raw.get("wsMuxUrl"), str) and raw["wsMuxUrl"]:
+            ws_settings["ws_mux_url"] = raw["wsMuxUrl"]
+        auth_keys = raw.get("authorizedKeysPath")
+        if isinstance(auth_keys, str) and os.path.isabs(auth_keys):
+            ws_settings["authorized_keys_path"] = Path(auth_keys)
+    return profiles, profile_meta, ws_settings
+
+
+def load_config_details(path):
+    """Load owner-controlled allowlisted `(workspace, command)` profiles and optional prewarm metadata."""
+    profiles, profile_meta, _ = load_daemon_config(path)
     return profiles, profile_meta
 
 
@@ -496,7 +521,9 @@ class ACPDaemon:
     """Manages warm standby and parked ACP workers across all configured profiles."""
 
     def __init__(self, socket_path, profiles=None, *, enforce_allowlist=False,
-                 replenish_delay=REPLENISH_DELAY_SECONDS, audio_probe_fn=None, profile_meta=None):
+                 replenish_delay=REPLENISH_DELAY_SECONDS, audio_probe_fn=None, profile_meta=None,
+                 ws_listen_host=DEFAULT_WS_LISTEN_HOST, ws_listen_port=None,
+                 ws_mux_url=None, authorized_keys_path=None):
         self.socket_path = Path(socket_path)
         self.profiles = list(profiles or [])
         self.profile_meta = dict(profile_meta or {})
@@ -504,11 +531,17 @@ class ACPDaemon:
         self.replenish_delay = replenish_delay
         self._audio_probe_fn = audio_probe_fn
         self._audio_caps_cache = {}  # (talk_config, screen_home, command) -> (dictation, call)
+        self.ws_listen_host = ws_listen_host
+        self.ws_listen_port = ws_listen_port
+        self.ws_mux_url = ws_mux_url
+        self.authorized_keys_path = Path(authorized_keys_path) if authorized_keys_path else DEFAULT_AUTHORIZED_KEYS
         self.pool = {}  # key -> ACPWorker (one warm/parked worker per profile)
         self._active = set()
         self._replenish_tasks = {}
         self._replenish_sem = asyncio.Semaphore(1)
         self._server = None
+        self._ws_server = None
+        self._ws_tasks = set()
         self._sweeper_task = None
         self._stopping = False
 
@@ -735,6 +768,13 @@ class ACPDaemon:
                     "warmProfiles": len(self.pool),
                     "activeClients": len(self._active),
                 }
+                if self._ws_server is not None:
+                    reply["wsMux"] = {
+                        "listening": True,
+                        "url": self.ws_mux_url,
+                        "port": self.ws_listen_port,
+                        "clients": len(self._ws_tasks),
+                    }
                 writer.write(json.dumps(reply, separators=(",", ":")).encode("utf-8") + b"\n")
                 await writer.drain()
                 return
@@ -797,6 +837,39 @@ class ACPDaemon:
         except asyncio.CancelledError:
             pass
 
+    async def _handle_ws_client(self, websocket):
+        raw_path = getattr(getattr(websocket, "request", None), "path", None)
+        if raw_path is None:
+            raw_path = getattr(websocket, "path", "")
+        path = raw_path.split("?", 1)[0]
+        if path != "/mux":
+            with suppress(Exception):
+                await websocket.close(code=1008, reason="not_found")
+            return
+        if self._stopping or len(self._ws_tasks) >= MAX_WS_CLIENTS:
+            with suppress(Exception):
+                await websocket.close(code=1013, reason="busy")
+            return
+        task = asyncio.current_task()
+        if task is not None:
+            self._ws_tasks.add(task)
+        try:
+            import ssh_acp_mux
+            await ssh_acp_mux.serve_mux_websocket(
+                websocket,
+                self.authorized_keys_path,
+                daemon_socket=self.socket_path,
+                ws_mux_url=self.ws_mux_url,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            with suppress(Exception):
+                await websocket.close(code=1011)
+        finally:
+            if task is not None:
+                self._ws_tasks.discard(task)
+
     async def start(self):
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         with suppress(FileNotFoundError):
@@ -811,6 +884,20 @@ class ACPDaemon:
             os.chmod(self.socket_path, 0o600)
         finally:
             os.umask(old_umask)
+        if self.ws_listen_port is not None:
+            import websockets
+            import ssh_acp_mux
+            # Pre-warm Ed25519 verification imports once so WSS mux opens complete in <1 ms.
+            await asyncio.to_thread(ssh_acp_mux._load_crypto)
+            self._ws_server = await websockets.serve(
+                self._handle_ws_client,
+                self.ws_listen_host,
+                self.ws_listen_port,
+                max_size=MAX_MUX_FRAME,
+                compression=None,
+                ping_interval=20,
+                ping_timeout=20,
+            )
         self._sweeper_task = asyncio.create_task(self._sweep_idle_workers())
         # Pre-warm configured profiles one at a time via _replenish_sem so startup stays smooth.
         for index, key in enumerate(self.profiles):
@@ -818,12 +905,6 @@ class ACPDaemon:
             meta = self.profile_meta.get(key) or {}
             talk_config = meta.get("talk_config")
             if isinstance(talk_config, str) and talk_config:
-                asyncio.create_task(self._resolve_audio_capabilities(
-                    talk_config, meta.get("screen_home"), key[1]
-                ))
-            meta = self.profile_meta.get(key) or {}
-            talk_config = meta.get("talk_config")
-            if talk_config:
                 asyncio.create_task(self._resolve_audio_capabilities(
                     talk_config, meta.get("screen_home"), list(key[1]),
                 ))
@@ -836,6 +917,16 @@ class ACPDaemon:
 
     async def stop(self):
         self._stopping = True
+        if self._ws_server is not None:
+            self._ws_server.close()
+            with suppress(Exception):
+                await self._ws_server.wait_closed()
+            self._ws_server = None
+        if self._ws_tasks:
+            for task in list(self._ws_tasks):
+                task.cancel()
+            await asyncio.gather(*list(self._ws_tasks), return_exceptions=True)
+            self._ws_tasks.clear()
         if self._sweeper_task is not None:
             self._sweeper_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -859,14 +950,18 @@ class ACPDaemon:
 
 async def _run_daemon(socket_path, config_path):
     if config_path is not None:
-        profiles, profile_meta = load_config_details(config_path)
+        profiles, profile_meta, ws_settings = load_daemon_config(config_path)
     else:
-        profiles, profile_meta = [], {}
+        profiles, profile_meta, ws_settings = [], {}, {}
     daemon = ACPDaemon(
         socket_path,
         profiles=profiles,
         enforce_allowlist=config_path is not None,
         profile_meta=profile_meta,
+        ws_listen_host=ws_settings.get("listen_host", DEFAULT_WS_LISTEN_HOST),
+        ws_listen_port=ws_settings.get("listen_port"),
+        ws_mux_url=ws_settings.get("ws_mux_url"),
+        authorized_keys_path=ws_settings.get("authorized_keys_path"),
     )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()

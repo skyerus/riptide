@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 
 DEPLOY = Path(__file__).resolve().parent
 UNIT_TEMPLATE = DEPLOY / "riptide-acp-daemon.service"
@@ -20,6 +21,9 @@ DEFAULT_CONFIG = Path("/etc/riptide/acp-daemon.json")
 DEFAULT_ENV = Path("/etc/riptide/acp-daemon.env")
 DEFAULT_UNIT_TARGET = Path("/etc/systemd/system/riptide-acp-daemon.service")
 DEFAULT_SOCKET = Path("/run/riptide-acp/daemon.sock")
+DEFAULT_WS_LISTEN_PORT = 8789
+CADDY_BLOCK_BEGIN = "# BEGIN RIPTIDE WSS MUX"
+CADDY_BLOCK_END = "# END RIPTIDE WSS MUX"
 
 _COMMAND_OPTION = re.compile(r'command="((?:[^"\\]|\\.)*)"')
 
@@ -179,6 +183,80 @@ def wait_for_health(socket_path, timeout=10.0):
     raise RuntimeError(f"riptide-acp-daemon did not become healthy at {socket_path}: {last_error}")
 
 
+def _validate_ws_mux_url(url):
+    parsed = urlparse(url.strip())
+    if (parsed.scheme != "wss" or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.fragment):
+        raise ValueError(f"Invalid WSS mux URL (expected wss://<host>/mux): {url}")
+    path = parsed.path or "/mux"
+    if path != "/mux":
+        raise ValueError(f"WSS mux URL path must be /mux: {url}")
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"wss://{parsed.hostname}{port}/mux", parsed.hostname
+
+
+def render_caddy_ws_block(hostname, listen_port):
+    return "\n".join([
+        CADDY_BLOCK_BEGIN,
+        f"{hostname} {{",
+        "\theader {",
+        '\t\tStrict-Transport-Security "max-age=31536000; includeSubDomains"',
+        '\t\tX-Content-Type-Options "nosniff"',
+        "\t\t-Server",
+        "\t}",
+        "\thandle /mux {",
+        f"\t\treverse_proxy 127.0.0.1:{listen_port} {{",
+        "\t\t\tflush_interval -1",
+        "\t\t}",
+        "\t}",
+        "\thandle {",
+        "\t\trespond 404",
+        "\t}",
+        "}",
+        CADDY_BLOCK_END,
+    ])
+
+
+def upsert_caddyfile_ws_block(caddyfile_path, hostname, listen_port):
+    existing = caddyfile_path.read_text(encoding="utf-8") if caddyfile_path.exists() else ""
+    block = render_caddy_ws_block(hostname, listen_port)
+    pattern = re.compile(
+        rf"{re.escape(CADDY_BLOCK_BEGIN)}.*?{re.escape(CADDY_BLOCK_END)}",
+        re.DOTALL,
+    )
+    if pattern.search(existing):
+        updated = pattern.sub(block, existing, count=1)
+    else:
+        sep = "\n\n" if existing.strip() else ""
+        updated = existing.rstrip() + sep + block + "\n"
+    tmp = caddyfile_path.with_name(f".{caddyfile_path.name}.tmp.{os.getpid()}")
+    tmp.write_text(updated, encoding="utf-8")
+    try:
+        subprocess.run(["caddy", "validate", "--config", str(tmp), "--adapter", "caddyfile"], check=True)
+        os.replace(tmp, caddyfile_path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _read_existing_ws_config(config_path):
+    if not config_path.is_file():
+        return None, None
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    url = raw.get("wsMuxUrl") if isinstance(raw.get("wsMuxUrl"), str) else None
+    port = raw.get("wsListenPort") if type(raw.get("wsListenPort")) is int else None
+    return url, port
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", type=Path, required=True,
@@ -188,6 +266,14 @@ def main():
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV)
     parser.add_argument("--unit-target", type=Path, default=DEFAULT_UNIT_TARGET)
     parser.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    parser.add_argument("--ws-mux-url", type=str, default=None,
+                        help="Optional wss://<host>/mux endpoint served via Caddy reverse proxy.")
+    parser.add_argument("--ws-listen-port", type=int, default=None,
+                        help=f"Loopback TCP port for the daemon WSS mux listener (default {DEFAULT_WS_LISTEN_PORT}).")
+    parser.add_argument("--disable-ws-mux", action="store_true",
+                        help="Explicitly disable the daemon WSS mux listener.")
+    parser.add_argument("--caddyfile", type=Path, default=None,
+                        help="Optional Caddyfile to update, validate, and reload for --ws-mux-url.")
     args = parser.parse_args()
 
     release_dir = args.release_dir.resolve(strict=True)
@@ -203,7 +289,25 @@ def main():
     if not profiles:
         parser.exit(1, f"No ssh_acp.py profiles found in {args.authorized_keys}\n")
 
-    _write_mode_0600(args.config, json.dumps({"profiles": profiles}, indent=2) + "\n")
+    config_payload = {"profiles": profiles}
+    existing_ws_url, existing_ws_port = _read_existing_ws_config(args.config)
+    ws_url_input = None if args.disable_ws_mux else (args.ws_mux_url or existing_ws_url)
+    ws_hostname = None
+    ws_port = None
+    if ws_url_input:
+        try:
+            normalized_ws_url, ws_hostname = _validate_ws_mux_url(ws_url_input)
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+        ws_port = args.ws_listen_port or existing_ws_port or DEFAULT_WS_LISTEN_PORT
+        if not (1024 <= ws_port <= 65535):
+            parser.exit(1, f"Invalid --ws-listen-port: {ws_port}\n")
+        config_payload["wsMuxUrl"] = normalized_ws_url
+        config_payload["wsListenHost"] = "127.0.0.1"
+        config_payload["wsListenPort"] = ws_port
+        config_payload["authorizedKeysPath"] = str(args.authorized_keys.resolve())
+
+    _write_mode_0600(args.config, json.dumps(config_payload, indent=2) + "\n")
     _write_mode_0600(args.env_file, f"RIPTIDE_ACP_DAEMON_RELEASE={release_dir}\n")
     shutil.copyfile(UNIT_TEMPLATE, args.unit_target)
     os.chmod(args.unit_target, 0o644)
@@ -211,6 +315,10 @@ def main():
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "riptide-acp-daemon.service"], check=True)
     subprocess.run(["systemctl", "restart", "riptide-acp-daemon.service"], check=True)
+
+    if args.caddyfile is not None and ws_hostname is not None and ws_port is not None:
+        upsert_caddyfile_ws_block(args.caddyfile, ws_hostname, ws_port)
+        subprocess.run(["systemctl", "reload", "caddy"], check=True)
 
     health = wait_for_health(args.socket)
     print(f"riptide-acp-daemon active ({len(profiles)} allowlisted profiles, health={health})")

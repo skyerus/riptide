@@ -5,18 +5,29 @@ import Testing
 
 private actor FakeMuxServerState {
     var muxConnectCount = 0
+    var wsConnectCount = 0
     var directConnectCount = 0
     var supportsMux: Bool
     var advertisesPipelining: Bool
+    var advertisedWSMuxURL: String?
+    var failWebSocket = false
     var rejectPing = false
+    var suppressDataReply = false
+    var pingDelay: Duration = .zero
+    var wsHelloDelay: Duration = .zero
     var openedChannels: [String: (workspace: String, publicKey: String)] = [:]
     var closedChannels: [String] = []
     var receivedPings: [String] = []
     var receivedMethods: [String] = []
 
-    init(supportsMux: Bool = true, advertisesPipelining: Bool = false) {
+    init(
+        supportsMux: Bool = true,
+        advertisesPipelining: Bool = false,
+        advertisedWSMuxURL: String? = nil
+    ) {
         self.supportsMux = supportsMux
         self.advertisesPipelining = advertisesPipelining
+        self.advertisedWSMuxURL = advertisedWSMuxURL
     }
 
     func recordMethod(_ method: String) {
@@ -26,6 +37,11 @@ private actor FakeMuxServerState {
     func incrementMux() -> Int {
         muxConnectCount += 1
         return muxConnectCount
+    }
+
+    func incrementWS() -> Int {
+        wsConnectCount += 1
+        return wsConnectCount
     }
 
     func incrementDirect() -> Int {
@@ -49,6 +65,39 @@ private actor FakeMuxServerState {
     func setRejectPing(_ value: Bool) {
         rejectPing = value
     }
+
+    func setFailWebSocket(_ value: Bool) {
+        failWebSocket = value
+    }
+
+    func setAdvertisedWSMuxURL(_ value: String?) {
+        advertisedWSMuxURL = value
+    }
+
+    func setSuppressDataReply(_ value: Bool) {
+        suppressDataReply = value
+    }
+
+    func setPingDelay(_ value: Duration) {
+        pingDelay = value
+    }
+
+    func setWSHelloDelay(_ value: Duration) {
+        wsHelloDelay = value
+    }
+}
+
+private final class InMemoryWSMuxStore: SSHHostWSMuxStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [SSHHostKey: URL] = [:]
+
+    func url(for hostKey: SSHHostKey) -> URL? {
+        lock.withLock { storage[hostKey] }
+    }
+
+    func setURL(_ url: URL?, for hostKey: SSHHostKey) {
+        lock.withLock { storage[hostKey] = url }
+    }
 }
 
 private final class FakeMuxServerTransport: ACPTransport {
@@ -57,15 +106,32 @@ private final class FakeMuxServerTransport: ACPTransport {
     private let state: FakeMuxServerState
     private let challenge: String
     private let authorizedKeys: [String: String] // publicKey -> workspace
+    private let isWebSocket: Bool
 
-    init(state: FakeMuxServerState, challenge: String, authorizedKeys: [String: String]) {
+    init(
+        state: FakeMuxServerState,
+        challenge: String,
+        authorizedKeys: [String: String],
+        isWebSocket: Bool = false
+    ) {
         self.state = state
         self.challenge = challenge
         self.authorizedKeys = authorizedKeys
+        self.isWebSocket = isWebSocket
         let (stream, cont) = AsyncThrowingStream<Data, any Error>.makeStream()
         self.incoming = stream
         self.emit = cont
         Task {
+            if isWebSocket {
+                if await state.failWebSocket {
+                    cont.finish(throwing: SSHHostMuxError.disconnected)
+                    return
+                }
+                let delay = await state.wsHelloDelay
+                if delay > .zero {
+                    try? await Task.sleep(for: delay)
+                }
+            }
             let supported = await state.supportsMux
             if supported {
                 var helloObj: [String: Any] = [
@@ -75,6 +141,9 @@ private final class FakeMuxServerTransport: ACPTransport {
                 ]
                 if await state.advertisesPipelining {
                     helloObj["pipelining"] = true
+                }
+                if let wsURL = await state.advertisedWSMuxURL {
+                    helloObj["wsMuxUrl"] = wsURL
                 }
                 let hello = try! JSONSerialization.data(withJSONObject: helloObj)
                 cont.yield(hello)
@@ -123,6 +192,9 @@ private final class FakeMuxServerTransport: ACPTransport {
             let id = msg["id"] ?? 0
             let method = msg["method"] as? String ?? ""
             await state.recordMethod(method)
+            if await state.suppressDataReply {
+                return
+            }
             let pipelining = await state.advertisesPipelining
             let result: [String: Any]
             if method == "initialize" && pipelining {
@@ -162,6 +234,10 @@ private final class FakeMuxServerTransport: ACPTransport {
             if let id = frame["id"] as? String {
                 await state.recordPing(id: id)
                 if !(await state.rejectPing) {
+                    let delay = await state.pingDelay
+                    if delay > .zero {
+                        try? await Task.sleep(for: delay)
+                    }
                     let pong = try JSONSerialization.data(withJSONObject: ["mux": "pong", "id": id])
                     emit.yield(pong)
                 }
@@ -233,6 +309,16 @@ private final class FakeMuxTransportFactory: SSHHostMuxTransportFactory {
     func makeDirectTransport(for key: SSHHostKey, identity: SSHDeviceIdentity) -> any ACPTransport {
         Task { _ = await state.incrementDirect() }
         return FakeDirectTransport()
+    }
+
+    func makeWebSocketMuxTransport(for url: URL) -> (any ACPTransport)? {
+        Task { _ = await state.incrementWS() }
+        return FakeMuxServerTransport(
+            state: state,
+            challenge: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+            authorizedKeys: authorizedKeys,
+            isWebSocket: true
+        )
     }
 }
 
@@ -353,5 +439,112 @@ struct SSHHostMultiplexerTests {
         let methods = await state.receivedMethods
         #expect(methods.filter { $0 == "initialize" }.count == 2)
         #expect(methods.filter { $0 == "_riptide/session/resume" }.count == 2)
+    }
+
+    @Test("Discovers WSS mux URL via pinned SSH hello, reconnects over WSS, and falls back to SSH on failure")
+    func discoversWSMuxOverSSHAndFallsBackCleanly() async throws {
+        let identity = SSHDeviceIdentity()
+        let advertised = "wss://riptide.sablehouse.studio/mux"
+        let state = FakeMuxServerState(supportsMux: true, advertisesPipelining: true, advertisedWSMuxURL: advertised)
+        let factory = FakeMuxTransportFactory(state: state, authorizedKeys: [identity.publicKey: "/ws/one"])
+        let store = InMemoryWSMuxStore()
+        let hostKey = SSHHostKey(host: "169.58.118.175", port: 22, username: "root", fingerprint: "SHA256:wsdiscover")
+        let pool = SSHHostPool(factory: factory, wsMuxStore: store)
+
+        // First connect uses SSH and discovers + persists wsMuxUrl from the pinned SSH hello.
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        let mux = await pool.multiplexer(for: hostKey)
+        #expect(await mux.isUsingWebSocket == false)
+        #expect(store.url(for: hostKey)?.absoluteString == advertised)
+        #expect(await state.muxConnectCount == 1)
+        #expect(await state.wsConnectCount == 0)
+
+        // Disconnect and reconnect: immediately uses WSS without touching SSH.
+        await pool.disconnect(host: hostKey)
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        #expect(await mux.isUsingWebSocket == true)
+        #expect(await state.wsConnectCount == 1)
+        #expect(await state.muxConnectCount == 1)
+
+        // If WSS fails and SSH no longer advertises wsMuxUrl, falls back to SSH and clears cache.
+        await pool.disconnect(host: hostKey)
+        await state.setFailWebSocket(true)
+        await state.setAdvertisedWSMuxURL(nil)
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        #expect(await mux.isUsingWebSocket == false)
+        #expect(await state.wsConnectCount == 2)
+        #expect(await state.muxConnectCount == 2)
+        #expect(store.url(for: hostKey) == nil)
+    }
+
+    @Test("probeOrReplace keeps live socket untouched and speculatively replaces dead socket after 150ms")
+    func probeOrReplaceRacesSpeculativeReplacement() async throws {
+        let identity = SSHDeviceIdentity()
+        let state = FakeMuxServerState(supportsMux: true, advertisesPipelining: true, advertisedWSMuxURL: "wss://riptide.sablehouse.studio/mux")
+        let factory = FakeMuxTransportFactory(state: state, authorizedKeys: [identity.publicKey: "/ws/one"])
+        let store = InMemoryWSMuxStore()
+        let hostKey = SSHHostKey(host: "169.58.118.175", port: 22, username: "root", fingerprint: "SHA256:spec")
+        let pool = SSHHostPool(factory: factory, wsMuxStore: store)
+
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        let mux = await pool.multiplexer(for: hostKey)
+        #expect(await mux.isUsingWebSocket == false)
+
+        // Healthy socket responds immediately -> .alive with zero speculative dials.
+        let aliveResult = await pool.probeOrReplaceHost(
+            for: hostKey,
+            using: identity,
+            replacementDelay: .milliseconds(120),
+            probeTimeout: .seconds(1)
+        )
+        #expect(aliveResult == .alive)
+        #expect(await state.wsConnectCount == 0)
+
+        // Dead socket ignores ping -> speculative WSS replacement fires after 60ms and swaps in
+        // well before the 2s probeTimeout.
+        await state.setRejectPing(true)
+        let start = ContinuousClock.now
+        let replacedResult = await pool.probeOrReplaceHost(
+            for: hostKey,
+            using: identity,
+            replacementDelay: .milliseconds(60),
+            probeTimeout: .seconds(2)
+        )
+        let elapsed = start.duration(to: .now)
+        #expect(replacedResult == .replaced)
+        #expect(elapsed < .milliseconds(700))
+        #expect(await mux.isUsingWebSocket == true)
+        #expect(await state.wsConnectCount == 1)
+    }
+
+    @Test("Silent-socket watchdog pings during long replies and resets when pong times out")
+    func silentSocketWatchdogResetsHalfOpenTransport() async throws {
+        let identity = SSHDeviceIdentity()
+        let state = FakeMuxServerState(supportsMux: true, advertisesPipelining: true)
+        let factory = FakeMuxTransportFactory(state: state, authorizedKeys: [identity.publicKey: "/ws/one"])
+        let hostKey = SSHHostKey(host: "169.58.118.175", port: 22, username: "root", fingerprint: "SHA256:watchdog")
+        let mux = SSHHostMultiplexer(
+            hostKey: hostKey,
+            factory: factory,
+            silentSocketThreshold: .milliseconds(80),
+            silentSocketPingTimeout: .milliseconds(100)
+        )
+
+        let channel = try await mux.openChannel(profileID: "p1", workspace: "/ws/one", identity: identity)
+        // Suppress data replies to simulate a long-running agent turn while socket is healthy.
+        await state.setSuppressDataReply(true)
+        let req = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": [:]])
+        try await channel.send(req)
+
+        // Wait past threshold: watchdog sends ping, server answers pong, connection stays alive!
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(await state.receivedPings.count >= 1)
+        #expect(await mux.isConnected == true)
+
+        // Now simulate a half-open dead socket (drops both data and pings).
+        await state.setRejectPing(true)
+        try await channel.send(req)
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(await mux.isConnected == false)
     }
 }

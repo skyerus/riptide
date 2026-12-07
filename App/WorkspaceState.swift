@@ -546,12 +546,21 @@ final class WorkspaceState {
                 let muxReady = await primary.profile.prepareSSHHost(credential: primary.bearer)
                 guard !Task.isCancelled else { return }
                 if muxReady {
-                    // Shared host SSH mux connection is ready; warm ALL profiles concurrently in one burst
-                    // (primary is listed first so its frames are written ahead of siblings).
-                    await runConcurrently(items.map(\.model)) { model in
-                        switch model.connectionPhase {
-                        case .connected, .connecting: return
-                        case .idle, .reconnecting, .offline: await model.warmUp()
+                    // Shared host mux connection is ready (WSS or SSH). Warm the active/primary
+                    // profile FIRST so the visible chat resumes in the first RTT with zero
+                    // contention, then warm sibling profiles concurrently.
+                    switch primary.model.connectionPhase {
+                    case .connected, .connecting: break
+                    case .idle, .reconnecting, .offline: await primary.model.warmUp()
+                    }
+                    guard !Task.isCancelled else { return }
+                    let siblings = Array(items.dropFirst().map(\.model))
+                    if !siblings.isEmpty {
+                        await runConcurrently(siblings) { sibling in
+                            switch sibling.connectionPhase {
+                            case .connected, .connecting: return
+                            case .idle, .reconnecting, .offline: await sibling.warmUp()
+                            }
                         }
                     }
                     continue
@@ -646,42 +655,53 @@ final class WorkspaceState {
                 let models = items.map(\.model)
                 let muxSupported = await SSHHostPool.shared.isMuxSupported(for: hostKey)
                 if muxSupported {
-                    // Single host-level ping verifies the shared SSH socket for ALL agents on this host at once.
-                    // Use a tight timeout after long backgrounding (where iOS usually suspended the TCP socket)
-                    // so dead sockets fail fast instead of stalling reconnect for 2 seconds.
-                    let probeTimeout: Duration = wakeup == .reconnect ? .milliseconds(500) : .milliseconds(850)
-                    let hostAlive = await SSHHostPool.shared.probeHostLiveness(for: hostKey, timeout: probeTimeout)
+                    // T3 Code-style foreground wakeup: ping the existing mux socket and, if silent
+                    // past 75–150 ms, speculatively dial a replacement (WSS-first with SSH fallback)
+                    // in parallel without tearing down the UI while racing.
+                    let replacementDelay: Duration = wakeup == .reconnect ? .milliseconds(75) : .milliseconds(150)
+                    let outcome: HostWakeupResult
+                    if let bearer = primary.bearer {
+                        outcome = await primary.profile.probeOrReplaceSSHHost(
+                            credential: bearer,
+                            replacementDelay: replacementDelay,
+                            probeTimeout: .milliseconds(1500)
+                        )
+                    } else {
+                        let alive = await SSHHostPool.shared.probeHostLiveness(for: hostKey, timeout: .milliseconds(500))
+                        outcome = alive ? .alive : .failed
+                    }
                     guard !Task.isCancelled else { return }
-                    if hostAlive {
+                    switch outcome {
+                    case .alive:
                         await runConcurrently(models) { model in
                             await model.confirmHostAlive(refreshCatalog: wakeup == .reconnect)
                         }
-                    } else {
-                        // Shared SSH socket dropped while backgrounded; place all models into reconnecting
-                        // state BEFORE rebuilding the mux so view-driven `open()` tasks cannot race and
-                        // consume a warm daemon worker that `reconnectNow()` would then immediately kill.
+                    case .replaced:
+                        // The replacement mux connection (typically WSS) is ALREADY open and
+                        // handshaken. Place models into clean reconnect state so view-driven
+                        // `open()` cannot race, resume the visible primary chat first in one
+                        // pipelined RTT, then warm sibling profiles concurrently.
                         for model in models {
                             model.prepareForHostReconnect()
                         }
-                        let muxReady: Bool
-                        if let bearer = primary.bearer {
-                            muxReady = await primary.profile.prepareSSHHost(credential: bearer)
-                        } else {
-                            muxReady = false
-                        }
+                        await primary.model.warmUp()
                         guard !Task.isCancelled else { return }
-                        if muxReady {
-                            await runConcurrently(models) { model in
-                                await model.warmUp()
+                        let siblings = Array(models.dropFirst())
+                        if !siblings.isEmpty {
+                            await runConcurrently(siblings) { sibling in
+                                await sibling.warmUp()
                             }
-                        } else {
-                            await primary.model.warmUp()
-                            guard !Task.isCancelled else { return }
-                            let siblings = Array(models.dropFirst())
-                            if !siblings.isEmpty {
-                                await runConcurrently(siblings) { sibling in
-                                    await sibling.warmUp()
-                                }
+                        }
+                    case .failed:
+                        for model in models {
+                            model.prepareForHostReconnect()
+                        }
+                        await primary.model.warmUp()
+                        guard !Task.isCancelled else { return }
+                        let siblings = Array(models.dropFirst())
+                        if !siblings.isEmpty {
+                            await runConcurrently(siblings) { sibling in
+                                await sibling.warmUp()
                             }
                         }
                     }

@@ -766,10 +766,26 @@ if __name__ == "__main__":
         asyncio.run(serve_ssh(args.attention_socket, attention_scope, device=args.notification_device))
         sys.exit(0)
     if requested == "riptide-acp-mux":
-        from ssh_acp_mux import serve_mux
+        from ssh_acp_mux import serve_mux, validate_ws_mux_url
         auth_keys = args.authorized_keys or (Path.home() / ".ssh" / "authorized_keys")
+        ws_mux_url = None
+        if not args.no_daemon:
+            daemon_cfg = Path("/etc/riptide/acp-daemon.json")
+            try:
+                cfg_info = daemon_cfg.stat()
+                if (cfg_info.st_uid == os.geteuid() and stat.S_ISREG(cfg_info.st_mode)
+                        and not (cfg_info.st_mode & 0o022)):
+                    parsed_cfg = json.loads(daemon_cfg.read_text(encoding="utf-8"))
+                    if isinstance(parsed_cfg, dict):
+                        ws_mux_url = validate_ws_mux_url(parsed_cfg.get("wsMuxUrl"))
+            except (OSError, ValueError):
+                ws_mux_url = None
         try:
-            asyncio.run(serve_mux(auth_keys, daemon_socket=None if args.no_daemon else args.daemon_socket))
+            asyncio.run(serve_mux(
+                auth_keys,
+                daemon_socket=None if args.no_daemon else args.daemon_socket,
+                ws_mux_url=ws_mux_url,
+            ))
         except (OSError, ValueError):
             parser.exit(1, "The multiplexed ACP transport closed.\n")
         sys.exit(0)
