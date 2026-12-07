@@ -1,0 +1,146 @@
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -8,7 +8,8 @@ import hashlib
+ import json
+ import logging
+ import os
+ import re
++import time
+ import uuid
+ 
+ import acp
+@@ -372,24 +373,50 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             self._changed.notify_all()
+         if (previous.get("replay_epoch") != snapshot.get("replay_epoch")
+                 or previous.get("last_sequence", 0) <= snapshot.get("last_sequence", 0)):
+             active = next((row["admission_id"] for row in snapshot.get("pending", [])
+                            if row.get("status") == "started"), None)
+-            await self._publish_riptide_turn(session_id, active)
++            started_at = self._snapshot_turn_started_at(snapshot) if active else None
++            await self._publish_riptide_turn(session_id, active, started_at=started_at)
+             if active and snapshot.get("context_compaction"):
+                 await self._publish_context_compaction(self._editor_id(session_id), snapshot["context_compaction"])
+         await self._project_mode(session_id, self._editor_id(session_id), snapshot.get("info") or {}, client=client)
+ 
+-    async def _publish_riptide_turn(self, session_id, admission):
++    @staticmethod
++    def _snapshot_turn_started_at(snapshot):
++        started = snapshot.get("turn_started_at")
++        if type(started) in (int, float) and 0 < started < 253402300800:
++            return started
++        messages = snapshot.get("messages")
++        if not isinstance(messages, list):
++            return None
++        earliest = None
++        live = sorted((m for m in messages if not m.get("archived")), key=lambda m: m.get("row_id") or 0)
++        for row in reversed(live):
++            role = row.get("role")
++            if role == "assistant":
++                meta = row.get("display_metadata")
++                if (isinstance(meta, dict) and meta.get(ASSISTANT_PROGRESS) is True) or not row.get("content"):
++                    continue
++                break
++            if role == "user":
++                ts = row.get("timestamp")
++                if type(ts) in (int, float) and 0 < ts < 253402300800:
++                    earliest = ts
++        return earliest
++
++    async def _publish_riptide_turn(self, session_id, admission, started_at=None):
+         if not self._riptide_client or self._conn is None:
+             return
+         previous = self._riptide_turns.pop(session_id, None)
+         if admission:
+             self._riptide_turns[session_id] = admission
+         if previous != admission:
+             from acp.schema import SessionInfoUpdate
+             meta = {"app.riptide.turnWorking": bool(admission)}
+             if admission:
+                 meta["app.riptide.steerAdmissionId"] = admission
++                if type(started_at) in (int, float) and 0 < started_at < 253402300800:
++                    meta["app.riptide.turnStartedAt"] = started_at
+             await self._conn.session_update(session_id=self._editor_id(session_id), update=SessionInfoUpdate(
+                 session_update="session_info_update", field_meta=meta))
+ 
+@@ -1212,7 +1222,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         if await self._gap_guard(kind, sid, aid):
+             return
+         if kind == "message.start" and aid:
+-            await self._publish_riptide_turn(sid, aid)
++            started = event.get("started_at")
++            if type(started) not in (int, float) or not (0 < started < 253402300800):
++                started = time.time()
++            await self._publish_riptide_turn(sid, aid, started_at=started)
+             return
+         if kind == "context.compaction":
+             if aid and self._riptide_turns.get(sid) == aid:
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
+ from functools import partial
+ import sqlite3
+ import threading
++import time
+ from types import SimpleNamespace
+ import uuid
+ 
+@@ -416,7 +417,8 @@ class LocalSessionAuthority:
+                                         tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
+                                         transcript_target=target,
+                                         context_compaction=live.event_stream.compaction_for(active_generation),
+-                                        assistant_progress=live.event_stream.assistant_progress_for(active_generation))
++                                        assistant_progress=live.event_stream.assistant_progress_for(active_generation),
++                                        turn_started_at=live.event_stream.turn_started_at_for(active_generation))
+         from gateway.session_viewer_close import cancel_persisted_close
+         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
+         from gateway.session_deferred_pick import reask_on_attach
+@@ -1246,7 +1248,7 @@ class LocalSessionAuthority:
+             with live.event_stream.lock:
+                 live.event_stream.execution = {
+                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],
+-                    'admission_id': row['admission_id']}
++                    'admission_id': row['admission_id'], 'started_at': time.time()}
+                 self.executing[ref.session_id] = row['generation']
+                 from gateway.session_automation import admission_display
+                 live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
+diff --git a/gateway/session_contract.py b/gateway/session_contract.py
+--- a/gateway/session_contract.py
++++ b/gateway/session_contract.py
+@@ -84,6 +84,7 @@ class SubscriptionSnapshot:
+     transcript_target: str | None = None
+     context_compaction: JsonObject | None = None
+     assistant_progress: JsonObject | None = None
++    turn_started_at: float | None = None
+ 
+ 
+ class SessionAuthority(Protocol):
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -780,6 +780,7 @@ class SessionControls:
+                 'prompts': list(snapshot.prompts), 'info': info,
+                 'context_compaction': snapshot.context_compaction,
+                 **({'assistant_progress': snapshot.assistant_progress} if snapshot.assistant_progress else {}),
++                **({'turn_started_at': snapshot.turn_started_at} if snapshot.turn_started_at is not None else {}),
+                 'pending_connection': pending_connection(self.authority, ref.session_id),
+                 # Still-waiting server→client requests: the event ring cannot say "still open".
+                 'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
+diff --git a/gateway/session_events.py b/gateway/session_events.py
+--- a/gateway/session_events.py
++++ b/gateway/session_events.py
+@@ -70,6 +70,13 @@ class SessionEvents:
+                 return None
+             return progress.get('context_compaction')
+ 
++    def turn_started_at_for(self, generation):
++        with self.lock:
++            if generation is None or self.execution.get('execution_generation') != generation:
++                return None
++            started = self.execution.get('started_at')
++            return started if type(started) in (int, float) else None
++
+     def progress_for(self, generation):
+         """``{"tool", "progress_at"}`` for *generation*'s execution: the newest open tool call
+         (absent between tools) and its last frame time; ``{}`` before its first frame."""

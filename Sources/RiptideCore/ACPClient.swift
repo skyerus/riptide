@@ -65,7 +65,7 @@ public enum ACPEvent: Sendable, Equatable {
     case photo(sessionID: String, messageID: String?, role: ChatRole, photo: TranscriptPhoto, timestamp: Date? = nil)
     case assistantProgress(sessionID: String, messageID: String, text: String)
     case agentActivity(sessionID: String)
-    case turnActivity(sessionID: String, working: Bool, steerAdmissionID: String?)
+    case turnActivity(sessionID: String, working: Bool, steerAdmissionID: String?, startedAt: Date? = nil)
     case replyTimedOut(sessionID: String)
     case contextCompaction(sessionID: String, ContextCompaction)
     case tool(sessionID: String, activity: ToolActivity)
@@ -81,7 +81,7 @@ public enum ACPEvent: Sendable, Equatable {
         case .message(let sessionID, _, _, _, _), .photo(let sessionID, _, _, _, _), .assistantProgress(let sessionID, _, _),
              .tool(let sessionID, _), .configOptions(let sessionID, _),
              .context(let sessionID, _), .subscriptionUsage(let sessionID, _, _), .permissionClosed(let sessionID, _), .plan(let sessionID, _),
-             .agentActivity(let sessionID), .turnActivity(let sessionID, _, _), .replyTimedOut(let sessionID),
+             .agentActivity(let sessionID), .turnActivity(let sessionID, _, _, _), .replyTimedOut(let sessionID),
              .contextCompaction(let sessionID, _):
             sessionID
         case .permission(let request):
@@ -898,7 +898,13 @@ public actor ACPClient {
             guard case .boolean(let working)? = metadata?["app.riptide.turnWorking"] else { return nil }
             let admissionID = metadata?["app.riptide.steerAdmissionId"]?.string
                 .flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil }
-            return .turnActivity(sessionID: sessionID, working: working, steerAdmissionID: working ? admissionID : nil)
+            let startedAt = working ? Self.messageTimestamp(metadata?["app.riptide.turnStartedAt"]) : nil
+            return .turnActivity(
+                sessionID: sessionID,
+                working: working,
+                steerAdmissionID: working ? admissionID : nil,
+                startedAt: startedAt
+            )
         case "compaction_update":
             guard let compaction = ContextCompaction(acpCompactionUpdate: update, replaying: replaying) else { return nil }
             return .contextCompaction(sessionID: sessionID, compaction)

@@ -474,7 +474,7 @@ struct ChatTests {
         model.submit("Review the project")
         try await waitUntil { await initial.promptCount == 1 }
         #expect(model.selected.canStop)
-        #expect(model.selected.turnStartedAt != nil)
+        let originalStart = try #require(model.selected.turnStartedAt)
         await first.close()
         try await waitUntil { model.selected.connectionLost }
         #expect(!model.selected.working)
@@ -484,6 +484,7 @@ struct ChatTests {
         #expect(!model.selected.connectionLost)
         #expect(model.selected.working)
         let resumedStart = try #require(model.selected.turnStartedAt)
+        #expect(resumedStart == originalStart)
         #expect(!model.selected.canStop)
         #expect(model.selected.canSteer == supportsSteering)
         #expect(model.workingChats == [target.mainSessionID])
@@ -526,6 +527,69 @@ struct ChatTests {
             #expect(model.workingChats.isEmpty)
             #expect(model.selected.transcript.entries.last?.content == .message(.assistant, "The review is ready."))
         }
+        await second.close()
+    }
+
+    @Test func reconnectUsesServerTurnStartedAtEvenOnColdStart() async throws {
+        let target = AgentTarget.demos[1]
+        let expectedStart = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970) - 95)
+        let transport = TurnActivityTransport(
+            sessionID: target.mainSessionID,
+            reopened: true,
+            supportsSteering: true,
+            turnStartedAt: expectedStart
+        )
+        let client = ACPClient(transport: transport)
+        let model = AgentChatModel(target: target, connect: { client })
+
+        await model.showMain()
+        #expect(model.selected.working)
+        let restored = try #require(model.selected.turnStartedAt)
+        #expect(abs(restored.timeIntervalSince(expectedStart)) < 0.001)
+        await client.close()
+    }
+
+    @Test func coldStartFallsBackToUnansweredUserPromptTimestampWhenServerOmitsTurnStart() async throws {
+        let target = AgentTarget.demos[1]
+        let promptTimestamp = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970) - 42)
+        let transport = TurnActivityTransport(
+            sessionID: target.mainSessionID,
+            reopened: true,
+            supportsSteering: true,
+            userMessageTimestamp: promptTimestamp
+        )
+        let client = ACPClient(transport: transport)
+        let model = AgentChatModel(target: target, connect: { client })
+
+        await model.showMain()
+        #expect(model.selected.working)
+        let restored = try #require(model.selected.turnStartedAt)
+        #expect(abs(restored.timeIntervalSince(promptTimestamp)) < 0.001)
+        await client.close()
+    }
+
+    @Test func prepareForHostReconnectMarksReconnectingAndPreservesTurnStart() async throws {
+        let target = AgentTarget.demos[1]
+        let initial = TurnActivityTransport(sessionID: target.mainSessionID, reopened: false)
+        let resumed = TurnActivityTransport(sessionID: target.mainSessionID, reopened: true, supportsSteering: true)
+        let first = ACPClient(transport: initial)
+        let second = ACPClient(transport: resumed)
+        let clients = Mutex([first, second])
+        let model = AgentChatModel(target: target, connect: { clients.withLock { $0.removeFirst() } })
+
+        await model.showMain()
+        model.submit("Review the project")
+        try await waitUntil { await initial.promptCount == 1 }
+        let originalStart = try #require(model.selected.turnStartedAt)
+
+        model.prepareForHostReconnect()
+        #expect(model.connectionPhase.isConnectingOrReconnecting)
+        #expect(model.selected.turnStartedAt == nil)
+
+        await model.warmUp()
+        #expect(model.connectionPhase == .connected)
+        #expect(model.selected.working)
+        #expect(model.selected.turnStartedAt == originalStart)
         await second.close()
     }
 
@@ -767,18 +831,29 @@ private actor TurnActivityTransport: ACPTransport {
     private let reopened: Bool
     private let supportsSteering: Bool
     private let loadProgress: LoadProgress?
+    private let turnStartedAt: Date?
+    private let userMessageTimestamp: Date?
     private var rejectsSteer = false
     private var confirmsSteerRejection = false
     private(set) var promptCount = 0
     private(set) var cancelCount = 0
     private(set) var steers: [String] = []
 
-    init(sessionID: String, reopened: Bool, supportsSteering: Bool = false, loadProgress: LoadProgress? = nil) {
+    init(
+        sessionID: String,
+        reopened: Bool,
+        supportsSteering: Bool = false,
+        loadProgress: LoadProgress? = nil,
+        turnStartedAt: Date? = nil,
+        userMessageTimestamp: Date? = nil
+    ) {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.sessionID = sessionID
         self.reopened = reopened
         self.supportsSteering = supportsSteering
         self.loadProgress = loadProgress
+        self.turnStartedAt = turnStartedAt
+        self.userMessageTimestamp = userMessageTimestamp
     }
 
     func send(_ data: Data) async throws {
@@ -791,8 +866,17 @@ private actor TurnActivityTransport: ACPTransport {
             ]))
         case "session/load":
             if reopened {
-                try update(["sessionUpdate": "user_message_chunk", "messageId": "prompt",
-                            "content": ["type": "text", "text": "Review the project"]])
+                var userUpdate: [String: JSON] = [
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "prompt",
+                    "content": ["type": "text", "text": "Review the project"]
+                ]
+                if let userMessageTimestamp {
+                    userUpdate["_meta"] = [
+                        "app.riptide.messageTimestamp": .number(userMessageTimestamp.timeIntervalSince1970)
+                    ]
+                }
+                try update(.object(userUpdate))
                 try reportActivity(true)
                 if let loadProgress {
                     try update(["sessionUpdate": "agent_message_chunk", "messageId": "progress",
@@ -847,6 +931,9 @@ private actor TurnActivityTransport: ACPTransport {
     private func reportActivity(_ working: Bool) throws {
         var metadata: [String: JSON] = ["app.riptide.turnWorking": .boolean(working)]
         if working, supportsSteering { metadata["app.riptide.steerAdmissionId"] = "active-reply" }
+        if working, let turnStartedAt {
+            metadata["app.riptide.turnStartedAt"] = .number(turnStartedAt.timeIntervalSince1970)
+        }
         try update(["sessionUpdate": "session_info_update", "_meta": .object(metadata)])
     }
 

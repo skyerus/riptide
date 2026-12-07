@@ -26,7 +26,8 @@ import time
 DEFAULT_SOCKET = Path("/run/riptide-acp/daemon.sock")
 MAX_FRAME = 2 * 1024 * 1024
 RESUME_CACHE_TTL_SECONDS = 7200.0
-REPLENISH_DELAY_SECONDS = 8.0
+REPLENISH_DELAY_SECONDS = 2.0
+UNPARKABLE_REPLENISH_DELAY_SECONDS = 0.5
 IDLE_RECYCLE_SECONDS = 7200.0
 
 _PREWARM_CLIENT_CAPABILITIES = {
@@ -654,7 +655,7 @@ class ACPDaemon:
         if self._stopping or not worker.can_park():
             await worker.close()
             if not self._stopping and (self.allowlist is None or worker.key in self.allowlist):
-                self._schedule_replenish(worker.key, delay=self.replenish_delay)
+                self._schedule_replenish(worker.key, delay=min(self.replenish_delay, UNPARKABLE_REPLENISH_DELAY_SECONDS))
             return
         existing = self.pool.get(worker.key)
         if existing is not None and existing is not worker:
@@ -673,14 +674,21 @@ class ACPDaemon:
         cache_key = (talk_config, screen_home, tuple(command))
         if cache_key in self._audio_caps_cache:
             return self._audio_caps_cache[cache_key]
-        if self._audio_probe_fn is not None:
-            result = await asyncio.to_thread(self._audio_probe_fn, talk_config, screen_home, list(command))
-        else:
-            from ssh_acp import antigravity_audio_capabilities, antigravity_gateway
-            def _probe():
-                route = antigravity_gateway(talk_config, screen_home, list(command))
-                return antigravity_audio_capabilities(route)
-            result = await asyncio.to_thread(_probe)
+        try:
+            if self._audio_probe_fn is not None:
+                result = await asyncio.to_thread(self._audio_probe_fn, talk_config, screen_home, list(command))
+            else:
+                from ssh_acp import antigravity_audio_capabilities, antigravity_gateway
+                def _probe():
+                    route = antigravity_gateway(
+                        Path(talk_config),
+                        Path(screen_home) if screen_home else None,
+                        list(command),
+                    )
+                    return antigravity_audio_capabilities(route)
+                result = await asyncio.to_thread(_probe)
+        except Exception:
+            return None
         self._audio_caps_cache[cache_key] = result
         return result
 
@@ -783,6 +791,12 @@ class ACPDaemon:
         # Pre-warm configured profiles one at a time via _replenish_sem so startup stays smooth.
         for index, key in enumerate(self.profiles):
             self._schedule_replenish(key, delay=0.1 * index)
+            meta = self.profile_meta.get(key) or {}
+            talk_config = meta.get("talk_config")
+            if isinstance(talk_config, str) and talk_config:
+                asyncio.create_task(self._resolve_audio_capabilities(
+                    talk_config, meta.get("screen_home"), key[1]
+                ))
             meta = self.profile_meta.get(key) or {}
             talk_config = meta.get("talk_config")
             if talk_config:

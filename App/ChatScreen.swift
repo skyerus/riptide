@@ -226,7 +226,8 @@ struct ChatScreen: View {
     }
 
     private var disconnectedChat: WorkspaceChatID? {
-        guard scenePhase == .active, !landing, !couldNotOpen, isSelected, chatState.connectionLost else { return nil }
+        guard scenePhase == .active, !landing, !couldNotOpen, isSelected, chatState.connectionLost,
+              !chatState.loading, !model.connectionPhase.isConnectingOrReconnecting else { return nil }
         return chatKey
     }
 
