@@ -12,6 +12,7 @@ HOST = Path(__file__).resolve().parents[1]
 PIN = "8fc0374447313e276f6b9a2764bfc750190c966a"
 PATCH = HOST / "compat" / "hermes-execution-runtime-acp.patch"
 CODEX_MCP_PATCH = HOST / "compat" / "hermes-codex-profile-mcp.patch"
+CRON_RUNTIME_PATCH = HOST / "compat" / "hermes-cron-execution-runtime.patch"
 TIMESTAMPS_PATCH = HOST / "compat" / "hermes-acp-message-timestamps.patch"
 VOICE_PATCH = HOST / "compat" / "hermes-owned-codex-call.patch"
 MODULES = HOST / "hermes-runtime"
@@ -37,7 +38,8 @@ def install(source, releases, owned_codex_voice=False):
         if out.exists() and out.read_bytes() != data:
             raise ValueError("The staged release has different module contents.")
         out.write_bytes(data)
-    patches = (PATCH, CODEX_MCP_PATCH, TIMESTAMPS_PATCH, VOICE_PATCH) if owned_codex_voice else (PATCH, CODEX_MCP_PATCH, TIMESTAMPS_PATCH)
+    base_patches = (PATCH, CODEX_MCP_PATCH, CRON_RUNTIME_PATCH, TIMESTAMPS_PATCH)
+    patches = (*base_patches, VOICE_PATCH) if owned_codex_voice else base_patches
     pending = []
     for patch in patches:
         staged_patch = release / patch.name

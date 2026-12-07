@@ -1,0 +1,13 @@
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -1943,7 +1943,9 @@ def _run_agent_with_watchdog(
+     _awake_idle = AwakeIdleMeter()
+     _cron_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+     # Carry scheduler-scoped ContextVar state (e.g. env passthrough) into the worker thread.
+-    _cron_context = contextvars.copy_context()
++    from agent.riptide_execution.owner import cron_execution_scope
++    with cron_execution_scope(job, agent):
++        _cron_context = contextvars.copy_context()
+     _cron_future = _cron_pool.submit(
+         _cron_context.run, agent.run_conversation, prompt, task_id=task_id)
+     if worker_state is not None:

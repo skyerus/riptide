@@ -1091,6 +1091,85 @@ while True:
                 srv.shutdown()
                 srv.server_close()
 
+    def test_cron_execution_scope_follows_origin_chat_backend_switch(self):
+        import contextvars
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profiles" / "skye-digital-ltd-accountant"
+            workdir = profile / "workspace" / "agents"
+            workdir.mkdir(parents=True)
+            cfg = root / "hermes-execution-runtime.json"
+            cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+            os.chmod(cfg, 0o600)
+
+            (profile / "config.yaml").write_text(
+                "mcp_servers:\n"
+                "  agent-signet:\n"
+                "    command: /usr/bin/python3\n"
+                "    args: [/opt/agent-signet/adapters/codemode_bridge.py]\n"
+                "    env:\n"
+                "      SIGNET_URL: http://127.0.0.1:8787\n"
+                "      SIGNET_TOKEN_CREDENTIAL: signet-skye-digital-ltd-accountant\n",
+                encoding="utf-8",
+            )
+
+            origin_id = "local-skye-main"
+            db = profile / "state.db"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
+            con.execute(
+                "INSERT INTO state_meta (key, value) VALUES (?, ?)",
+                (f"riptide.execution_runtime.v1:{origin_id}", owner.ACP),
+            )
+            con.execute(
+                "INSERT INTO state_meta (key, value) VALUES (?, ?)",
+                (f"riptide.antigravity_models.v1:{origin_id}", json.dumps({"model": "gemini-4-neon", "thought_level": "high"})),
+            )
+            con.commit()
+            con.close()
+
+            job = {
+                "id": "848fa4709662",
+                "origin": {"platform": "local", "chat_id": origin_id},
+                "workdir": str(workdir),
+                "model": None,
+                "provider": None,
+            }
+            agent = SimpleNamespace(session_id="cron-run-123", session_cwd=str(workdir))
+
+            with patch.object(owner, "CONFIG", cfg):
+                # 1. Origin switched to Antigravity -> cron inherits Antigravity + model settings + Signet MCP
+                with owner.cron_execution_scope(job, agent, profile_home=profile):
+                    copied = contextvars.copy_context()
+                self.assertIsNone(owner.CURRENT.get())
+                selected = copied.run(owner.CURRENT.get)
+                self.assertIsNotNone(selected)
+                sel_cwd, sel_cfg = selected
+                self.assertEqual(sel_cwd, str(workdir))
+                self.assertEqual(sel_cfg["settings"], {"model": "gemini-4-neon", "thought_level": "high"})
+                self.assertIsNone(sel_cfg["hermes_session_id"])
+                self.assertEqual(sel_cfg["signet_session_id"], "cron-run-123")
+                self.assertEqual(sel_cfg["profile_home"], str(profile))
+                self.assertEqual([s["name"] for s in sel_cfg["mcp_servers"]], ["agent-signet"])
+
+                # 2. Explicit per-job model pin overrides origin chat's Antigravity selection
+                pinned_job = {**job, "model": "gpt-6.2-sol"}
+                with owner.cron_execution_scope(pinned_job, agent, profile_home=profile):
+                    self.assertIsNone(owner.CURRENT.get())
+
+                # 3. Switching origin chat back to Codex -> cron falls back to Codex (CURRENT is None)
+                con = sqlite3.connect(str(db))
+                con.execute(
+                    "UPDATE state_meta SET value = ? WHERE key = ?",
+                    (owner.CODEX, f"riptide.execution_runtime.v1:{origin_id}"),
+                )
+                con.commit()
+                con.close()
+                with owner.cron_execution_scope(job, agent, profile_home=profile):
+                    self.assertIsNone(owner.CURRENT.get())
+
 
 if __name__ == "__main__":
     unittest.main()

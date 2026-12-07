@@ -421,8 +421,10 @@ def run_selected_turn(agent, state):
         extra_env = _browser_signet_env(mcp_servers, profile_home=profile_home)
         if profile_home:
             hydrate_signet_turn_context(
-                agent, state.messages, state.api_message,
-                home=Path(profile_home), session_id=hermes_session_id,
+                agent, state.messages,
+                getattr(state, "user_message", None) or getattr(state, "api_message", None),
+                home=Path(profile_home),
+                session_id=config.get("signet_session_id") or hermes_session_id,
             )
         acp_kwargs = {"activity": touch, "skip_permissions": bypass}
         if extra_env:
