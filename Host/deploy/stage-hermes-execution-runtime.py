@@ -37,65 +37,57 @@ def _patch_targets(patch_path):
 
 
 def _resolve_pending_patches(source, staged_patches):
-    """Determine which staged patches still need to be applied, handling stacked edits cleanly."""
-    # Fast path: if every patch either reverses cleanly or applies cleanly without ambiguity.
-    pending = []
-    ambiguous = []
-    for patch in staged_patches:
-        if git(source, "apply", "--reverse", "--check", patch, check=False).returncode == 0:
-            continue
-        if git(source, "apply", "--check", patch, check=False).returncode == 0:
-            pending.append(patch)
-        else:
-            ambiguous.append(patch)
-    if not ambiguous:
-        return pending
+    """Determine which staged patches still need to be applied, handling stacked edits cleanly.
 
-    # Stacked-patch verification: only replay files touched by ambiguous patches (where a later
-    # patch modified lines touched by an earlier patch, so single-patch `--reverse --check` fails).
-    ambiguous_files = {rel for patch in ambiguous for rel in _patch_targets(patch)}
-    by_file = {}
+    Copies only the files touched by `staged_patches` into a temporary directory and peels off
+    already-applied patches in reverse order (`git apply --reverse`) until no more peel cleanly.
+    Any remaining patches are then verified to apply cleanly in forward order onto `source`.
+    """
+    targets = set()
     for patch in staged_patches:
-        for rel in _patch_targets(patch):
-            if rel in ambiguous_files:
-                by_file.setdefault(rel, []).append(patch)
+        targets.update(_patch_targets(patch))
 
-    resolved_applied = set(p for p in staged_patches if p not in pending and p not in ambiguous)
-    resolved_needed = set(pending)
+    applied = set()
     with tempfile.TemporaryDirectory(prefix="riptide-patch-verify-") as tmp:
         scratch = Path(tmp)
-        for rel, file_patches in by_file.items():
-            current = (source / rel).read_bytes() if (source / rel).exists() else None
-            base_proc = git(source, "show", f"{PIN}:{rel}", check=False)
-            scratch_file = scratch / rel
-            scratch_file.parent.mkdir(parents=True, exist_ok=True)
-            if base_proc.returncode == 0:
-                scratch_file.write_bytes(base_proc.stdout.encode("utf-8"))
-            elif scratch_file.exists():
-                scratch_file.unlink()
-            matched_idx = 0 if (scratch_file.exists() and scratch_file.read_bytes() == current) else None
-            for idx, patch in enumerate(file_patches, start=1):
+        for rel in targets:
+            src_file = source / rel
+            if src_file.exists():
+                dst_file = scratch / rel
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+        progress = True
+        while progress:
+            progress = False
+            for patch in reversed(staged_patches):
+                if patch in applied:
+                    continue
                 res = subprocess.run(
-                    ["git", "apply", "--include", rel, str(patch)],
+                    ["git", "apply", "--reverse", str(patch)],
+                    cwd=scratch, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                if res.returncode == 0:
+                    applied.add(patch)
+                    progress = True
+
+    pending = [patch for patch in staged_patches if patch not in applied]
+    if pending:
+        with tempfile.TemporaryDirectory(prefix="riptide-patch-check-") as tmp:
+            scratch = Path(tmp)
+            for rel in targets:
+                src_file = source / rel
+                if src_file.exists():
+                    dst_file = scratch / rel
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, dst_file)
+            for patch in pending:
+                res = subprocess.run(
+                    ["git", "apply", str(patch)],
                     cwd=scratch, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 if res.returncode != 0:
-                    raise ValueError(f"Compat patch {patch.name} failed to apply to {rel}: {res.stderr.strip()}")
-                if scratch_file.exists() and scratch_file.read_bytes() == current:
-                    matched_idx = idx
-            if matched_idx is None:
-                raise ValueError(f"Hermes checkout file {rel} does not match any known patch state.")
-            for p in file_patches[:matched_idx]:
-                if p in ambiguous:
-                    resolved_applied.add(p)
-            for p in file_patches[matched_idx:]:
-                if p in ambiguous:
-                    resolved_needed.add(p)
-
-    unresolved = [p for p in ambiguous if p not in resolved_applied and p not in resolved_needed]
-    if unresolved or (resolved_applied & resolved_needed):
-        raise ValueError(f"Inconsistent Hermes patch state for {[p.name for p in unresolved or (resolved_applied & resolved_needed)]}.")
-    return [patch for patch in staged_patches if patch in resolved_needed]
+                    raise ValueError(f"Compat patch {patch.name} does not apply cleanly: {res.stderr.strip()}")
+    return pending
 
 
 def install(source, releases, owned_codex_voice=False):
