@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from hermes_browser_mcp import HANDOFF, Chrome, connector, tool_result
+from hermes_browser_mcp import HANDOFF, Chrome, SignetBrowserClient, connector, tool_result
 from hermes_chrome_profile import SHARED_BROWSER, browser_route
 
 
@@ -271,6 +271,94 @@ class ChromeComputerUseTests(unittest.TestCase):
         reply = chrome.call("chrome_input", {"action": "click", "coordinate": [100, 200]}, None)
         self.assertIn("not approved by Agent Signet", reply["error"])
         self.native.handle_computer_use.assert_not_called()
+
+    def test_signet_client_refreshes_observe_on_screen_unchanged_dedup_capture(self):
+        client = SignetBrowserClient("http://127.0.0.1:8787", None, "/root/.hermes/profiles/sable-house")
+        posted = []
+
+        def fake_post(path, payload, timeout=10):
+            posted.append((path, payload))
+            if path == "/v1/browser/observe":
+                return {"ok": True, "capture_sha256": "sha-dedup-abc"}
+            if path == "/v1/browser/verify-lease":
+                return {"valid": payload.get("capture_sha256") == "sha-dedup-abc"}
+            return {}
+
+        client._post = fake_post
+        chrome = Chrome("/profile", self.lease, Mock(), None, self.native,
+                        codex_reviewed_input=False, signet_reviewed_input=True, signet_client=client)
+        chrome.window = Mock(return_value=(":20", 33, 123))
+
+        # 1. First capture returns multimodal image
+        self.native.handle_computer_use.return_value = {
+            "_multimodal": True,
+            "content": [
+                {"type": "text", "text": "Who's using Chrome?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ],
+        }
+        chrome.call("computer_use", {"action": "capture", "mode": "som"}, None)
+        self.assertEqual(chrome.captured_sha256, "sha-dedup-abc")
+
+        # 2. Failed click clears captured state without changing the screen
+        client._post = lambda path, payload, timeout=10: {"valid": False} if path == "/v1/browser/verify-lease" else fake_post(path, payload, timeout)
+        blocked = chrome.call("chrome_input", {"action": "click", "coordinate": [328, 570]}, None)
+        self.assertIn("not approved by Agent Signet", blocked["error"])
+        self.assertEqual(chrome.captured_sha256, "")
+
+        # 3. Second capture on identical screen is deduplicated by Hermes (screen_unchanged=True, no image)
+        client._post = fake_post
+        self.native.handle_computer_use.return_value = json.dumps({
+            "mode": "vision",
+            "screen_unchanged": True,
+            "summary": "screen unchanged",
+        })
+        chrome.call("computer_use", {"action": "capture", "mode": "vision"}, None)
+        self.assertEqual(chrome.captured_sha256, "sha-dedup-abc")
+        observe_calls = [p for path, p in posted if path == "/v1/browser/observe"]
+        self.assertEqual(len(observe_calls), 2)
+        self.assertEqual(observe_calls[0]["screenshot_b64"], "iVBORw0KGgo=")
+        self.assertEqual(observe_calls[1]["screenshot_b64"], "iVBORw0KGgo=")
+
+        # 4. Subsequent approved click verifies lease with the refreshed sha256
+        self.native.handle_computer_use.return_value = '{"ok":true}'
+        reply = chrome.call("chrome_input", {"action": "click", "coordinate": [333, 427]}, None)
+        self.assertTrue(reply["ok"])
+
+    def test_signet_client_reads_screenshot_path_when_no_cached_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "frame.png"
+            png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            client = SignetBrowserClient("http://127.0.0.1:8787", None, "/profile")
+            posted = []
+            client._post = lambda path, payload, timeout=10: (posted.append((path, payload)) or {"capture_sha256": "sha-file"})
+            sha = client.observe_capture({"screen_unchanged": True, "screenshot_path": str(png)})
+            self.assertEqual(sha, "sha-file")
+            self.assertEqual(len(posted), 1)
+            self.assertEqual(posted[0][1]["screenshot_mime"], "image/png")
+            self.assertTrue(client.has_cached_screenshot())
+
+    def test_chrome_resets_dedup_if_screen_unchanged_without_cached_screenshot(self):
+        client = SignetBrowserClient("http://127.0.0.1:8787", None, "/profile")
+        client._post = lambda path, payload, timeout=10: {"capture_sha256": "sha-recaptured"}
+        self.native.handle_computer_use.side_effect = [
+            json.dumps({"mode": "som", "screen_unchanged": True}),
+            {
+                "_multimodal": True,
+                "content": [
+                    {"type": "text", "text": "Chrome"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                ],
+            },
+        ]
+        chrome = Chrome("/profile", self.lease, Mock(), None, self.native,
+                        codex_reviewed_input=False, signet_reviewed_input=True, signet_client=client)
+        chrome.window = Mock(return_value=(":20", 33, 123))
+
+        chrome.call("computer_use", {"action": "capture", "mode": "som"}, None)
+        self.native.reset_screenshot_dedup.assert_called_once_with("riptide_hermes_browser")
+        self.assertEqual(self.native.handle_computer_use.call_count, 2)
+        self.assertEqual(chrome.captured_sha256, "sha-recaptured")
 
     def test_connector_auto_enables_signet_reviewed_input_when_token_exists(self):
         with tempfile.TemporaryDirectory() as tmp:

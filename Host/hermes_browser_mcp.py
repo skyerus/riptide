@@ -1,6 +1,7 @@
 """Give a paired Codex App Server chat access to Chrome through Hermes computer use."""
 
 import argparse
+import base64
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from importlib import import_module
 import json
@@ -174,12 +175,23 @@ class HumanControl(ScreenError):
 
 
 class SignetBrowserClient:
-    """Thin trusted adapter pushing captures to Agent Signet and verifying 15s action leases."""
+    """Thin trusted adapter pushing captures to Agent Signet and verifying action leases."""
+
+    _MIME_BY_SUFFIX = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
 
     def __init__(self, base_url, token_file, scope_key):
         self.base_url = str(base_url).rstrip("/")
         self.token_file = Path(token_file) if token_file else None
         self.scope_key = str(scope_key)
+        self._last_screenshot = None  # (screenshot_b64, screenshot_mime)
+
+    def has_cached_screenshot(self):
+        return self._last_screenshot is not None
 
     def _token(self):
         tok = os.environ.get("SIGNET_TOKEN", "").strip()
@@ -211,7 +223,7 @@ class SignetBrowserClient:
             return self.token_file.read_text("utf-8").strip()
         return ""
 
-    def _post(self, path, payload, timeout=5):
+    def _post(self, path, payload, timeout=10):
         token = self._token()
         if not token:
             return None
@@ -224,18 +236,45 @@ class SignetBrowserClient:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def _screenshot_from_path(self, path_value):
+        if not isinstance(path_value, str) or not path_value.strip():
+            return "", ""
+        path = Path(path_value.strip())
+        if not path.is_file():
+            return "", ""
+        mime = self._MIME_BY_SUFFIX.get(path.suffix.lower())
+        if not mime:
+            return "", ""
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return "", ""
+        if not raw:
+            return "", ""
+        return base64.b64encode(raw).decode("ascii"), mime
+
+    def _extract_screenshot(self, result):
+        if isinstance(result, ToolContent):
+            for block in result.content:
+                if isinstance(block, dict) and block.get("type") == "image" and block.get("data"):
+                    return str(block["data"]), str(block.get("mimeType") or "image/png")
+            return "", ""
+        if isinstance(result, dict):
+            # Hermes computer_use deduplicates byte-identical consecutive frames by returning
+            # {"screen_unchanged": True, ...} without an image block. Reuse the exact cached frame
+            # (or screenshot_path if provided) so Agent Signet refreshes its TTL and capture_sha256.
+            if result.get("screen_unchanged") is True and self._last_screenshot is not None:
+                return self._last_screenshot
+            b64, mime = self._screenshot_from_path(result.get("screenshot_path"))
+            if b64:
+                return b64, mime
+        return "", ""
+
     def observe_capture(self, result):
-        if not isinstance(result, ToolContent):
-            return ""
-        screenshot_b64 = ""
-        screenshot_mime = "image/png"
-        for block in result.content:
-            if isinstance(block, dict) and block.get("type") == "image" and block.get("data"):
-                screenshot_b64 = str(block["data"])
-                screenshot_mime = str(block.get("mimeType") or "image/png")
-                break
+        screenshot_b64, screenshot_mime = self._extract_screenshot(result)
         if not screenshot_b64:
             return ""
+        self._last_screenshot = (screenshot_b64, screenshot_mime)
         try:
             resp = self._post(
                 "/v1/browser/observe",
@@ -245,10 +284,11 @@ class SignetBrowserClient:
                     "screenshot_b64": screenshot_b64,
                     "screenshot_mime": screenshot_mime,
                 },
-                timeout=5,
+                timeout=10,
             )
             return str((resp or {}).get("capture_sha256") or "")
-        except Exception:
+        except Exception as exc:
+            print(f"signet browser observe failed: {exc}", file=sys.stderr)
             return ""
 
     def verify_lease(self, tool_name, tool_args, capture_sha256):
@@ -260,10 +300,11 @@ class SignetBrowserClient:
                     "tool_args": tool_args,
                     "capture_sha256": capture_sha256,
                 },
-                timeout=5,
+                timeout=10,
             )
             return bool(resp and resp.get("valid") is True)
-        except Exception:
+        except Exception as exc:
+            print(f"signet browser verify-lease failed: {exc}", file=sys.stderr)
             return False
 
 
@@ -426,6 +467,18 @@ class Chrome:
                 # keep foreground delivery on this profile's active browser.
                 payload["delivery_mode"] = "foreground"
             result = tool_result(self.native.handle_computer_use(payload, session_id=SERVER))
+            if (
+                capture
+                and self.signet_client is not None
+                and isinstance(result, dict)
+                and result.get("screen_unchanged") is True
+                and not (callable(getattr(self.signet_client, "has_cached_screenshot", None))
+                         and self.signet_client.has_cached_screenshot())
+                and not result.get("screenshot_path")
+                and callable(getattr(self.native, "reset_screenshot_dedup", None))
+            ):
+                self.native.reset_screenshot_dedup(SERVER)
+                result = tool_result(self.native.handle_computer_use(payload, session_id=SERVER))
         finally:
             self.native.set_approval_callback(None)
         if self.epoch() != epoch:
