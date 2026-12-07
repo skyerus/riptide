@@ -94,6 +94,9 @@ struct WorkspaceNavigation: View {
         .onChange(of: workspace.acpCompletions) {
             notify(workspace.handleACPCompletions(workspace.acpCompletions))
         }
+        .onChange(of: workspace.acpActivitySignal, initial: true) {
+            workspace.syncACPActivity()
+        }
         .onChange(of: workspace.path.isEmpty) {
             if workspace.path.isEmpty, let chat = workspace.visibleChat { workspace.leave(chat) }
         }

@@ -107,8 +107,23 @@ public struct Transcript: Equatable, Sendable {
         lastMessage(includingProgress: true)?.id
     }
 
+    fileprivate struct LatestAssistantReply: Equatable, Sendable {
+        let key: String
+        let preview: String
+        let timestamp: Date?
+    }
+
     fileprivate var latestAssistantText: String? {
         lastMessage(includingProgress: false)?.assistantSummary
+    }
+
+    fileprivate var latestAssistantReply: LatestAssistantReply? {
+        guard let last = entries.last(where: { $0.isConversationMessage }),
+              let summary = last.assistantSummary,
+              let preview = WorkspaceAttention.preview(summary) else {
+            return nil
+        }
+        return LatestAssistantReply(key: last.messageID ?? preview, preview: preview, timestamp: last.timestamp)
     }
 
     fileprivate var latestConversationPreview: String? {
@@ -496,7 +511,7 @@ public final class AgentChatModel {
     @ObservationIgnored private var idleTask: Task<Void, Never>?
     @ObservationIgnored private var historyCache: ChatHistoryCache?
     @ObservationIgnored private var snapshotCache: WorkspaceSnapshotCache?
-    @ObservationIgnored private var cachedSessionMetadata: [String: CachedSessionSummary] = [:]
+    private var cachedSessionMetadata: [String: CachedSessionSummary] = [:]
     @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
     @ObservationIgnored private var liveEventsDuringLoad: [String: [ACPEvent]] = [:]
     @ObservationIgnored private var openings: [String: Task<Void, Never>] = [:]
@@ -695,9 +710,18 @@ public final class AgentChatModel {
 
     public func lastActivityDate(for sessionID: String) -> Date? {
         let liveDate = chats[sessionID]?.availableHistory.latestActivityTimestamp
+        let sessionDate = sessions.first(where: { $0.id == sessionID })?.updatedAt
         let replyDate = completedReplies[sessionID]?.date
-        let cachedDate = cachedSessionMetadata[sessionID]?.lastActivityAt
-        return [liveDate, replyDate, cachedDate].compactMap(\.self).max()
+        if let authoritative = [liveDate, sessionDate, replyDate].compactMap(\.self).max() {
+            return authoritative
+        }
+        return cachedSessionMetadata[sessionID]?.lastActivityAt
+    }
+
+    public func latestAssistantReplyInfo(for sessionID: String) -> (key: String, preview: String, date: Date?)? {
+        guard let reply = chats[sessionID]?.availableHistory.latestAssistantReply else { return nil }
+        let date = reply.timestamp ?? lastActivityDate(for: sessionID)
+        return (key: reply.key, preview: reply.preview, date: date)
     }
 
     public func setSceneActive(_ active: Bool) {
@@ -944,9 +968,21 @@ public final class AgentChatModel {
         }
         let history = chats[sessionID]?.availableHistory ?? Transcript()
         guard complete || (!history.entries.isEmpty && !history.containsReplyPreview(text)) else { return }
-        var entry = ChatEntry(content: .message(.assistant, text))
+        var entry = ChatEntry(content: .message(.assistant, text), timestamp: receivedAt)
         if let previous, previous.date == receivedAt { entry.id = previous.entry.id }
         chats[sessionID, default: ChatState()].notificationReply = (receivedAt, entry, complete)
+        let existing = cachedSessionMetadata[sessionID]
+        let session = sessions.first { $0.id == sessionID }
+        let title = session?.title
+            ?? (sessionID == target.mainSessionID ? "Main Chat" : existing?.title ?? "Untitled chat")
+        cachedSessionMetadata[sessionID] = CachedSessionSummary(
+            id: sessionID,
+            title: title,
+            cwd: session?.cwd ?? existing?.cwd ?? target.cwd,
+            nativeSessionKey: session?.nativeSessionKey ?? existing?.nativeSessionKey,
+            lastActivityAt: max(receivedAt, existing?.lastActivityAt ?? .distantPast),
+            lastMessagePreview: WorkspaceAttention.preview(text) ?? existing?.lastMessagePreview
+        )
     }
 
     public func open(_ sessionID: String) async {
@@ -1056,14 +1092,16 @@ public final class AgentChatModel {
             ?? (sessionID == target.mainSessionID ? "Main Chat" : existing?.title ?? "Untitled chat")
         let cwd = session?.cwd ?? existing?.cwd ?? target.cwd
         let nativeKey = session?.nativeSessionKey ?? existing?.nativeSessionKey
-        let activityDate = [
-            transcript.latestActivityTimestamp,
-            completedReplies[sessionID]?.date,
-            existing?.lastActivityAt
-        ].compactMap(\.self).max() ?? savedAt
         let preview = transcript.latestConversationPreview
             ?? completedReplies[sessionID]?.preview
             ?? existing?.lastMessagePreview
+        let previewChanged = preview != nil && existing?.lastMessagePreview != nil && preview != existing?.lastMessagePreview
+        let serverDate = [
+            transcript.latestActivityTimestamp,
+            session?.updatedAt,
+            completedReplies[sessionID]?.date
+        ].compactMap(\.self).max()
+        let activityDate = serverDate ?? (previewChanged ? savedAt : existing?.lastActivityAt) ?? savedAt
         cachedSessionMetadata[sessionID] = CachedSessionSummary(
             id: sessionID,
             title: title,
@@ -1079,11 +1117,12 @@ public final class AgentChatModel {
         let cachedSessions: [CachedSessionSummary] = sessions.map { session in
             let existing = cachedSessionMetadata[session.id]
             let liveChat = chats[session.id]
-            let activityDate = [
+            let serverDate = [
                 liveChat?.availableHistory.latestActivityTimestamp,
-                completedReplies[session.id]?.date,
-                existing?.lastActivityAt
+                session.updatedAt,
+                completedReplies[session.id]?.date
             ].compactMap(\.self).max()
+            let activityDate = serverDate ?? existing?.lastActivityAt
             let preview = liveChat?.availableHistory.latestConversationPreview
                 ?? completedReplies[session.id]?.preview
                 ?? existing?.lastMessagePreview
@@ -1825,6 +1864,13 @@ public final class AgentChatModel {
         case .turnActivity(_, let working, _):
             recordWorkingState(sessionID)
             if !working {
+                if prompts[sessionID] == nil,
+                   let reply = chats[sessionID]?.transcript.latestAssistantReply {
+                    let replyDate = reply.timestamp ?? .now
+                    if completedReplies[sessionID]?.preview != reply.preview || completedReplies[sessionID]?.date != replyDate {
+                        completedReplies[sessionID] = CompletedReply(date: replyDate, preview: reply.preview)
+                    }
+                }
                 lastSyncedAt = .now
                 persistTranscriptSnapshot(for: sessionID)
                 persistShellSnapshot()
@@ -1853,6 +1899,9 @@ public final class AgentChatModel {
         lastSyncedAt = .now
         var chat = chats[opened.id] ?? ChatState()
         let previous = chat.availableHistory
+        let previousReply = previous.latestAssistantReply
+        let previousHadHistory = !previous.entries.isEmpty
+        let previousCachedPreview = cachedSessionMetadata[opened.id]?.lastMessagePreview
         chat.transcript = Transcript()
         chat.provisionalTranscript = nil
         chat.replyTimedOut = false
@@ -1883,6 +1932,20 @@ public final class AgentChatModel {
         recordApprovalState(opened.id)
         for event in liveEventsDuringLoad.removeValue(forKey: opened.id) ?? [] { receiveLive(event) }
         chats[opened.id]?.loading = false
+        if let newReply = chats[opened.id]?.transcript.latestAssistantReply {
+            let changedFromTranscript = previousHadHistory
+                && previousReply?.key != newReply.key
+                && previousReply?.preview != newReply.preview
+            let changedFromCachedPreview = !previousHadHistory
+                && previousCachedPreview != nil
+                && previousCachedPreview != newReply.preview
+            if changedFromTranscript || changedFromCachedPreview {
+                let replyDate = newReply.timestamp
+                    ?? sessions.first(where: { $0.id == opened.id })?.updatedAt
+                    ?? snapshotSavedAt
+                completedReplies[opened.id] = CompletedReply(date: replyDate, preview: newReply.preview)
+            }
+        }
         persistTranscriptSnapshot(for: opened.id, savedAt: snapshotSavedAt)
         persistShellSnapshot()
         drainQueue(in: opened.id)

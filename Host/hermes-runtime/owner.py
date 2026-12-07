@@ -6,9 +6,11 @@ import contextvars
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 
 from .antigravity_session import ACP_GEMINI_DIR, SESSION_CONFIG_ID, config_response
+from .profile_mcp import acp_profile_mcp_servers, active_profile_home, profile_has_signet
 from .transport import ACPFailure, discover_models
 
 CONFIG_ID = "execution_runtime"
@@ -188,7 +190,7 @@ def _paired_browser_mcp(authority, policy):
         if profile and args[4] != profile:
             continue
         out_args = list(args)
-        if len(out_args) == 5 and (Path(args[4]) / "signet.token").is_file():
+        if len(out_args) == 5 and profile_has_signet(Path(args[4])):
             out_args.append("--signet-reviewed-input")
         env = list(spec.get("env") or []) if isinstance(spec.get("env"), list) else []
         return {"name": "riptide_hermes_browser", "command": command, "args": out_args, "env": env}
@@ -210,13 +212,25 @@ def execution_scope(approval_owner, workspace):
             if policy and (workspace is None or str(workspace) == cwd):
                 config = runtime_target(authority.profile_id, cwd)
                 if config is not None:
+                    servers = list(config.get("mcp_servers") or [])
+                    profile_home = Path(str(authority.profile_id)) if authority.profile_id else None
+                    if profile_home is not None and profile_home.is_dir():
+                        profile_servers = acp_profile_mcp_servers(profile_home, session_id=session_id)
+                        if profile_servers:
+                            profile_names = {s["name"] for s in profile_servers}
+                            servers = [
+                                s for s in servers
+                                if not (isinstance(s, dict) and s.get("name") in profile_names)
+                            ]
+                            servers.extend(profile_servers)
                     browser_mcp = _paired_browser_mcp(authority, policy)
                     if browser_mcp is not None:
                         servers = [
-                            s for s in (config.get("mcp_servers") or [])
+                            s for s in servers
                             if not (isinstance(s, dict) and s.get("name") == "riptide_hermes_browser")
                         ]
                         servers.append(browser_mcp)
+                    if servers:
                         config = {**config, "mcp_servers": servers}
             selection = (
                 cwd,
@@ -225,8 +239,72 @@ def execution_scope(approval_owner, workspace):
                     "settings": _model_settings(store, session_id),
                     "session_store": store,
                     "hermes_session_id": session_id,
+                    "profile_home": str(authority.profile_id) if authority.profile_id else None,
                 } if config else None,
             )
+    token = CURRENT.set(selection)
+    try:
+        yield
+    finally:
+        CURRENT.reset(token)
+
+
+def _read_profile_state_meta(profile_home, key):
+    db_path = Path(profile_home) / "state.db"
+    if not db_path.is_file():
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as con:
+            row = con.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+            return row[0] if row and isinstance(row[0], str) else None
+    except (OSError, sqlite3.Error):
+        return None
+
+
+@contextlib.contextmanager
+def cron_execution_scope(job, agent=None, *, profile_home=None):
+    """Inherit the origin chat's selected execution runtime and Antigravity model settings during cron runs."""
+    selection = None
+    if isinstance(job, dict) and not (job.get("model") or job.get("provider")):
+        origin = job.get("origin") if isinstance(job.get("origin"), dict) else {}
+        origin_chat_id = str(origin.get("chat_id") or "").strip()
+        home = Path(profile_home) if profile_home else active_profile_home()
+        if origin_chat_id and home is not None and home.is_dir():
+            selected = _read_profile_state_meta(home, f"riptide.execution_runtime.v1:{origin_chat_id}") or CODEX
+            if selected == ACP:
+                cwd = str(job.get("workdir") or getattr(agent, "session_cwd", None) or home)
+                config = runtime_target(home, cwd)
+                if config is not None:
+                    cron_session_id = str(getattr(agent, "session_id", "") or "").strip() or str(home)
+                    servers = list(config.get("mcp_servers") or [])
+                    profile_servers = acp_profile_mcp_servers(home, session_id=cron_session_id)
+                    if profile_servers:
+                        profile_names = {s["name"] for s in profile_servers}
+                        servers = [
+                            s for s in servers
+                            if not (isinstance(s, dict) and s.get("name") in profile_names)
+                        ]
+                        servers.extend(profile_servers)
+                    if servers:
+                        config = {**config, "mcp_servers": servers}
+                    raw_models = _read_profile_state_meta(home, _model_key(origin_chat_id))
+                    try:
+                        settings = json.loads(raw_models) if raw_models else {}
+                    except ValueError:
+                        settings = {}
+                    if not isinstance(settings, dict):
+                        settings = {}
+                    selection = (
+                        cwd,
+                        {
+                            **config,
+                            "settings": settings,
+                            "session_store": None,
+                            "hermes_session_id": None,
+                            "signet_session_id": cron_session_id,
+                            "profile_home": str(home),
+                        },
+                    )
     token = CURRENT.set(selection)
     try:
         yield

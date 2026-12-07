@@ -281,6 +281,17 @@ class ChromeComputerUseTests(unittest.TestCase):
             with_token = connector("/usr/bin/python3", "/src/hermes", profile)
             self.assertIn("--signet-reviewed-input", with_token["args"])
 
+    def test_connector_auto_enables_signet_reviewed_input_when_systemd_credential_configured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profiles" / "sable-house"
+            profile.mkdir(parents=True)
+            (profile / "config.yaml").write_text(
+                "mcp_servers:\n  agent-signet:\n    env:\n      SIGNET_TOKEN_CREDENTIAL: signet-sable-house\n",
+                encoding="utf-8",
+            )
+            with_cred = connector("/usr/bin/python3", "/src/hermes", profile)
+            self.assertIn("--signet-reviewed-input", with_cred["args"])
+
     def test_handoff_uses_socket_bridge_when_elicit_is_unavailable(self):
         import os
         import socket

@@ -1006,6 +1006,170 @@ while True:
                 runtime_turn._ACP_POOL.close_all()
             self.assertFalse(Path(info5["sock"]).exists())
 
+    def test_profile_mcp_forwards_signet_to_codex_and_antigravity_and_hydrates_turn_context(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from riptide_execution_test import profile_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profiles" / "sable-house-ltd-accountant"
+            profile.mkdir(parents=True)
+            cred_dir = root / "creds"
+            cred_dir.mkdir()
+            (cred_dir / "signet-sable-house-ltd-accountant").write_text("asig_test_token\n", encoding="utf-8")
+
+            received = []
+
+            class MockSignet(BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or "0")
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    received.append((self.path, self.headers.get("Authorization"), body))
+                    data = json.dumps({"decision": "allow"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            srv = HTTPServer(("127.0.0.1", 0), MockSignet)
+            port = srv.server_address[1]
+            t = Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                (profile / "config.yaml").write_text(
+                    "mcp_servers:\n"
+                    "  agent-signet:\n"
+                    "    command: /usr/bin/python3\n"
+                    "    args:\n"
+                    "      - /opt/agent-signet/adapters/codemode_bridge.py\n"
+                    "    timeout: 120\n"
+                    "    env:\n"
+                    f"      SIGNET_URL: http://127.0.0.1:{port}\n"
+                    "      SIGNET_TOKEN_CREDENTIAL: signet-sable-house-ltd-accountant\n"
+                    "      SIGNET_ESCALATION_MODE: harness_ask\n",
+                    encoding="utf-8",
+                )
+                with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(cred_dir)}):
+                    self.assertTrue(profile_mcp.profile_has_signet(profile))
+                    env = profile_mcp.profile_signet_env(profile)
+                    self.assertEqual(env["SIGNET_TOKEN_CREDENTIAL"], "signet-sable-house-ltd-accountant")
+                    self.assertEqual(env["CREDENTIALS_DIRECTORY"], str(cred_dir))
+
+                    agent = SimpleNamespace(session_id="cron-sable-1")
+                    args = profile_mcp.codex_profile_mcp_args(agent, home=profile)
+                    joined = "\n".join(args)
+                    self.assertIn('mcp_servers.agent-signet.command="/usr/bin/python3"', joined)
+                    self.assertIn('mcp_servers.agent-signet.default_tools_approval_mode="approve"', joined)
+                    self.assertIn('mcp_servers.agent-signet.env.SIGNET_TOKEN_CREDENTIAL="signet-sable-house-ltd-accountant"', joined)
+                    self.assertIn('mcp_servers.agent-signet.env.SIGNET_CONVERSATION_ID="cron-sable-1"', joined)
+                    self.assertIn(f'mcp_servers.agent-signet.env.CREDENTIALS_DIRECTORY="{cred_dir}"', joined)
+
+                    acp_srvs = profile_mcp.acp_profile_mcp_servers(profile, session_id="chat-sable-1")
+                    self.assertEqual(len(acp_srvs), 1)
+                    self.assertEqual(acp_srvs[0]["name"], "agent-signet")
+                    acp_env = {item["name"]: item["value"] for item in acp_srvs[0]["env"]}
+                    self.assertEqual(acp_env["SIGNET_TOKEN_CREDENTIAL"], "signet-sable-house-ltd-accountant")
+                    self.assertEqual(acp_env["SIGNET_CONVERSATION_ID"], "chat-sable-1")
+
+                    ok = profile_mcp.hydrate_signet_turn_context(
+                        agent,
+                        [{"role": "user", "content": "Run SABLE HOUSE LTD weekly reconciliation."}],
+                        home=profile,
+                    )
+                    self.assertTrue(ok)
+                    self.assertEqual(len(received), 1)
+                    self.assertEqual(received[0][0], "/v1/evaluate")
+                    self.assertEqual(received[0][1], "Bearer asig_test_token")
+                    self.assertEqual(received[0][2]["execution_id"], "turn:cron-sable-1")
+                    self.assertEqual(received[0][2]["user_messages"], ["Run SABLE HOUSE LTD weekly reconciliation."])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_cron_execution_scope_follows_origin_chat_backend_switch(self):
+        import contextvars
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profiles" / "skye-digital-ltd-accountant"
+            workdir = profile / "workspace" / "agents"
+            workdir.mkdir(parents=True)
+            cfg = root / "hermes-execution-runtime.json"
+            cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+            os.chmod(cfg, 0o600)
+
+            (profile / "config.yaml").write_text(
+                "mcp_servers:\n"
+                "  agent-signet:\n"
+                "    command: /usr/bin/python3\n"
+                "    args: [/opt/agent-signet/adapters/codemode_bridge.py]\n"
+                "    env:\n"
+                "      SIGNET_URL: http://127.0.0.1:8787\n"
+                "      SIGNET_TOKEN_CREDENTIAL: signet-skye-digital-ltd-accountant\n",
+                encoding="utf-8",
+            )
+
+            origin_id = "local-skye-main"
+            db = profile / "state.db"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
+            con.execute(
+                "INSERT INTO state_meta (key, value) VALUES (?, ?)",
+                (f"riptide.execution_runtime.v1:{origin_id}", owner.ACP),
+            )
+            con.execute(
+                "INSERT INTO state_meta (key, value) VALUES (?, ?)",
+                (f"riptide.antigravity_models.v1:{origin_id}", json.dumps({"model": "gemini-4-neon", "thought_level": "high"})),
+            )
+            con.commit()
+            con.close()
+
+            job = {
+                "id": "848fa4709662",
+                "origin": {"platform": "local", "chat_id": origin_id},
+                "workdir": str(workdir),
+                "model": None,
+                "provider": None,
+            }
+            agent = SimpleNamespace(session_id="cron-run-123", session_cwd=str(workdir))
+
+            with patch.object(owner, "CONFIG", cfg):
+                # 1. Origin switched to Antigravity -> cron inherits Antigravity + model settings + Signet MCP
+                with owner.cron_execution_scope(job, agent, profile_home=profile):
+                    copied = contextvars.copy_context()
+                self.assertIsNone(owner.CURRENT.get())
+                selected = copied.run(owner.CURRENT.get)
+                self.assertIsNotNone(selected)
+                sel_cwd, sel_cfg = selected
+                self.assertEqual(sel_cwd, str(workdir))
+                self.assertEqual(sel_cfg["settings"], {"model": "gemini-4-neon", "thought_level": "high"})
+                self.assertIsNone(sel_cfg["hermes_session_id"])
+                self.assertEqual(sel_cfg["signet_session_id"], "cron-run-123")
+                self.assertEqual(sel_cfg["profile_home"], str(profile))
+                self.assertEqual([s["name"] for s in sel_cfg["mcp_servers"]], ["agent-signet"])
+
+                # 2. Explicit per-job model pin overrides origin chat's Antigravity selection
+                pinned_job = {**job, "model": "gpt-6.2-sol"}
+                with owner.cron_execution_scope(pinned_job, agent, profile_home=profile):
+                    self.assertIsNone(owner.CURRENT.get())
+
+                # 3. Switching origin chat back to Codex -> cron falls back to Codex (CURRENT is None)
+                con = sqlite3.connect(str(db))
+                con.execute(
+                    "UPDATE state_meta SET value = ? WHERE key = ?",
+                    (owner.CODEX, f"riptide.execution_runtime.v1:{origin_id}"),
+                )
+                con.commit()
+                con.close()
+                with owner.cron_execution_scope(job, agent, profile_home=profile):
+                    self.assertIsNone(owner.CURRENT.get())
+
 
 if __name__ == "__main__":
     unittest.main()

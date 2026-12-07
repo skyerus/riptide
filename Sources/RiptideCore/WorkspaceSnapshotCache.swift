@@ -26,7 +26,7 @@ public struct CachedSessionSummary: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var sessionSummary: SessionSummary {
-        SessionSummary(id: id, title: title, cwd: cwd, nativeSessionKey: nativeSessionKey)
+        SessionSummary(id: id, title: title, cwd: cwd, nativeSessionKey: nativeSessionKey, updatedAt: lastActivityAt)
     }
 }
 
