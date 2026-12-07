@@ -25,9 +25,18 @@ import time
 
 DEFAULT_SOCKET = Path("/run/riptide-acp/daemon.sock")
 MAX_FRAME = 2 * 1024 * 1024
-RESUME_CACHE_TTL_SECONDS = 300.0
+RESUME_CACHE_TTL_SECONDS = 7200.0
 REPLENISH_DELAY_SECONDS = 8.0
 IDLE_RECYCLE_SECONDS = 7200.0
+
+_PREWARM_CLIENT_CAPABILITIES = {
+    "session": {"configOptions": {"boolean": {}}},
+    "_meta": {
+        "app.riptide.assistantProgress": True,
+        "app.riptide.fastResume": True,
+        "app.riptide.generatedImage": True,
+    },
+}
 
 _MUTATING_SESSION_METHODS = frozenset({
     "session/prompt",
@@ -45,11 +54,51 @@ _RESUME_METADATA_UPDATES = frozenset({
     "session_info_update",
 })
 
-# Purely informational updates (e.g. slash-command catalog emitted asynchronously
-# right after session resume) that never alter transcript history or config state.
+# Purely informational updates (e.g. slash-command catalog or context-usage snapshots
+# emitted asynchronously by Hermes's _after_attach hook right after session resume)
+# that never alter transcript history or config state.
 _NON_INVALIDATING_UPDATES = frozenset({
     "available_commands_update",
+    "usage_update",
 })
+
+
+def _is_non_invalidating_update(update):
+    if not isinstance(update, dict):
+        return False
+    kind = update.get("sessionUpdate")
+    if kind in _NON_INVALIDATING_UPDATES:
+        return True
+    if kind == "session_info_update":
+        meta = update.get("_meta")
+        if isinstance(meta, dict) and meta and set(meta) <= {"app.riptide.usageLimits"}:
+            return True
+    return False
+
+
+def _profile_db_stamp(workspace):
+    """Fast (~20us) mtime/size stamp of a Hermes profile's state.db (+ WAL) if present."""
+    ws = Path(workspace)
+    candidates = (ws / "state.db", ws.parent / "state.db")
+    db_path = None
+    for candidate in candidates:
+        try:
+            db_info = candidate.stat()
+            if stat.S_ISREG(db_info.st_mode):
+                db_path = candidate
+                break
+        except OSError:
+            continue
+    if db_path is None:
+        return None
+    stamp = [db_info.st_mtime_ns, db_info.st_size]
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        wal_info = wal_path.stat()
+        stamp.extend((wal_info.st_mtime_ns, wal_info.st_size))
+    except OSError:
+        stamp.extend((0, 0))
+    return tuple(stamp)
 
 
 def _rpc_id(value):
@@ -73,8 +122,8 @@ def _peer_uid(writer):
         return None
 
 
-def load_config(path):
-    """Load owner-controlled allowlisted `(workspace, command)` profiles."""
+def load_config_details(path):
+    """Load owner-controlled allowlisted `(workspace, command)` profiles and optional prewarm metadata."""
     info = path.stat()
     if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
         raise ValueError("ACP daemon config must be a regular file owned by the service account (no group/other write).")
@@ -82,6 +131,7 @@ def load_config(path):
     if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
         raise ValueError("ACP daemon config must contain a 'profiles' list.")
     profiles = []
+    profile_meta = {}
     seen = set()
     for item in raw["profiles"]:
         if not isinstance(item, dict):
@@ -97,6 +147,21 @@ def load_config(path):
         if key not in seen:
             seen.add(key)
             profiles.append(key)
+            meta = {}
+            if isinstance(item.get("prewarmMcpServers"), list):
+                meta["mcp_servers"] = item["prewarmMcpServers"]
+            if isinstance(item.get("hermesTalkConfig"), str) and item["hermesTalkConfig"]:
+                meta["talk_config"] = item["hermesTalkConfig"]
+            if isinstance(item.get("hermesScreenHome"), str) and item["hermesScreenHome"]:
+                meta["screen_home"] = item["hermesScreenHome"]
+            if meta:
+                profile_meta[key] = meta
+    return profiles, profile_meta
+
+
+def load_config(path):
+    """Load owner-controlled allowlisted `(workspace, command)` profiles."""
+    profiles, _ = load_config_details(path)
     return profiles
 
 
@@ -118,7 +183,10 @@ class ACPWorker:
         self.in_flight = {}  # id -> (method, meta)
         self.active_prompts = set()
         self.pending_server_requests = set()
-        # (session_id, cwd, mcp_hash, rows, digest) -> (cached_at, result_dict)
+        self._last_init_caps_hash = None
+        self._init_cache = {}  # caps_hash -> result_dict
+        self._last_list_sessions = []
+        # (session_id, cwd, mcp_hash, rows, digest) -> (cached_at, db_stamp, meta_lines, result_dict)
         self.resume_cache = {}
         self._closed = False
 
@@ -163,6 +231,8 @@ class ACPWorker:
         """Return a cached `_riptide/session/resume` response line if the session is unchanged."""
         if not self.is_alive():
             return None
+        if any(method == "initialize" for method, _ in self.in_flight.values()):
+            return None
         params = packet.get("params")
         if not isinstance(params, dict):
             return None
@@ -181,12 +251,39 @@ class ACPWorker:
         entry = self.resume_cache.get(cache_key)
         if entry is None:
             return None
-        cached_at, meta_lines, result = entry
+        cached_at, db_stamp, meta_lines, result = entry
         if time.monotonic() - cached_at > RESUME_CACHE_TTL_SECONDS:
             self.resume_cache.pop(cache_key, None)
             return None
+        if db_stamp is not None and _profile_db_stamp(self.workspace) != db_stamp:
+            self.invalidate_session(session_id)
+            return None
         response = {"jsonrpc": "2.0", "id": packet["id"], "result": result}
         return [*meta_lines, json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"]
+
+    def _record_cached_usage_update(self, session_id, line):
+        """Keep the latest usage_update in cached resume metadata without invalidating history."""
+        for key, entry in list(self.resume_cache.items()):
+            if key[0] != session_id:
+                continue
+            cached_at, db_stamp, meta_lines, result = entry
+            updated_lines = []
+            replaced = False
+            for existing in meta_lines:
+                try:
+                    existing_pkt = json.loads(existing)
+                    existing_kind = existing_pkt.get("params", {}).get("update", {}).get("sessionUpdate")
+                except ValueError:
+                    existing_kind = None
+                if existing_kind == "usage_update":
+                    if not replaced:
+                        updated_lines.append(line)
+                        replaced = True
+                else:
+                    updated_lines.append(existing)
+            if not replaced and len(updated_lines) < 16:
+                updated_lines.append(line)
+            self.resume_cache[key] = (cached_at, db_stamp, updated_lines, result)
 
     async def forward_from_client(self, line):
         """Forward one JSON-RPC line from the attached client to the worker subprocess."""
@@ -202,7 +299,19 @@ class ACPWorker:
             method = packet.get("method")
             req_id = packet.get("id")
             if isinstance(method, str) and _rpc_id(req_id):
-                if method == "_riptide/session/resume":
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                if method == "initialize":
+                    caps_hash = _canonical_hash(params.get("clientCapabilities") or {})
+                    if (caps_hash == self._last_init_caps_hash
+                            and caps_hash in self._init_cache
+                            and not self.in_flight):
+                        writer = self.attached_writer
+                        if writer is not None and not writer.is_closing():
+                            response = {"jsonrpc": "2.0", "id": req_id, "result": self._init_cache[caps_hash]}
+                            writer.write(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
+                            await writer.drain()
+                        return
+                elif method == "_riptide/session/resume":
                     cached_lines = self.lookup_cached_resume(packet)
                     if cached_lines is not None:
                         writer = self.attached_writer
@@ -211,14 +320,15 @@ class ACPWorker:
                                 writer.write(out_line)
                             await writer.drain()
                         return
-                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
                 session_id = params.get("sessionId") if isinstance(params.get("sessionId"), str) else None
                 if method in _MUTATING_SESSION_METHODS:
                     self.invalidate_session(session_id)
                 if method == "session/prompt" and session_id:
                     self.active_prompts.add(session_id)
                 meta = None
-                if method == "_riptide/session/resume" and session_id and isinstance(params.get("cwd"), str):
+                if method == "initialize":
+                    meta = _canonical_hash(params.get("clientCapabilities") or {})
+                elif method == "_riptide/session/resume" and session_id and isinstance(params.get("cwd"), str):
                     meta = [session_id, params["cwd"], _canonical_hash(params.get("mcpServers") or []), False, []]
                 elif method == "session/prompt" and session_id:
                     meta = session_id
@@ -280,8 +390,9 @@ class ACPWorker:
                         for meta in active_resumes:
                             if len(meta[4]) < 16:
                                 meta[4].append(line)
-                    elif update_kind in _NON_INVALIDATING_UPDATES:
-                        pass
+                    elif _is_non_invalidating_update(update):
+                        if update_kind == "usage_update":
+                            self._record_cached_usage_update(session_id, line)
                     else:
                         self.invalidate_session(session_id)
                         for meta in active_resumes:
@@ -305,7 +416,12 @@ class ACPWorker:
 
         if "method" not in packet and _rpc_id(req_id) and req_id in self.in_flight:
             inflight_method, meta = self.in_flight.pop(req_id)
-            if inflight_method == "session/prompt" and isinstance(meta, str):
+            if inflight_method == "initialize":
+                result = packet.get("result")
+                if isinstance(result, dict) and isinstance(meta, str):
+                    self._last_init_caps_hash = meta
+                    self._init_cache[meta] = result
+            elif inflight_method == "session/prompt" and isinstance(meta, str):
                 self.active_prompts.discard(meta)
             elif inflight_method == "_riptide/session/resume" and meta is not None:
                 session_id, cwd, mcp_hash, saw_live_update, meta_lines = meta
@@ -318,11 +434,15 @@ class ACPWorker:
                         self.invalidate_session(session_id)
                         cached_result = {**result, "reuseHistory": True}
                         cache_key = (session_id, cwd, mcp_hash, checkpoint["rows"], checkpoint["digest"])
-                        self.resume_cache[cache_key] = (time.monotonic(), list(meta_lines), cached_result)
+                        db_stamp = _profile_db_stamp(self.workspace)
+                        self.resume_cache[cache_key] = (time.monotonic(), db_stamp, list(meta_lines), cached_result)
                 else:
                     self.invalidate_session(session_id)
             elif inflight_method == "session/list" and isinstance(packet.get("result"), dict):
                 self.warm_gateway = True
+                sessions = packet["result"].get("sessions")
+                if isinstance(sessions, list):
+                    self._last_list_sessions = sessions
 
     async def close(self):
         if self._closed:
@@ -355,9 +475,10 @@ class ACPDaemon:
     """Manages warm standby and parked ACP workers across all configured profiles."""
 
     def __init__(self, socket_path, profiles=None, *, enforce_allowlist=False,
-                 replenish_delay=REPLENISH_DELAY_SECONDS, audio_probe_fn=None):
+                 replenish_delay=REPLENISH_DELAY_SECONDS, audio_probe_fn=None, profile_meta=None):
         self.socket_path = Path(socket_path)
         self.profiles = list(profiles or [])
+        self.profile_meta = dict(profile_meta or {})
         self.allowlist = set(self.profiles) if enforce_allowlist else None
         self.replenish_delay = replenish_delay
         self._audio_probe_fn = audio_probe_fn
@@ -397,23 +518,24 @@ class ACPDaemon:
         self._replenish_tasks[key] = asyncio.create_task(self._replenish(key, wait))
 
     async def _prewarm_gateway(self, worker):
-        """Send one lightweight initialize + session/list to warm Python imports and gateway WS."""
+        """Warm initialize, session/list, and (when configured) the main session resume cache."""
         if not worker.is_alive() or worker.process.stdin is None:
             return
         try:
+            init_caps_hash = _canonical_hash(_PREWARM_CLIENT_CAPABILITIES)
             init_req = json.dumps({
                 "jsonrpc": "2.0", "id": "__daemon_prewarm_init__", "method": "initialize",
                 "params": {
                     "protocolVersion": 1,
-                    "clientCapabilities": {"_meta": {"app.riptide.assistantProgress": True, "app.riptide.fastResume": True}},
+                    "clientCapabilities": _PREWARM_CLIENT_CAPABILITIES,
                     "clientInfo": {"name": "riptide-daemon", "version": "1"},
                 },
             }, separators=(",", ":")).encode("utf-8") + b"\n"
-            worker.in_flight["__daemon_prewarm_init__"] = ("initialize", None)
+            worker.in_flight["__daemon_prewarm_init__"] = ("initialize", init_caps_hash)
             worker.process.stdin.write(init_req)
             await worker.process.stdin.drain()
             # Give the subprocess a brief moment to boot and answer initialize before listing.
-            for _ in range(100):
+            for _ in range(160):
                 if not worker.is_alive() or self._stopping or "__daemon_prewarm_init__" not in worker.in_flight:
                     break
                 await asyncio.sleep(0.05)
@@ -421,18 +543,64 @@ class ACPDaemon:
             if not worker.is_alive() or self._stopping:
                 return
             list_req = json.dumps({
-                "jsonrpc": "2.0", "id": "__daemon_prewarm_list__", "method": "session/list", "params": {},
+                "jsonrpc": "2.0", "id": "__daemon_prewarm_list__", "method": "session/list",
+                "params": {"cwd": worker.workspace},
             }, separators=(",", ":")).encode("utf-8") + b"\n"
             worker.in_flight["__daemon_prewarm_list__"] = ("session/list", None)
             worker.process.stdin.write(list_req)
             await worker.process.stdin.drain()
-            for _ in range(40):
+            for _ in range(60):
                 if not worker.is_alive() or self._stopping or "__daemon_prewarm_list__" not in worker.in_flight:
                     break
                 await asyncio.sleep(0.05)
             worker.in_flight.pop("__daemon_prewarm_list__", None)
+            if not worker.is_alive() or self._stopping:
+                return
+
+            meta = self.profile_meta.get(worker.key) or {}
+            mcp_servers = meta.get("mcp_servers")
+            init_result = worker._init_cache.get(init_caps_hash) or {}
+            fast_resume_ok = (
+                init_result.get("agentCapabilities", {}).get("_meta", {}).get("app.riptide.fastResume") == 1
+            )
+            if isinstance(mcp_servers, list) and fast_resume_ok and worker._last_list_sessions:
+                primary_sid = None
+                ws_real = os.path.realpath(worker.workspace)
+                for sess in worker._last_list_sessions:
+                    if not isinstance(sess, dict) or not isinstance(sess.get("sessionId"), str):
+                        continue
+                    sess_cwd = sess.get("cwd")
+                    if sess_cwd is None or sess_cwd == worker.workspace or os.path.realpath(sess_cwd) == ws_real:
+                        primary_sid = sess["sessionId"]
+                        break
+                if primary_sid:
+                    mcp_hash = _canonical_hash(mcp_servers)
+                    resume_req = json.dumps({
+                        "jsonrpc": "2.0", "id": "__daemon_prewarm_resume__", "method": "_riptide/session/resume",
+                        "params": {
+                            "sessionId": primary_sid,
+                            "cwd": worker.workspace,
+                            "mcpServers": mcp_servers,
+                        },
+                    }, separators=(",", ":")).encode("utf-8") + b"\n"
+                    worker.in_flight["__daemon_prewarm_resume__"] = (
+                        "_riptide/session/resume",
+                        [primary_sid, worker.workspace, mcp_hash, False, []],
+                    )
+                    worker.process.stdin.write(resume_req)
+                    await worker.process.stdin.drain()
+                    for _ in range(160):
+                        if not worker.is_alive() or self._stopping or "__daemon_prewarm_resume__" not in worker.in_flight:
+                            break
+                        await asyncio.sleep(0.05)
+                    worker.in_flight.pop("__daemon_prewarm_resume__", None)
+                    # Let trailing _after_attach metadata (e.g. usage_update) settle into cache.
+                    if worker.is_alive() and not self._stopping:
+                        await asyncio.sleep(0.15)
         except Exception:
+            worker.in_flight.pop("__daemon_prewarm_init__", None)
             worker.in_flight.pop("__daemon_prewarm_list__", None)
+            worker.in_flight.pop("__daemon_prewarm_resume__", None)
 
     async def _replenish(self, key, delay):
         try:
@@ -615,6 +783,12 @@ class ACPDaemon:
         # Pre-warm configured profiles one at a time via _replenish_sem so startup stays smooth.
         for index, key in enumerate(self.profiles):
             self._schedule_replenish(key, delay=0.1 * index)
+            meta = self.profile_meta.get(key) or {}
+            talk_config = meta.get("talk_config")
+            if talk_config:
+                asyncio.create_task(self._resolve_audio_capabilities(
+                    talk_config, meta.get("screen_home"), list(key[1]),
+                ))
 
     async def serve_forever(self):
         await self.start()
@@ -646,11 +820,15 @@ class ACPDaemon:
 
 
 async def _run_daemon(socket_path, config_path):
-    profiles = load_config(config_path) if config_path is not None else []
+    if config_path is not None:
+        profiles, profile_meta = load_config_details(config_path)
+    else:
+        profiles, profile_meta = [], {}
     daemon = ACPDaemon(
         socket_path,
         profiles=profiles,
         enforce_allowlist=config_path is not None,
+        profile_meta=profile_meta,
     )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()

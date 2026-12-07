@@ -511,7 +511,7 @@ final class WorkspaceState {
             return
         }
         let profiles = prioritizedRemoteProfiles()
-        var pending: [(profile: RemoteProfile, model: AgentChatModel)] = []
+        var pending: [(profile: RemoteProfile, bearer: String, model: AgentChatModel)] = []
         for profile in profiles {
             guard let bearer = remotes.bearer(for: profile),
                   let model = configuredModel(profile, bearer: bearer) else { continue }
@@ -520,7 +520,7 @@ final class WorkspaceState {
             case .connected, .connecting:
                 continue
             case .idle, .reconnecting, .offline:
-                pending.append((profile, model))
+                pending.append((profile, bearer, model))
             }
         }
         guard !pending.isEmpty else { return }
@@ -530,32 +530,46 @@ final class WorkspaceState {
             // Group by physical SSH host so all profiles on the same VPS share ONE
             // multiplexed SSH connection instead of opening N separate connections.
             var hostOrder: [SSHHostKey] = []
-            var byHost: [SSHHostKey: [AgentChatModel]] = [:]
+            var byHost: [SSHHostKey: [(profile: RemoteProfile, bearer: String, model: AgentChatModel)]] = [:]
             var standalone: [AgentChatModel] = []
             for item in pending {
                 if let hostKey = item.profile.sshHostKey {
                     if byHost[hostKey] == nil { hostOrder.append(hostKey) }
-                    byHost[hostKey, default: []].append(item.model)
+                    byHost[hostKey, default: []].append(item)
                 } else {
                     standalone.append(item.model)
                 }
             }
 
             for hostKey in hostOrder {
-                guard !Task.isCancelled, let models = byHost[hostKey], let primary = models.first else { continue }
-                if case .connected = primary.connectionPhase {
+                guard !Task.isCancelled, let items = byHost[hostKey], let primary = items.first else { continue }
+                let muxReady = await primary.profile.prepareSSHHost(credential: primary.bearer)
+                guard !Task.isCancelled else { return }
+                if muxReady {
+                    // Shared host SSH mux connection is ready; warm ALL profiles concurrently in one burst
+                    // (primary is listed first so its frames are written ahead of siblings).
+                    await runConcurrently(items.map(\.model)) { model in
+                        switch model.connectionPhase {
+                        case .connected, .connecting: return
+                        case .idle, .reconnecting, .offline: await model.warmUp()
+                        }
+                    }
+                    continue
+                }
+                if case .connected = primary.model.connectionPhase {
                     // Already connected.
                 } else {
-                    await primary.warmUp()
+                    await primary.model.warmUp()
                 }
                 guard !Task.isCancelled else { return }
-                let siblings = Array(models.dropFirst())
+                let siblings = Array(items.dropFirst().map(\.model))
                 guard !siblings.isEmpty else { continue }
                 if await SSHHostPool.shared.isMuxSupported(for: hostKey) {
-                    // Shared host SSH connection is already open; open sibling virtual channels concurrently.
                     await runConcurrently(siblings) { sibling in
-                        if case .connected = sibling.connectionPhase { return }
-                        await sibling.warmUp()
+                        switch sibling.connectionPhase {
+                        case .connected, .connecting: return
+                        case .idle, .reconnecting, .offline: await sibling.warmUp()
+                        }
                     }
                 } else {
                     // Legacy non-multiplexed host: stagger sequentially to avoid SSH/CPU stampedes.
@@ -598,15 +612,16 @@ final class WorkspaceState {
         }
         backgroundedAt = nil
         let profiles = prioritizedRemoteProfiles()
-        var ordered: [(profile: RemoteProfile, model: AgentChatModel)] = []
+        var ordered: [(profile: RemoteProfile, bearer: String?, model: AgentChatModel)] = []
         for profile in profiles {
             let id = profile.id.uuidString
+            let bearer = remotes.bearer(for: profile)
             if let existing = remoteModels[id] {
-                ordered.append((profile, existing))
-            } else if let bearer = remotes.bearer(for: profile),
+                ordered.append((profile, bearer, existing))
+            } else if let bearer,
                       let model = configuredModel(profile, bearer: bearer) {
                 model.setSceneActive(true)
-                ordered.append((profile, model))
+                ordered.append((profile, bearer, model))
             }
         }
         guard let wakeup = AppWakeupKind.classify(backgroundedAt: since) else { return }
@@ -615,19 +630,20 @@ final class WorkspaceState {
             defer { self?.wakeupTask = nil }
             guard let self else { return }
             var hostOrder: [SSHHostKey] = []
-            var byHost: [SSHHostKey: [AgentChatModel]] = [:]
+            var byHost: [SSHHostKey: [(profile: RemoteProfile, bearer: String?, model: AgentChatModel)]] = [:]
             var standalone: [AgentChatModel] = []
             for item in ordered {
                 if let hostKey = item.profile.sshHostKey {
                     if byHost[hostKey] == nil { hostOrder.append(hostKey) }
-                    byHost[hostKey, default: []].append(item.model)
+                    byHost[hostKey, default: []].append(item)
                 } else {
                     standalone.append(item.model)
                 }
             }
 
             for hostKey in hostOrder {
-                guard !Task.isCancelled, let models = byHost[hostKey], let primary = models.first else { continue }
+                guard !Task.isCancelled, let items = byHost[hostKey], let primary = items.first else { continue }
+                let models = items.map(\.model)
                 let muxSupported = await SSHHostPool.shared.isMuxSupported(for: hostKey)
                 if muxSupported {
                     // Single host-level ping verifies the shared SSH socket for ALL agents on this host at once.
@@ -638,13 +654,26 @@ final class WorkspaceState {
                             await model.confirmHostAlive(refreshCatalog: wakeup == .reconnect)
                         }
                     } else {
-                        // Shared SSH socket dropped while backgrounded; reconnect once via primary, then siblings in parallel.
-                        await primary.reconnectNow()
+                        // Shared SSH socket dropped while backgrounded; re-establish mux once, then reconnect ALL profiles concurrently.
+                        let muxReady: Bool
+                        if let bearer = primary.bearer {
+                            muxReady = await primary.profile.prepareSSHHost(credential: bearer)
+                        } else {
+                            muxReady = false
+                        }
                         guard !Task.isCancelled else { return }
-                        let siblings = Array(models.dropFirst())
-                        if !siblings.isEmpty {
-                            await runConcurrently(siblings) { sibling in
-                                await sibling.reconnectNow()
+                        if muxReady {
+                            await runConcurrently(models) { model in
+                                await model.reconnectNow()
+                            }
+                        } else {
+                            await primary.model.reconnectNow()
+                            guard !Task.isCancelled else { return }
+                            let siblings = Array(models.dropFirst())
+                            if !siblings.isEmpty {
+                                await runConcurrently(siblings) { sibling in
+                                    await sibling.reconnectNow()
+                                }
                             }
                         }
                     }

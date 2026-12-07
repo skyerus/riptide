@@ -18,16 +18,24 @@ import shlex
 import stat
 import sys
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from cryptography.hazmat.primitives.serialization import load_ssh_public_key
-
 import ssh_acp
 
 
 MUX_VERSION = 1
 MAX_MUX_CHANNELS = 32
 MAX_MUX_FRAME = ssh_acp.MAX_FRAME + 8192
+
+_CRYPTO_IMPORTS = None
+
+
+def _load_crypto():
+    global _CRYPTO_IMPORTS
+    if _CRYPTO_IMPORTS is None:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_ssh_public_key
+        _CRYPTO_IMPORTS = (InvalidSignature, Ed25519PublicKey, load_ssh_public_key)
+    return _CRYPTO_IMPORTS
 
 _COMMAND_OPTION = re.compile(r'command="((?:[^"\\]|\\.)*)"')
 _ED25519_KEY = re.compile(r"(?:^|[ \t])(ssh-ed25519 [A-Za-z0-9+/=]{50,120})(?=[ \t\r\n]|$)")
@@ -51,6 +59,7 @@ def verify_mux_signature(public_key: str, challenge: str, channel_id: str, works
             or not isinstance(channel_id, str) or not isinstance(workspace, str)
             or not isinstance(signature_b64, str)):
         return False
+    InvalidSignature, Ed25519PublicKey, load_ssh_public_key = _load_crypto()
     try:
         raw_sig = base64.b64decode(signature_b64, validate=True)
         if len(raw_sig) != 64:
@@ -172,29 +181,17 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
     keys_cache = _AuthorizedKeysCache(Path(authorized_keys_path))
     parser = ssh_acp.build_parser()
     channels: dict[str, _MuxChannel] = {}
-    opening: set[str] = set()
+    pending_queues: dict[str, asyncio.Queue[bytes]] = {}
+    pending_open_tasks: dict[str, asyncio.Task] = {}
     open_tasks: set[asyncio.Task] = set()
     closing = False
 
-    async def open_channel(frame: dict):
-        ch = frame.get("ch")
+    async def open_channel(frame: dict, ch: str, queue: asyncio.Queue[bytes]):
         workspace = frame.get("workspace")
         pub_key = frame.get("publicKey")
         signature = frame.get("signature")
-        if not isinstance(ch, str) or not _CHANNEL_ID.fullmatch(ch):
-            send_control({"mux": "error", "ch": str(ch or ""), "code": "invalid_channel",
-                          "message": "Invalid channel identifier."})
-            return
-        if ch in channels or ch in opening:
-            send_control({"mux": "error", "ch": ch, "code": "duplicate_channel",
-                          "message": "Channel is already open."})
-            return
-        if len(channels) + len(opening) >= MAX_MUX_CHANNELS:
-            send_control({"mux": "error", "ch": ch, "code": "too_many_channels",
-                          "message": "Maximum multiplexed channel limit reached."})
-            return
-        opening.add(ch)
         try:
+            await crypto_warm
             if not isinstance(workspace, str) or not isinstance(pub_key, str) or not isinstance(signature, str):
                 send_control({"mux": "error", "ch": ch, "code": "invalid_request",
                               "message": "Missing channel authentication fields."})
@@ -220,7 +217,6 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
                               "message": "This profile pairing configuration is unavailable."})
                 return
 
-            queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
             ch_prefix = b'{"mux":"data","ch":' + json.dumps(ch, separators=(",", ":")).encode("utf-8") + b',"msg":'
             ready = asyncio.Event()
 
@@ -251,6 +247,7 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
 
             task = asyncio.create_task(run_channel())
             channels[ch] = _MuxChannel(ch, queue, task)
+            pending_queues.pop(ch, None)
             await ready.wait()
             if ch in channels and not task.done():
                 send_control({"mux": "opened", "ch": ch})
@@ -258,10 +255,14 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
                 send_control({"mux": "error", "ch": ch, "code": "channel_failed",
                               "message": "The ACP channel could not start."})
         finally:
-            opening.discard(ch)
+            pending_queues.pop(ch, None)
+            pending_open_tasks.pop(ch, None)
 
+    crypto_warm = None
     try:
-        send_control({"mux": "hello", "version": MUX_VERSION, "challenge": challenge})
+        send_control({"mux": "hello", "version": MUX_VERSION, "challenge": challenge, "pipelining": True})
+        # Warm Ed25519 verification imports concurrently while `hello` is in flight over the network.
+        crypto_warm = asyncio.create_task(asyncio.to_thread(_load_crypto))
         while line := await reader.readline():
             if len(line) > MAX_MUX_FRAME or not line.endswith(b"\n"):
                 break
@@ -275,19 +276,48 @@ async def serve_mux(authorized_keys_path: Path, *, daemon_socket=None, reader=No
             if op == "ping":
                 send_control({"mux": "pong", "id": frame.get("id")})
             elif op == "open":
-                open_task = asyncio.create_task(open_channel(frame))
+                ch = frame.get("ch")
+                if not isinstance(ch, str) or not _CHANNEL_ID.fullmatch(ch):
+                    send_control({"mux": "error", "ch": str(ch or ""), "code": "invalid_channel",
+                                  "message": "Invalid channel identifier."})
+                    continue
+                if ch in channels or ch in pending_queues:
+                    send_control({"mux": "error", "ch": ch, "code": "duplicate_channel",
+                                  "message": "Channel is already open."})
+                    continue
+                if len(channels) + len(pending_queues) >= MAX_MUX_CHANNELS:
+                    send_control({"mux": "error", "ch": ch, "code": "too_many_channels",
+                                  "message": "Maximum multiplexed channel limit reached."})
+                    continue
+                queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
+                pending_queues[ch] = queue
+                open_task = asyncio.create_task(open_channel(frame, ch, queue))
+                pending_open_tasks[ch] = open_task
                 open_tasks.add(open_task)
                 open_task.add_done_callback(open_tasks.discard)
             elif op == "data":
                 ch = frame.get("ch")
                 msg = frame.get("msg")
-                record = channels.get(ch) if isinstance(ch, str) else None
-                if record is not None and isinstance(msg, dict):
-                    encoded = json.dumps(msg, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
-                    if len(encoded) <= ssh_acp.MAX_FRAME:
-                        await record.queue.put(encoded)
+                if isinstance(ch, str) and isinstance(msg, dict):
+                    record = channels.get(ch)
+                    target_queue = record.queue if record is not None else pending_queues.get(ch)
+                    if target_queue is not None:
+                        encoded = json.dumps(msg, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+                        if len(encoded) <= ssh_acp.MAX_FRAME:
+                            if record is not None:
+                                await target_queue.put(encoded)
+                            else:
+                                with suppress(asyncio.QueueFull):
+                                    target_queue.put_nowait(encoded)
             elif op == "close":
                 ch = frame.get("ch")
+                if isinstance(ch, str):
+                    pending_queues.pop(ch, None)
+                    pending_task = pending_open_tasks.pop(ch, None)
+                    if pending_task is not None:
+                        pending_task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await pending_task
                 record = channels.pop(ch, None) if isinstance(ch, str) else None
                 if record is not None:
                     record.closed_by_client = True

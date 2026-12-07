@@ -2,11 +2,13 @@ import Foundation
 
 public protocol JSONMessageTransport: Sendable {
     var incoming: AsyncThrowingStream<Data, any Error> { get }
+    var supportsInitializationPipelining: Bool { get async }
     func send(_ message: Data) async throws
     func close() async
 }
 
 public extension JSONMessageTransport {
+    var supportsInitializationPipelining: Bool { get async { false } }
     func close() async {}
 }
 
@@ -122,6 +124,8 @@ public actor ACPClient {
     private let onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)?
     private var reader: Task<Void, Never>?
     private var initialization: Task<JSON, any Error>?
+    private var initFirstRequestWritten = false
+    private var initWriteWaiters: [CheckedContinuation<Void, Never>] = []
     private var nextID = 0
     private var pending: [JSON: CheckedContinuation<JSON, any Error>] = [:]
     private var replaying: [String: [ACPEvent]] = [:]
@@ -151,6 +155,11 @@ public actor ACPClient {
 
     public func warmInitialize() async throws {
         _ = try await initialize()
+    }
+
+    public func supportsInitializationPipelining() async -> Bool {
+        guard restrictedSSH, requestsFastResume, usesLegacyRiptideExtensions else { return false }
+        return await transport.supportsInitializationPipelining
     }
 
     public func probeLiveness(timeout: Duration = .seconds(2)) async -> Bool {
@@ -279,11 +288,28 @@ public actor ACPClient {
         try await load(sessionID: sessionID, cwd: cwd, cachedHistory: nil, fastResume: false)
     }
 
-    func load(sessionID: String, cwd: String, cachedHistory: ChatHistorySnapshot?, fastResume: Bool) async throws -> OpenedSession {
+    func load(sessionID: String, cwd: String, cachedHistory: ChatHistorySnapshot?, fastResume: Bool,
+              skipEventDecodingWhenUnchanged: Bool = false) async throws -> OpenedSession {
+        if fastResume, initialization == nil, await supportsInitializationPipelining() {
+            if let opened = try await pipelinedInitializeAndResume(
+                sessionID: sessionID,
+                cwd: cwd,
+                cache: cachedHistory,
+                skipEventDecodingWhenUnchanged: skipEventDecodingWhenUnchanged
+            ) {
+                return opened
+            }
+        }
         let capabilities = try await initialize()
         if fastResume, capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1) {
             do {
-                return try await resume(sessionID: sessionID, cwd: cwd, cache: cachedHistory, capabilities: capabilities)
+                return try await resume(
+                    sessionID: sessionID,
+                    cwd: cwd,
+                    cache: cachedHistory,
+                    capabilities: capabilities,
+                    skipEventDecodingWhenUnchanged: skipEventDecodingWhenUnchanged
+                )
             } catch ACPError.methodUnavailable {
                 // The installed SSH wrapper may predate the negotiated adapter.
             } catch ACPError.invalidParameters {
@@ -310,21 +336,110 @@ public actor ACPClient {
         return Self.historyEvents(response["updates"]?.array ?? [], sessionID: sessionID)
     }
 
-    private func resume(sessionID: String, cwd: String, cache: ChatHistorySnapshot?, capabilities: JSON) async throws -> OpenedSession {
+    private func pipelinedInitializeAndResume(
+        sessionID: String,
+        cwd: String,
+        cache: ChatHistorySnapshot?,
+        skipEventDecodingWhenUnchanged: Bool
+    ) async throws -> OpenedSession? {
+        guard !disconnected else { throw ACPError.disconnected }
+        let initTask = startInitialize()
+        // Wait only for the local write of `initialize` (not its network reply) so
+        // `initialize` is guaranteed to precede `_riptide/session/resume` on the wire.
+        if !initFirstRequestWritten {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if initFirstRequestWritten || disconnected {
+                    continuation.resume()
+                } else {
+                    initWriteWaiters.append(continuation)
+                }
+            }
+        }
+        guard !disconnected else { throw ACPError.disconnected }
+        resumingHistory[sessionID] = []
+        defer { resumingHistory.removeValue(forKey: sessionID) }
+        var params: [String: JSON] = ["sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": .array([])]
+        params["checkpoint"] = cache?.checkpoint.wire
+        let resumeTask = Task<JSON, any Error> {
+            try await self.call("_riptide/session/resume", .object(params))
+        }
+        let capabilities: JSON
+        do {
+            capabilities = try await initTask.value
+        } catch {
+            resumeTask.cancel()
+            throw error
+        }
+        guard capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1) else {
+            resumeTask.cancel()
+            return nil
+        }
+        do {
+            let response = try await resumeTask.value
+            return try buildResumedSession(
+                sessionID: sessionID,
+                response: response,
+                cache: cache,
+                capabilities: capabilities,
+                skipEventDecodingWhenUnchanged: skipEventDecodingWhenUnchanged
+            )
+        } catch ACPError.methodUnavailable, ACPError.invalidParameters {
+            return nil
+        } catch ACPError.disconnected {
+            throw ACPError.fastResumeDisconnected
+        }
+    }
+
+    private func markInitFirstRequestWritten() {
+        initFirstRequestWritten = true
+        let waiters = initWriteWaiters
+        initWriteWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func resume(sessionID: String, cwd: String, cache: ChatHistorySnapshot?, capabilities: JSON,
+                        skipEventDecodingWhenUnchanged: Bool = false) async throws -> OpenedSession {
         resumingHistory[sessionID] = []
         defer { resumingHistory.removeValue(forKey: sessionID) }
         var params: [String: JSON] = ["sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": .array([])]
         params["checkpoint"] = cache?.checkpoint.wire
         let response = try await call("_riptide/session/resume", .object(params))
+        return try buildResumedSession(
+            sessionID: sessionID,
+            response: response,
+            cache: cache,
+            capabilities: capabilities,
+            skipEventDecodingWhenUnchanged: skipEventDecodingWhenUnchanged
+        )
+    }
+
+    private func buildResumedSession(
+        sessionID: String,
+        response: JSON,
+        cache: ChatHistorySnapshot?,
+        capabilities: JSON,
+        skipEventDecodingWhenUnchanged: Bool
+    ) throws -> OpenedSession {
         guard let checkpoint = ChatHistoryCheckpoint(wire: response["checkpoint"]),
               case .boolean(let useCache)? = response["reuseHistory"], !useCache || cache != nil else {
             throw ACPError.malformedResponse
         }
-        let updates = (useCache ? cache?.updates ?? [] : []) + (resumingHistory[sessionID] ?? [])
+        let delta = resumingHistory[sessionID] ?? []
+        let unchanged = useCache && delta.isEmpty && cache?.checkpoint == checkpoint
+        let updates = unchanged ? (cache?.updates ?? []) : ((useCache ? cache?.updates ?? [] : []) + delta)
         loadedSessions.insert(sessionID)
-        return openedSession(id: sessionID, response: response, capabilities: capabilities,
-                             events: Self.historyEvents(updates, sessionID: sessionID),
-                             historySnapshot: ChatHistorySnapshot(checkpoint: checkpoint, updates: updates))
+        let decodedEvents = (unchanged && skipEventDecodingWhenUnchanged)
+            ? []
+            : Self.historyEvents(updates, sessionID: sessionID)
+        var opened = openedSession(
+            id: sessionID,
+            response: response,
+            capabilities: capabilities,
+            events: decodedEvents,
+            historySnapshot: ChatHistorySnapshot(checkpoint: checkpoint, updates: updates)
+        )
+        opened.reusedCachedHistoryUnchanged = unchanged
+        return opened
     }
 
     private func openedSession(id: String, response: JSON, capabilities: JSON, events: [ACPEvent] = [],
@@ -559,7 +674,12 @@ public actor ACPClient {
 
     private func initialize() async throws -> JSON {
         guard !disconnected else { throw ACPError.disconnected }
-        if let initialization { return try await initialization.value }
+        let handshake = startInitialize()
+        return try await handshake.value
+    }
+
+    private func startInitialize() -> Task<JSON, any Error> {
+        if let initialization { return initialization }
         reader = Task { [weak self, transport] in
             do {
                 for try await data in transport.incoming {
@@ -570,11 +690,12 @@ public actor ACPClient {
             await self?.disconnect()
         }
         let handshake = Task {
-            func negotiate(capabilities: JSON) async throws -> JSON {
+            defer { self.markInitFirstRequestWritten() }
+            func negotiate(capabilities: JSON, onWritten: (@Sendable () async -> Void)? = nil) async throws -> JSON {
                 let reply = try await call("initialize", [
                     "protocolVersion": .integer(1), "clientCapabilities": capabilities,
                     "clientInfo": ["name": "riptide", "version": "0.1.0"]
-                ])
+                ], onWritten: onWritten)
                 guard reply["protocolVersion"] == .integer(1) else { throw ACPError.protocolVersion }
                 return reply["agentCapabilities"] ?? [:]
             }
@@ -591,7 +712,9 @@ public actor ACPClient {
             }
             modern["session"] = ["configOptions": ["boolean": [:]]]
             do {
-                return try await negotiate(capabilities: .object(modern))
+                return try await negotiate(capabilities: .object(modern), onWritten: {
+                    await self.markInitFirstRequestWritten()
+                })
             } catch ACPError.invalidParameters {
                 // Older ACP launchers can reject newer client capability fields.
             }
@@ -609,7 +732,7 @@ public actor ACPClient {
             }
         }
         initialization = handshake
-        return try await handshake.value
+        return handshake
     }
 
     private struct ProbeTimeoutError: Error {}
@@ -849,6 +972,7 @@ public actor ACPClient {
 
     private func disconnect() {
         disconnected = true
+        markInitFirstRequestWritten()
         let waiting = pending.values
         pending.removeAll()
         for continuation in waiting { continuation.resume(throwing: ACPError.disconnected) }

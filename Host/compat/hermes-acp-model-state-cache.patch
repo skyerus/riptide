@@ -1,0 +1,52 @@
+--- a/acp_adapter/gateway_session_meta.py
++++ b/acp_adapter/gateway_session_meta.py
+@@ -9,6 +9,8 @@ from __future__ import annotations
+ from datetime import UTC, datetime
+ import logging
+ from pathlib import Path
++from threading import Lock
++import time
+ 
+ from acp.schema import (
+     AvailableCommand, AvailableCommandsUpdate, SessionConfigOptionSelect, SessionConfigSelectOption,
+@@ -148,18 +150,35 @@ async def session_config_options(client, session_id, models, info, mode_id):
+     return options
+ 
+ 
++_MODEL_STATE_CACHE_TTL_SECONDS = 300.0
++_MODEL_STATE_CACHE_LOCK = Lock()
++_MODEL_STATE_CACHE: dict[tuple[str, str], tuple[float, SessionModelState | None]] = {}
++
++
+ def model_state(info: dict) -> SessionModelState | None:
+     """The picker for ``session.info`` from shared inventory, with a current-model fallback. Blocking."""
+     from acp_adapter.auth import detect_provider
+     from acp_adapter.model_catalog import build_model_state, fallback_model_state
+     model = str(info.get("model") or "").strip()
+     provider = info.get("provider") or detect_provider() or "openrouter"
++    cache_key = (model, str(provider))
++    now = time.monotonic()
++    with _MODEL_STATE_CACHE_LOCK:
++        cached = _MODEL_STATE_CACHE.get(cache_key)
++        if cached is not None and now - cached[0] < _MODEL_STATE_CACHE_TTL_SECONDS:
++            return cached[1]
++    result = None
+     try:
+         picker = build_model_state(model, provider, "")
+         if picker is not None:
+-            return picker
++            result = picker
+     except Exception:
+         # Boundary: a broken inventory must not fail session/new; the current model still shows.
+         logger.debug("Could not build ACP model state", exc_info=True)
+-    return fallback_model_state(model, provider)
++    if result is None:
++        result = fallback_model_state(model, provider)
++    with _MODEL_STATE_CACHE_LOCK:
++        if len(_MODEL_STATE_CACHE) >= 32:
++            _MODEL_STATE_CACHE.clear()
++        _MODEL_STATE_CACHE[cache_key] = (time.monotonic(), result)
++    return result
+ 
+ 
+ def provenance_meta(home: Path, acp_session_id: str, session_id: str) -> dict | None:

@@ -10,8 +10,8 @@ import stat
 import sys
 import tempfile
 
-from agent_profile import PROFILE_UPDATE, connector as profile_connector, publish_changes
-from agent_usage import USAGE_READ, UsageConfig, read_usage, validate_config as validate_usage_config
+PROFILE_UPDATE = "_riptide/agent/profile"
+USAGE_READ = "_riptide/usage/read"
 
 MAX_FRAME = 2 * 1024 * 1024
 MAX_ATTACHMENT_BYTES = 1024 * 1024
@@ -422,6 +422,32 @@ async def _connect_daemon(socket_path, workspace, command, *, talk_config=None, 
         return None, None
 
 
+def build_connectors(browser_mcp=None, pairing_config=None, profile_state=None, workspace=None,
+                     *, python_executable=None, host_dir=None):
+    base = Path(host_dir).resolve() if host_dir is not None else Path(__file__).resolve().parent
+    py = str(python_executable or sys.executable)
+    connectors = [browser_mcp] if browser_mcp else []
+    if pairing_config is not None:
+        connectors.append({
+            "name": "riptide_pairing", "command": py,
+            "args": [str(base / "agent_pairing_mcp.py"),
+                     "--config", str(pairing_config)],
+            "env": [],
+        })
+    if profile_state is not None:
+        from agent_profile import connector as profile_connector
+        conn = profile_connector(profile_state, workspace)
+        if python_executable is not None or host_dir is not None:
+            conn = {
+                **conn,
+                "command": py,
+                "args": [str(base / "agent_profile.py"), "--state", str(profile_state),
+                         "--workspace", str(workspace)],
+            }
+        connectors.append(conn)
+    return connectors
+
+
 async def serve_channel(read_line, write_line, workspace, command, browser_mcp=None, attention_socket=None,
                         pairing_config=None, profile_state=None, attention_scope=None, *, dictation_enabled=False,
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
@@ -447,16 +473,12 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
             asyncio.create_task(asyncio.to_thread(antigravity_audio_probe))
             if antigravity_audio_probe is not None else None
         )
-    connectors = [browser_mcp] if browser_mcp else []
-    if pairing_config is not None:
-        connectors.append({
-            "name": "riptide_pairing", "command": sys.executable,
-            "args": [str(Path(__file__).resolve().with_name("agent_pairing_mcp.py")),
-                     "--config", str(pairing_config)],
-            "env": [],
-        })
-    if profile_state is not None:
-        connectors.append(profile_connector(profile_state, workspace))
+    connectors = build_connectors(
+        browser_mcp=browser_mcp,
+        pairing_config=pairing_config,
+        profile_state=profile_state,
+        workspace=workspace,
+    )
     pending = set()
     openings = {}
     opened = set()
@@ -481,6 +503,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                 write(json.dumps(reply).encode() + b"\n")
             elif (method == USAGE_READ and usage_config is not None and usage_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from agent_usage import read_usage
                 params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
                 runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
                 result = await read_usage(usage_config, runtime=runtime)
@@ -570,6 +593,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
 
     pumps = [asyncio.create_task(action()) for action in (to_agent, from_agent)]
     if profile_state is not None:
+        from agent_profile import publish_changes
         pumps.append(asyncio.create_task(publish_changes(profile_state, initialized, send_profile)))
     try:
         done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
@@ -682,6 +706,7 @@ def resolve_channel_kwargs(args, command):
         args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command
     )
     audio_probe = (lambda: antigravity_audio_capabilities(route)) if route is not None else None
+    from agent_usage import UsageConfig, validate_config as validate_usage_config
     usage_config = UsageConfig(
         provider=args.usage_provider,
         source_url=args.usage_source,
@@ -845,6 +870,7 @@ if __name__ == "__main__":
             args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command
         )
         audio_probe = (lambda: antigravity_audio_capabilities(route)) if route is not None else None
+        from agent_usage import UsageConfig, validate_config as validate_usage_config
         usage_config = UsageConfig(
             provider=args.usage_provider,
             source_url=args.usage_source,

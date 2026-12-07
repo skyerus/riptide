@@ -129,6 +129,12 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         )
     }
 
+    public func prepareSSHHost(credential: String, hostPool: SSHHostPool = .shared) async -> Bool {
+        guard let hostKey = sshHostKey,
+              let identity = SSHDeviceIdentity(privateCredential: credential) else { return false }
+        return await hostPool.prepareHost(for: hostKey, identity: identity)
+    }
+
     public func makeACPClient(credential: String,
                               hostPool: SSHHostPool = .shared,
                               onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,

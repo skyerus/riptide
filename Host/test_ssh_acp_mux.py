@@ -113,6 +113,7 @@ class SSHACPMuxTests(unittest.IsolatedAsyncioTestCase):
                     hello = await read_frame()
                     self.assertEqual(hello["mux"], "hello")
                     self.assertEqual(hello["version"], 1)
+                    self.assertTrue(hello.get("pipelining"))
                     challenge = hello["challenge"]
                     self.assertEqual(len(challenge), 64)
 
@@ -189,6 +190,24 @@ class SSHACPMuxTests(unittest.IsolatedAsyncioTestCase):
                     listed = await read_frame()
                     self.assertEqual(listed["ch"], "c2")
                     self.assertEqual(listed["msg"]["result"]["sessions"][0]["sessionId"], "agent-two-main")
+
+                    # Pipelined open + data in the same burst (without waiting for `opened` first!)
+                    await write_frame({
+                        "mux": "open", "ch": "c3", "workspace": str(ws1),
+                        "publicKey": pub1, "signature": _sign(priv1, challenge, "c3", str(ws1)),
+                    })
+                    await write_frame({"mux": "data", "ch": "c3", "msg": init_req})
+                    got_opened = False
+                    got_init = None
+                    for _ in range(2):
+                        frame = await read_frame()
+                        if frame.get("mux") == "opened" and frame.get("ch") == "c3":
+                            got_opened = True
+                        elif frame.get("mux") == "data" and frame.get("ch") == "c3":
+                            got_init = frame["msg"]["result"]
+                    self.assertTrue(got_opened)
+                    self.assertIsNotNone(got_init)
+                    self.assertEqual(got_init["agentInfo"]["name"], "agent-one")
                 finally:
                     proc.stdin.close()
                     await asyncio.wait_for(proc.wait(), timeout=5.0)

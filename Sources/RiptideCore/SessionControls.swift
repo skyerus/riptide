@@ -193,4 +193,5 @@ public struct OpenedSession: Sendable {
     var supportsSteering = false
     var supportsUsage = false
     var historySnapshot: ChatHistorySnapshot? = nil
+    var reusedCachedHistoryUnchanged = false
 }

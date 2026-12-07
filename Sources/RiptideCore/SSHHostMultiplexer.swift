@@ -82,7 +82,16 @@ public actor SSHHostMultiplexer {
         let id: UUID
         let transport: any ACPTransport
         let challenge: String
+        let supportsPipelining: Bool
         let reader: Task<Void, Never>
+    }
+
+    private struct EstablishedHandshake {
+        let id: UUID
+        let transport: any ACPTransport
+        let challenge: String
+        let supportsPipelining: Bool
+        let frameReader: MuxFrameReader
     }
 
     public let hostKey: SSHHostKey
@@ -113,8 +122,24 @@ public actor SSHHostMultiplexer {
         muxUnsupported
     }
 
+    public var supportsPipelining: Bool {
+        connection?.supportsPipelining == true
+    }
+
     public var openChannelCount: Int {
         channels.count
+    }
+
+    /// Pre-establishes the single shared host SSH + mux handshake without opening any profile channel yet.
+    /// Returns `true` when the host is connected and ready for concurrent multiplexed channels.
+    public func prepareConnection(using identity: SSHDeviceIdentity) async -> Bool {
+        if muxUnsupported { return false }
+        do {
+            _ = try await ensureConnected(using: identity)
+            return !muxUnsupported && connection != nil
+        } catch {
+            return false
+        }
     }
 
     public func openChannel(profileID: String, workspace: String, identity: SSHDeviceIdentity) async throws -> any ACPTransport {
@@ -138,6 +163,17 @@ public actor SSHHostMultiplexer {
             "signature": signature,
         ]
         let encoded = try JSONSerialization.data(withJSONObject: openFrame)
+
+        if conn.supportsPipelining {
+            do {
+                try await conn.transport.send(encoded)
+            } catch {
+                channels.removeValue(forKey: channelID)?.finish(throwing: error)
+                await resetConnection(expectedID: conn.id, error: error)
+                throw error
+            }
+            return BoundMultiplexedChannel(multiplexer: self, channelID: channelID, incoming: stream)
+        }
 
         do {
             try await withCheckedThrowingContinuation { (openContinuation: CheckedContinuation<Void, any Error>) in
@@ -255,6 +291,35 @@ public actor SSHHostMultiplexer {
         }
     }
 
+    private func installConnection(from handshake: EstablishedHandshake) -> ActiveConnection {
+        if let connection {
+            let extra = handshake.transport
+            Task { await extra.close() }
+            return connection
+        }
+        let connID = handshake.id
+        let frameReader = handshake.frameReader
+        let reader = Task { [weak self] in
+            do {
+                while let frame = try await frameReader.next() {
+                    await self?.handleInbound(frame, connectionID: connID)
+                }
+                await self?.resetConnection(expectedID: connID, error: SSHHostMuxError.disconnected)
+            } catch {
+                await self?.resetConnection(expectedID: connID, error: error)
+            }
+        }
+        let established = ActiveConnection(
+            id: connID,
+            transport: handshake.transport,
+            challenge: handshake.challenge,
+            supportsPipelining: handshake.supportsPipelining,
+            reader: reader
+        )
+        connection = established
+        return established
+    }
+
     private func ensureConnected(using identity: SSHDeviceIdentity) async throws -> ActiveConnection {
         if let connection {
             return connection
@@ -289,25 +354,24 @@ public actor SSHHostMultiplexer {
                 await transport.close()
                 throw SSHHostMuxError.unsupported
             }
-
-            let connID = UUID()
-            let reader = Task {
-                do {
-                    while let frame = try await frameReader.next() {
-                        await self?.handleInbound(frame, connectionID: connID)
-                    }
-                    await self?.resetConnection(expectedID: connID, error: SSHHostMuxError.disconnected)
-                } catch {
-                    await self?.resetConnection(expectedID: connID, error: error)
-                }
+            let supportsPipelining = hello["pipelining"] as? Bool ?? false
+            let handshake = EstablishedHandshake(
+                id: UUID(),
+                transport: transport,
+                challenge: challenge,
+                supportsPipelining: supportsPipelining,
+                frameReader: frameReader
+            )
+            guard let self else {
+                await transport.close()
+                throw SSHHostMuxError.disconnected
             }
-            return ActiveConnection(id: connID, transport: transport, challenge: challenge, reader: reader)
+            return await self.installConnection(from: handshake)
         }
         connectTask = task
         do {
             let established = try await task.value
             connectTask = nil
-            connection = established
             return established
         } catch {
             connectTask = nil
@@ -440,6 +504,12 @@ private final class BoundMultiplexedChannel: ACPTransport {
     func close() async {
         await multiplexer.closeChannel(channelID)
     }
+
+    var supportsInitializationPipelining: Bool {
+        get async {
+            await multiplexer.supportsPipelining
+        }
+    }
 }
 
 /// Transparent `ACPTransport` wrapper that attaches to `SSHHostMultiplexer` and
@@ -532,6 +602,13 @@ final class SSHMultiplexedChannelTransport: ACPTransport {
             await inner.close()
         }
     }
+
+    var supportsInitializationPipelining: Bool {
+        get async {
+            guard let inner = try? await resolveTask.value else { return false }
+            return await inner.supportsInitializationPipelining
+        }
+    }
 }
 
 /// Process-wide registry sharing one `SSHHostMultiplexer` per unique SSH host.
@@ -569,6 +646,11 @@ public actor SSHHostPool {
             identity: identity,
             fallback: { factory.makeDirectTransport(for: hostKey, identity: identity) }
         )
+    }
+
+    public func prepareHost(for key: SSHHostKey, identity: SSHDeviceIdentity) async -> Bool {
+        let mux = multiplexer(for: key)
+        return await mux.prepareConnection(using: identity)
     }
 
     public func probeHostLiveness(for key: SSHHostKey, timeout: Duration = .seconds(2)) async -> Bool {

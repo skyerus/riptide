@@ -71,11 +71,21 @@ for raw in sys.stdin:
                 "pid": pid,
             },
         }), flush=True)
-        # Emit asynchronous trailing available_commands_update just like Hermes GatewayACPAgent.
+        # Emit asynchronous trailing available_commands_update and usage_update just like Hermes GatewayACPAgent.
         print(json.dumps({
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {"sessionId": sid, "update": {"sessionUpdate": "available_commands_update", "availableCommands": []}},
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 4200, "size": 200000}},
+        }), flush=True)
+    elif method == "session/list":
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {"sessions": [{"sessionId": "main", "cwd": os.getcwd(), "title": "Main Chat"}]},
         }), flush=True)
     elif method == "session/prompt":
         sid = params["sessionId"]
@@ -186,11 +196,11 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
                 "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
             })
             # Served straight from daemon memory: resumeCalls is STILL 1, reuseHistory=True,
-            # and the resume metadata notification (config_option_update) was cleanly replayed!
+            # and both resume metadata (config_option_update) and trailing usage_update were replayed!
             self.assertEqual(res2["result"]["resumeCalls"], 1)
             self.assertTrue(res2["result"]["reuseHistory"])
-            self.assertEqual(len(notifs2), 1)
-            self.assertEqual(notifs2[0]["params"]["update"]["sessionUpdate"], "config_option_update")
+            kinds = [n["params"]["update"]["sessionUpdate"] for n in notifs2]
+            self.assertEqual(kinds, ["config_option_update", "usage_update"])
 
             # Mutating session via prompt invalidates cached resume
             prompt_res, _ = await self._rpc(r2, w2, 3, "session/prompt", {
@@ -250,6 +260,64 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             {"workspace": "/root/.hermes", "command": ["/root/.local/bin/hermes-acp"]},
             {"workspace": "/root/.hermes/profiles/rack/workspace", "command": ["/root/.local/bin/hermes", "-p", "rack", "acp"]},
         ])
+
+    async def test_prewarm_resume_and_sqlite_mtime_invalidation(self):
+        db_file = self.root / "state.db"
+        db_file.write_bytes(b"v1")
+        key = (str(self.root), tuple(self.command))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.05,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                if key in daemon.pool:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIn(key, daemon.pool)
+
+            # Even the VERY FIRST client attach hits the prewarmed resume cache!
+            r1, w1, hs1 = await self._attach()
+            try:
+                self.assertTrue(hs1["ok"])
+                self.assertTrue(hs1["warm"])
+                self.assertTrue(hs1["warmGateway"])
+                init_caps = {
+                    "session": {"configOptions": {"boolean": {}}},
+                    "_meta": {
+                        "app.riptide.assistantProgress": True,
+                        "app.riptide.fastResume": True,
+                        "app.riptide.generatedImage": True,
+                    },
+                }
+                init1, _ = await self._rpc(r1, w1, 1, "initialize", {
+                    "protocolVersion": 1, "clientCapabilities": init_caps,
+                })
+                self.assertEqual(init1["result"]["protocolVersion"], 1)
+                cp = {"rows": 2, "digest": "a" * 64}
+                res1, notifs1 = await self._rpc(r1, w1, 2, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                # resumeCalls == 1 (from prewarm only — 0 upstream calls for client 1!)
+                self.assertEqual(res1["result"]["resumeCalls"], 1)
+                self.assertTrue(res1["result"]["reuseHistory"])
+                self.assertIn("usage_update", [n["params"]["update"]["sessionUpdate"] for n in notifs1])
+
+                # External write to state.db invalidates the cache immediately on next lookup
+                db_file.write_bytes(b"v2-modified-externally")
+                res2, _ = await self._rpc(r1, w1, 3, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res2["result"]["resumeCalls"], 2)
+            finally:
+                w1.close()
+                await w1.wait_closed()
+        finally:
+            await daemon.stop()
 
 
 if __name__ == "__main__":
