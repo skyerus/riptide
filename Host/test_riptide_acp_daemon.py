@@ -277,6 +277,21 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             {"workspace": "/root/.hermes/profiles/rack/workspace", "command": ["/root/.local/bin/hermes", "-p", "rack", "acp"]},
         ])
 
+    def test_extract_profile_configs_prefers_richest_key_for_duplicate_profile(self):
+        manifest = self.root / "pairing.json"
+        manifest.write_text("{}", encoding="utf-8")
+        profile_state = self.root / "profile.json"
+        profile_state.write_text("{}", encoding="utf-8")
+        sample = "\n".join([
+            f'restrict,command="{sys.executable} /opt/Host/ssh_acp.py --workspace {self.root} -- /root/.local/bin/hermes-acp" ssh-ed25519 AAAA old-key',
+            f'restrict,command="{sys.executable} /opt/Host/ssh_acp.py --workspace {self.root} --pairing-config {manifest} --agent-profile-state {profile_state} -- /root/.local/bin/hermes-acp" ssh-ed25519 BBBB active-iphone',
+        ])
+        configs = enable_acp_daemon.extract_profile_configs_from_authorized_keys(sample)
+        self.assertEqual(len(configs), 1)
+        names = [c["name"] for c in configs[0]["prewarmMcpServers"]]
+        self.assertIn("riptide_pairing", names)
+        self.assertIn("riptide_agent_profile", names)
+
     async def test_prewarm_resume_and_sqlite_mtime_invalidation(self):
         db_file = self.root / "state.db"
         db_file.write_bytes(b"v1")

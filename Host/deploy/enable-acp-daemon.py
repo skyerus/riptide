@@ -75,7 +75,7 @@ def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
 
     parser = ssh_acp.build_parser()
     profiles = []
-    seen = set()
+    by_key = {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -106,9 +106,6 @@ def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
         if not os.path.isabs(workspace):
             continue
         key = (workspace, tuple(agent_command))
-        if key in seen:
-            continue
-        seen.add(key)
         entry = {"workspace": workspace, "command": list(agent_command)}
         try:
             parsed = parser.parse_args(list(cli_tail))
@@ -136,7 +133,19 @@ def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
                 entry["hermesScreenHome"] = str(parsed.hermes_screen[0])
         except (SystemExit, ValueError, OSError):
             pass
-        profiles.append(entry)
+        if key not in by_key:
+            by_key[key] = len(profiles)
+            profiles.append(entry)
+        else:
+            existing_idx = by_key[key]
+            existing = profiles[existing_idx]
+            existing_mcps = existing.get("prewarmMcpServers") or []
+            new_mcps = entry.get("prewarmMcpServers") or []
+            # When multiple authorized keys target the same profile, prefer the key with the
+            # richest MCP server set (breaking ties toward the newer/later entry) so daemon
+            # prewarm matches the active device instead of flipping Editor MCP tools back and forth.
+            if len(new_mcps) >= len(existing_mcps):
+                profiles[existing_idx] = entry
     return profiles
 
 

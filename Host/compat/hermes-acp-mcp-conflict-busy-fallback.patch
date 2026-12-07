@@ -1,0 +1,22 @@
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index 7a11f4c..d2b93e1 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -594,8 +594,15 @@ class GatewayACPAgent(acp.Agent):
+                 raise
+             # The editor's MCP config changed: the owner re-binds the session's servers (control
+             # capability, idle only), as the workspace move above, instead of refusing the thread.
+-            await self._rebind_editor_mcp(client, session_id, resume_params['editor'])
+-            snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
++            try:
++                await self._rebind_editor_mcp(client, session_id, resume_params['editor'])
++                snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
++            except GatewayRPCError:
++                # Session is busy with an active turn (or rebind was refused): attach using the
++                # session's existing MCP policy so the client can observe and steer the live turn
++                # instead of failing reconnect with an Internal error.
++                resume_params.pop('editor', None)
++                snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+         await self._adopt(session_id, snapshot, force_turn_publish=True)
+         if 'editor' in resume_params:
+             self._editor_mcp[session_id] = resume_params['editor']
