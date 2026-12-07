@@ -24,6 +24,8 @@ ENABLE_DAEMON_SPEC.loader.exec_module(enable_acp_daemon)
 FAKE_AGENT = """
 import json, os, sys
 
+init_calls = 0
+last_client_name = None
 resume_calls = 0
 pid = os.getpid()
 
@@ -33,6 +35,9 @@ for raw in sys.stdin:
     method = pkt.get("method")
     params = pkt.get("params") or {}
     if method == "initialize":
+        init_calls += 1
+        ci = params.get("clientInfo") or {}
+        last_client_name = ci.get("name")
         print(json.dumps({
             "jsonrpc": "2.0", "id": req_id,
             "result": {
@@ -42,6 +47,8 @@ for raw in sys.stdin:
                     "loadSession": True,
                     "_meta": {"app.riptide.fastResume": 1},
                 },
+                "initCalls": init_calls,
+                "clientName": last_client_name,
             },
         }), flush=True)
     elif method == "_riptide/session/resume":
@@ -55,6 +62,15 @@ for raw in sys.stdin:
                 "jsonrpc": "2.0",
                 "method": "_riptide/session/history",
                 "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}}},
+            }), flush=True)
+        if sid == "working":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "session_info_update",
+                    "_meta": {"app.riptide.turnWorking": True, "app.riptide.turnStartedAt": 1700000000.0},
+                }},
             }), flush=True)
         print(json.dumps({
             "jsonrpc": "2.0",
@@ -295,9 +311,13 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
                     },
                 }
                 init1, _ = await self._rpc(r1, w1, 1, "initialize", {
-                    "protocolVersion": 1, "clientCapabilities": init_caps,
+                    "protocolVersion": 1,
+                    "clientCapabilities": init_caps,
+                    "clientInfo": {"name": "riptide", "version": "0.1.0"},
                 })
                 self.assertEqual(init1["result"]["protocolVersion"], 1)
+                self.assertEqual(init1["result"]["initCalls"], 1)
+                self.assertEqual(init1["result"]["clientName"], "riptide")
                 cp = {"rows": 2, "digest": "a" * 64}
                 res1, notifs1 = await self._rpc(r1, w1, 2, "_riptide/session/resume", {
                     "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
@@ -313,6 +333,20 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
                     "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
                 })
                 self.assertEqual(res2["result"]["resumeCalls"], 2)
+
+                # Active turns (turnWorking=True) must never be served from resume_cache
+                res_w1, notifs_w1 = await self._rpc(r1, w1, 4, "_riptide/session/resume", {
+                    "sessionId": "working", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res_w1["result"]["resumeCalls"], 3)
+                self.assertTrue(any(
+                    n["params"]["update"].get("_meta", {}).get("app.riptide.turnWorking") is True
+                    for n in notifs_w1 if n.get("method") == "session/update"
+                ))
+                res_w2, _ = await self._rpc(r1, w1, 5, "_riptide/session/resume", {
+                    "sessionId": "working", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res_w2["result"]["resumeCalls"], 4)
             finally:
                 w1.close()
                 await w1.wait_closed()

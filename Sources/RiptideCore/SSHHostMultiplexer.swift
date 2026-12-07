@@ -103,6 +103,7 @@ public actor SSHHostMultiplexer {
     private var pendingOpens: [String: CheckedContinuation<Void, any Error>] = [:]
     private var pendingPings: [String: CheckedContinuation<Void, any Error>] = [:]
     private var nextSeq = 0
+    private var consecutiveChannelErrors = 0
 
     public init(hostKey: SSHHostKey, factory: any SSHHostMuxTransportFactory) {
         self.hostKey = hostKey
@@ -317,6 +318,7 @@ public actor SSHHostMultiplexer {
             reader: reader
         )
         connection = established
+        consecutiveChannelErrors = 0
         return established
     }
 
@@ -414,8 +416,10 @@ public actor SSHHostMultiplexer {
                   let msg = envelope["msg"],
                   let continuation = channels[ch],
                   let payload = try? JSONSerialization.data(withJSONObject: msg) else { return }
+            consecutiveChannelErrors = 0
             continuation.yield(payload)
         case "opened":
+            consecutiveChannelErrors = 0
             if let ch = envelope["ch"] as? String {
                 pendingOpens.removeValue(forKey: ch)?.resume()
             }
@@ -425,6 +429,14 @@ public actor SSHHostMultiplexer {
                 let error = SSHHostMuxError.unauthorized(message)
                 pendingOpens.removeValue(forKey: ch)?.resume(throwing: error)
                 channels.removeValue(forKey: ch)?.finish(throwing: error)
+                consecutiveChannelErrors += 1
+                // If the shared mux repeatedly rejects channel opens, recycle the underlying
+                // SSH connection so automatic reconnect starts from a clean handshake.
+                if consecutiveChannelErrors >= 2 {
+                    Task { [weak self] in
+                        await self?.resetConnection(expectedID: connectionID, error: error)
+                    }
+                }
             }
         case "closed":
             if let ch = envelope["ch"] as? String {
@@ -451,6 +463,7 @@ public actor SSHHostMultiplexer {
     private func resetConnection(expectedID: UUID, error: any Error) async {
         guard let conn = connection, conn.id == expectedID else { return }
         connection = nil
+        consecutiveChannelErrors = 0
         conn.reader.cancel()
         let activeChannels = channels
         channels.removeAll()

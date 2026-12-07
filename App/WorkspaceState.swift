@@ -649,7 +649,7 @@ final class WorkspaceState {
                     // Single host-level ping verifies the shared SSH socket for ALL agents on this host at once.
                     // Use a tight timeout after long backgrounding (where iOS usually suspended the TCP socket)
                     // so dead sockets fail fast instead of stalling reconnect for 2 seconds.
-                    let probeTimeout: Duration = wakeup == .reconnect ? .milliseconds(350) : .milliseconds(750)
+                    let probeTimeout: Duration = wakeup == .reconnect ? .milliseconds(500) : .milliseconds(850)
                     let hostAlive = await SSHHostPool.shared.probeHostLiveness(for: hostKey, timeout: probeTimeout)
                     guard !Task.isCancelled else { return }
                     if hostAlive {

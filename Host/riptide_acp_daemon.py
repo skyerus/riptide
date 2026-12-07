@@ -111,6 +111,13 @@ def _canonical_hash(value):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _init_cache_key(params):
+    client_info = params.get("clientInfo") if isinstance(params, dict) else None
+    client_name = client_info.get("name") if isinstance(client_info, dict) and isinstance(client_info.get("name"), str) else ""
+    capabilities = params.get("clientCapabilities") if isinstance(params, dict) and isinstance(params.get("clientCapabilities"), dict) else {}
+    return _canonical_hash({"clientName": client_name, "capabilities": capabilities})
+
+
 def _peer_uid(writer):
     sock = writer.get_extra_info("socket")
     if sock is None or not hasattr(socket, "SO_PEERCRED"):
@@ -302,13 +309,13 @@ class ACPWorker:
             if isinstance(method, str) and _rpc_id(req_id):
                 params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
                 if method == "initialize":
-                    caps_hash = _canonical_hash(params.get("clientCapabilities") or {})
-                    if (caps_hash == self._last_init_caps_hash
-                            and caps_hash in self._init_cache
+                    init_key = _init_cache_key(params)
+                    if (init_key == self._last_init_caps_hash
+                            and init_key in self._init_cache
                             and not self.in_flight):
                         writer = self.attached_writer
                         if writer is not None and not writer.is_closing():
-                            response = {"jsonrpc": "2.0", "id": req_id, "result": self._init_cache[caps_hash]}
+                            response = {"jsonrpc": "2.0", "id": req_id, "result": self._init_cache[init_key]}
                             writer.write(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
                             await writer.drain()
                         return
@@ -328,7 +335,7 @@ class ACPWorker:
                     self.active_prompts.add(session_id)
                 meta = None
                 if method == "initialize":
-                    meta = _canonical_hash(params.get("clientCapabilities") or {})
+                    meta = _init_cache_key(params)
                 elif method == "_riptide/session/resume" and session_id and isinstance(params.get("cwd"), str):
                     meta = [session_id, params["cwd"], _canonical_hash(params.get("mcpServers") or []), False, []]
                 elif method == "session/prompt" and session_id:
@@ -388,9 +395,22 @@ class ACPWorker:
                         if inflight_method == "_riptide/session/resume" and meta and meta[0] == session_id
                     ]
                     if active_resumes and update_kind in _RESUME_METADATA_UPDATES:
-                        for meta in active_resumes:
-                            if len(meta[4]) < 16:
-                                meta[4].append(line)
+                        # Never cache a resume response when an active turn is in progress:
+                        # reconnecting clients must hit Hermes live to receive fresh turn status,
+                        # turnStartedAt, and in-flight assistant progress.
+                        turn_working = (
+                            update_kind == "session_info_update"
+                            and isinstance(update.get("_meta"), dict)
+                            and update["_meta"].get("app.riptide.turnWorking") is True
+                        )
+                        if turn_working:
+                            self.invalidate_session(session_id)
+                            for meta in active_resumes:
+                                meta[3] = True
+                        else:
+                            for meta in active_resumes:
+                                if len(meta[4]) < 16:
+                                    meta[4].append(line)
                     elif _is_non_invalidating_update(update):
                         if update_kind == "usage_update":
                             self._record_cached_usage_update(session_id, line)
@@ -523,14 +543,18 @@ class ACPDaemon:
         if not worker.is_alive() or worker.process.stdin is None:
             return
         try:
-            init_caps_hash = _canonical_hash(_PREWARM_CLIENT_CAPABILITIES)
+            init_params = {
+                "protocolVersion": 1,
+                "clientCapabilities": _PREWARM_CLIENT_CAPABILITIES,
+                # Match Riptide's ACP clientInfo.name so Hermes enables Riptide session
+                # notifications (turnWorking, turnStartedAt, steerAdmissionId, compaction)
+                # even when a reconnecting client hits the daemon's initialize cache.
+                "clientInfo": {"name": "riptide", "version": "1"},
+            }
+            init_caps_hash = _init_cache_key(init_params)
             init_req = json.dumps({
                 "jsonrpc": "2.0", "id": "__daemon_prewarm_init__", "method": "initialize",
-                "params": {
-                    "protocolVersion": 1,
-                    "clientCapabilities": _PREWARM_CLIENT_CAPABILITIES,
-                    "clientInfo": {"name": "riptide-daemon", "version": "1"},
-                },
+                "params": init_params,
             }, separators=(",", ":")).encode("utf-8") + b"\n"
             worker.in_flight["__daemon_prewarm_init__"] = ("initialize", init_caps_hash)
             worker.process.stdin.write(init_req)

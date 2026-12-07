@@ -1,0 +1,68 @@
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -361,4 +361,4 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+-    async def _adopt(self, session_id, snapshot, resumes=None, client=None):
++    async def _adopt(self, session_id, snapshot, resumes=None, client=None, *, force_turn_publish=False):
+         """Install a fresh ``session.resume`` snapshot as a session's projection: every install (create, load,
+         fork, a control's refresh, reconnect, replay gap) goes through here.
+ 
+@@ -376,7 +376,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             active = next((row["admission_id"] for row in snapshot.get("pending", [])
+                            if row.get("status") == "started"), None)
+             started_at = self._snapshot_turn_started_at(snapshot) if active else None
+-            await self._publish_riptide_turn(session_id, active, started_at=started_at)
++            await self._publish_riptide_turn(session_id, active, started_at=started_at, force=force_turn_publish)
+             if active and snapshot.get("context_compaction"):
+                 await self._publish_context_compaction(self._editor_id(session_id), snapshot["context_compaction"])
+         await self._project_mode(session_id, self._editor_id(session_id), snapshot.get("info") or {}, client=client)
+@@ -407,15 +407,15 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+-    async def _publish_riptide_turn(self, session_id, admission, started_at=None):
++    async def _publish_riptide_turn(self, session_id, admission, started_at=None, *, force=False):
+         if not self._riptide_client or self._conn is None:
+             return
+         previous = self._riptide_turns.pop(session_id, None)
+         if admission:
+             self._riptide_turns[session_id] = admission
+-        if previous != admission:
++        if previous != admission or (force and admission):
+             from acp.schema import SessionInfoUpdate
+             meta = {"app.riptide.turnWorking": bool(admission)}
+             if admission:
+                 meta["app.riptide.steerAdmissionId"] = admission
+                 if type(started_at) in (int, float) and 0 < started_at < 253402300800:
+                     meta["app.riptide.turnStartedAt"] = started_at
+             await self._conn.session_update(session_id=self._editor_id(session_id), update=SessionInfoUpdate(
+                 session_update="session_info_update", field_meta=meta))
+@@ -596,7 +596,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             # capability, idle only), as the workspace move above, instead of refusing the thread.
+             await self._rebind_editor_mcp(client, session_id, resume_params['editor'])
+             snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+-        await self._adopt(session_id, snapshot)
++        await self._adopt(session_id, snapshot, force_turn_publish=True)
+         if 'editor' in resume_params:
+             self._editor_mcp[session_id] = resume_params['editor']
+         from acp_adapter.server import _history_replay_updates
+diff --git a/acp_adapter/gateway_session_meta.py b/acp_adapter/gateway_session_meta.py
+--- a/acp_adapter/gateway_session_meta.py
++++ b/acp_adapter/gateway_session_meta.py
+@@ -149,7 +149,7 @@ async def session_config_options(gateway, session_id: str, models, info: dict, m
+     return options
+ 
+ 
+-_MODEL_STATE_CACHE_TTL_SECONDS = 300.0
++_MODEL_STATE_CACHE_TTL_SECONDS = 3600.0
+ _MODEL_STATE_CACHE_LOCK = Lock()
+ _MODEL_STATE_CACHE: dict[tuple[str, str], tuple[float, SessionModelState | None]] = {}
+ 
+diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
+--- a/tui_gateway/contracts/canonical_sessions.py
++++ b/tui_gateway/contracts/canonical_sessions.py
+@@ -176,6 +176,7 @@ class CanonicalSnapshot(BaseModel):
+     # Ephemeral state from the current execution, available to a reconnecting viewer.
+     context_compaction: CanonicalContextCompaction | None = None
+     assistant_progress: CanonicalAssistantProgress | None = None
++    turn_started_at: float | None = None
+     # The open ``manage_connections`` card, so a resume restores it while the tool waits.
+     pending_connection: ConnectionRequestPayload | None = None
+     # The session's todo snapshot (its transcript's newest todo result); null when it has none.
