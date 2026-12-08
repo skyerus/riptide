@@ -188,6 +188,95 @@ def _session_db_stamp(workspace, session_id):
                 conn.close()
 
 
+def _read_recent_history_sqlite(workspace, session_id, cwd, *, limit=12):
+    """Read the last `limit` live user/assistant messages directly from Hermes state.db (~0.7ms).
+
+    Avoids blocking on `hermes-acp` / `hermes-gateway` (e.g. during a gateway restart or a
+    multi-second `session.resume`), while enforcing strict workspace isolation. Returns `None`
+    to fall back to the live ACP worker whenever the DB or session cannot be verified locally.
+    """
+    if not isinstance(session_id, str) or not session_id or not isinstance(cwd, str) or not cwd:
+        return None
+    ws_real = os.path.realpath(workspace)
+    if cwd != workspace and os.path.realpath(cwd) != ws_real:
+        return None
+    db_path, _ = _find_profile_db(workspace)
+    if db_path is None:
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+        sess_cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        if "id" not in sess_cols or "cwd" not in sess_cols:
+            return None
+        sess_row = conn.execute("SELECT cwd FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if sess_row is None:
+            return None
+        sess_cwd = sess_row[0]
+        if not isinstance(sess_cwd, str) or (sess_cwd != workspace and os.path.realpath(sess_cwd) != ws_real):
+            return None
+
+        msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if not {"id", "session_id", "role", "content"} <= msg_cols:
+            return None
+        ts_expr = "timestamp" if "timestamp" in msg_cols else "NULL"
+        meta_expr = "display_metadata" if "display_metadata" in msg_cols else "NULL"
+        filters = [
+            "session_id = ?",
+            "role IN ('user', 'assistant')",
+            "content IS NOT NULL",
+            "length(trim(content)) > 0",
+        ]
+        if "active" in msg_cols:
+            filters.append("COALESCE(active, 1) = 1")
+        if "compacted" in msg_cols:
+            filters.append("COALESCE(compacted, 0) = 0")
+        if "display_kind" in msg_cols:
+            filters.append("display_kind IS NULL")
+
+        rows = conn.execute(
+            f"SELECT id, role, content, {ts_expr}, {meta_expr} "
+            f"FROM messages WHERE {' AND '.join(filters)} "
+            f"ORDER BY id DESC LIMIT ?",
+            (session_id, limit * 2),
+        ).fetchall()
+        updates = []
+        for row_id, role, content, ts, raw_meta in rows:
+            if not isinstance(content, str) or not content.strip():
+                continue
+            if isinstance(raw_meta, str) and raw_meta:
+                with suppress(ValueError):
+                    parsed_meta = json.loads(raw_meta)
+                    if isinstance(parsed_meta, dict) and parsed_meta.get("app.riptide.assistantProgress") is True:
+                        continue
+            kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
+            update = {
+                "sessionUpdate": kind,
+                "messageId": str(row_id),
+                "content": {"type": "text", "text": content[:8192]},
+            }
+            meta = {}
+            if type(ts) in (int, float) and 0 <= ts < 253402300800:
+                meta["app.riptide.messageTimestamp"] = ts
+            if type(row_id) is int and row_id > 0:
+                meta["app.riptide.messageRowId"] = row_id
+            if meta:
+                update["_meta"] = meta
+            updates.append(update)
+            if len(updates) >= limit:
+                break
+        if not updates:
+            return None
+        updates.reverse()
+        return {"updates": updates}
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        if conn is not None:
+            with suppress(Exception):
+                conn.close()
+
+
 def _rpc_id(value):
     return isinstance(value, (str, int)) and not isinstance(value, bool)
 
@@ -483,6 +572,25 @@ class ACPWorker:
                                 writer.write(out_line)
                             await writer.drain()
                         return
+                elif method == "_riptide/session/recent":
+                    if not any(m == "initialize" for m, _ in self.in_flight.values()):
+                        t0 = time.monotonic()
+                        recent = await asyncio.to_thread(
+                            _read_recent_history_sqlite,
+                            self.workspace,
+                            params.get("sessionId"),
+                            params.get("cwd"),
+                        )
+                        if recent is not None:
+                            _log("recent_fast", ws=Path(self.workspace).name, hit=1,
+                                 ms=round((time.monotonic() - t0) * 1000, 1),
+                                 updates=len(recent["updates"]))
+                            writer = self.attached_writer
+                            if writer is not None and not writer.is_closing():
+                                response = {"jsonrpc": "2.0", "id": req_id, "result": recent}
+                                writer.write(json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n")
+                                await writer.drain()
+                            return
                 session_id = params.get("sessionId") if isinstance(params.get("sessionId"), str) else None
                 if method in _MUTATING_SESSION_METHODS:
                     self.invalidate_session(session_id)

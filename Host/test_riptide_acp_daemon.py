@@ -54,6 +54,10 @@ for raw in sys.stdin:
             },
         }), flush=True)
     elif method == "_riptide/session/resume":
+        delay = float(params.get("_testDelay", 0.0) or 0.0)
+        if delay > 0:
+            import time
+            time.sleep(delay)
         resume_calls += 1
         sid = params["sessionId"]
         cp = params.get("checkpoint") or {}
@@ -530,6 +534,106 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 w2.close()
                 await w2.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_recent_history_served_from_sqlite_even_while_resume_is_blocked(self):
+        db_file = self.root / "state.db"
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.executescript(f"""
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    cwd TEXT,
+                    message_count INTEGER,
+                    transcript_revision INTEGER,
+                    model TEXT,
+                    model_config TEXT,
+                    title TEXT,
+                    ended_at REAL,
+                    last_activity_at REAL,
+                    session_key TEXT
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT,
+                    content TEXT,
+                    timestamp REAL,
+                    display_kind TEXT,
+                    display_metadata TEXT,
+                    active INTEGER DEFAULT 1,
+                    compacted INTEGER DEFAULT 0
+                );
+                INSERT INTO sessions VALUES ('main', '{self.root}', 4, 1, 'gpt', '{{}}', 'Main Chat', NULL, 100.0, 'key:main');
+                INSERT INTO sessions VALUES ('other', '/tmp/other-workspace', 1, 1, 'gpt', '{{}}', 'Other', NULL, 100.0, 'key:other');
+                INSERT INTO messages (session_id, role, content, timestamp, display_kind, display_metadata, active, compacted) VALUES
+                    ('main', 'user', 'First prompt', 1700000001.0, NULL, NULL, 1, 0),
+                    ('main', 'assistant', 'Working...', 1700000002.0, NULL, '{{"app.riptide.assistantProgress": true}}', 1, 0),
+                    ('main', 'tool', '{{"status":"ok"}}', 1700000003.0, NULL, NULL, 1, 0),
+                    ('main', 'assistant', 'Failed marker', 1700000004.0, 'failed_turn', NULL, 1, 0),
+                    ('main', 'assistant', 'Full reply ready right after notification!', 1700000005.0, NULL, NULL, 1, 0),
+                    ('other', 'assistant', 'Secret from other workspace', 1700000006.0, NULL, NULL, 1, 0);
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+
+        key = (str(self.root), tuple(self.command))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.05,
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                if key in daemon.pool:
+                    break
+                await asyncio.sleep(0.02)
+
+            r1, w1, _ = await self._attach()
+            try:
+                # Start a slow `_riptide/session/resume` that blocks the ACP subprocess for 2.0s
+                # (simulating a Hermes gateway restart or heavy session reload).
+                w1.write(json.dumps({
+                    "jsonrpc": "2.0", "id": 10, "method": "_riptide/session/resume",
+                    "params": {"sessionId": "main", "cwd": str(self.root), "mcpServers": [], "_testDelay": 2.0},
+                }).encode() + b"\n")
+                await w1.drain()
+                await asyncio.sleep(0.02)
+
+                # Send `_riptide/session/recent` while resume is blocked: daemon must answer
+                # directly from SQLite in <200ms without waiting for the 2.0s resume!
+                t0 = time.monotonic()
+                w1.write(json.dumps({
+                    "jsonrpc": "2.0", "id": 11, "method": "_riptide/session/recent",
+                    "params": {"sessionId": "main", "cwd": str(self.root)},
+                }).encode() + b"\n")
+                await w1.drain()
+                reply = json.loads(await asyncio.wait_for(r1.readline(), timeout=0.5))
+                elapsed = time.monotonic() - t0
+                self.assertEqual(reply["id"], 11)
+                self.assertLess(elapsed, 0.3)
+                updates = reply["result"]["updates"]
+                # Only real user + assistant messages (no tool rows, no assistantProgress, no failed_turn)
+                self.assertEqual(
+                    [(u["sessionUpdate"], u["content"]["text"]) for u in updates],
+                    [
+                        ("user_message_chunk", "First prompt"),
+                        ("agent_message_chunk", "Full reply ready right after notification!"),
+                    ],
+                )
+                self.assertEqual(updates[-1]["_meta"]["app.riptide.messageTimestamp"], 1700000005.0)
+                self.assertEqual(updates[-1]["messageId"], str(updates[-1]["_meta"]["app.riptide.messageRowId"]))
+
+                # Session belonging to another workspace MUST NOT be served from SQLite!
+                from riptide_acp_daemon import _read_recent_history_sqlite
+                self.assertIsNone(_read_recent_history_sqlite(str(self.root), "other", str(self.root)))
+            finally:
+                w1.close()
+                await w1.wait_closed()
         finally:
             await daemon.stop()
 
