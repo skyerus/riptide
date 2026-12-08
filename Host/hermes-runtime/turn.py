@@ -15,6 +15,12 @@ from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
 
+from .antigravity_media_recovery import (
+    conversation_db_path,
+    ends_with_poisoned_media_error,
+    is_pure_poisoned_media_reply,
+    sanitize_conversation_db,
+)
 from .antigravity_session import (
     clear_binding, prior_turns_before_user, read_binding, resumable_conversation,
     turns_after_reply, turns_after_rows, write_binding,
@@ -417,23 +423,36 @@ def run_selected_turn(agent, state):
     )
 
     workspace, config = selection
-    output = TurnOutput(agent._fire_stream_delta,
-                        getattr(agent, "tool_start_callback", None) or (lambda *_: None),
-                        getattr(agent, "tool_complete_callback", None) or (lambda *_: None),
-                        state.turn_id,
-                        compaction=getattr(agent, "codex_compaction_callback", None))
+    tool_start_cb = getattr(agent, "tool_start_callback", None) or (lambda *_: None)
+    tool_complete_cb = getattr(agent, "tool_complete_callback", None) or (lambda *_: None)
+    compaction_cb = getattr(agent, "codex_compaction_callback", None)
+
+    def _make_output(*, defer_poisoned_error=False):
+        return TurnOutput(
+            agent._fire_stream_delta,
+            tool_start_cb,
+            tool_complete_cb,
+            state.turn_id,
+            compaction=compaction_cb,
+            defer_poisoned_error=defer_poisoned_error,
+        )
+
+    output = _make_output()
     stop_reason, error, attempted = None, None, False
     store = config.get("session_store") if isinstance(config, dict) else None
     hermes_session_id = config.get("hermes_session_id") if isinstance(config, dict) else None
     prior_turns = prior_turns_before_user(state.messages, state.user_message)
     antigravity_conversation_id = None
     prompt_dispatched = False
+    poisoned_unhealed = False
     try:
         if not config:
             raise ACPFailure("Antigravity is unavailable in this Hermes workspace")
         prompt_blocks = _prompt_blocks(state.user_message)
         binding = read_binding(store, hermes_session_id)
         resume_id = resumable_conversation(binding, workspace, prior_turns)
+        if resume_id:
+            output = _make_output(defer_poisoned_error=True)
 
         def seeded_blocks():
             blocks = list(prompt_blocks)
@@ -473,15 +492,49 @@ def run_selected_turn(agent, state):
         interrupted_fn = lambda: bool(agent._interrupt_requested)
         clarify_cb = getattr(agent, "clarify_callback", None)
 
+        def _recover_poisoned_turn(run_fresh):
+            nonlocal output, stop_reason, antigravity_conversation_id, poisoned_unhealed
+            raw_text = "".join(output.text)
+            if stop_reason == "end_turn" and resume_id and is_pure_poisoned_media_reply(raw_text, output.tools):
+                db_path = conversation_db_path(antigravity_conversation_id or resume_id, argv=argv)
+                sanitized = sanitize_conversation_db(db_path, strip_latest_fallback=True)
+                recovered = False
+                if sanitized.stripped_count > 0:
+                    retry_output = _make_output(defer_poisoned_error=True)
+                    try:
+                        retry_reason, retry_conv_id = run_fresh(prompt_blocks, resume_id, retry_output)
+                    except (ACPFailure, OSError):
+                        retry_reason, retry_conv_id = None, None
+                    if retry_reason is not None and not is_pure_poisoned_media_reply(
+                        "".join(retry_output.text), retry_output.tools,
+                    ):
+                        output = retry_output
+                        stop_reason = retry_reason
+                        antigravity_conversation_id = retry_conv_id
+                        recovered = True
+                if not recovered:
+                    clear_binding(store, hermes_session_id)
+                    seeded_output = _make_output(defer_poisoned_error=False)
+                    stop_reason, antigravity_conversation_id = run_fresh(seeded_blocks(), None, seeded_output)
+                    output = seeded_output
+                raw_text = "".join(output.text)
+
+            if stop_reason == "end_turn" and ends_with_poisoned_media_error(raw_text):
+                db_path = conversation_db_path(antigravity_conversation_id or resume_id, argv=argv)
+                sanitized = sanitize_conversation_db(db_path, strip_latest_fallback=True)
+                if sanitized.stripped_count == 0:
+                    poisoned_unhealed = True
+
         if hermes_session_id and _supports_persistent_pool(ACPProcess):
             signature = (tuple(argv), workspace, tuple(sorted(extra_env.items())), _mcp_signature(mcp_servers))
             entry = _ACP_POOL.checkout(hermes_session_id, signature, resume_id)
 
-            def _run_persistent(blocks, target_resume_id, existing_entry=None):
+            def _run_persistent(blocks, target_resume_id, existing_entry=None, target_output=None):
+                active_output = target_output if target_output is not None else output
                 cur = existing_entry
                 if cur is not None:
                     cur.process.rebind(
-                        interrupted=interrupted_fn, update=output.update, approve=_approve,
+                        interrupted=interrupted_fn, update=active_output.update, approve=_approve,
                         activity=touch, skip_permissions=bypass,
                     )
                     if not cur.process.is_alive():
@@ -489,7 +542,7 @@ def run_selected_turn(agent, state):
                         cur = None
                 if cur is None:
                     bridge = _PersistentBrowserHandoffBridge(mcp_servers)
-                    proc = ACPProcess(argv, workspace, interrupted_fn, output.update, _approve, **acp_kwargs)
+                    proc = ACPProcess(argv, workspace, interrupted_fn, active_output.update, _approve, **acp_kwargs)
                     try:
                         proc.start()
                     except BaseException:
@@ -499,13 +552,14 @@ def run_selected_turn(agent, state):
                 cur.bridge.bind_turn(clarify_cb, touch)
                 keep = False
                 try:
-                    with _active_execution_session(agent, cur.process, output.record_steer):
+                    with _active_execution_session(agent, cur.process, active_output.record_steer):
                         reason = cur.process.turn(
                             blocks, cur.bridge.mcp_servers, before_prompt=prepare_handoff,
                             settings=settings, resume_session_id=target_resume_id,
                         )
                     conv_id = cur.process.session_id
-                    if reason == "end_turn" and conv_id and cur.process.is_alive():
+                    poisoned = ends_with_poisoned_media_error("".join(active_output.text))
+                    if reason == "end_turn" and conv_id and cur.process.is_alive() and not poisoned:
                         keep = True
                     return reason, conv_id
                 finally:
@@ -535,32 +589,37 @@ def run_selected_turn(agent, state):
                 if entry is not None:
                     entry.close()
                 stop_reason, antigravity_conversation_id = _run_persistent(seeded_blocks(), None, None)
+
+            _recover_poisoned_turn(
+                lambda blocks, target_resume_id, target_output: _run_persistent(
+                    blocks, target_resume_id, existing_entry=None, target_output=target_output,
+                )
+            )
         else:
             with _browser_handoff_bridge(agent, mcp_servers, touch) as active_mcp_servers:
+                def _run_ephemeral(blocks, target_resume_id, target_output):
+                    with ACPProcess(argv, workspace, interrupted_fn,
+                                    target_output.update, _approve, **acp_kwargs) as process:
+                        with _active_execution_session(agent, process, target_output.record_steer):
+                            if target_resume_id is not None:
+                                reason = process.turn(blocks, active_mcp_servers, before_prompt=prepare_handoff,
+                                                      settings=settings, resume_session_id=target_resume_id)
+                            else:
+                                reason = process.turn(blocks, active_mcp_servers, before_prompt=prepare_handoff,
+                                                      settings=settings)
+                        return reason, process.session_id
+
                 if resume_id:
                     try:
-                        with ACPProcess(argv, workspace, interrupted_fn,
-                                        output.update, _approve, **acp_kwargs) as process:
-                            with _active_execution_session(agent, process, output.record_steer):
-                                stop_reason = process.turn(prompt_blocks, active_mcp_servers, before_prompt=prepare_handoff,
-                                                           settings=settings, resume_session_id=resume_id)
-                            antigravity_conversation_id = process.session_id
+                        stop_reason, antigravity_conversation_id = _run_ephemeral(prompt_blocks, resume_id, output)
                     except ACPFailure as exc:
                         if exc.code != -32002 or prompt_dispatched:
                             raise
-                        with ACPProcess(argv, workspace, interrupted_fn,
-                                        output.update, _approve, **acp_kwargs) as process:
-                            with _active_execution_session(agent, process, output.record_steer):
-                                stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
-                                                           settings=settings)
-                            antigravity_conversation_id = process.session_id
+                        stop_reason, antigravity_conversation_id = _run_ephemeral(seeded_blocks(), None, output)
                 else:
-                    with ACPProcess(argv, workspace, interrupted_fn,
-                                    output.update, _approve, **acp_kwargs) as process:
-                        with _active_execution_session(agent, process, output.record_steer):
-                            stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
-                                                       settings=settings)
-                        antigravity_conversation_id = process.session_id
+                    stop_reason, antigravity_conversation_id = _run_ephemeral(seeded_blocks(), None, output)
+
+                _recover_poisoned_turn(_run_ephemeral)
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
     except InterruptedError:
@@ -569,6 +628,7 @@ def run_selected_turn(agent, state):
         error = str(exc)
     except (OSError, KeyError, ValueError, TypeError):
         error = "The official Antigravity ACP connection failed."
+    output.flush()
     interrupted = _consume_user_interrupt(agent)
     rows, text = output.projected_messages_and_final()
     turn = SimpleNamespace(final_text=text, interrupted=interrupted[0] or stop_reason == "cancelled",
@@ -578,10 +638,10 @@ def run_selected_turn(agent, state):
     if rows and getattr(agent, "_session_db", None) is not None and not persisted:
         error = "The Antigravity turn could not be saved to Hermes."
     if store is not None and hermes_session_id:
-        if stop_reason == "end_turn" and not error and antigravity_conversation_id:
+        if stop_reason == "end_turn" and not error and antigravity_conversation_id and not poisoned_unhealed:
             write_binding(store, hermes_session_id, antigravity_conversation_id, workspace,
                           turns_after_rows(prior_turns, state.user_message, rows))
-        elif prompt_dispatched:
+        elif prompt_dispatched or poisoned_unhealed:
             clear_binding(store, hermes_session_id)
     result = _turn_result((turn.interrupted, interrupted[1]), state.messages, api_calls=int(attempted),
                           completed=stop_reason == "end_turn" and not error,

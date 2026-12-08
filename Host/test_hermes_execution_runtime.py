@@ -16,7 +16,9 @@ package = importlib.util.module_from_spec(spec)
 package.__path__ = [str(MODULES)]
 sys.modules[package.__name__] = package
 
-from riptide_execution_test import antigravity_session, owner, transport as runtime_transport, turn as runtime_turn
+from riptide_execution_test import (
+    antigravity_media_recovery, antigravity_session, owner, transport as runtime_transport, turn as runtime_turn,
+)
 from riptide_execution_test.transport import ACPFailure, ACPProcess, TurnOutput, approval_reply
 from riptide_execution_test.turn import _prompt_blocks
 
@@ -1349,6 +1351,434 @@ answer(steer2, stopReason="end_turn")
         next_messages = [*state.messages, {"role": "user", "content": "Next"}]
         prior = antigravity_session.prior_turns_before_user(next_messages, "Next")
         self.assertEqual(antigravity_session.resumable_conversation(binding, "/tmp/work", prior), "conv-steer-1")
+
+
+class PoisonedMediaRecoveryTests(unittest.TestCase):
+    POISONED_ERROR = (
+        "\u26a0\ufe0f INVALID_ARGUMENT (code 400): Unable to process input: "
+        "the file or media data is empty, corrupted, or malformed."
+    )
+
+    @staticmethod
+    def _build_tool_media_step(text: str, mime: str, data: bytes) -> bytes:
+        enc = antigravity_media_recovery._encode_fields
+        media_msg = enc([(1, 2, mime.encode("ascii")), (2, 2, data)])
+        resp_msg = enc([
+            (1, 2, text.encode("utf-8")),
+            (4, 2, media_msg),
+            (6, 2, b"type.googleapis.com/exa.cortex.core.tools.ReadFile"),
+        ])
+        tool_msg = enc([
+            (1, 2, enc([(1, 2, b"Path"), (2, 2, b"/tmp/payslip.pdf")])),
+            (2, 2, resp_msg),
+        ])
+        return enc([(1, 0, 132), (4, 0, 3), (140, 2, tool_msg)])
+
+    @staticmethod
+    def _build_user_media_step(mime: str, data: bytes) -> bytes:
+        enc = antigravity_media_recovery._encode_fields
+        media_msg = enc([(1, 2, mime.encode("ascii")), (2, 2, data)])
+        user_msg = enc([(1, 2, b"Check this attachment"), (9, 2, media_msg)])
+        return enc([(1, 0, 14), (4, 0, 3), (19, 2, user_msg)])
+
+    @staticmethod
+    def _make_conv_db(path: Path, rows: list[tuple[int, int, bytes]]) -> None:
+        import sqlite3
+        con = sqlite3.connect(str(path))
+        try:
+            con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+            for idx, st, blob in rows:
+                con.execute("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)", (idx, st, sqlite3.Binary(blob)))
+            con.commit()
+        finally:
+            con.close()
+
+    def test_sanitize_step_payload_strips_encrypted_pdf_and_preserves_valid_media(self):
+        encrypted_pdf = b"%PDF-1.3\n1 0 obj\n<< /Encrypt 5 0 R >>\nendobj\n%%EOF"
+        valid_pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF"
+        valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+
+        # Untouched valid payloads round-trip byte-for-byte identically.
+        valid_step = self._build_tool_media_step("Showing binary file of type application/pdf", "application/pdf", valid_pdf)
+        out_valid, stripped_valid = antigravity_media_recovery.sanitize_step_payload(valid_step)
+        self.assertEqual(stripped_valid, [])
+        self.assertEqual(out_valid, valid_step)
+
+        valid_user = self._build_user_media_step("image/png", valid_png)
+        out_user, stripped_user = antigravity_media_recovery.sanitize_step_payload(valid_user)
+        self.assertEqual(stripped_user, [])
+        self.assertEqual(out_user, valid_user)
+
+        # Encrypted PDF is stripped and replaced with a model-facing note.
+        bad_step = self._build_tool_media_step("Showing binary file of type application/pdf", "application/pdf", encrypted_pdf)
+        out_bad, stripped_bad = antigravity_media_recovery.sanitize_step_payload(bad_step)
+        self.assertEqual(stripped_bad, [("application/pdf", "encrypted/password-protected PDF")])
+        self.assertNotIn(b"%PDF-1.3", out_bad)
+        self.assertIn(b"[Riptide note:", out_bad)
+        self.assertIn(b"type.googleapis.com/exa.cortex.core.tools.ReadFile", out_bad)
+        # Re-sanitizing is idempotent.
+        out_again, stripped_again = antigravity_media_recovery.sanitize_step_payload(out_bad)
+        self.assertEqual(stripped_again, [])
+        self.assertEqual(out_again, out_bad)
+
+    def test_sanitize_conversation_db_targeted_and_latest_fallback(self):
+        import sqlite3
+        encrypted_pdf = b"%PDF-1.3\n<< /Encrypt 1 0 R >>\n"
+        valid_pdf = b"%PDF-1.7\n<< /Type /Catalog >>\n"
+        valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "conv-1.db"
+            self._make_conv_db(db, [
+                (10, 132, self._build_tool_media_step("Showing pdf", "application/pdf", valid_pdf)),
+                (65, 132, self._build_tool_media_step("Showing pdf", "application/pdf", encrypted_pdf)),
+                (70, 14, self._build_user_media_step("image/png", valid_png)),
+            ])
+            res = antigravity_media_recovery.sanitize_conversation_db(db, backup=True)
+            self.assertEqual(res.stripped_steps, (65,))
+            self.assertEqual(res.stripped_count, 1)
+            self.assertIsNotNone(res.backup_path)
+            self.assertTrue(res.backup_path.is_file())
+
+            # Step 10 and 70 remain intact; step 65 no longer holds the encrypted PDF.
+            con = sqlite3.connect(str(db))
+            try:
+                rows = dict(con.execute("SELECT idx, step_payload FROM steps").fetchall())
+            finally:
+                con.close()
+            self.assertIn(b"%PDF-1.7", rows[10])
+            self.assertNotIn(b"%PDF-1.3", rows[65])
+            self.assertIn(b"\x89PNG\r\n\x1a\n", rows[70])
+
+            # Fallback pass strips the most recent remaining inline media step (70).
+            res2 = antigravity_media_recovery.sanitize_conversation_db(db, strip_latest_fallback=True)
+            self.assertEqual(res2.stripped_steps, (70,))
+            self.assertEqual(res2.stripped_count, 1)
+
+    def test_turn_output_defers_poisoned_error_without_delaying_normal_text(self):
+        streamed = []
+        out = TurnOutput(streamed.append, lambda *_: None, lambda *_: None, "t1", defer_poisoned_error=True)
+        out.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": self.POISONED_ERROR}})
+        self.assertEqual(streamed, [])
+        self.assertEqual("".join(out.text), self.POISONED_ERROR)
+        out.flush()
+        self.assertEqual(streamed, [self.POISONED_ERROR])
+
+        normal_streamed = []
+        out2 = TurnOutput(normal_streamed.append, lambda *_: None, lambda *_: None, "t2", defer_poisoned_error=True)
+        out2.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello"}})
+        self.assertEqual(normal_streamed, ["Hello"])
+
+        warn_streamed = []
+        out3 = TurnOutput(warn_streamed.append, lambda *_: None, lambda *_: None, "t3", defer_poisoned_error=True)
+        out3.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\u26a0\ufe0f "}})
+        self.assertEqual(warn_streamed, [])
+        out3.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Heads up, check payroll"}})
+        self.assertEqual(warn_streamed, ["\u26a0\ufe0f ", "Heads up, check payroll"])
+
+    def test_run_selected_turn_auto_sanitizes_and_retries_poisoned_resumed_session(self):
+        import sqlite3
+
+        encrypted_pdf = b"%PDF-1.3\n<< /Encrypt 1 0 R >>\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini_root = Path(tmp) / ".riptide-antigravity"
+            conv_dir = gemini_root / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True)
+            conv_id = "conv-poisoned-1"
+            db_path = conv_dir / f"{conv_id}.db"
+            self._make_conv_db(db_path, [
+                (65, 132, self._build_tool_media_step("Showing binary file of type application/pdf", "application/pdf", encrypted_pdf)),
+            ])
+
+            state_meta = {}
+            store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+            prior_messages = [
+                {"role": "user", "content": "Pull my payslip"},
+                {"role": "assistant", "content": "Working on it."},
+            ]
+            antigravity_session.write_binding(
+                store, "hermes-s1", conv_id, "/tmp/work",
+                antigravity_session.visible_turns(prior_messages),
+            )
+
+            streamed = []
+            persisted_rows = []
+            calls = []
+            closed_instances = []
+
+            class PersistentPoisonFakeACP:
+                def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                    self.update = update
+                    self.session_id = None
+                    self._alive = False
+
+                def start(self):
+                    self._alive = True
+                    return self
+
+                def is_alive(self):
+                    return self._alive
+
+                def set_idle(self, idle):
+                    pass
+
+                def rebind(self, *, interrupted, update, approve, activity=None, skip_permissions=None):
+                    self.update = update
+
+                def close(self):
+                    self._alive = False
+                    closed_instances.append(self)
+
+                def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                    calls.append((resume_session_id, blocks))
+                    self.session_id = resume_session_id or "conv-fresh-1"
+                    if before_prompt:
+                        before_prompt()
+                    con = sqlite3.connect(str(db_path))
+                    try:
+                        blob = con.execute("SELECT step_payload FROM steps WHERE idx = 65").fetchone()[0]
+                    finally:
+                        con.close()
+                    if b"/Encrypt" in blob:
+                        self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": PoisonedMediaRecoveryTests.POISONED_ERROR}})
+                    else:
+                        self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Recovered cleanly after stripping the encrypted PDF."}})
+                    return "end_turn"
+
+            fake_codex = SimpleNamespace(
+                _close_codex_session=lambda _: None,
+                _consume_user_interrupt=lambda _: (False, None),
+                _persist_projected_messages=lambda _a, turn, msgs: (persisted_rows.extend(turn.projected_messages), msgs.extend(turn.projected_messages), True)[-1],
+                _stored_codex_thread_id=lambda _: None,
+                _store_codex_thread_id=lambda *_: None,
+                _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+                _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+                _codex_developer_instructions=lambda _: "",
+            )
+            fake_seed = SimpleNamespace(render_history_seed=lambda _: "seeded transcript")
+            agent = SimpleNamespace(
+                _interrupt_requested=False,
+                _fire_stream_delta=streamed.append,
+                _session_db=object(),
+            )
+            state = SimpleNamespace(
+                turn_id="t-recover",
+                user_message="?",
+                messages=[*prior_messages, {"role": "user", "content": "?"}],
+            )
+            argv = ("/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "/usr/bin/agy", "acp", "--sandbox", "--gemini-dir", str(gemini_root))
+            token = owner.CURRENT.set(("/tmp/work", {
+                "argv": argv,
+                "settings": {},
+                "session_store": store,
+                "hermes_session_id": "hermes-s1",
+            }))
+            try:
+                runtime_turn._ACP_POOL.close_all()
+                with patch.object(runtime_turn, "ACPProcess", PersistentPoisonFakeACP), \
+                     patch.dict(sys.modules, {
+                         "agent.codex_runtime": fake_codex,
+                         "agent.codex_runtime_history_seed": fake_seed,
+                     }):
+                    result = runtime_turn.run_selected_turn(agent, state)
+            finally:
+                runtime_turn._ACP_POOL.close_all()
+                owner.CURRENT.reset(token)
+
+            self.assertTrue(result["completed"])
+            self.assertEqual(result["final_response"], "Recovered cleanly after stripping the encrypted PDF.")
+            # Error chunk was suppressed; only the recovered reply reached the stream.
+            self.assertEqual(streamed, ["Recovered cleanly after stripping the encrypted PDF."])
+            # First call hit 400 on conv_id, process was closed, DB sanitized, second call resumed conv_id cleanly.
+            self.assertEqual([c[0] for c in calls], [conv_id, conv_id])
+            self.assertGreaterEqual(len(closed_instances), 1)
+            binding = antigravity_session.read_binding(store, "hermes-s1")
+            self.assertEqual(binding["conversation_id"], conv_id)
+
+    def test_run_selected_turn_falls_back_to_seeded_session_when_db_cannot_be_healed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini_root = Path(tmp) / ".riptide-antigravity"
+            state_meta = {}
+            store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+            prior_messages = [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi"},
+            ]
+            antigravity_session.write_binding(
+                store, "hermes-s2", "conv-unhealable", "/tmp/work",
+                antigravity_session.visible_turns(prior_messages),
+            )
+            calls = []
+            streamed = []
+
+            class FallbackFakeACP:
+                def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                    self.update = update
+                    self.session_id = None
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+                def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                    calls.append((resume_session_id, blocks))
+                    if before_prompt:
+                        before_prompt()
+                    if resume_session_id is not None:
+                        self.session_id = resume_session_id
+                        self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": PoisonedMediaRecoveryTests.POISONED_ERROR}})
+                    else:
+                        self.session_id = "conv-seeded-new"
+                        self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Fresh seeded answer."}})
+                    return "end_turn"
+
+            fake_codex = SimpleNamespace(
+                _close_codex_session=lambda _: None,
+                _consume_user_interrupt=lambda _: (False, None),
+                _persist_projected_messages=lambda _a, turn, msgs: (msgs.extend(turn.projected_messages), True)[-1],
+                _stored_codex_thread_id=lambda _: None,
+                _store_codex_thread_id=lambda *_: None,
+                _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+                _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+                _codex_developer_instructions=lambda _: "",
+            )
+            fake_seed = SimpleNamespace(render_history_seed=lambda _: "Prior history seed")
+            agent = SimpleNamespace(
+                _interrupt_requested=False,
+                _fire_stream_delta=streamed.append,
+                _session_db=object(),
+            )
+            state = SimpleNamespace(
+                turn_id="t-fallback",
+                user_message="?",
+                messages=[*prior_messages, {"role": "user", "content": "?"}],
+            )
+            argv = ("/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "/usr/bin/agy", "acp", "--sandbox", "--gemini-dir", str(gemini_root))
+            token = owner.CURRENT.set(("/tmp/work", {
+                "argv": argv,
+                "settings": {},
+                "session_store": store,
+                "hermes_session_id": "hermes-s2",
+            }))
+            try:
+                with patch.object(runtime_turn, "ACPProcess", FallbackFakeACP), \
+                     patch.dict(sys.modules, {
+                         "agent.codex_runtime": fake_codex,
+                         "agent.codex_runtime_history_seed": fake_seed,
+                     }):
+                    result = runtime_turn.run_selected_turn(agent, state)
+            finally:
+                owner.CURRENT.reset(token)
+
+            self.assertTrue(result["completed"])
+            self.assertEqual(result["final_response"], "Fresh seeded answer.")
+            self.assertEqual(streamed, ["Fresh seeded answer."])
+            self.assertEqual([c[0] for c in calls], ["conv-unhealable", None])
+            self.assertEqual(calls[1][1][0]["text"], "Prior history seed")
+            binding = antigravity_session.read_binding(store, "hermes-s2")
+            self.assertEqual(binding["conversation_id"], "conv-seeded-new")
+
+    def test_mid_turn_poisoned_media_heals_db_and_evicts_persistent_process(self):
+        import sqlite3
+
+        encrypted_pdf = b"%PDF-1.3\n<< /Encrypt 1 0 R >>\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini_root = Path(tmp) / ".riptide-antigravity"
+            conv_dir = gemini_root / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True)
+            conv_id = "conv-midturn-1"
+            db_path = conv_dir / f"{conv_id}.db"
+            self._make_conv_db(db_path, [
+                (65, 132, self._build_tool_media_step("Showing binary file of type application/pdf", "application/pdf", encrypted_pdf)),
+            ])
+            state_meta = {}
+            store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+            closed = []
+
+            class MidTurnPoisonACP:
+                def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                    self.update = update
+                    self.session_id = conv_id
+                    self._alive = False
+
+                def start(self):
+                    self._alive = True
+                    return self
+
+                def is_alive(self):
+                    return self._alive
+
+                def set_idle(self, idle):
+                    pass
+
+                def rebind(self, **kwargs):
+                    self.update = kwargs["update"]
+
+                def close(self):
+                    self._alive = False
+                    closed.append(self)
+
+                def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                    if before_prompt:
+                        before_prompt()
+                    self.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Read file", "status": "pending"})
+                    self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Downloaded payslip.\n" + PoisonedMediaRecoveryTests.POISONED_ERROR}})
+                    return "end_turn"
+
+            fake_codex = SimpleNamespace(
+                _close_codex_session=lambda _: None,
+                _consume_user_interrupt=lambda _: (False, None),
+                _persist_projected_messages=lambda _a, turn, msgs: (msgs.extend(turn.projected_messages), True)[-1],
+                _stored_codex_thread_id=lambda _: None,
+                _store_codex_thread_id=lambda *_: None,
+                _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+                _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+                _codex_developer_instructions=lambda _: "",
+            )
+            fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+            agent = SimpleNamespace(
+                _interrupt_requested=False,
+                _fire_stream_delta=lambda _: None,
+                _session_db=object(),
+            )
+            state = SimpleNamespace(
+                turn_id="t-mid",
+                user_message="Pull payslip",
+                messages=[{"role": "user", "content": "Pull payslip"}],
+            )
+            argv = ("/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "/usr/bin/agy", "acp", "--sandbox", "--gemini-dir", str(gemini_root))
+            token = owner.CURRENT.set(("/tmp/work", {
+                "argv": argv,
+                "settings": {},
+                "session_store": store,
+                "hermes_session_id": "hermes-s3",
+            }))
+            try:
+                runtime_turn._ACP_POOL.close_all()
+                with patch.object(runtime_turn, "ACPProcess", MidTurnPoisonACP), \
+                     patch.dict(sys.modules, {
+                         "agent.codex_runtime": fake_codex,
+                         "agent.codex_runtime_history_seed": fake_seed,
+                     }):
+                    runtime_turn.run_selected_turn(agent, state)
+                # Process was NOT parked (closed immediately) and DB is already sanitized.
+                self.assertEqual(len(closed), 1)
+                self.assertEqual(runtime_turn._ACP_POOL._entries, {})
+            finally:
+                runtime_turn._ACP_POOL.close_all()
+                owner.CURRENT.reset(token)
+
+            con = sqlite3.connect(str(db_path))
+            try:
+                blob = con.execute("SELECT step_payload FROM steps WHERE idx = 65").fetchone()[0]
+            finally:
+                con.close()
+            self.assertNotIn(b"/Encrypt", blob)
+            self.assertIn(b"[Riptide note:", blob)
+            self.assertEqual(antigravity_session.read_binding(store, "hermes-s3")["conversation_id"], conv_id)
 
 
 if __name__ == "__main__":

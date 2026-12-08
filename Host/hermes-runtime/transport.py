@@ -10,6 +10,8 @@ import subprocess
 from threading import Lock, Thread
 import time
 
+from .antigravity_media_recovery import could_be_poisoned_media_prefix
+
 
 class ACPFailure(RuntimeError):
     def __init__(self, message, code=None):
@@ -523,7 +525,7 @@ class ACPProcess:
 class TurnOutput:
     """Translate events to Hermes's ordinary streaming and transcript surfaces."""
 
-    def __init__(self, stream, started, finished, turn_id, compaction=None):
+    def __init__(self, stream, started, finished, turn_id, compaction=None, *, defer_poisoned_error=False):
         self.stream = stream
         self.started = started
         self.finished = finished
@@ -536,6 +538,18 @@ class TurnOutput:
         self._segments = []
         self._current_text = []
         self._has_steers = False
+        self._defer_poisoned_error = bool(defer_poisoned_error)
+        self._deferred_error_chunks = []
+        self._streamed_any = False
+
+    def flush(self):
+        with self._lock:
+            pending = list(self._deferred_error_chunks)
+            self._deferred_error_chunks.clear()
+            if pending:
+                self._streamed_any = True
+        for chunk in pending:
+            self.stream(chunk)
 
     def _emit_compaction(self, compaction_id, *, running, started_at_ms=None, completed_at_ms=None,
                          status=None, error=None):
@@ -556,10 +570,24 @@ class TurnOutput:
         kind = event.get("sessionUpdate")
         if kind == "agent_message_chunk" and event.get("content", {}).get("type") == "text":
             text = event["content"]["text"]
+            to_stream = []
             with self._lock:
                 self.text.append(text)
                 self._current_text.append(text)
-            self.stream(text)
+                if self._defer_poisoned_error and not self._streamed_any and not self.tools:
+                    candidate = "".join(self._deferred_error_chunks) + text
+                    if could_be_poisoned_media_prefix(candidate):
+                        self._deferred_error_chunks.append(text)
+                    else:
+                        to_stream = list(self._deferred_error_chunks)
+                        self._deferred_error_chunks.clear()
+                        to_stream.append(text)
+                        self._streamed_any = True
+                else:
+                    to_stream = [text]
+                    self._streamed_any = True
+            for chunk in to_stream:
+                self.stream(chunk)
         if kind == "compaction_update":
             compaction_id = event.get("compactionId") or event.get("id")
             status = event.get("status")
@@ -590,6 +618,7 @@ class TurnOutput:
                     self.compactions[compaction_id] = start_ms
                     self._emit_compaction(compaction_id, running=True, started_at_ms=start_ms)
         if kind in {"tool_call", "tool_call_update"} and (wire_id := event.get("toolCallId")):
+            self.flush()
             tool = self.tools.get(wire_id)
             if tool is None:
                 stable_id = "acp_" + hashlib.sha256(f"{self.turn_id}:{wire_id}".encode()).hexdigest()[:24]
@@ -605,6 +634,7 @@ class TurnOutput:
         cleaned = str(text or "").strip()
         if not cleaned:
             return
+        self.flush()
         with self._lock:
             self._has_steers = True
             if prior := "".join(self._current_text):
