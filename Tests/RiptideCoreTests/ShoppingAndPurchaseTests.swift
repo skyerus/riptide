@@ -107,4 +107,29 @@ struct ShoppingAndPurchaseTests {
         let expected = "agent-signet.purchase.v1\n" + String(repeating: "a", count: 64) + "\npm_test12345678"
         #expect(String(data: mandate.signingMessage, encoding: .utf8) == expected)
     }
+
+    @Test func fixtureTransportSupportsPurchaseMandateReadAndDecision() async throws {
+        let target = AgentTarget(id: "hermes", name: "Hermes", mainSessionID: "demo-hermes-main", cwd: "/demo")
+        let transport = try FixtureTransport(target: target, pace: .milliseconds(10), shoppingDemo: true, purchaseScreenshotData: Data("png".utf8))
+        let client = ACPClient(transport: transport)
+        let mandate = try await client.readPurchaseMandate("pm_fixture01aero")
+        #expect(mandate.mandateID == "pm_fixture01aero")
+        #expect(mandate.merchant == "Amazon UK")
+        #expect(mandate.totalDisplay == "£34.99")
+        #expect(mandate.verificationCode == "7F4C-29A1")
+        #expect(mandate.screenshotData == Data("png".utf8))
+        #expect(!mandate.isExpired())
+
+        let approved = try await client.decidePurchaseMandate(
+            mandate.mandateID,
+            approve: true,
+            mandateSHA256: mandate.mandateSHA256,
+            signatureBase64: "c2ln",
+            publicKeyBase64: "cHVi",
+            deviceID: "ios-test",
+            authMethod: "device_passcode_keychain"
+        )
+        #expect(approved.status == "approved")
+        #expect(approved.verificationCode == "7F4C-29A1")
+    }
 }

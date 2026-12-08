@@ -30,10 +30,16 @@ public actor FixtureTransport: ACPTransport {
     private let progressDemo: Bool
     private let compactionDemo: Bool
     private let antigravityDemo: Bool
+    private let shoppingDemo: Bool
+    private let purchaseScreenshotBase64: String?
     private let reportsContextOnLoad: Bool
     private var timeoutOnSteer: Bool
     private var startObservedTurn: Bool
+    private var purchaseMandateStatus = "pending"
     private static let observedAdmissionID = "fixture-observed-reply"
+    private static let fixtureMandateID = "pm_fixture01aero"
+    private static let fixtureMandateSHA256 = "7f4c29a1e8b304d6c21a9f5087e4d3b2a1c0f9e8d7c6b5a4938271605f4e3d2c"
+    private static let fixtureVerificationCode = "7F4C-29A1"
     private let cwd: String
     private let mainSessionID: String
     private var sessions: [SavedSession]
@@ -62,7 +68,7 @@ public actor FixtureTransport: ACPTransport {
     public init(target: AgentTarget, file: URL? = nil, pace: Duration = .milliseconds(280),
                 catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
-                antigravityDemo: Bool = false,
+                antigravityDemo: Bool = false, shoppingDemo: Bool = false, purchaseScreenshotData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.file = file
@@ -73,6 +79,8 @@ public actor FixtureTransport: ACPTransport {
         self.progressDemo = progressDemo
         self.compactionDemo = compactionDemo
         self.antigravityDemo = antigravityDemo
+        self.shoppingDemo = shoppingDemo
+        self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.timeoutOnSteer = timeoutOnSteer
         self.reportsContextOnLoad = reportsContextOnLoad
         startObservedTurn = observedTurnDemo
@@ -82,7 +90,7 @@ public actor FixtureTransport: ACPTransport {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             sessions = [
-                SavedSession(id: target.mainSessionID, title: "Main Chat", updates: [
+                SavedSession(id: target.mainSessionID, title: "Main Chat", updates: shoppingDemo ? Self.shoppingWelcomeUpdates : [
                     Self.chunk("agent_message_chunk", id: "welcome", text:
                         "**This is your main chat.** Come back here to pick up where you left off.\n\n"
                         + "Ask me for a quick project rundown, or start another chat to keep a topic separate.")
@@ -114,7 +122,8 @@ public actor FixtureTransport: ACPTransport {
                 if pairingDemo {
                     continuePairing(in: session)
                 } else {
-                    let allowed = packet["result"]?["outcome"]?["optionId"] == "allow-once"
+                    let optionID = packet["result"]?["outcome"]?["optionId"]?.string
+                    let allowed = optionID == "allow-once" || optionID == "choice-0"
                     continueTurn(in: session, allowed: allowed)
                 }
             }
@@ -128,12 +137,43 @@ public actor FixtureTransport: ACPTransport {
         do {
             switch method {
             case "initialize":
+                var meta: [String: JSON] = [
+                    "riptide.app/attachments": .integer(1),
+                    "riptide.app/usage": .integer(1)
+                ]
+                if shoppingDemo {
+                    meta["riptide.app/purchase-approval"] = .integer(1)
+                }
                 emit(.reply(id, result: [
                     "protocolVersion": .integer(1),
                     "agentCapabilities": ["loadSession": .boolean(true), "sessionCapabilities": ["list": [:]],
                                           "promptCapabilities": ["image": .boolean(true)],
-                                          "_meta": ["riptide.app/attachments": .integer(1),
-                                                    "riptide.app/usage": .integer(1)]]
+                                          "_meta": .object(meta)]
+                ]))
+            case "_riptide/purchase/read":
+                guard shoppingDemo else {
+                    emit(.failure(id, code: -32601, message: "Unsupported fixture method."))
+                    return
+                }
+                let mandateID = params["mandateId"]?.string ?? Self.fixtureMandateID
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "mandate": fixturePurchaseMandate(mandateID: mandateID)
+                ]))
+            case "_riptide/purchase/decide":
+                guard shoppingDemo else {
+                    emit(.failure(id, code: -32601, message: "Unsupported fixture method."))
+                    return
+                }
+                let mandateID = params["mandateId"]?.string ?? Self.fixtureMandateID
+                let decision = params["decision"]?.string ?? "decline"
+                purchaseMandateStatus = decision == "approve" ? "approved" : "declined"
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "mandateId": .string(mandateID),
+                    "mandateSha256": .string(Self.fixtureMandateSHA256),
+                    "verificationCode": .string(Self.fixtureVerificationCode),
+                    "status": .string(purchaseMandateStatus)
                 ]))
             case "_riptide/usage/read":
                 let runtime = params["runtime"]?.string
@@ -238,8 +278,8 @@ public actor FixtureTransport: ACPTransport {
                     "title": pairingDemo ? "mcp.riptide_pairing.request_agent_pairing" : "Review context",
                     "status": "pending"
                 ], in: sessionID)
-                turns[sessionID] = Turn(id: id, toolID: toolID, response: Self.response(to: text))
-                prepare(in: sessionID, id: id, needsApproval: text.localizedCaseInsensitiveContains("approval"))
+                turns[sessionID] = Turn(id: id, toolID: toolID, response: shoppingDemo ? Self.shoppingApprovalCompletion : Self.response(to: text))
+                prepare(in: sessionID, id: id, needsApproval: shoppingDemo || text.localizedCaseInsensitiveContains("approval"))
             default:
                 emit(.failure(id, code: -32601, message: "Unsupported fixture method."))
             }
@@ -259,6 +299,21 @@ public actor FixtureTransport: ACPTransport {
         guard let turn = turns[sessionID], turn.id == id else { return }
         if pairingDemo {
             requestPairing(in: sessionID, index: turn.pairingIndex)
+        } else if shoppingDemo && needsApproval {
+            purchaseMandateStatus = "pending"
+            let approvalID = JSON.string("purchase-\(UUID().uuidString)")
+            approvals[approvalID] = sessionID
+            emit(.request("session/request_permission", id: approvalID, params: [
+                "sessionId": .string(sessionID),
+                "toolCall": [
+                    "toolCallId": .string("clarify-purchase-\(UUID().uuidString)"),
+                    "title": "Approve £34.99 purchase at Amazon UK"
+                ],
+                "options": .array([
+                    ["optionId": "choice-0", "name": .string("Approve purchase: \(Self.fixtureMandateID)"), "kind": "allow_once"],
+                    ["optionId": "skip", "name": "Skip", "kind": "reject_once"]
+                ])
+            ]))
         } else if needsApproval {
             let approvalID = JSON.string("permission-\(UUID().uuidString)")
             approvals[approvalID] = sessionID
@@ -352,6 +407,95 @@ public actor FixtureTransport: ACPTransport {
             "| Other chats | Saved separately |\n\n",
             "You can come back to this conversation whenever you need it."
         ]
+    }
+
+    private static let shoppingWelcomeUpdates: [JSON] = [
+        chunk("user_message_chunk", id: "shopping-user-1",
+              text: "Find a compact coffee maker under £50 I can travel with."),
+        chunk("agent_message_chunk", id: "shopping-assistant-1", text: """
+            Here are three well-reviewed compact brewers in stock under £50:
+
+            ```shopping
+            {
+              "title": "Compact coffee makers under £50",
+              "items": [
+                {
+                  "id": "aeropress",
+                  "title": "AeroPress Original Coffee Maker",
+                  "price": "£34.99",
+                  "merchant": "Amazon UK",
+                  "summary": "Fast immersion brewer with smooth, grit-free cups and 100 paper micro-filters.",
+                  "url": "https://example.com/aeropress-original",
+                  "image_url": "https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?auto=format&fit=crop&w=640&q=80",
+                  "badge": "Best pick",
+                  "variant": "Clear · 100 filters",
+                  "rating": "4.8 ★ (21.4k)"
+                },
+                {
+                  "id": "v60-ceramic",
+                  "title": "Hario V60 Ceramic 02 Dripper",
+                  "price": "£19.50",
+                  "merchant": "John Lewis",
+                  "summary": "Classic ribbed ceramic pour-over cone for bright, clean single-cup brews.",
+                  "url": "https://example.com/hario-v60-02",
+                  "image_url": "https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=640&q=80",
+                  "badge": "Best value",
+                  "variant": "White · Size 02",
+                  "rating": "4.9 ★ (4.2k)"
+                },
+                {
+                  "id": "bialetti-moka",
+                  "title": "Bialetti Moka Express 3-Cup",
+                  "price": "£32.00",
+                  "merchant": "Selfridges",
+                  "summary": "Iconic octagonal aluminium stovetop maker for rich espresso-style coffee.",
+                  "url": "https://example.com/bialetti-moka-3cup",
+                  "variant": "Silver · 3-cup",
+                  "rating": "4.7 ★ (18.9k)"
+                }
+              ]
+            }
+            ```
+
+            Tap any card to inspect the listing in-app, or tap **Buy** and I’ll stop at checkout for your approval.
+            """)
+    ]
+
+    private static let shoppingApprovalCompletion = [
+        "Order placed at Amazon UK (#7F4C-29A1). Confirmation is on its way."
+    ]
+
+    private func fixturePurchaseMandate(mandateID: String) -> JSON {
+        let now = Date.now
+        var mandate: [String: JSON] = [
+            "mandateId": .string(mandateID),
+            "mandateSha256": .string(Self.fixtureMandateSHA256),
+            "verificationCode": .string(Self.fixtureVerificationCode),
+            "status": .string(purchaseMandateStatus),
+            "merchant": "Amazon UK",
+            "groundedUrl": "https://www.amazon.co.uk/gp/buy/spc/handlers/display.html",
+            "groundedOrigin": "https://www.amazon.co.uk",
+            "items": .array([
+                [
+                    "title": "AeroPress Original Coffee Maker",
+                    "quantity": .integer(1),
+                    "unitPrice": "£34.99",
+                    "variant": "Clear · 100 micro-filters"
+                ]
+            ]),
+            "totalMinor": .integer(3499),
+            "currency": "GBP",
+            "totalDisplay": "£34.99",
+            "shippingAddress": "221B Baker St, London NW1 6XE",
+            "paymentMethod": "Visa •••• 4242",
+            "createdAt": .number(now.timeIntervalSince1970),
+            "expiresAt": .number(now.addingTimeInterval(180).timeIntervalSince1970)
+        ]
+        if let purchaseScreenshotBase64 {
+            mandate["screenshotBase64"] = .string(purchaseScreenshotBase64)
+            mandate["screenshotMimeType"] = "image/png"
+        }
+        return .object(mandate)
     }
 
     private static let tableChunks = [

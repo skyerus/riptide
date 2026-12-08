@@ -15,7 +15,12 @@ struct ChatMarkdown: View {
             : split
         VStack(alignment: .leading, spacing: 4) {
             if !stream.committed.isEmpty {
-                FormattedMarkdown(source: stream.committed, streaming: streaming, requestBuy: requestBuy).equatable()
+                FormattedMarkdown(
+                    source: stream.committed,
+                    streaming: streaming,
+                    canRequestBuy: requestBuy != nil,
+                    requestBuy: requestBuy
+                ).equatable()
             }
             if !stream.pending.isEmpty {
                 Text(stream.pending)
@@ -44,7 +49,8 @@ struct ChatMarkdown: View {
 private struct FormattedMarkdown: View, Equatable {
     let source: String
     let streaming: Bool
-    var requestBuy: ((ShoppingCardItem) -> Void)? = nil
+    let canRequestBuy: Bool
+    let requestBuy: ((ShoppingCardItem) -> Void)?
     @Environment(\.openURL) private var openURL
     @State private var selection: ChatSourceSelection?
     @State private var pendingURL: URL?
@@ -52,7 +58,7 @@ private struct FormattedMarkdown: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.source == rhs.source
             && lhs.streaming == rhs.streaming
-            && (lhs.requestBuy == nil) == (rhs.requestBuy == nil)
+            && lhs.canRequestBuy == rhs.canRequestBuy
     }
 
     var body: some View {

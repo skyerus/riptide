@@ -10,6 +10,10 @@ struct ChatShoppingCardsView: View {
 
     @State private var browsingItem: ShoppingCardItem?
 
+    private var hasAnyImage: Bool {
+        shelf.items.contains { $0.imageURL != nil }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let title = shelf.title, !title.isEmpty {
@@ -26,17 +30,22 @@ struct ChatShoppingCardsView: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(shelf.items) { item in
                         ShoppingProductCard(
                             item: item,
+                            thumbnailHeight: hasAnyImage ? 136 : 76,
                             openItem: { browsingItem = item },
                             buyItem: requestBuy.map { handler in { handler(item) } }
                         )
                     }
                 }
+                .scrollTargetLayout()
                 .padding(.vertical, 2)
             }
+            .contentMargins(.horizontal, ChatTheme.gutter, for: .scrollContent)
+            .padding(.horizontal, -ChatTheme.gutter)
+            .scrollTargetBehavior(.viewAligned)
             .accessibilityIdentifier("shopping-cards-carousel")
         }
         .sheet(item: $browsingItem) { item in
@@ -48,10 +57,15 @@ struct ChatShoppingCardsView: View {
 
 private struct ShoppingProductCard: View {
     let item: ShoppingCardItem
+    let thumbnailHeight: CGFloat
     let openItem: () -> Void
     let buyItem: (() -> Void)?
 
-    private let cardWidth: CGFloat = 244
+    @ScaledMetric(relativeTo: .body) private var scaledCardWidth: CGFloat = 248
+
+    private var cardWidth: CGFloat {
+        min(max(scaledCardWidth, 232), 320)
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -59,22 +73,29 @@ private struct ShoppingProductCard: View {
             Button(action: openItem) {
                 VStack(alignment: .leading, spacing: 10) {
                     thumbnail
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(ChatTheme.border.opacity(0.6))
+                                .frame(height: 0.5)
+                        }
 
                     VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
+                        HStack(alignment: .center, spacing: 6) {
                             Text(item.merchant)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(ChatTheme.muted)
                                 .lineLimit(1)
 
                             if let badge = item.badge {
+                                Spacer(minLength: 4)
                                 Text(badge)
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(ChatTheme.sidebarAccent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
                                     .background(ChatTheme.sidebarAccent.opacity(0.14), in: Capsule())
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
 
@@ -107,7 +128,7 @@ private struct ShoppingProductCard: View {
             .accessibilityHint("Opens product page")
             .accessibilityIdentifier("shopping-card-\(item.id)")
 
-            Spacer(minLength: 10)
+            Spacer(minLength: 12)
 
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -115,6 +136,7 @@ private struct ShoppingProductCard: View {
                         .font(.headline.monospacedDigit())
                         .foregroundStyle(ChatTheme.ink)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     if let rating = item.rating {
                         Text(rating)
                             .font(.caption2)
@@ -129,19 +151,23 @@ private struct ShoppingProductCard: View {
                     Image(systemName: "safari")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(ChatTheme.ink)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 36, height: 36)
                         .background(ChatTheme.raised, in: Circle())
+                        .overlay {
+                            Circle()
+                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                        }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("View \(item.title)")
+                .accessibilityLabel("View \(item.title) in Safari")
 
                 if let buyItem {
                     Button(action: buyItem) {
                         Text("Buy")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(ChatTheme.background)
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 36)
                             .background(ChatTheme.sidebarAccent, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -153,6 +179,7 @@ private struct ShoppingProductCard: View {
             .padding(.bottom, 12)
         }
         .frame(width: cardWidth, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(ChatTheme.surface, in: shape)
         .overlay {
             shape.strokeBorder(ChatTheme.border, lineWidth: 0.75)
@@ -183,17 +210,21 @@ private struct ShoppingProductCard: View {
                     placeholderImage
                 }
             }
-            .frame(width: cardWidth, height: 132)
+            .frame(width: cardWidth, height: thumbnailHeight)
             .clipped()
         } else {
             placeholderImage
-                .frame(width: cardWidth, height: 84)
+                .frame(width: cardWidth, height: thumbnailHeight)
         }
     }
 
     private var placeholderImage: some View {
         ZStack {
-            ChatTheme.raised
+            LinearGradient(
+                colors: [ChatTheme.raised, ChatTheme.surface],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
             Image(systemName: "bag")
                 .font(.title3)
                 .foregroundStyle(ChatTheme.muted.opacity(0.65))
@@ -210,6 +241,7 @@ private struct ShoppingSafariSheet: UIViewControllerRepresentable {
         config.entersReaderIfAvailable = false
         config.barCollapsingEnabled = true
         let controller = SFSafariViewController(url: url, configuration: config)
+        controller.overrideUserInterfaceStyle = .dark
         controller.preferredBarTintColor = UIColor(ChatTheme.background)
         controller.preferredControlTintColor = UIColor(ChatTheme.sidebarAccent)
         controller.dismissButtonStyle = .done

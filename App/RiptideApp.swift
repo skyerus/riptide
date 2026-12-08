@@ -1,5 +1,8 @@
 import RiptideCore
 import SwiftUI
+#if DEBUG
+import UIKit
+#endif
 
 @main
 struct RiptideApp: App {
@@ -109,6 +112,8 @@ struct RiptideApp: App {
             let compactionDemo = (target.id == "hermes" || target.id == "antigravity")
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_CONTEXT_COMPACTION"] == "1"
             let antigravityDemo = target.id == "antigravity"
+            let shoppingDemo = target.id == "hermes"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SHOPPING_DEMO"] == "1"
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
                                                 historyDelay: historyDelay,
                                                 catalogDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_CATALOG"] == "1" ? .seconds(5) : .zero,
@@ -116,6 +121,8 @@ struct RiptideApp: App {
                                                 progressDemo: progressDemo, observedTurnDemo: observedTurnDemo,
                                                 compactionDemo: compactionDemo,
                                                 antigravityDemo: antigravityDemo,
+                                                shoppingDemo: shoppingDemo,
+                                                purchaseScreenshotData: shoppingDemo ? Self.fixtureCheckoutScreenshotPNG() : nil,
                                                 timeoutOnSteer: target.id == "hermes"
                                                     && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1",
                                                 reportsContextOnLoad:
@@ -123,6 +130,145 @@ struct RiptideApp: App {
             return AgentChatModel(target: target, client: ACPClient(transport: transport))
         } catch {
             return AgentChatModel(target: target, unavailable: "Saved demo chats could not be opened.")
+        }
+    }
+
+    private static func fixtureCheckoutScreenshotPNG() -> Data? {
+        let size = CGSize(width: 780, height: 520)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.pngData { ctx in
+            let cg = ctx.cgContext
+            UIColor(red: 0.96, green: 0.97, blue: 0.98, alpha: 1).setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+
+            // Browser chrome bar
+            UIColor(red: 0.13, green: 0.15, blue: 0.18, alpha: 1).setFill()
+            cg.fill(CGRect(x: 0, y: 0, width: size.width, height: 54))
+            let urlBar = UIBezierPath(roundedRect: CGRect(x: 24, y: 12, width: size.width - 48, height: 30), cornerRadius: 8)
+            UIColor(red: 0.21, green: 0.24, blue: 0.28, alpha: 1).setFill()
+            urlBar.fill()
+            ("🔒  https://www.amazon.co.uk/gp/buy/spc/handlers/display.html" as NSString).draw(
+                at: CGPoint(x: 38, y: 19),
+                withAttributes: [
+                    .font: UIFont.monospacedSystemFont(ofSize: 13, weight: .medium),
+                    .foregroundColor: UIColor(white: 0.92, alpha: 1)
+                ]
+            )
+
+            // Main checkout card
+            let cardRect = CGRect(x: 24, y: 74, width: 472, height: 422)
+            UIColor.white.setFill()
+            UIBezierPath(roundedRect: cardRect, cornerRadius: 14).fill()
+            UIColor(white: 0.88, alpha: 1).setStroke()
+            UIBezierPath(roundedRect: cardRect, cornerRadius: 14).stroke()
+
+            ("Review your order" as NSString).draw(
+                at: CGPoint(x: 44, y: 94),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+                    .foregroundColor: UIColor(white: 0.1, alpha: 1)
+                ]
+            )
+            ("Delivery: Tomorrow, 8am – 1pm · Prime" as NSString).draw(
+                at: CGPoint(x: 44, y: 128),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 14, weight: .semibold),
+                    .foregroundColor: UIColor(red: 0.04, green: 0.48, blue: 0.31, alpha: 1)
+                ]
+            )
+
+            // Product row
+            let thumbRect = CGRect(x: 44, y: 164, width: 96, height: 96)
+            UIColor(red: 0.93, green: 0.94, blue: 0.96, alpha: 1).setFill()
+            UIBezierPath(roundedRect: thumbRect, cornerRadius: 10).fill()
+            ("AP" as NSString).draw(
+                at: CGPoint(x: 72, y: 194),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 26, weight: .bold),
+                    .foregroundColor: UIColor(white: 0.35, alpha: 1)
+                ]
+            )
+            ("AeroPress Original Coffee Maker" as NSString).draw(
+                at: CGPoint(x: 156, y: 168),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
+                    .foregroundColor: UIColor(white: 0.1, alpha: 1)
+                ]
+            )
+            ("Clear · Includes 100 paper micro-filters\nQty: 1  ·  Sold by Amazon UK" as NSString).draw(
+                at: CGPoint(x: 156, y: 194),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 13, weight: .regular),
+                    .foregroundColor: UIColor(white: 0.42, alpha: 1)
+                ]
+            )
+            ("£34.99" as NSString).draw(
+                at: CGPoint(x: 156, y: 236),
+                withAttributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 16, weight: .bold),
+                    .foregroundColor: UIColor(white: 0.1, alpha: 1)
+                ]
+            )
+
+            // Shipping & Payment
+            UIColor(white: 0.9, alpha: 1).setFill()
+            cg.fill(CGRect(x: 44, y: 282, width: 432, height: 1))
+            ("Shipping address\n221B Baker St, London NW1 6XE" as NSString).draw(
+                at: CGPoint(x: 44, y: 300),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 14, weight: .regular),
+                    .foregroundColor: UIColor(white: 0.2, alpha: 1)
+                ]
+            )
+            ("Payment method\nVisa ending in 4242" as NSString).draw(
+                at: CGPoint(x: 44, y: 364),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 14, weight: .regular),
+                    .foregroundColor: UIColor(white: 0.2, alpha: 1)
+                ]
+            )
+
+            // Right summary panel
+            let summaryRect = CGRect(x: 514, y: 74, width: 242, height: 274)
+            UIColor.white.setFill()
+            UIBezierPath(roundedRect: summaryRect, cornerRadius: 14).fill()
+            UIColor(white: 0.88, alpha: 1).setStroke()
+            UIBezierPath(roundedRect: summaryRect, cornerRadius: 14).stroke()
+
+            let ctaRect = CGRect(x: 532, y: 94, width: 206, height: 42)
+            UIColor(red: 1.0, green: 0.85, blue: 0.08, alpha: 1).setFill()
+            UIBezierPath(roundedRect: ctaRect, cornerRadius: 21).fill()
+            ("Place your order" as NSString).draw(
+                at: CGPoint(x: 576, y: 106),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 15, weight: .semibold),
+                    .foregroundColor: UIColor(white: 0.08, alpha: 1)
+                ]
+            )
+
+            ("Items:               £34.99\nPostage & Packing:   £0.00" as NSString).draw(
+                at: CGPoint(x: 532, y: 158),
+                withAttributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular),
+                    .foregroundColor: UIColor(white: 0.32, alpha: 1)
+                ]
+            )
+            UIColor(white: 0.9, alpha: 1).setFill()
+            cg.fill(CGRect(x: 532, y: 214, width: 206, height: 1))
+            ("Order Total:" as NSString).draw(
+                at: CGPoint(x: 532, y: 232),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 16, weight: .bold),
+                    .foregroundColor: UIColor(red: 0.69, green: 0.15, blue: 0.02, alpha: 1)
+                ]
+            )
+            ("£34.99" as NSString).draw(
+                at: CGPoint(x: 672, y: 232),
+                withAttributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 17, weight: .bold),
+                    .foregroundColor: UIColor(red: 0.69, green: 0.15, blue: 0.02, alpha: 1)
+                ]
+            )
         }
     }
     #endif

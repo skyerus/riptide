@@ -41,6 +41,21 @@ enum PurchaseApprovalSigning {
         }
     }
 
+    static var authSymbol: String {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        switch context.biometryType {
+        case .faceID:
+            return "faceid"
+        case .touchID:
+            return "touchid"
+        case .opticID:
+            return "opticid"
+        default:
+            return "lock.shield"
+        }
+    }
+
     static func sign(_ mandate: PurchaseMandate) async throws -> PurchaseSignatureProof {
         let context = LAContext()
         let policy = LAPolicy.deviceOwnerAuthentication
@@ -128,7 +143,7 @@ enum PurchaseApprovalSigning {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let item else { return nil }
+        guard status == errSecSuccess, let item, CFGetTypeID(item) == SecKeyGetTypeID() else { return nil }
         return (item as! SecKey)
     }
 
