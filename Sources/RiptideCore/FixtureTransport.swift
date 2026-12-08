@@ -31,6 +31,7 @@ public actor FixtureTransport: ACPTransport {
     private let compactionDemo: Bool
     private let antigravityDemo: Bool
     private let shoppingDemo: Bool
+    private let inlinePurchaseDemo: Bool
     private let purchaseScreenshotBase64: String?
     private let reportsContextOnLoad: Bool
     private var timeoutOnSteer: Bool
@@ -68,7 +69,8 @@ public actor FixtureTransport: ACPTransport {
     public init(target: AgentTarget, file: URL? = nil, pace: Duration = .milliseconds(280),
                 catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
-                antigravityDemo: Bool = false, shoppingDemo: Bool = false, purchaseScreenshotData: Data? = nil,
+                antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
+                purchaseScreenshotData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.file = file
@@ -80,6 +82,7 @@ public actor FixtureTransport: ACPTransport {
         self.compactionDemo = compactionDemo
         self.antigravityDemo = antigravityDemo
         self.shoppingDemo = shoppingDemo
+        self.inlinePurchaseDemo = inlinePurchaseDemo
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.timeoutOnSteer = timeoutOnSteer
         self.reportsContextOnLoad = reportsContextOnLoad
@@ -90,11 +93,11 @@ public actor FixtureTransport: ACPTransport {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             sessions = [
-                SavedSession(id: target.mainSessionID, title: "Main Chat", updates: shoppingDemo ? Self.shoppingWelcomeUpdates : [
+                SavedSession(id: target.mainSessionID, title: "Main Chat", updates: inlinePurchaseDemo ? Self.inlinePurchaseWelcomeUpdates : (shoppingDemo ? Self.shoppingWelcomeUpdates : [
                     Self.chunk("agent_message_chunk", id: "welcome", text:
                         "**This is your main chat.** Come back here to pick up where you left off.\n\n"
                         + "Ask me for a quick project rundown, or start another chat to keep a topic separate.")
-                ])
+                ]))
             ]
             if compactionDemo {
                 sessions[0].updates += [
@@ -141,7 +144,7 @@ public actor FixtureTransport: ACPTransport {
                     "riptide.app/attachments": .integer(1),
                     "riptide.app/usage": .integer(1)
                 ]
-                if shoppingDemo {
+                if shoppingDemo || inlinePurchaseDemo {
                     meta["riptide.app/purchase-approval"] = .integer(1)
                 }
                 emit(.reply(id, result: [
@@ -151,7 +154,7 @@ public actor FixtureTransport: ACPTransport {
                                           "_meta": .object(meta)]
                 ]))
             case "_riptide/purchase/read":
-                guard shoppingDemo else {
+                guard shoppingDemo || inlinePurchaseDemo else {
                     emit(.failure(id, code: -32601, message: "Unsupported fixture method."))
                     return
                 }
@@ -161,7 +164,7 @@ public actor FixtureTransport: ACPTransport {
                     "mandate": fixturePurchaseMandate(mandateID: mandateID)
                 ]))
             case "_riptide/purchase/decide":
-                guard shoppingDemo else {
+                guard shoppingDemo || inlinePurchaseDemo else {
                     emit(.failure(id, code: -32601, message: "Unsupported fixture method."))
                     return
                 }
@@ -458,6 +461,18 @@ public actor FixtureTransport: ACPTransport {
             ```
 
             Tap any card to inspect the listing in-app, or tap **Buy** and I’ll stop at checkout for your approval.
+            """)
+    ]
+
+    private static let inlinePurchaseWelcomeUpdates: [JSON] = [
+        chunk("user_message_chunk", id: "inline-purchase-user-1",
+              text: "Buy the AeroPress Original Coffee Maker from Amazon UK."),
+        chunk("agent_message_chunk", id: "inline-purchase-assistant-1", text: """
+            Ready to place your order: £34.99 at Amazon UK. Tap Approve below.
+
+            ```purchase-approval
+            {"mandate_id": "\(fixtureMandateID)"}
+            ```
             """)
     ]
 

@@ -114,6 +114,8 @@ struct RiptideApp: App {
             let antigravityDemo = target.id == "antigravity"
             let shoppingDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SHOPPING_DEMO"] == "1"
+            let inlinePurchaseDemo = target.id == "hermes"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_INLINE_PURCHASE_DEMO"] == "1"
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
                                                 historyDelay: historyDelay,
                                                 catalogDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_CATALOG"] == "1" ? .seconds(5) : .zero,
@@ -122,7 +124,8 @@ struct RiptideApp: App {
                                                 compactionDemo: compactionDemo,
                                                 antigravityDemo: antigravityDemo,
                                                 shoppingDemo: shoppingDemo,
-                                                purchaseScreenshotData: shoppingDemo ? Self.fixtureCheckoutScreenshotPNG() : nil,
+                                                inlinePurchaseDemo: inlinePurchaseDemo,
+                                                purchaseScreenshotData: (shoppingDemo || inlinePurchaseDemo) ? Self.fixtureCheckoutScreenshotPNG() : nil,
                                                 timeoutOnSteer: target.id == "hermes"
                                                     && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1",
                                                 reportsContextOnLoad:

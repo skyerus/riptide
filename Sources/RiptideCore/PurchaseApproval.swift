@@ -16,11 +16,35 @@ public struct PurchaseApprovalInvitation: Equatable, Sendable {
             return nil
         }
         let candidate = String(option.name.dropFirst(prefix.count))
-        guard candidate.wholeMatch(of: /pm_[A-Za-z0-9_-]{8,64}/) != nil else {
+        guard Self.isValidMandateID(candidate) else {
             return nil
         }
         mandateID = candidate
         optionID = option.id
+    }
+
+    static func isValidMandateID(_ value: String) -> Bool {
+        value.wholeMatch(of: /pm_[A-Za-z0-9_-]{8,64}/) != nil
+    }
+}
+
+/// A non-blocking inline ```` ```purchase-approval ```` markdown block that only carries a mandate ID.
+/// Order details, totals, and screenshots are NEVER parsed from chat markdown — they are always
+/// fetched directly from Agent Signet over `_riptide/purchase/read`.
+public struct PurchaseApprovalBlock: Equatable, Sendable {
+    public let mandateID: String
+
+    public init?(jsonSource: String) {
+        guard let data = jsonSource.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let raw = (object["mandate_id"] as? String) ?? (object["mandateId"] as? String)
+        guard let candidate = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              PurchaseApprovalInvitation.isValidMandateID(candidate) else {
+            return nil
+        }
+        mandateID = candidate
     }
 }
 
@@ -103,6 +127,12 @@ public struct PurchaseMandate: Equatable, Sendable {
     /// Exact domain-separated message signed by the device's P-256 ECDSA key.
     public var signingMessage: Data {
         Data("\(Self.signingDomain)\n\(mandateSHA256)\n\(mandateID)".utf8)
+    }
+
+    /// Follow-up prompt sent after the device signs an inline purchase mandate out-of-band.
+    /// The host's Agent Signet still cryptographically verifies approval before any click executes.
+    public var completionPrompt: String {
+        "Approved purchase \(mandateID) (#\(verificationCode)) for \(totalDisplay) at \(merchant). Call execute_approved_purchase(mandate_id=\"\(mandateID)\") now to complete the order."
     }
 
     public func remainingSeconds(now: Date = Date()) -> Int {

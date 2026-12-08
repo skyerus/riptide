@@ -738,6 +738,13 @@ struct ChatScreen: View {
                                 requestBuy: chat.loaded && !chat.working ? { item in
                                     _ = model.submit(item.checkoutPrompt)
                                 } : nil,
+                                purchaseApprovalModel: model,
+                                onPurchaseApproved: { mandate in
+                                    let prompt = mandate.completionPrompt
+                                    if !model.submit(prompt) {
+                                        _ = model.enqueue(prompt, in: model.selectedID)
+                                    }
+                                },
                                 timestamp: entry.timestamp
                             )
                         case .tool(let activity):

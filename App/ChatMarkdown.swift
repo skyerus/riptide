@@ -7,6 +7,8 @@ struct ChatMarkdown: View {
     var streaming = false
     var openLink: ((URL) -> Void)? = nil
     var requestBuy: ((ShoppingCardItem) -> Void)? = nil
+    var purchaseApprovalModel: AgentChatModel? = nil
+    var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
 
     var body: some View {
         let split = MarkdownStreamSource(source, streaming: streaming)
@@ -19,7 +21,10 @@ struct ChatMarkdown: View {
                     source: stream.committed,
                     streaming: streaming,
                     canRequestBuy: requestBuy != nil,
-                    requestBuy: requestBuy
+                    requestBuy: requestBuy,
+                    canApprovePurchase: purchaseApprovalModel != nil,
+                    purchaseApprovalModel: purchaseApprovalModel,
+                    onPurchaseApproved: onPurchaseApproved
                 ).equatable()
             }
             if !stream.pending.isEmpty {
@@ -51,6 +56,9 @@ private struct FormattedMarkdown: View, Equatable {
     let streaming: Bool
     let canRequestBuy: Bool
     let requestBuy: ((ShoppingCardItem) -> Void)?
+    let canApprovePurchase: Bool
+    let purchaseApprovalModel: AgentChatModel?
+    let onPurchaseApproved: ((PurchaseMandate) -> Void)?
     @Environment(\.openURL) private var openURL
     @State private var selection: ChatSourceSelection?
     @State private var pendingURL: URL?
@@ -59,6 +67,7 @@ private struct FormattedMarkdown: View, Equatable {
         lhs.source == rhs.source
             && lhs.streaming == rhs.streaming
             && lhs.canRequestBuy == rhs.canRequestBuy
+            && lhs.canApprovePurchase == rhs.canApprovePurchase
     }
 
     var body: some View {
@@ -70,7 +79,9 @@ private struct FormattedMarkdown: View, Equatable {
                 sourceLines: source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline),
                 streaming: streaming,
                 footer: footer,
-                requestBuy: requestBuy
+                requestBuy: requestBuy,
+                purchaseApprovalModel: purchaseApprovalModel,
+                onPurchaseApproved: onPurchaseApproved
             )
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "riptide-citation" else {
@@ -117,6 +128,8 @@ private struct MarkdownBlocks: View {
     let streaming: Bool
     let footer: ChatSourceFooter?
     var requestBuy: ((ShoppingCardItem) -> Void)? = nil
+    var purchaseApprovalModel: AgentChatModel? = nil
+    var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
     @ScaledMetric(relativeTo: .subheadline) private var minimumColumnWidth: CGFloat = 104
 
     var body: some View {
@@ -129,6 +142,15 @@ private struct MarkdownBlocks: View {
                     if (language == "shopping" || language == "products"), isClosed(code),
                        let shelf = ShoppingShelf(jsonSource: code.code) {
                         ChatShoppingCardsView(shelf: shelf, requestBuy: requestBuy).id(code.code)
+                    } else if language == "purchase-approval", isClosed(code),
+                              let approvalBlock = PurchaseApprovalBlock(jsonSource: code.code),
+                              let purchaseApprovalModel {
+                        PurchaseApprovalCard(
+                            mandateID: approvalBlock.mandateID,
+                            model: purchaseApprovalModel,
+                            onApproved: onPurchaseApproved
+                        )
+                        .id(approvalBlock.mandateID)
                     } else if language == "mermaid", isClosed(code) {
                         DiagramPreview(source: code.code).id(code.code)
                     } else if language == "diff" || language == "patch" {
@@ -163,7 +185,15 @@ private struct MarkdownBlocks: View {
     }
 
     private func nested(_ block: any Markup) -> MarkdownBlocks {
-        MarkdownBlocks(blocks: Array(block.children), sourceLines: sourceLines, streaming: streaming, footer: footer, requestBuy: requestBuy)
+        MarkdownBlocks(
+            blocks: Array(block.children),
+            sourceLines: sourceLines,
+            streaming: streaming,
+            footer: footer,
+            requestBuy: requestBuy,
+            purchaseApprovalModel: purchaseApprovalModel,
+            onPurchaseApproved: onPurchaseApproved
+        )
     }
 
     private func list(_ block: any Markup, start: Int?) -> some View {

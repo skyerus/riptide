@@ -1922,6 +1922,41 @@ public final class AgentChatModel {
         }
     }
 
+    public func approveInlinePurchase(
+        mandate: PurchaseMandate,
+        signatureBase64: String,
+        publicKeyBase64: String,
+        deviceID: String,
+        authMethod: String
+    ) async throws -> PurchaseApprovalDecisionResult {
+        guard let client else {
+            throw PurchaseApprovalError.unavailable
+        }
+        let result = try await client.decidePurchaseMandate(
+            mandate.mandateID,
+            approve: true,
+            mandateSHA256: mandate.mandateSHA256,
+            signatureBase64: signatureBase64,
+            publicKeyBase64: publicKeyBase64,
+            deviceID: deviceID,
+            authMethod: authMethod
+        )
+        guard result.status == "approved" else {
+            throw PurchaseApprovalError.rejected("Host returned status '\(result.status)' instead of approved.")
+        }
+        return result
+    }
+
+    public func declineInlinePurchase(
+        _ mandateID: String,
+        note: String = "Declined from Riptide"
+    ) async throws -> PurchaseApprovalDecisionResult {
+        guard let client else {
+            throw PurchaseApprovalError.unavailable
+        }
+        return try await client.decidePurchaseMandate(mandateID, approve: false, note: note)
+    }
+
     private func observe(_ client: ACPClient) {
         guard observer == nil else { return }
         scheduleIdleExpiration()

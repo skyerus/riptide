@@ -106,6 +106,22 @@ struct ShoppingAndPurchaseTests {
         )
         let expected = "agent-signet.purchase.v1\n" + String(repeating: "a", count: 64) + "\npm_test12345678"
         #expect(String(data: mandate.signingMessage, encoding: .utf8) == expected)
+        #expect(mandate.completionPrompt.contains("pm_test12345678"))
+        #expect(mandate.completionPrompt.contains("execute_approved_purchase"))
+        #expect(mandate.completionPrompt.contains("£34.99"))
+    }
+
+    @Test func parsesInlinePurchaseApprovalBlockOnlyWithValidMandateID() {
+        let snake = PurchaseApprovalBlock(jsonSource: "{\"mandate_id\": \"pm_abc123456789\"}")
+        #expect(snake?.mandateID == "pm_abc123456789")
+
+        let camel = PurchaseApprovalBlock(jsonSource: "{\"mandateId\": \"pm_xyz_987654321\"}")
+        #expect(camel?.mandateID == "pm_xyz_987654321")
+
+        #expect(PurchaseApprovalBlock(jsonSource: "{\"mandate_id\": \"../etc/passwd\"}") == nil)
+        #expect(PurchaseApprovalBlock(jsonSource: "{\"mandate_id\": \"pm_short\"}") == nil)
+        #expect(PurchaseApprovalBlock(jsonSource: "{\"price\": \"£1.00\"}") == nil)
+        #expect(PurchaseApprovalBlock(jsonSource: "not json") == nil)
     }
 
     @Test func fixtureTransportSupportsPurchaseMandateReadAndDecision() async throws {
