@@ -812,6 +812,7 @@ struct ChatScreen: View {
                                         _ = model.enqueue(prompt, in: model.selectedID)
                                     }
                                 } : nil,
+                                demoMediaLoader: chat.loaded ? { @MainActor id in try await model.readDemoMedia(id) } : nil,
                                 timestamp: entry.timestamp
                             )
                         case .tool(let activity):

@@ -809,7 +809,8 @@ private struct CodexTranscriptMessage: View {
             TranscriptAssistantMessage(text: message.text, photos: message.photos,
                                        streaming: message.streaming, photoClient: photoClient,
                                        actionCardResolutions: actionCardResolutions,
-                                       onActionCardSubmit: onActionCardSubmit)
+                                       onActionCardSubmit: onActionCardSubmit,
+                                       demoMediaLoader: photoClient.map { client in { id in try await client.readDemoMedia(id) } })
         }
     }
 }

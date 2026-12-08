@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,11 +9,19 @@ import sys
 import tempfile
 import unittest
 
+from riptide_demo_media import (
+    MEDIA_CHUNK_SIZE,
+    default_media_dir,
+    read_media_chunk,
+    stage_media_bytes,
+)
 from riptide_ui_mcp import (
     DEFAULT_ACTIONS,
+    PRESENT_DEMO,
     PRESENT_UI_CARD,
     SERVER,
     build_card_payload,
+    build_demo_payload,
     connector,
     sanitize_web_url,
 )
@@ -26,6 +36,16 @@ def _extract_card_json(card_block):
     assert card_block.startswith(prefix), card_block
     assert card_block.endswith(suffix), card_block
     body = card_block[len(prefix):-len(suffix)]
+    assert "```" not in body, "Raw triple backticks must not appear inside fenced JSON"
+    return json.loads(body)
+
+
+def _extract_demo_json(demo_block):
+    prefix = "```demo\n"
+    suffix = "\n```"
+    assert demo_block.startswith(prefix), demo_block
+    assert demo_block.endswith(suffix), demo_block
+    body = demo_block[len(prefix):-len(suffix)]
     assert "```" not in body, "Raw triple backticks must not appear inside fenced JSON"
     return json.loads(body)
 
@@ -189,7 +209,7 @@ class RiptideUIMCPTests(unittest.TestCase):
         self.send(mcp, method="notifications/initialized")
 
         tools = self.call(mcp, 2, "tools/list")["tools"]
-        self.assertEqual([tool["name"] for tool in tools], [PRESENT_UI_CARD])
+        self.assertEqual([tool["name"] for tool in tools], [PRESENT_UI_CARD, PRESENT_DEMO])
         schema = tools[0]["inputSchema"]
         self.assertEqual(schema["required"], ["title"])
         self.assertIn("actions", schema["properties"])
@@ -223,6 +243,7 @@ class RiptideUIMCPTests(unittest.TestCase):
 
     def test_ssh_acp_optional_enable_ui_cards_connector_and_release_payload(self):
         self.assertIn("riptide_ui_mcp.py", update_ssh_release.PAYLOAD)
+        self.assertIn("riptide_demo_media.py", update_ssh_release.PAYLOAD)
         conn = connector(python_executable=sys.executable, host_dir=HOST)
         self.assertEqual(conn, {
             "name": SERVER,
@@ -232,18 +253,149 @@ class RiptideUIMCPTests(unittest.TestCase):
         })
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        expected_media_dir = default_media_dir(root)
+        expected_conn = connector(
+            python_executable=sys.executable,
+            host_dir=HOST,
+            workspace=root,
+            media_dir=expected_media_dir,
+        )
         agent = ("import json, sys\n"
                  "for line in sys.stdin:\n"
                  "    frame = json.loads(line)\n"
-                 "    print(json.dumps({'id': frame['id'], 'result': frame['params']}), flush=True)\n")
+                 "    if frame.get('method') == 'initialize':\n"
+                 "        res = {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}\n"
+                 "    else:\n"
+                 "        res = frame['params']\n"
+                 "    print(json.dumps({'id': frame['id'], 'result': res}), flush=True)\n")
         wrapper = HOST / "ssh_acp.py"
         acp = self.start(
             [sys.executable, str(wrapper), "--workspace", str(root), "--enable-ui-cards",
              "--", sys.executable, "-c", agent],
             {**os.environ, "SSH_ORIGINAL_COMMAND": "riptide-acp"},
         )
+        init = self.call(acp, 1, "initialize", protocolVersion=1, clientCapabilities={})
+        self.assertEqual(init["agentCapabilities"]["_meta"]["riptide.app/demo-media"], 1)
         enabled = self.call(acp, 2, "session/load", cwd=str(root), sessionId="main", mcpServers=[])["mcpServers"]
-        self.assertEqual(enabled, [conn])
+        self.assertEqual(enabled, [expected_conn])
+
+        # Stage a multi-chunk MP4 asset (> 512 KiB) and stream it over `_riptide/media/read`.
+        mp4_payload = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + (b"A" * (MEDIA_CHUNK_SIZE + 4096))
+        staged = stage_media_bytes(mp4_payload, kind="video", media_dir=expected_media_dir, filename="clip.mp4")
+        chunk1 = self.call(acp, 3, "_riptide/media/read", assetId=staged["asset_id"], offset=0)
+        self.assertFalse(chunk1["done"])
+        self.assertEqual(chunk1["mimeType"], "video/mp4")
+        self.assertEqual(chunk1["size"], len(mp4_payload))
+        chunk2 = self.call(acp, 4, "_riptide/media/read", assetId=staged["asset_id"], offset=MEDIA_CHUNK_SIZE)
+        self.assertTrue(chunk2["done"])
+        reassembled = base64.b64decode(chunk1["data"]) + base64.b64decode(chunk2["data"])
+        self.assertEqual(reassembled, mp4_payload)
+        self.assertEqual(hashlib.sha256(reassembled).hexdigest(), chunk2["sha256"])
+
+        # Bad UUID is rejected cleanly with JSON-RPC -32602.
+        self.send(acp, id=5, method="_riptide/media/read", params={"assetId": "../etc/passwd", "offset": 0})
+        err = self.receive(acp)
+        self.assertEqual(err["error"]["code"], -32602)
+
+    def test_present_demo_stages_multi_item_html_video_poster_and_svg_and_bundles_siblings(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        media_dir = root / ".staged-media"
+        demo_dir = root / "wave-demo"
+        demo_dir.mkdir()
+        (demo_dir / "style.css").write_text("body { background: #101014; }", encoding="utf-8")
+        (demo_dir / "app.js").write_text("console.log('60fps');", encoding="utf-8")
+        (demo_dir / "index.html").write_text(
+            '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head>'
+            '<body><canvas id="c"></canvas><script src="app.js"></script></body></html>',
+            encoding="utf-8",
+        )
+        mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x00" * 128
+        (demo_dir / "wave.mp4").write_bytes(mp4_bytes)
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        (demo_dir / "poster.png").write_bytes(png_bytes)
+        (demo_dir / "emblem.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>',
+            encoding="utf-8",
+        )
+
+        result = build_demo_payload(
+            {
+                "demo_id": "demo_wave_emblem",
+                "title": "Wave Emblem Particle Demo",
+                "subtitle": "5-layer SVG · 60fps Canvas · 12s H.264",
+                "badge": "Live",
+                "items": [
+                    {"id": "interactive", "label": "Interactive", "kind": "html", "path": "wave-demo/index.html", "height": 340},
+                    {"id": "video", "label": "Video", "kind": "video", "path": "wave-demo/wave.mp4",
+                     "poster_path": "wave-demo/poster.png", "aspect_ratio": 0.867, "loop": True},
+                    {"id": "svg", "label": "SVG", "kind": "svg", "path": "wave-demo/emblem.svg"},
+                ],
+            },
+            workspace=root,
+            media_dir=media_dir,
+        )
+        self.assertEqual(result["demo_id"], "demo_wave_emblem")
+        self.assertEqual(len(result["staged_assets"]), 4)
+        demo = _extract_demo_json(result["demo_block"])
+        self.assertEqual(demo["title"], "Wave Emblem Particle Demo")
+        self.assertEqual(len(demo["items"]), 3)
+
+        # Verify relative CSS/JS sibling files were bundled into the staged HTML asset.
+        html_chunk = read_media_chunk(media_dir, demo["items"][0]["asset_id"], 0)
+        bundled_html = base64.b64decode(html_chunk["data"]).decode("utf-8")
+        self.assertIn("<style>\nbody { background: #101014; }\n</style>", bundled_html)
+        self.assertIn("<script>\nconsole.log('60fps');\n</script>", bundled_html)
+
+        # Verify staged video bytes match exactly.
+        video_chunk = read_media_chunk(media_dir, demo["items"][1]["asset_id"], 0)
+        self.assertEqual(base64.b64decode(video_chunk["data"]), mp4_bytes)
+        self.assertEqual(video_chunk["mimeType"], "video/mp4")
+        self.assertTrue(demo["items"][1]["loop"])
+        self.assertIn("poster_asset_id", demo["items"][1])
+
+    def test_present_demo_inline_shorthand_and_security_rejections(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        media_dir = root / ".staged-media"
+
+        # Inline shorthand stays inline when compact and escapes triple backticks.
+        inline_res = build_demo_payload(
+            {"title": "Compact HTML", "kind": "html", "html": "<div>```code```</div>"},
+            workspace=root,
+            media_dir=media_dir,
+        )
+        parsed = _extract_demo_json(inline_res["demo_block"])
+        self.assertEqual(parsed["items"][0]["html"], "<div>```code```</div>")
+
+        # Symlink target must be rejected.
+        real_html = root / "real.html"
+        real_html.write_text("<div>hi</div>", encoding="utf-8")
+        link_html = root / "link.html"
+        link_html.symlink_to(real_html)
+        with self.assertRaises(ValueError):
+            build_demo_payload({"title": "Symlink", "kind": "html", "path": str(link_html)},
+                               workspace=root, media_dir=media_dir)
+
+        # Bad video magic bytes must be rejected.
+        fake_mp4 = root / "fake.mp4"
+        fake_mp4.write_bytes(b"NOT A REAL MP4 FILE CONTENT")
+        with self.assertRaises(ValueError):
+            build_demo_payload({"title": "Fake MP4", "kind": "video", "path": str(fake_mp4)},
+                               workspace=root, media_dir=media_dir)
+
+        # Sensitive .env path must be rejected.
+        env_file = root / ".env"
+        env_file.write_text("SECRET=1", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            build_demo_payload({"title": "Env", "kind": "html", "path": str(env_file)},
+                               workspace=root, media_dir=media_dir)
+
+        # Remote URL rejected for HTML and unsafe schemes rejected for video.
+        with self.assertRaises(ValueError):
+            build_demo_payload({"title": "Remote HTML", "kind": "html", "url": "https://example.com"},
+                               workspace=root, media_dir=media_dir)
+        with self.assertRaises(ValueError):
+            build_demo_payload({"title": "JS Video", "kind": "video", "url": "javascript:alert(1)"},
+                               workspace=root, media_dir=media_dir)
 
     def test_release_verify_accepts_enable_ui_cards(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

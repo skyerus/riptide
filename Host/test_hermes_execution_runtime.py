@@ -1855,7 +1855,13 @@ class PoisonedMediaRecoveryTests(unittest.TestCase):
                         {
                             "name": "riptide_ui",
                             "command": sys.executable,
-                            "args": [str(host_dir / "riptide_ui_mcp.py")],
+                            "args": [
+                                str(host_dir / "riptide_ui_mcp.py"),
+                                "--workspace",
+                                str(workspace),
+                                "--media-dir",
+                                str(root / "demo-media"),
+                            ],
                             "env": [],
                         },
                         {

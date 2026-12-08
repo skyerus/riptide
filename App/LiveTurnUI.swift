@@ -2,6 +2,7 @@ import RiptideCore
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
+import WebKit
 
 extension View {
     func transcriptViewport(_ viewport: Binding<TranscriptViewport>, chat: WorkspaceChatID? = nil,
@@ -359,10 +360,13 @@ private struct TranscriptAppearanceObserver: UIViewControllerRepresentable {
 private struct TranscriptContact: UIGestureRecognizerRepresentable {
     let changed: (Bool) -> Void
 
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
     func makeUIGestureRecognizer(context: Context) -> ContactRecognizer {
         let recognizer = ContactRecognizer()
         recognizer.cancelsTouchesInView = false
         recognizer.delaysTouchesEnded = false
+        recognizer.delegate = context.coordinator
         return recognizer
     }
 
@@ -371,6 +375,17 @@ private struct TranscriptContact: UIGestureRecognizerRepresentable {
         case .began: changed(true)
         case .ended, .cancelled, .failed: changed(false)
         default: break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var view = touch.view
+            while let current = view {
+                if current is UIControl || current is WKWebView { return false }
+                view = current.superview
+            }
+            return true
         }
     }
 

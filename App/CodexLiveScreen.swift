@@ -88,6 +88,7 @@ struct CodexLiveScreen: View {
                             }
                         }
                     }
+                    let demoLoader = demoMediaLoader(for: session?.client)
                     ForEach(replies.visibleEntries(isActive: active)) { entry in
                         switch entry {
                         case .message(let reply):
@@ -97,7 +98,8 @@ struct CodexLiveScreen: View {
                                 streaming: active && reply.streaming,
                                 photoClient: session?.client,
                                 actionCardResolutions: actionCardResolutions,
-                                onActionCardSubmit: onActionCardSubmit
+                                onActionCardSubmit: onActionCardSubmit,
+                                demoMediaLoader: demoLoader
                             )
                                 .accessibilityIdentifier("codex-assistant-reply")
                         case .contextCompaction(let compaction):
@@ -128,7 +130,8 @@ struct CodexLiveScreen: View {
                                             streaming: message.streaming,
                                             photoClient: session.client,
                                             actionCardResolutions: actionCardResolutions,
-                                            onActionCardSubmit: onActionCardSubmit
+                                            onActionCardSubmit: onActionCardSubmit,
+                                            demoMediaLoader: demoLoader
                                         )
                                     }
                                 case .contextCompaction(let compaction):
@@ -226,6 +229,11 @@ struct CodexLiveScreen: View {
             }
         }
         .task(id: attempt) { await watch() }
+    }
+
+    private func demoMediaLoader(for client: CodexLiveClient?) -> (@Sendable (UUID) async throws -> DemoAssetPayload)? {
+        guard let client else { return nil }
+        return { id in try await client.readDemoMedia(id) }
     }
 
     private func composerTools(_ session: CodexWorkspaceSession) -> CodexComposerTools? {
