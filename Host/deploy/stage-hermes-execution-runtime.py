@@ -93,6 +93,48 @@ def _resolve_pending_patches(source, staged_patches):
     return pending
 
 
+def prune_legacy_global_signet_mcp(gemini_dir=None):
+    """Remove legacy global agent-signet entry from ~/.riptide-antigravity/config/mcp_config.json.
+
+    Per-profile Agent Signet MCP servers are forwarded with each profile's own credential and
+    conversation ID via ACP mcpServers; leaving a global agent-signet entry spawns a duplicate
+    codemode_bridge.py per Antigravity worker and risks leaking the default profile's token.
+    """
+    root = Path(gemini_dir) if gemini_dir is not None else (Path.home() / ".riptide-antigravity")
+    cfg_path = root / "config" / "mcp_config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return False
+    removed = False
+    for name in list(servers):
+        spec = servers.get(name)
+        if not isinstance(spec, dict):
+            continue
+        args = spec.get("args")
+        is_codemode = isinstance(args, list) and any(
+            isinstance(a, str) and Path(a).name == "codemode_bridge.py" for a in args
+        )
+        if name in ("agent-signet", "agent_signet") and is_codemode:
+            del servers[name]
+            removed = True
+    if not removed:
+        return False
+    payload = json.dumps(data, indent=2) + "\n"
+    tmp = cfg_path.with_name(f".{cfg_path.name}.tmp.{os.getpid()}")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as output:
+        output.write(payload)
+    os.replace(tmp, cfg_path)
+    return True
+
+
 def install(source, releases, owned_codex_voice=False):
     revision = git(HOST, "rev-parse", "HEAD").stdout.strip()
     if git(source, "rev-parse", "HEAD").stdout.strip() != PIN:
@@ -222,6 +264,9 @@ def main():
         parser.error("--mcp-config requires --enable")
     try:
         install(args.hermes_source.resolve(strict=True), args.releases.resolve(), args.owned_codex_voice)
+        if prune_legacy_global_signet_mcp():
+            print("Pruned legacy global agent-signet MCP entry from ~/.riptide-antigravity/config/mcp_config.json",
+                  flush=True)
         if args.enable_all or args.enable or args.update_config or args.default_runtime or args.default_model or args.default_thought_level:
             write_config(
                 Path("/etc/riptide/hermes-execution-runtime.json"),

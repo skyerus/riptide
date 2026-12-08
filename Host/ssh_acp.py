@@ -927,9 +927,12 @@ if __name__ == "__main__":
             print(json.dumps({"error": "This SSH pairing cannot connect additional Hermes profiles."}))
             sys.exit(1)
         from hermes_pairing import serve as serve_pairing
+        profile_state_dir = args.agent_profile_state.parent if args.agent_profile_state is not None else None
         sys.exit(serve_pairing(args.pairing_config, Path(__file__).resolve(),
                                codex_dictation_auth=args.codex_dictation_auth, attention_socket=args.attention_socket,
-                               hermes_talk_config=args.hermes_talk_config, sender=sender))
+                               hermes_talk_config=args.hermes_talk_config, sender=sender,
+                               agent_profile_state_dir=profile_state_dir,
+                               enable_ui_cards=args.enable_ui_cards))
     if requested == "riptide-attention":
         if args.attention_socket is None:
             print('{"ok":false}')
