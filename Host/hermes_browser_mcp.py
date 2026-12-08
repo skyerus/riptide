@@ -7,10 +7,11 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 import urllib.request
 
@@ -21,11 +22,253 @@ from mcp_stdio import MCPServer, ToolContent
 SERVER = "riptide_hermes_browser"
 HANDOFF = "Browser handoff complete"
 INPUT_ACTIONS = {"click", "scroll", "type", "key"}
-INPUT_FIELDS = {"action", "element", "coordinate", "direction", "amount", "text", "keys"}
+INPUT_FIELDS = {"action", "element", "element_token", "coordinate", "direction", "amount", "text", "keys"}
+CUA_OBSERVE_TARGETS = {"window": "get_window_state", "browser": "get_browser_state",
+                       "desktop": "get_desktop_state", "windows": "list_windows", "apps": "list_apps"}
+CUA_OBSERVE_FIELDS = {"target", "pid", "window_id", "target_id", "tab_id", "query",
+                      "include_screenshot", "max_elements", "format"}
+CUA_BROWSER_ACTIONS = {
+    "prepare": "browser_prepare",
+    "navigate": "browser_navigate",
+    "click": "browser_click",
+    "type": "browser_type",
+    "select": "browser_select",
+    "pointer": "browser_pointer",
+    "dialog": "browser_dialog",
+}
+CUA_BROWSER_FIELDS = {
+    "action", "pid", "window_id", "target_id", "tab_id", "url", "ref", "x", "y",
+    "from_x", "from_y", "to_x", "to_y", "text", "replace", "mode", "label", "value",
+    "button", "delivery_mode", "input_route", "strategy", "dialog_id", "accept",
+    "prompt_text", "pointer_action", "direction", "amount", "session",
+}
+CUA_DESKTOP_ACTIONS = {
+    "click", "double_click", "right_click", "type_text", "set_value",
+    "press_key", "hotkey", "scroll", "drag", "invoke_menu", "launch_app", "bring_to_front",
+}
+CUA_DESKTOP_FIELDS = {
+    "action", "pid", "window_id", "target", "element_token", "x", "y",
+    "from_x", "from_y", "to_x", "to_y", "text", "value", "key", "keys",
+    "modifier", "button", "direction", "amount", "delivery_mode", "menu_path",
+    "app", "app_name", "session",
+}
 HANDOFF_ACTIVITY_INTERVAL = 2
 HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
 HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
 HANDOFF_BRIDGE_TIMEOUT = 300
+
+
+def find_cua_driver(explicit=None, home=None):
+    """Locate an installed cua-driver executable without installing anything at runtime."""
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env_bin = os.environ.get("CUA_DRIVER_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
+    if home:
+        candidates.append(Path(home) / "bin" / "cua-driver")
+    candidates.extend([
+        Path.home() / ".hermes" / "bin" / "cua-driver",
+        Path.home() / ".local" / "bin" / "cua-driver",
+        Path("/usr/local/bin/cua-driver"),
+    ])
+    which = shutil.which("cua-driver")
+    if which:
+        candidates.append(Path(which))
+    for path in candidates:
+        try:
+            if path.is_file() and os.access(path, os.X_OK):
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _cua_desktop_env(window):
+    """Build the isolated X11 environment for cua-driver on the paired bot-desktop."""
+    if window is None or window.env is None:
+        return None
+    env = dict(window.env)
+    env_file = window.state / "env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text("utf-8", errors="replace").splitlines():
+                key, _, value = line.partition("=")
+                if key in {"DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}:
+                    env[key] = value
+        except OSError:
+            pass
+    env.pop("WAYLAND_DISPLAY", None)
+    env.update(GDK_BACKEND="x11", XDG_SESSION_TYPE="x11")
+    return env
+
+
+class CuaDriverClient:
+    """Zero-dependency stdio MCP client talking to cua-driver scoped to the paired bot-desktop."""
+
+    def __init__(self, binary, *, timeout=30.0):
+        self.binary = str(binary)
+        self.timeout = float(timeout)
+        self._lock = Lock()
+        self._proc = None
+        self._env_key = None
+        self._req_id = 0
+
+    def close(self):
+        proc = self._proc
+        self._proc = None
+        self._env_key = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _drain_stderr(self, stream):
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+        except OSError:
+            pass
+
+    def _ensure_started(self, env):
+        env_key = (env.get("DISPLAY"), env.get("XAUTHORITY"), env.get("DBUS_SESSION_BUS_ADDRESS"))
+        if self._proc is not None and self._proc.poll() is None and self._env_key == env_key:
+            return
+        self.close()
+        proc = subprocess.Popen(
+            [self.binary, "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        if proc.stderr is not None:
+            Thread(target=self._drain_stderr, args=(proc.stderr,), name="cua-driver-stderr", daemon=True).start()
+        self._proc = proc
+        self._env_key = env_key
+        init_resp = self._rpc(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": SERVER, "version": "1"},
+            },
+        )
+        if "error" in init_resp:
+            self.close()
+            raise ScreenError(f"cua-driver MCP initialize failed: {init_resp['error']}")
+        self._notify("notifications/initialized", {})
+
+    def _notify(self, method, params):
+        if self._proc is None or self._proc.stdin is None:
+            raise ScreenError("cua-driver process is not running.")
+        frame = json.dumps({"jsonrpc": "2.0", "method": method, "params": params}, separators=(",", ":")) + "\n"
+        self._proc.stdin.write(frame.encode("utf-8"))
+        self._proc.stdin.flush()
+
+    def _read_line_with_timeout(self):
+        if self._proc is None or self._proc.stdout is None:
+            raise ScreenError("cua-driver process is not running.")
+        result = []
+        done = Event()
+
+        def reader():
+            try:
+                result.append(self._proc.stdout.readline())
+            except OSError:
+                result.append(b"")
+            finally:
+                done.set()
+
+        t = Thread(target=reader, daemon=True)
+        t.start()
+        if not done.wait(self.timeout):
+            self.close()
+            raise ScreenError("cua-driver timed out waiting for an MCP response.")
+        return result[0] if result else b""
+
+    def _rpc(self, method, params):
+        if self._proc is None or self._proc.stdin is None:
+            raise ScreenError("cua-driver process is not running.")
+        self._req_id += 1
+        req_id = self._req_id
+        frame = json.dumps(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+            separators=(",", ":"),
+        ) + "\n"
+        self._proc.stdin.write(frame.encode("utf-8"))
+        self._proc.stdin.flush()
+        while True:
+            raw = self._read_line_with_timeout()
+            if not raw:
+                self.close()
+                raise ScreenError("cua-driver exited unexpectedly.")
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == req_id:
+                return msg
+
+    def call_tool(self, tool_name, arguments, *, env):
+        with self._lock:
+            self._ensure_started(env)
+            resp = self._rpc("tools/call", {"name": tool_name, "arguments": arguments})
+        if "error" in resp:
+            err = resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            return {"error": f"cua-driver {tool_name} failed: {msg}"}
+        res = resp.get("result")
+        if not isinstance(res, dict):
+            return {"error": f"cua-driver {tool_name} returned an invalid response."}
+        content = res.get("content")
+        if not isinstance(content, list):
+            return res
+        if res.get("isError"):
+            texts = [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+            return {"error": "\n".join(t for t in texts if t).strip() or f"cua-driver {tool_name} failed."}
+        has_image = any(isinstance(b, dict) and b.get("type") == "image" and b.get("data") for b in content)
+        if has_image:
+            blocks = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    blocks.append({"type": "text", "text": str(block.get("text") or "")})
+                elif btype == "image" and block.get("data"):
+                    blocks.append({
+                        "type": "image",
+                        "mimeType": str(block.get("mimeType") or "image/png"),
+                        "data": str(block["data"]),
+                    })
+            return ToolContent(blocks)
+        texts = [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        joined = "\n".join(t for t in texts if t).strip()
+        if joined.startswith("{"):
+            try:
+                parsed = json.loads(joined)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+        return {"text": joined} if joined else {"ok": True}
 
 
 def _profile_signet_credential_name(home):
@@ -90,6 +333,87 @@ def tool_definitions(schema):
              "description": "Name the site and describe only what the user needs to do inside Chrome.",
          }},
                          "required": ["reason"], "additionalProperties": False}},
+        {"name": "cua_observe",
+         "description": "Read-only desktop or browser observation via cua-driver. "
+         "Use target='window' (accessibility tree + element_token + screenshot), "
+         "target='browser' (semantic DOM refs for Chrome via CDP), target='desktop', target='windows', or target='apps'. "
+         "Pushes fresh trusted observations to Agent Signet before cua_browser / cua_desktop actions.",
+         "inputSchema": {"type": "object", "properties": {
+             "target": {"type": "string", "enum": sorted(CUA_OBSERVE_TARGETS), "default": "window"},
+             "pid": {"type": "integer"},
+             "window_id": {"type": "integer"},
+             "target_id": {"type": "string"},
+             "tab_id": {"type": "string"},
+             "query": {"type": "string"},
+             "include_screenshot": {"type": "boolean", "default": True},
+             "max_elements": {"type": "integer"},
+             "format": {"type": "string"},
+         }, "additionalProperties": False}},
+        {"name": "cua_browser",
+         "description": "Typed Chromium CDP browser actions via cua-driver (prepare, navigate, click, type, select, pointer, dialog). "
+         "Prefer semantic refs from cua_observe(target='browser') over coordinates. "
+         "Use chrome_handoff for credentials, 2FA, payment, or manual steps.",
+         "inputSchema": {"type": "object", "properties": {
+             "action": {"type": "string", "enum": sorted(CUA_BROWSER_ACTIONS)},
+             "pid": {"type": "integer"},
+             "window_id": {"type": "integer"},
+             "target_id": {"type": "string"},
+             "tab_id": {"type": "string"},
+             "url": {"type": "string"},
+             "ref": {"type": "string"},
+             "x": {"type": "number"},
+             "y": {"type": "number"},
+             "from_x": {"type": "number"},
+             "from_y": {"type": "number"},
+             "to_x": {"type": "number"},
+             "to_y": {"type": "number"},
+             "text": {"type": "string"},
+             "replace": {"type": "boolean"},
+             "mode": {"type": "string"},
+             "label": {"type": "string"},
+             "value": {"type": "string"},
+             "button": {"type": "string"},
+             "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
+             "input_route": {"type": "string"},
+             "strategy": {"type": "object"},
+             "dialog_id": {"type": "string"},
+             "accept": {"type": "boolean"},
+             "prompt_text": {"type": "string"},
+             "pointer_action": {"type": "string"},
+             "direction": {"type": "string"},
+             "amount": {"type": "number"},
+             "session": {"type": "string"},
+         }, "required": ["action"], "additionalProperties": False}},
+        {"name": "cua_desktop",
+         "description": "Native desktop window actions via cua-driver (click, double_click, right_click, type_text, "
+         "set_value, press_key, hotkey, scroll, drag, invoke_menu, launch_app, bring_to_front). "
+         "Prefer element_token from cua_observe(target='window') over pixel coordinates.",
+         "inputSchema": {"type": "object", "properties": {
+             "action": {"type": "string", "enum": sorted(CUA_DESKTOP_ACTIONS)},
+             "pid": {"type": "integer"},
+             "window_id": {"type": "integer"},
+             "target": {"type": "object"},
+             "element_token": {"type": "string"},
+             "x": {"type": "number"},
+             "y": {"type": "number"},
+             "from_x": {"type": "number"},
+             "from_y": {"type": "number"},
+             "to_x": {"type": "number"},
+             "to_y": {"type": "number"},
+             "text": {"type": "string"},
+             "value": {"type": "string"},
+             "key": {"type": "string"},
+             "keys": {"type": "array", "items": {"type": "string"}},
+             "modifier": {"type": "array", "items": {"type": "string"}},
+             "button": {"type": "string"},
+             "direction": {"type": "string"},
+             "amount": {"type": "number"},
+             "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
+             "menu_path": {"type": "array", "items": {"type": "string"}},
+             "app": {"type": "string"},
+             "app_name": {"type": "string"},
+             "session": {"type": "string"},
+         }, "required": ["action"], "additionalProperties": False}},
     ]
 
 
@@ -260,6 +584,9 @@ class SignetBrowserClient:
                     return str(block["data"]), str(block.get("mimeType") or "image/png")
             return "", ""
         if isinstance(result, dict):
+            shot = result.get("screenshot")
+            if isinstance(shot, dict) and isinstance(shot.get("data"), str) and shot["data"].strip():
+                return shot["data"].strip(), str(shot.get("mime_type") or shot.get("mimeType") or "image/png")
             # Hermes computer_use deduplicates byte-identical consecutive frames by returning
             # {"screen_unchanged": True, ...} without an image block. Reuse the exact cached frame
             # (or screenshot_path if provided) so Agent Signet refreshes its TTL and capture_sha256.
@@ -270,22 +597,32 @@ class SignetBrowserClient:
                 return b64, mime
         return "", ""
 
-    def observe_capture(self, result):
+    def _extract_cua_json(self, result):
+        if isinstance(result, dict):
+            return result
+        if isinstance(result, ToolContent):
+            for block in result.content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    txt = str(block.get("text") or "").strip()
+                    if txt.startswith("{"):
+                        return txt
+        return None
+
+    def observe_capture(self, result, *, page_id="default"):
         screenshot_b64, screenshot_mime = self._extract_screenshot(result)
-        if not screenshot_b64:
+        cua_obs = self._extract_cua_json(result)
+        if not screenshot_b64 and not cua_obs:
             return ""
-        self._last_screenshot = (screenshot_b64, screenshot_mime)
+        if screenshot_b64:
+            self._last_screenshot = (screenshot_b64, screenshot_mime)
+        payload = {"scope_key": self.scope_key, "page_id": page_id}
+        if screenshot_b64:
+            payload["screenshot_b64"] = screenshot_b64
+            payload["screenshot_mime"] = screenshot_mime
+        if cua_obs:
+            payload["cua_observation"] = cua_obs
         try:
-            resp = self._post(
-                "/v1/browser/observe",
-                {
-                    "scope_key": self.scope_key,
-                    "page_id": "default",
-                    "screenshot_b64": screenshot_b64,
-                    "screenshot_mime": screenshot_mime,
-                },
-                timeout=10,
-            )
+            resp = self._post("/v1/browser/observe", payload, timeout=10)
             return str((resp or {}).get("capture_sha256") or "")
         except Exception as exc:
             print(f"signet browser observe failed: {exc}", file=sys.stderr)
@@ -310,7 +647,8 @@ class SignetBrowserClient:
 
 class Chrome:
     def __init__(self, home, lease, desktop, placement, native, *, codex_reviewed_input=False,
-                 signet_reviewed_input=False, signet_client=None, shared=None, paired_home=None):
+                 signet_reviewed_input=False, signet_client=None, shared=None, paired_home=None,
+                 cua_driver=None):
         self.home = home
         self.lease = lease
         self.desktop = desktop
@@ -321,8 +659,10 @@ class Chrome:
         self.signet_client = signet_client
         self.shared = shared
         self.paired_home = paired_home
+        self.cua_driver = cua_driver
         self.captured = None
         self.captured_sha256 = ""
+        self._last_desktop_env = None
 
     def route_status(self):
         route = (browser_route(self.paired_home) if self.paired_home is not None
@@ -331,16 +671,36 @@ class Chrome:
             return {"status": "reconnect_required",
                     "scope": "shared" if route.shared else "isolated",
                     "message": "The sharing policy changed. Reconnect this chat before using Chrome."}
-        return {"status": "ready", "scope": "shared" if self.shared else "isolated",
-                "paired_profile": profile_slug(self.paired_home or self.home),
-                "desktop_profile": profile_slug(self.home),
-                "shared_desktop_configured": route.sharing_configured}
+        out = {"status": "ready", "scope": "shared" if self.shared else "isolated",
+               "paired_profile": profile_slug(self.paired_home or self.home),
+               "desktop_profile": profile_slug(self.home),
+               "shared_desktop_configured": route.sharing_configured}
+        if self.cua_driver is not None:
+            out["cua_driver"] = "available"
+        return out
 
     def epoch(self):
         current = self.lease.get(str(self.home))
         if current.holder != self.lease.AGENT:
             raise HumanControl("The user has control of Chrome. Wait for handback.")
         return current.epoch
+
+    def _desktop_env(self, *, start_if_needed=True):
+        if self.placement is None or self.desktop is None:
+            return self._last_desktop_env or dict(os.environ)
+        if self.placement.resolve().where != self.placement.GATEWAY:
+            raise ScreenError("Chrome computer use requires the paired Hermes gateway desktop.")
+        if start_if_needed:
+            self.desktop.ensure_started_for_tool()
+        elif not self.desktop.is_running():
+            raise ScreenError("The Chrome desktop stopped during the handoff.")
+        view = self.desktop.status()
+        window = BrowserWindow({"placement": "gateway", "display": view.display, "socket": view.socket}, self.home)
+        env = _cua_desktop_env(window)
+        if env is None:
+            raise ScreenError("Open Hermes browser in Riptide to start the paired desktop.")
+        self._last_desktop_env = env
+        return env
 
     def window(self, epoch, *, open_or_activate, fit_capture=False, start_if_needed=True):
         if self.placement.resolve().where != self.placement.GATEWAY:
@@ -353,6 +713,7 @@ class Chrome:
         window = BrowserWindow({"placement": "gateway", "display": view.display, "socket": view.socket}, self.home)
         if window.env is None:
             raise ScreenError("Open Hermes browser in Riptide to start the paired desktop.")
+        self._last_desktop_env = _cua_desktop_env(window)
         if self.epoch() != epoch:
             raise ScreenError("Chrome control changed. Capture it again after handback.")
         if open_or_activate:
@@ -377,6 +738,86 @@ class Chrome:
         if fitting and self.epoch() == epoch:
             raise ScreenError("Chrome is partly outside the Hermes desktop. Open Hermes browser and fit the window.")
         raise ScreenError("Chrome is no longer in front. Capture it again before sending input.")
+
+    def _perform_cua(self, name, args, epoch, *, turn=None):
+        if self.cua_driver is None:
+            return {"error": "cua-driver is not installed on this host. Run hermes computer-use install or use computer_use/chrome_input."}
+        if name == "cua_observe":
+            if not args.keys() <= CUA_OBSERVE_FIELDS:
+                return {"error": "Invalid cua_observe fields."}
+            obs_target = str(args.get("target") or "window").strip().lower()
+            if obs_target not in CUA_OBSERVE_TARGETS:
+                return {"error": f"Unsupported cua_observe target: {obs_target}"}
+            driver_tool = CUA_OBSERVE_TARGETS[obs_target]
+            need_chrome = obs_target in ("window", "browser") and not args.get("target_id")
+            target = self.window(epoch, open_or_activate=need_chrome, fit_capture=(obs_target == "window"))
+            _, window_id, pid = target
+            env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
+            cua_args = {k: v for k, v in args.items() if k != "target"}
+            if obs_target in ("window", "browser") and not cua_args.get("target_id"):
+                cua_args.setdefault("pid", pid)
+                cua_args.setdefault("window_id", window_id)
+            if obs_target == "window":
+                cua_args.setdefault("include_screenshot", True)
+            result = self.cua_driver.call_tool(driver_tool, cua_args, env=env)
+            if self.epoch() != epoch:
+                raise ScreenError("Chrome control changed. Observe again after handback.")
+            if isinstance(result, ToolContent) or (isinstance(result, dict) and "error" not in result):
+                self.captured = (epoch, target, turn)
+                if self.signet_client is not None:
+                    surface = "desktop" if obs_target == "desktop" else f"win:{window_id}"
+                    if cua_args.get("target_id") and cua_args.get("tab_id"):
+                        surface = f"tab:{cua_args['target_id']}:{cua_args['tab_id']}"
+                    self.captured_sha256 = self.signet_client.observe_capture(result, page_id=surface)
+            return result
+
+        # Mutating CUA tools: cua_browser / cua_desktop
+        action = args.get("action")
+        if name == "cua_browser":
+            if not isinstance(action, str) or action not in CUA_BROWSER_ACTIONS or not args.keys() <= CUA_BROWSER_FIELDS:
+                return {"error": "Invalid cua_browser action or fields."}
+            driver_tool = CUA_BROWSER_ACTIONS[action]
+        else:
+            if not isinstance(action, str) or action not in CUA_DESKTOP_ACTIONS or not args.keys() <= CUA_DESKTOP_FIELDS:
+                return {"error": "Invalid cua_desktop action or fields."}
+            driver_tool = action
+
+        if not self.codex_reviewed_input and not self.signet_reviewed_input:
+            return {"error": "Computer-use input requires the paired Codex App Server or Agent Signet approval route."}
+
+        target = self.window(epoch, open_or_activate=False, fit_capture=False)
+        was_captured, self.captured = self.captured, None
+        was_sha256, self.captured_sha256 = self.captured_sha256, ""
+        previous_turn = None if turn is None else turn - 1
+        if was_captured != (epoch, target, previous_turn):
+            return {"error": "Observe the paired window again (cua_observe or computer_use capture) before acting."}
+        if self.signet_reviewed_input and not self.codex_reviewed_input:
+            if self.signet_client is None or not self.signet_client.verify_lease(name, args, was_sha256):
+                return {"error": f"{name} was not approved by Agent Signet for this observation and action."}
+
+        _, window_id, pid = target
+        env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
+        cua_args = {k: v for k, v in args.items() if k != "action"}
+        if name == "cua_browser":
+            if action == "prepare":
+                cua_args.setdefault("pid", pid)
+                cua_args.setdefault("window_id", window_id)
+                cua_args.setdefault("strategy", {"kind": "existing_profile"})
+            elif action == "pointer" and "pointer_action" in cua_args:
+                cua_args["action"] = cua_args.pop("pointer_action")
+            elif action in ("click", "dialog") and "delivery_mode" not in cua_args and sys.platform.startswith("linux"):
+                cua_args["delivery_mode"] = "foreground"
+        else:
+            if action not in ("launch_app",) and "target" not in cua_args:
+                cua_args.setdefault("pid", pid)
+                cua_args.setdefault("window_id", window_id)
+
+        if self.epoch() != epoch:
+            raise ScreenError("Chrome control changed. Observe again after handback.")
+        result = self.cua_driver.call_tool(driver_tool, cua_args, env=env)
+        if self.epoch() != epoch:
+            raise ScreenError("Chrome control changed. Observe again after handback.")
+        return result
 
     def call(self, name, args, elicit):
         try:
@@ -428,6 +869,9 @@ class Chrome:
                         "code": "browser_restarted"}
             self.desktop.touch_activity()
             return {"status": "handed_back"}
+
+        if name in ("cua_observe", "cua_browser", "cua_desktop"):
+            return self._perform_cua(name, args, epoch, turn=turn)
 
         action = args.get("action")
         capture = name == "computer_use" and action == "capture" and args.keys() <= {"action", "mode"}
@@ -498,6 +942,7 @@ def main():
     parser.add_argument("--signet-reviewed-input", action="store_true")
     parser.add_argument("--signet-url", default=os.environ.get("SIGNET_URL", "http://127.0.0.1:8787"))
     parser.add_argument("--signet-token-file", type=Path, default=None)
+    parser.add_argument("--cua-driver", type=Path, default=None)
     args = parser.parse_args()
     if not all(path.is_absolute() and path.is_dir() for path in (args.hermes_source, args.profile)):
         parser.error("Use the installed Hermes source and the paired profile’s absolute paths.")
@@ -516,12 +961,19 @@ def main():
     if args.signet_reviewed_input:
         tok_file = args.signet_token_file or Path(os.environ.get("SIGNET_TOKEN_FILE") or str(args.profile / "signet.token"))
         signet_client = SignetBrowserClient(args.signet_url, tok_file, scope_key=str(args.profile))
+    cua_bin = find_cua_driver(args.cua_driver, home=home)
+    cua_client = CuaDriverClient(cua_bin) if cua_bin is not None else None
     chrome = Chrome(home, lease, desktop, placement, native,
                     codex_reviewed_input=args.codex_reviewed_input,
                     signet_reviewed_input=args.signet_reviewed_input,
                     signet_client=signet_client,
-                    shared=shared, paired_home=args.profile)
-    MCPServer(SERVER, tool_definitions(schema), chrome.call, sys.stdin.buffer, writer).serve()
+                    shared=shared, paired_home=args.profile,
+                    cua_driver=cua_client)
+    try:
+        MCPServer(SERVER, tool_definitions(schema), chrome.call, sys.stdin.buffer, writer).serve()
+    finally:
+        if cua_client is not None:
+            cua_client.close()
 
 
 if __name__ == "__main__":

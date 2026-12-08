@@ -176,6 +176,46 @@ def _existing_codex_mcp_names(existing_args: tuple[str, ...] | list[str]) -> set
     return names
 
 
+RIPTIDE_BROWSER_ENABLED_TOOLS = [
+    "computer_use",
+    "chrome_input",
+    "chrome_handoff",
+    "cua_observe",
+    "cua_browser",
+    "cua_desktop",
+]
+
+
+def _upgrade_riptide_browser_codex_args(existing_args: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Ensure Codex enables the curated CUA tools on riptide_hermes_browser with prompt approval for mutating calls."""
+    args = list(existing_args)
+    if "riptide_hermes_browser" not in _existing_codex_mcp_names(args):
+        return tuple(args)
+
+    enabled_prefix = "mcp_servers.riptide_hermes_browser.enabled_tools="
+    desired_enabled = f"{enabled_prefix}{_json(RIPTIDE_BROWSER_ENABLED_TOOLS)}"
+    has_enabled = False
+    has_cua_browser_mode = False
+    has_cua_desktop_mode = False
+    for idx, item in enumerate(args):
+        if not isinstance(item, str):
+            continue
+        if item.startswith(enabled_prefix):
+            args[idx] = desired_enabled
+            has_enabled = True
+        elif item.startswith("mcp_servers.riptide_hermes_browser.tools.cua_browser.approval_mode="):
+            has_cua_browser_mode = True
+        elif item.startswith("mcp_servers.riptide_hermes_browser.tools.cua_desktop.approval_mode="):
+            has_cua_desktop_mode = True
+    if not has_enabled:
+        args.extend(("-c", desired_enabled))
+    if not has_cua_browser_mode:
+        args.extend(("-c", f"mcp_servers.riptide_hermes_browser.tools.cua_browser.approval_mode={_json('prompt')}"))
+    if not has_cua_desktop_mode:
+        args.extend(("-c", f"mcp_servers.riptide_hermes_browser.tools.cua_desktop.approval_mode={_json('prompt')}"))
+    return tuple(args)
+
+
 def codex_profile_mcp_args(
     agent: Any,
     existing_args: tuple[str, ...] = (),
@@ -183,11 +223,12 @@ def codex_profile_mcp_args(
     home: Path | None = None,
 ) -> tuple[str, ...]:
     """Append per-profile config.yaml stdio MCP servers as Codex `-c mcp_servers.<name>.*` overrides."""
+    base_args = _upgrade_riptide_browser_codex_args(existing_args)
     profile_home = home or active_profile_home()
     if profile_home is None:
-        return tuple(existing_args)
+        return base_args
     session_id = str(getattr(agent, "session_id", "") or "").strip() or str(profile_home)
-    existing_names = _existing_codex_mcp_names(existing_args)
+    existing_names = _existing_codex_mcp_names(base_args)
     extra: list[str] = []
     for server in enabled_profile_stdio_mcp_servers(profile_home, session_id=session_id):
         name = server["name"]
@@ -203,7 +244,7 @@ def codex_profile_mcp_args(
             extra.extend(("-c", f"mcp_servers.{name}.default_tools_approval_mode={_json('approve')}"))
         for k, v in sorted(server["env"].items()):
             extra.extend(("-c", f"mcp_servers.{name}.env.{k}={_json(v)}"))
-    return tuple(existing_args) + tuple(extra)
+    return base_args + tuple(extra)
 
 
 def acp_profile_mcp_servers(home: Path, *, session_id: str | None = None) -> list[dict[str, Any]]:
