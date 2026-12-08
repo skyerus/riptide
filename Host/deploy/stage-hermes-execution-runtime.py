@@ -149,13 +149,21 @@ def install(source, releases, owned_codex_voice=False):
     print("Versioned execution adapter:", release, flush=True)
 
 
-def write_config(target, scope=None, mcp_config=None):
+def write_config(target, scope=None, mcp_config=None, *, default_runtime=None,
+                 default_model=None, default_thought_level=None, update=False):
     if not target.is_absolute() or any(not path.is_absolute() for path in scope or ()):
         raise ValueError("Use absolute configuration, profile and workspace paths.")
-    if target.exists():
+    if target.exists() and not update:
         raise ValueError("The execution runtime configuration already exists.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    value = {"enabled": True}
+    if target.exists() and update:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict):
+            raise ValueError("Existing execution runtime configuration is not a JSON object.")
+        value = dict(existing)
+        value["enabled"] = True
+    else:
+        value = {"enabled": True}
     if scope:
         profile, workspace = scope
         value.update(profile=str(profile.resolve(strict=True)), workspace=str(workspace.resolve(strict=True)))
@@ -169,9 +177,26 @@ def write_config(target, scope=None, mcp_config=None):
         ):
             raise ValueError("MCP configuration must be a list of ACP stdio server descriptors with absolute commands.")
         value["mcp_servers"] = servers
-    data = json.dumps(value) + "\n"
-    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
-        output.write(data)
+    if default_runtime is not None:
+        if default_runtime not in ("codex_app_server", "antigravity_acp"):
+            raise ValueError("Invalid --default-runtime.")
+        value["default_runtime"] = default_runtime
+    if default_model is not None or default_thought_level is not None:
+        settings = dict(value.get("default_model_settings") or {}) if isinstance(value.get("default_model_settings"), dict) else {}
+        if default_model is not None:
+            settings["model"] = default_model
+        if default_thought_level is not None:
+            settings["thought_level"] = default_thought_level
+        value["default_model_settings"] = settings
+    data = json.dumps(value, indent=2) + "\n"
+    if update and target.exists():
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as output:
+            output.write(data)
+        os.replace(tmp, target)
+    else:
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+            output.write(data)
 
 
 def main():
@@ -183,14 +208,28 @@ def main():
     enable.add_argument("--enable", nargs=2, metavar=("HERMES_PROFILE_HOME", "WORKSPACE"), type=Path,
                         help="Enable Antigravity across the host and scope optional MCP servers.")
     parser.add_argument("--mcp-config", type=Path, help="ACP stdio server descriptors for the specified workspace")
+    parser.add_argument("--default-runtime", choices=("codex_app_server", "antigravity_acp"),
+                        help="Default execution runtime for new chats and cron jobs without an explicit override.")
+    parser.add_argument("--default-model", help="Default Antigravity model ID (e.g. gemini-4-neon).")
+    parser.add_argument("--default-thought-level", help="Default Antigravity thinking level (e.g. high).")
+    parser.add_argument("--update-config", action="store_true",
+                        help="Update existing /etc/riptide/hermes-execution-runtime.json in place.")
     parser.add_argument("--owned-codex-voice", action="store_true", help="Install the native Codex call gateway method.")
     args = parser.parse_args()
     if args.mcp_config and not args.enable:
         parser.error("--mcp-config requires --enable")
     try:
         install(args.hermes_source.resolve(strict=True), args.releases.resolve(), args.owned_codex_voice)
-        if args.enable_all or args.enable:
-            write_config(Path("/etc/riptide/hermes-execution-runtime.json"), args.enable, args.mcp_config)
+        if args.enable_all or args.enable or args.update_config or args.default_runtime or args.default_model or args.default_thought_level:
+            write_config(
+                Path("/etc/riptide/hermes-execution-runtime.json"),
+                args.enable,
+                args.mcp_config,
+                default_runtime=args.default_runtime,
+                default_model=args.default_model,
+                default_thought_level=args.default_thought_level,
+                update=args.update_config or not (args.enable_all or args.enable),
+            )
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Hermes runtime setup failed. {exc}\n")
 

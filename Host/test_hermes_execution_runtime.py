@@ -1780,6 +1780,54 @@ class PoisonedMediaRecoveryTests(unittest.TestCase):
             self.assertIn(b"[Riptide note:", blob)
             self.assertEqual(antigravity_session.read_binding(store, "hermes-s3")["conversation_id"], conv_id)
 
+    def test_host_default_runtime_and_model_settings_apply_to_sessions_and_crons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile_home = root / "profile"
+            workspace = profile_home / "workspace"
+            workspace.mkdir(parents=True)
+            cfg_path = root / "hermes-execution-runtime.json"
+            cfg_path.write_text(json.dumps({
+                "enabled": True,
+                "default_runtime": owner.ACP,
+                "default_model_settings": {
+                    "model": "gemini-4-neon",
+                    "thought_level": "high",
+                    "ignored_key": "nope",
+                },
+            }))
+            cfg_path.chmod(0o600)
+
+            class FakeStore:
+                def __init__(self, initial):
+                    self.state_meta = dict(initial)
+
+            with patch.object(owner, "CONFIG", cfg_path):
+                store = FakeStore({
+                    "riptide.execution_runtime.v1:explicit-codex": owner.CODEX,
+                    "riptide.antigravity_models.v1:custom-model": json.dumps({"model": "gemini-4-carbon"}),
+                })
+                # Unset session defaults to host default runtime (Antigravity) and model settings (Gemini 4 Neon)
+                self.assertEqual(owner._selected(store, "fresh-chat"), owner.ACP)
+                self.assertEqual(
+                    owner._model_settings(store, "fresh-chat"),
+                    {"model": "gemini-4-neon", "thought_level": "high"},
+                )
+                # Explicit per-session override wins over host default
+                self.assertEqual(owner._selected(store, "explicit-codex"), owner.CODEX)
+                self.assertEqual(
+                    owner._model_settings(store, "custom-model"),
+                    {"model": "gemini-4-carbon", "thought_level": "high"},
+                )
+                # CLI-created cron job with no origin.chat_id still runs on host default Antigravity + Neon
+                job = {"id": "daily-x", "workdir": str(workspace)}
+                with owner.cron_execution_scope(job, profile_home=profile_home):
+                    current = owner.CURRENT.get()
+                    self.assertIsNotNone(current)
+                    cwd, target = current
+                    self.assertEqual(cwd, str(workspace))
+                    self.assertEqual(target["settings"], {"model": "gemini-4-neon", "thought_level": "high"})
+
 
 if __name__ == "__main__":
     unittest.main()
