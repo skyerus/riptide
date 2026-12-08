@@ -53,6 +53,52 @@ def acp_argv(argv, *, bypass=False):
     return argv
 
 
+def _read_host_config():
+    try:
+        info = CONFIG.stat()
+        if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+            return None
+        config = json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def _host_enabled(config):
+    if not isinstance(config, dict):
+        return False
+    tool_scope = (config.get("profile"), config.get("workspace"))
+    legacy_manifest = all(isinstance(path, str) and Path(path).is_absolute() for path in tool_scope)
+    return config.get("enabled", legacy_manifest) is True
+
+
+def _default_runtime():
+    config = _read_host_config()
+    if not config:
+        return CODEX
+    value = config.get("default_runtime")
+    if value == ACP and _host_enabled(config):
+        return ACP
+    if value == CODEX:
+        return CODEX
+    return CODEX
+
+
+def _default_model_settings():
+    config = _read_host_config()
+    if not config:
+        return {}
+    raw = config.get("default_model_settings")
+    if not isinstance(raw, dict):
+        return {}
+    allowed = set(MODEL_SETTINGS.values())
+    return {
+        k: v.strip()
+        for k, v in raw.items()
+        if k in allowed and isinstance(v, str) and 0 < len(v.strip()) <= 256
+    }
+
+
 def runtime_target(profile, workspace):
     """Offer Antigravity host-wide and keep configured MCP servers in their original scope."""
     if not workspace:
@@ -61,21 +107,12 @@ def runtime_target(profile, workspace):
     try:
         if not cwd.is_absolute() or not cwd.is_dir():
             return None
-        info = CONFIG.stat()
-        if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
-            return None
-        config = json.loads(CONFIG.read_text())
-    except (OSError, ValueError):
+    except OSError:
         return None
-    if not isinstance(config, dict):
+    config = _read_host_config()
+    if not _host_enabled(config):
         return None
-
     tool_scope = (config.get("profile"), config.get("workspace"))
-    # A pre-existing profile/workspace manifest already opted the host in.
-    legacy_manifest = all(isinstance(path, str) and Path(path).is_absolute() for path in tool_scope)
-    enabled = config.get("enabled", legacy_manifest)
-    if enabled is not True:
-        return None
     target = {"argv": _official_acp_command(resolve_antigravity_bin(), bypass=False)}
     if tool_scope == (str(profile), workspace) and "mcp_servers" in config:
         target["mcp_servers"] = config["mcp_servers"]
@@ -83,7 +120,7 @@ def runtime_target(profile, workspace):
 
 
 def _selected(store, session_id):
-    return store.state_meta.get(f"riptide.execution_runtime.v1:{session_id}") or CODEX
+    return store.state_meta.get(f"riptide.execution_runtime.v1:{session_id}") or _default_runtime()
 
 
 def _model_key(session_id):
@@ -91,7 +128,14 @@ def _model_key(session_id):
 
 
 def _model_settings(store, session_id):
-    return json.loads(store.state_meta.get(_model_key(session_id)) or "{}")
+    raw = store.state_meta.get(_model_key(session_id))
+    try:
+        session_settings = json.loads(raw) if raw else {}
+    except ValueError:
+        session_settings = {}
+    if not isinstance(session_settings, dict):
+        session_settings = {}
+    return {**_default_model_settings(), **session_settings}
 
 
 def _model_controls(catalog):
@@ -281,8 +325,12 @@ def cron_execution_scope(job, agent=None, *, profile_home=None):
         origin = job.get("origin") if isinstance(job.get("origin"), dict) else {}
         origin_chat_id = str(origin.get("chat_id") or "").strip()
         home = Path(profile_home) if profile_home else active_profile_home()
-        if origin_chat_id and home is not None and home.is_dir():
-            selected = _read_profile_state_meta(home, f"riptide.execution_runtime.v1:{origin_chat_id}") or CODEX
+        if home is not None and home.is_dir():
+            origin_selected = (
+                _read_profile_state_meta(home, f"riptide.execution_runtime.v1:{origin_chat_id}")
+                if origin_chat_id else None
+            )
+            selected = origin_selected or _default_runtime()
             if selected == ACP:
                 cwd = str(job.get("workdir") or getattr(agent, "session_cwd", None) or home)
                 config = runtime_target(home, cwd)
@@ -299,13 +347,17 @@ def cron_execution_scope(job, agent=None, *, profile_home=None):
                         servers.extend(profile_servers)
                     if servers:
                         config = {**config, "mcp_servers": servers}
-                    raw_models = _read_profile_state_meta(home, _model_key(origin_chat_id))
+                    raw_models = (
+                        _read_profile_state_meta(home, _model_key(origin_chat_id))
+                        if origin_chat_id else None
+                    )
                     try:
-                        settings = json.loads(raw_models) if raw_models else {}
+                        origin_settings = json.loads(raw_models) if raw_models else {}
                     except ValueError:
-                        settings = {}
-                    if not isinstance(settings, dict):
-                        settings = {}
+                        origin_settings = {}
+                    if not isinstance(origin_settings, dict):
+                        origin_settings = {}
+                    settings = {**_default_model_settings(), **origin_settings}
                     selection = (
                         cwd,
                         {
