@@ -1,6 +1,7 @@
 """Bridge the existing iPhone WebRTC call to private Linux audio devices."""
 
 import asyncio
+from collections import deque
 from contextlib import AsyncExitStack
 from fractions import Fraction
 import json
@@ -14,6 +15,40 @@ PACAT = "/usr/bin/pacat"
 PACTL = "/usr/bin/pactl"
 MIC = "riptide_microphone"
 SPEAKER = "riptide_speaker"
+SPEAKER_FRAME_SAMPLES = 960
+SPEAKER_FRAME_BYTES = SPEAKER_FRAME_SAMPLES * 2
+SPEAKER_MAX_BUFFERED_FRAMES = 6  # Cap buffered speaker audio at 120 ms (6 x 20 ms frames).
+SILENCE_FRAME = b"\0" * SPEAKER_FRAME_BYTES
+
+
+class SpeakerFrameBuffer:
+    """Bounded real-time PCM frame buffer that drops stale backlog instead of adding call latency."""
+
+    def __init__(self, max_frames=SPEAKER_MAX_BUFFERED_FRAMES):
+        self._frames = deque(maxlen=max_frames)
+        self._eof = False
+
+    def push(self, frame):
+        self._frames.append(frame)
+
+    def mark_eof(self):
+        self._eof = True
+
+    def pop_or_silence(self):
+        if self._frames:
+            return self._frames.popleft()
+        if self._eof:
+            return None
+        return SILENCE_FRAME
+
+
+async def pump_speaker(stream, buffer, frame_bytes=SPEAKER_FRAME_BYTES):
+    """Continuously drain pacat --record so pre-connect silence never queues behind real speech."""
+    try:
+        while True:
+            buffer.push(await stream.readexactly(frame_bytes))
+    except (asyncio.IncompleteReadError, OSError, ValueError):
+        buffer.mark_eof()
 
 
 def available():
@@ -94,12 +129,21 @@ class CallMedia:
                                       stdout=asyncio.subprocess.DEVNULL)
         speaker = await self.process(PACAT, "--record", "--raw", "--format=s16le", "--channels=1", "--rate=48000",
                                      "--latency-msec=40", f"--device={SPEAKER}.monitor", stdout=asyncio.subprocess.PIPE)
+        speaker_buffer = SpeakerFrameBuffer()
+        speaker_pump = asyncio.create_task(pump_speaker(speaker.stdout, speaker_buffer))
+        self.tasks.add(speaker_pump)
+        speaker_pump.add_done_callback(self.tasks.discard)
+        media = self
 
         class Speaker(AudioStreamTrack):
             async def recv(self):
                 pts, time_base = await self.next_timestamp()
-                samples = await speaker.stdout.readexactly(960 * 2)
-                frame = AudioFrame(format="s16", layout="mono", samples=960)
+                if media.closed:
+                    raise MediaStreamError
+                samples = speaker_buffer.pop_or_silence()
+                if samples is None:
+                    raise MediaStreamError
+                frame = AudioFrame(format="s16", layout="mono", samples=SPEAKER_FRAME_SAMPLES)
                 frame.planes[0].update(samples)
                 frame.pts, frame.time_base, frame.sample_rate = pts, time_base, 48000
                 return frame
@@ -110,7 +154,7 @@ class CallMedia:
                     self._cursor = 0
                     self._start = asyncio.get_running_loop().time()
                 else:
-                    self._cursor += 960
+                    self._cursor += SPEAKER_FRAME_SAMPLES
                     await asyncio.sleep(max(0, self._start + self._cursor / 48000 - asyncio.get_running_loop().time()))
                 return self._cursor, Fraction(1, 48000)
 
@@ -145,14 +189,19 @@ class CallMedia:
         await peer.setLocalDescription(await peer.createAnswer())
         return peer.localDescription.sdp
 
-    async def wait_for_voice_input(self, cli):
+    async def wait_for_voice_input(self, cli, *, retry=None, retry_interval=2.0):
         sources = json.loads(await self.pulse_command("--format=json", "list", "sources"))
         microphone = next(source["index"] for source in sources if source.get("name") == f"{MIC}.monitor")
+        loop = asyncio.get_running_loop()
+        last_retry = loop.time()
         async with asyncio.timeout(12):
             while cli.returncode is None:
                 inputs = json.loads(await self.pulse_command("--format=json", "list", "source-outputs"))
                 if any(stream.get("source") == microphone and stream.get("corked") is False for stream in inputs):
                     return
+                if retry is not None and loop.time() - last_retry >= retry_interval:
+                    await retry()
+                    last_retry = loop.time()
                 await asyncio.sleep(0.2)
         raise OSError("Antigravity did not start voice mode")
 

@@ -215,7 +215,8 @@ class GoogleCall(Call):
     async def cli_output(directory, *args):
         cli = await asyncio.create_subprocess_exec(
             *RUNUSER, AGY, *args, cwd=directory, start_new_session=True, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stderr=asyncio.subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
         )
         try:
             output, _ = await asyncio.wait_for(cli.communicate(), 6)
@@ -232,7 +233,8 @@ class GoogleCall(Call):
 
         def probe():
             with ACPProcess((*RUNUSER, AGY, "acp", "--sandbox"), str(directory), lambda: False,
-                            lambda _: None, lambda _: None, timeout=4) as process:
+                            lambda _: None, lambda _: None, timeout=4,
+                            extra_env={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}) as process:
                 process.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
                 process.call("session/list", {})
 
@@ -304,7 +306,7 @@ class GoogleCall(Call):
         if await terminal.draft(cli, require_text=False):
             raise TalkError("invalidReply")
         await terminal.keys(cli, START_VOICE)
-        await self.session.wait_for_voice_input(cli)
+        await self.session.wait_for_voice_input(cli, retry=lambda: terminal.keys(cli, START_VOICE))
         self.reader = asyncio.create_task(self.watch_cli(cli))
         return {"ok": True, "sdp": answer}
 
@@ -337,7 +339,7 @@ class GoogleCall(Call):
         if await terminal.draft(cli, require_text=False):
             raise TalkError("invalidReply")
         await terminal.keys(cli, START_VOICE)
-        await self.session.wait_for_voice_input(cli)
+        await self.session.wait_for_voice_input(cli, retry=lambda: terminal.keys(cli, START_VOICE))
         await terminal.keys(cli, f"Hi! Introduce yourself as {voice} in one short sentence.\r".encode("utf-8"))
         self.reader = asyncio.create_task(self.watch_preview(cli))
         return {"ok": True, "sdp": answer}
