@@ -520,7 +520,7 @@ class ChromeComputerUseTests(unittest.TestCase):
             fake_bin.write_text(
                 f"#!{sys.executable}\n"
                 "import json, sys\n"
-                "assert sys.argv[1:] == ['mcp']\n"
+                "assert sys.argv[1:] == ['mcp', '--grant', 'existing-profile']\n"
                 "for line in sys.stdin:\n"
                 "    msg = json.loads(line)\n"
                 "    if msg.get('method') == 'initialize':\n"
@@ -617,3 +617,46 @@ class ChromeComputerUseTests(unittest.TestCase):
         inp_err = chrome.call("chrome_input", {"action": "click", "coordinate": [10, 20]}, None)
         self.assertEqual(inp_err.get("code"), "use_cua_tools")
         self.native.handle_computer_use.assert_not_called()
+
+    def test_cua_observe_uses_explicit_window_id_surface_and_strips_invalid_screenshot_flags(self):
+        cua = Mock()
+        cua.call_tool.side_effect = [
+            {"windows": [{"window_id": 33}, {"window_id": 99}]},
+            {"window_id": 99, "pid": 123, "screenshot": {"data": "iVBORw0KGgo="}},
+            {"ok": True},
+            {"targets": [{"target_id": "t1"}]},
+        ]
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-win-99"
+        signet.verify_lease.return_value = True
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20"}
+
+        # list_windows strips unsupported include_screenshot
+        chrome.call("cua_observe", {"target": "windows", "include_screenshot": False}, None)
+        self.assertEqual(cua.call_tool.call_args_list[0].args, ("list_windows", {}))
+
+        # Observing explicit second window_id=99 pushes observation under win:99 and does not force-activate window 33
+        chrome.call("cua_observe", {"target": "window", "pid": 123, "window_id": 99, "include_screenshot": True}, None)
+        self.assertEqual(chrome.window.call_args.kwargs["open_or_activate"], False)
+        self.assertEqual(signet.observe_capture.call_args.kwargs["page_id"], "win:99")
+
+        # On Linux, cua_desktop hotkey without element_token defaults delivery_mode='foreground' AFTER verify_lease
+        with patch("hermes_browser_mcp.sys.platform", "linux"):
+            res = chrome.call("cua_desktop", {"action": "hotkey", "keys": ["ctrl", "t"], "pid": 123, "window_id": 99}, None)
+        self.assertTrue(res["ok"])
+        signet.verify_lease.assert_called_once_with(
+            "cua_desktop", {"action": "hotkey", "keys": ["ctrl", "t"], "pid": 123, "window_id": 99}, "sha-win-99"
+        )
+        self.assertEqual(
+            cua.call_tool.call_args_list[2].args,
+            ("hotkey", {"keys": ["ctrl", "t"], "pid": 123, "window_id": 99, "delivery_mode": "foreground"}),
+        )
+
+        # Discovery-mode target='browser' (no target_id/tab_id) strips include_screenshot
+        chrome.call("cua_observe", {"target": "browser", "include_screenshot": True}, None)
+        self.assertEqual(cua.call_tool.call_args_list[3].args, ("get_browser_state", {"pid": 123, "window_id": 33}))

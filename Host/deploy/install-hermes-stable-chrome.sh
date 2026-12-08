@@ -54,11 +54,25 @@ dock_uses_stable() {
         && ! grep -Eq '^Exec=.*--(remote-debugging|enable-automation|test-type)' "$entry"
 }
 
+ensure_at_spi() {
+    if [[ -x /usr/libexec/at-spi-bus-launcher || -x /usr/lib/at-spi2-core/at-spi-bus-launcher ]] \
+        || command -v at-spi-bus-launcher >/dev/null 2>&1; then
+        return 0
+    fi
+    local -a administrator=()
+    if [[ $EUID != 0 ]]; then
+        administrator=(sudo)
+    fi
+    "${administrator[@]}" apt-get update
+    "${administrator[@]}" apt-get install -y at-spi2-core
+}
+
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 if [[ ! -x "$chrome" ]]; then
     install_chrome
 fi
+ensure_at_spi
 "$chrome" --version
 "$hermes" computer-use install
 cua_bin=""

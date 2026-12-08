@@ -110,6 +110,7 @@ def _cua_desktop_env(window):
             pass
     env.pop("WAYLAND_DISPLAY", None)
     env.update(GDK_BACKEND="x11", XDG_SESSION_TYPE="x11")
+    BrowserWindow.ensure_at_spi(env)
     return env
 
 
@@ -158,7 +159,7 @@ class CuaDriverClient:
             return
         self.close()
         proc = subprocess.Popen(
-            [self.binary, "mcp"],
+            [self.binary, "mcp", "--grant", "existing-profile"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -959,11 +960,15 @@ class Chrome:
             if obs_target not in CUA_OBSERVE_TARGETS:
                 return {"error": f"Unsupported cua_observe target: {obs_target}"}
             driver_tool = CUA_OBSERVE_TARGETS[obs_target]
-            need_chrome = obs_target in ("window", "browser") and not args.get("target_id")
-            target = self.window(epoch, open_or_activate=need_chrome, fit_capture=(obs_target == "window"))
+            need_chrome = obs_target in ("window", "browser") and not args.get("target_id") and not args.get("window_id")
+            target = self.window(epoch, open_or_activate=need_chrome, fit_capture=(obs_target == "window" and not args.get("window_id")))
             _, window_id, pid = target
             env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
             cua_args = {k: v for k, v in args.items() if k != "target"}
+            if obs_target in ("windows", "apps", "desktop"):
+                cua_args.pop("include_screenshot", None)
+            elif obs_target == "browser" and not (cua_args.get("target_id") and cua_args.get("tab_id")):
+                cua_args.pop("include_screenshot", None)
             if obs_target in ("window", "browser") and not cua_args.get("target_id"):
                 cua_args.setdefault("pid", pid)
                 cua_args.setdefault("window_id", window_id)
@@ -975,7 +980,8 @@ class Chrome:
             if isinstance(result, ToolContent) or (isinstance(result, dict) and "error" not in result):
                 self.captured = (epoch, target, turn)
                 if self.signet_client is not None:
-                    surface = "desktop" if obs_target == "desktop" else f"win:{window_id}"
+                    observed_window_id = cua_args.get("window_id") or window_id
+                    surface = "desktop" if obs_target == "desktop" else f"win:{observed_window_id}"
                     if cua_args.get("target_id") and cua_args.get("tab_id"):
                         surface = f"tab:{cua_args['target_id']}:{cua_args['tab_id']}"
                     self.captured_sha256 = self.signet_client.observe_capture(result, page_id=surface)
@@ -1021,6 +1027,13 @@ class Chrome:
             if action not in ("launch_app",) and "target" not in cua_args:
                 cua_args.setdefault("pid", pid)
                 cua_args.setdefault("window_id", window_id)
+            if (
+                action in ("click", "double_click", "right_click", "type_text", "press_key", "hotkey", "scroll", "drag")
+                and "delivery_mode" not in cua_args
+                and not cua_args.get("element_token")
+                and sys.platform.startswith("linux")
+            ):
+                cua_args["delivery_mode"] = "foreground"
 
         if self.epoch() != epoch:
             raise ScreenError("Chrome control changed. Observe again after handback.")
