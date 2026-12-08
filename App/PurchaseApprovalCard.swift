@@ -4,14 +4,18 @@ import UIKit
 
 /// Native Face ID-backed exact-order purchase approval card fetched out-of-band from Agent Signet.
 struct PurchaseApprovalCard: View {
-    let request: PermissionRequest
-    let invitation: PurchaseApprovalInvitation
-    let model: AgentChatModel
+    private let request: PermissionRequest?
+    private let mandateID: String
+    private let fallbackTitle: String
+    private let model: AgentChatModel
+    private let onApproved: ((PurchaseMandate) -> Void)?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .caption) private var detailLabelWidth: CGFloat = 82
 
     @State private var mandate: PurchaseMandate?
+    @State private var resolvedStatus: String?
     @State private var screenshotImage: UIImage?
     @State private var expired = false
     @State private var loading = true
@@ -19,6 +23,76 @@ struct PurchaseApprovalCard: View {
     @State private var errorMessage: String?
     @State private var showingScreenshot = false
     @State private var retryCount = 0
+    @State private var loadedRetryCount = -1
+
+    init(request: PermissionRequest, invitation: PurchaseApprovalInvitation, model: AgentChatModel) {
+        self.request = request
+        self.mandateID = invitation.mandateID
+        self.fallbackTitle = request.title
+        self.model = model
+        self.onApproved = nil
+    }
+
+    init(mandateID: String, model: AgentChatModel, onApproved: ((PurchaseMandate) -> Void)? = nil) {
+        self.request = nil
+        self.mandateID = mandateID
+        self.fallbackTitle = "Verifying checkout…"
+        self.model = model
+        self.onApproved = onApproved
+    }
+
+    private var isInline: Bool { request == nil }
+
+    private var loadTaskID: String {
+        "\(mandateID)-\(scenePhase == .active)-\(model.connectionPhase.isConnected)-\(model.connectionPhase.isOffline)-\(retryCount)"
+    }
+
+    private func effectiveStatus(for mandate: PurchaseMandate) -> String {
+        resolvedStatus ?? mandate.status
+    }
+
+    private var showsActions: Bool {
+        if !isInline { return true }
+        if loading { return false }
+        guard let mandate else { return true }
+        return effectiveStatus(for: mandate) == "pending" && !expired && !mandate.isExpired()
+    }
+
+    private var accentBorderColor: Color {
+        guard let mandate else { return ChatTheme.attention.opacity(0.4) }
+        switch effectiveStatus(for: mandate) {
+        case "approved", "consumed":
+            return ChatTheme.sidebarAccent.opacity(0.45)
+        case "declined", "expired":
+            return ChatTheme.border
+        default:
+            return expired ? ChatTheme.border : ChatTheme.attention.opacity(0.4)
+        }
+    }
+
+    private var headerIconName: String {
+        guard let mandate else { return "checkmark.shield" }
+        switch effectiveStatus(for: mandate) {
+        case "approved", "consumed":
+            return "checkmark.shield.fill"
+        case "declined":
+            return "xmark.shield"
+        default:
+            return "checkmark.shield"
+        }
+    }
+
+    private var headerIconColor: Color {
+        guard let mandate else { return ChatTheme.attention }
+        switch effectiveStatus(for: mandate) {
+        case "approved", "consumed":
+            return ChatTheme.sidebarAccent
+        case "declined", "expired":
+            return ChatTheme.muted
+        default:
+            return expired ? ChatTheme.muted : ChatTheme.attention
+        }
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -47,30 +121,32 @@ struct PurchaseApprovalCard: View {
                     .accessibilityIdentifier("purchase-approval-error")
             }
 
-            actions
+            if showsActions {
+                actions
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatTheme.surface, in: shape)
         .overlay {
-            shape.strokeBorder(ChatTheme.attention.opacity(0.4), lineWidth: 0.75)
+            shape.strokeBorder(accentBorderColor, lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
-        .disabled(model.selected.stopping)
+        .disabled(request != nil && model.selected.stopping)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("purchase-approval-card")
-        .task(id: "\(invitation.mandateID)-\(retryCount)") {
+        .task(id: loadTaskID) {
             await loadMandate()
         }
         .task(id: mandate?.expiresAt) {
-            guard let mandate else { return }
+            guard let mandate, effectiveStatus(for: mandate) == "pending" else { return }
             let remaining = mandate.expiresAt.timeIntervalSinceNow
             if remaining <= 0 {
                 expired = true
                 return
             }
             try? await Task.sleep(for: .seconds(remaining))
-            if !Task.isCancelled {
+            if !Task.isCancelled, effectiveStatus(for: mandate) == "pending" {
                 expired = true
             }
         }
@@ -105,11 +181,11 @@ struct PurchaseApprovalCard: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: "checkmark.shield")
+                Image(systemName: headerIconName)
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(ChatTheme.attention)
+                    .foregroundStyle(headerIconColor)
                     .frame(width: 40, height: 40)
-                    .background(ChatTheme.attention.opacity(0.14), in: Circle())
+                    .background(headerIconColor.opacity(0.14), in: Circle())
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -121,7 +197,7 @@ struct PurchaseApprovalCard: View {
                             .font(.subheadline)
                             .foregroundStyle(ChatTheme.muted)
                     } else {
-                        Text(request.title)
+                        Text(fallbackTitle)
                             .font(.subheadline)
                             .foregroundStyle(ChatTheme.muted)
                             .lineLimit(2)
@@ -236,9 +312,51 @@ struct PurchaseApprovalCard: View {
                 }
             }
 
+            statusFooter(mandate)
+        }
+    }
+
+    @ViewBuilder
+    private func statusFooter(_ mandate: PurchaseMandate) -> some View {
+        let status = effectiveStatus(for: mandate)
+        switch status {
+        case "consumed":
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                Text("Approved and submitted to checkout")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("purchase-approval-status")
+        case "approved":
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                Text("Approved · completing order…")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("purchase-approval-status")
+        case "declined":
+            HStack(spacing: 6) {
+                Image(systemName: "xmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.muted)
+                Text("Purchase declined")
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("purchase-approval-status")
+        default:
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let remaining = mandate.remainingSeconds(now: context.date)
-                let isActive = remaining > 0 && !expired && mandate.status == "pending"
+                let isActive = remaining > 0 && !expired && status == "pending"
                 HStack(spacing: 6) {
                     Image(systemName: isActive ? "lock.fill" : "clock.badge.exclamationmark")
                         .font(.caption)
@@ -282,16 +400,21 @@ struct PurchaseApprovalCard: View {
         }
     }
 
+    @ViewBuilder
     private var actions: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                declineButton
-                Spacer(minLength: 6)
-                primaryActionButton
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                primaryActionButton
-                declineButton
+        if isInline && mandate == nil {
+            primaryActionButton
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    declineButton
+                    Spacer(minLength: 6)
+                    primaryActionButton
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    primaryActionButton
+                    declineButton
+                }
             }
         }
     }
@@ -313,6 +436,9 @@ struct PurchaseApprovalCard: View {
     private var primaryActionButton: some View {
         if mandate == nil && !loading {
             Button("Retry") {
+                if !model.connectionPhase.isConnected {
+                    Task { await model.reconnectNow() }
+                }
                 retryCount += 1
             }
             .buttonStyle(.bordered)
@@ -320,7 +446,7 @@ struct PurchaseApprovalCard: View {
             .frame(minHeight: 44)
             .disabled(submitting)
         } else if let mandate {
-            let isUnavailable = expired || mandate.isExpired() || mandate.status != "pending"
+            let isUnavailable = expired || mandate.isExpired() || effectiveStatus(for: mandate) != "pending"
             Button {
                 approve(mandate)
             } label: {
@@ -352,14 +478,30 @@ struct PurchaseApprovalCard: View {
     }
 
     private func loadMandate() async {
+        guard scenePhase == .active else { return }
+        if mandate != nil && loadedRetryCount == retryCount {
+            return
+        }
+        guard model.connectionPhase.isConnected else {
+            if model.connectionPhase.isOffline {
+                loading = false
+                errorMessage = "Connect to load verified order details."
+            } else {
+                loading = true
+                errorMessage = nil
+            }
+            return
+        }
         loading = true
         errorMessage = nil
         do {
-            let loaded = try await model.readPurchaseMandate(invitation.mandateID)
+            let loaded = try await model.readPurchaseMandate(mandateID)
             mandate = loaded
+            resolvedStatus = nil
+            loadedRetryCount = retryCount
             expired = loaded.isExpired()
             screenshotImage = loaded.screenshotData.flatMap(UIImage.init(data:))
-            if loaded.status != "pending" {
+            if request != nil && loaded.status != "pending" {
                 errorMessage = "This approval is \(loaded.status)."
             }
         } catch {
@@ -384,14 +526,26 @@ struct PurchaseApprovalCard: View {
             defer { submitting = false }
             do {
                 let proof = try await PurchaseApprovalSigning.sign(mandate)
-                _ = try await model.approvePurchase(
-                    request,
-                    mandate: mandate,
-                    signatureBase64: proof.signatureBase64,
-                    publicKeyBase64: proof.publicKeyBase64,
-                    deviceID: proof.deviceID,
-                    authMethod: proof.authMethod
-                )
+                if let request {
+                    _ = try await model.approvePurchase(
+                        request,
+                        mandate: mandate,
+                        signatureBase64: proof.signatureBase64,
+                        publicKeyBase64: proof.publicKeyBase64,
+                        deviceID: proof.deviceID,
+                        authMethod: proof.authMethod
+                    )
+                } else {
+                    let result = try await model.approveInlinePurchase(
+                        mandate: mandate,
+                        signatureBase64: proof.signatureBase64,
+                        publicKeyBase64: proof.publicKeyBase64,
+                        deviceID: proof.deviceID,
+                        authMethod: proof.authMethod
+                    )
+                    resolvedStatus = result.status
+                    onApproved?(mandate)
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -404,7 +558,16 @@ struct PurchaseApprovalCard: View {
         errorMessage = nil
         Task {
             defer { submitting = false }
-            await model.declinePurchase(request)
+            if let request {
+                await model.declinePurchase(request)
+            } else {
+                do {
+                    let result = try await model.declineInlinePurchase(mandateID)
+                    resolvedStatus = result.status
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
         }
     }
 }

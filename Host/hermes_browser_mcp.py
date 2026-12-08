@@ -27,6 +27,7 @@ PURCHASE_CHOICE_PREFIX = "Approve purchase: "
 PURCHASE_APPROVAL_FIELDS = {
     "merchant", "items", "total_minor", "currency", "total_display",
     "shipping_address", "payment_method", "checkout_action", "ttl_seconds",
+    "wait_for_approval",
 }
 INPUT_ACTIONS = {"click", "scroll", "type", "key"}
 INPUT_FIELDS = {"action", "element", "element_token", "coordinate", "direction", "amount", "text", "keys"}
@@ -439,9 +440,11 @@ def tool_definitions(schema, *, cua_available=False):
                          "required": ["reason"], "additionalProperties": False}},
         {"name": "request_purchase_approval",
          "description": (
-             "Request cryptographic Face ID purchase approval in Riptide for the EXACT order shown on the "
-             "latest observed checkout screenshot, then execute the final Place Order click only after "
-             "Agent Signet verifies the user's signature and single-use Cart Mandate. "
+             "Register an exact-order AP2 Cart Mandate in Agent Signet for the latest observed checkout "
+             "screenshot and return an inline ```purchase-approval block immediately (non-blocking) so "
+             "Riptide renders the native Face ID PurchaseApprovalCard and delivers a push notification "
+             "without hitting MCP tool timeouts. Include the returned purchase_block verbatim in your reply "
+             "and end your turn. Once the user approves with Face ID, call execute_approved_purchase(mandate_id). "
              "Always call cua_observe on the final checkout screen immediately before calling this tool."
          ),
          "inputSchema": {"type": "object", "properties": {
@@ -468,6 +471,11 @@ def tool_definitions(schema, *, cua_available=False):
              "shipping_address": {"type": "string", "maxLength": 240},
              "payment_method": {"type": "string", "maxLength": 120},
              "ttl_seconds": {"type": "integer", "minimum": 30, "maximum": 300},
+             "wait_for_approval": {
+                 "type": "boolean",
+                 "default": False,
+                 "description": "Default false (non-blocking inline approval card). Set true only to block synchronously via elicit/clarify.",
+             },
              "checkout_action": {
                  "type": "object",
                  "properties": {
@@ -479,6 +487,16 @@ def tool_definitions(schema, *, cua_available=False):
              },
          }, "required": ["merchant", "items", "total_minor", "currency", "total_display", "checkout_action"],
             "additionalProperties": False}},
+        {"name": "execute_approved_purchase",
+         "description": (
+             "Verify a user's Face ID-signed Cart Mandate in Agent Signet against a fresh live capture of "
+             "the checkout window, atomically consume the single-use mandate, and execute the exact signed "
+             "Place Order click stored in Agent Signet. Fails closed if not approved, expired, already used, "
+             "or if the checkout screen changed."
+         ),
+         "inputSchema": {"type": "object", "properties": {
+             "mandate_id": {"type": "string", "minLength": 11, "maxLength": 67},
+         }, "required": ["mandate_id"], "additionalProperties": False}},
     ]
     return cua_tools if cua_available else [*legacy_tools, *cua_tools]
 
@@ -797,21 +815,19 @@ class SignetBrowserClient:
         except Exception as exc:
             return None, f"Could not create purchase mandate in Agent Signet: {exc}"
 
-    def consume_purchase_mandate(self, mandate_id, *, capture_sha256, action_tool, action_args):
+    def consume_purchase_mandate(self, mandate_id, *, capture_sha256, action_tool=None, action_args=None):
         token = self._token()
         if not token:
             return False, "Agent Signet token is unavailable on this profile.", None
         quoted = urllib.parse.quote(str(mandate_id), safe="")
+        body = {"capture_sha256": capture_sha256}
+        if action_tool:
+            body["action_tool"] = action_tool
+        if action_args is not None:
+            body["action_args"] = action_args
         req = urllib.request.Request(
             f"{self.base_url}/v1/purchases/mandates/{quoted}/consume",
-            data=json.dumps(
-                {
-                    "capture_sha256": capture_sha256,
-                    "action_tool": action_tool,
-                    "action_args": action_args,
-                },
-                ensure_ascii=True,
-            ).encode("utf-8"),
+            data=json.dumps(body, ensure_ascii=True).encode("utf-8"),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
             method="POST",
         )
@@ -1063,6 +1079,9 @@ class Chrome:
         if name == "request_purchase_approval":
             return self._perform_purchase_approval(args, epoch, elicit, turn=turn)
 
+        if name == "execute_approved_purchase":
+            return self._perform_execute_approved_purchase(args, epoch, turn=turn)
+
         if name in ("cua_observe", "cua_browser", "cua_desktop"):
             return self._perform_cua(name, args, epoch, turn=turn)
 
@@ -1198,6 +1217,30 @@ class Chrome:
             return {"error": err or "Could not register Cart Mandate with Agent Signet."}
 
         mandate_id = str(mandate["mandate_id"])
+        wait_for_approval = bool(args.get("wait_for_approval") is True)
+        if not wait_for_approval:
+            self.desktop.touch_activity()
+            purchase_block = (
+                "```purchase-approval\n"
+                + json.dumps({"mandate_id": mandate_id}, ensure_ascii=True)
+                + "\n```"
+            )
+            return {
+                "status": "awaiting_approval",
+                "mandate_id": mandate_id,
+                "mandate_sha256": mandate.get("mandate_sha256", ""),
+                "verification_code": mandate.get("verification_code", ""),
+                "merchant": mandate.get("merchant", ""),
+                "total_display": mandate.get("total_display", ""),
+                "purchase_block": purchase_block,
+                "next_step": (
+                    "Start your reply with a short plain-text summary line (for the push notification preview), "
+                    "include purchase_block verbatim on its own lines so Riptide renders the native Face ID "
+                    "PurchaseApprovalCard, then end your turn immediately. After the user approves, "
+                    "call execute_approved_purchase with this mandate_id."
+                ),
+            }
+
         summary = f"Approve {mandate.get('total_display')} purchase at {mandate.get('merchant')}"[:160]
         with keep_desktop_active(self.desktop):
             ask_purchase_approval(elicit, mandate_id, summary)
@@ -1222,6 +1265,97 @@ class Chrome:
                 "mandate_id": mandate_id,
             }
 
+        action_result = self._execute_checkout_action(act_tool, act_args, epoch, target)
+        return {
+            "status": "approved_and_executed",
+            "mandate_id": mandate_id,
+            "mandate_sha256": (consumed or mandate).get("mandate_sha256", ""),
+            "verification_code": (consumed or mandate).get("verification_code", ""),
+            "merchant": mandate.get("merchant", ""),
+            "total_display": mandate.get("total_display", ""),
+            "action_result": action_result if isinstance(action_result, (dict, list, str, int, float, bool)) else "executed",
+        }
+
+    def _perform_execute_approved_purchase(self, args, epoch, *, turn=None):
+        if set(args) != {"mandate_id"}:
+            return {"error": "execute_approved_purchase expects only {'mandate_id'}."}
+        mandate_id = args.get("mandate_id")
+        if not isinstance(mandate_id, str) or not mandate_id.startswith("pm_") or not (11 <= len(mandate_id) <= 67):
+            return {"error": "Invalid mandate_id."}
+        if self.signet_client is None:
+            return {"error": "Purchase approval requires Agent Signet to be enabled for this browser route."}
+
+        # Refresh a live capture from Chrome so Agent Signet verifies the exact checkout pixels haven't drifted.
+        target = self.window(epoch, open_or_activate=True, fit_capture=False)
+        live_sha256 = ""
+        if self.cua_driver is not None:
+            _, window_id, pid = target
+            env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
+            obs_result = self.cua_driver.call_tool(
+                "get_window_state",
+                {"pid": pid, "window_id": window_id, "include_screenshot": True},
+                env=env,
+            )
+            if isinstance(obs_result, ToolContent) or (isinstance(obs_result, dict) and "error" not in obs_result):
+                live_sha256 = self.signet_client.observe_capture(obs_result, page_id=f"win:{window_id}")
+        elif self.captured and self.captured[0] == epoch and self.captured[1] == target and self.captured_sha256:
+            live_sha256 = self.captured_sha256
+        elif self.native is not None:
+            _, window_id, pid = target
+            obs_result = tool_result(self.native.handle_computer_use(
+                {"action": "capture", "mode": "vision", "app": "chrome", "pid": pid, "window_id": window_id},
+                session_id=SERVER,
+            ))
+            if isinstance(obs_result, ToolContent) or (isinstance(obs_result, dict) and "error" not in obs_result):
+                live_sha256 = self.signet_client.observe_capture(obs_result)
+
+        if not live_sha256:
+            return {
+                "status": "not_executed",
+                "mandate_id": mandate_id,
+                "reason": "Could not capture the live checkout window to verify against the approved Cart Mandate.",
+            }
+
+        ok, reason, consumed = self.signet_client.consume_purchase_mandate(
+            mandate_id,
+            capture_sha256=live_sha256,
+        )
+        if not ok or not isinstance(consumed, dict):
+            return {
+                "status": "not_executed",
+                "mandate_id": mandate_id,
+                "reason": reason or "Approved purchase mandate could not be verified.",
+            }
+
+        signed_action = consumed.get("action") or {}
+        act_tool = signed_action.get("tool_name")
+        act_args = signed_action.get("tool_args")
+        if not isinstance(act_tool, str) or not isinstance(act_args, dict):
+            return {
+                "status": "not_executed",
+                "mandate_id": mandate_id,
+                "reason": "Consumed mandate did not include a valid signed checkout action.",
+            }
+
+        if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+            return {
+                "error": "Chrome control or window changed during purchase execution.",
+                "mandate_id": mandate_id,
+            }
+
+        action_result = self._execute_checkout_action(act_tool, act_args, epoch, target)
+        return {
+            "status": "approved_and_executed",
+            "mandate_id": mandate_id,
+            "mandate_sha256": consumed.get("mandate_sha256", ""),
+            "verification_code": consumed.get("verification_code", ""),
+            "merchant": consumed.get("merchant", ""),
+            "total_display": consumed.get("total_display", ""),
+            "action_result": action_result if isinstance(action_result, (dict, list, str, int, float, bool)) else "executed",
+        }
+
+    def _execute_checkout_action(self, act_tool, act_args, epoch, target):
+        action = act_args.get("action")
         _, window_id, pid = target
         if act_tool in ("cua_browser", "cua_desktop"):
             env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
@@ -1240,28 +1374,18 @@ class Chrome:
                 if action not in ("launch_app",) and "target" not in cua_args:
                     cua_args.setdefault("pid", pid)
                     cua_args.setdefault("window_id", window_id)
-            action_result = self.cua_driver.call_tool(driver_tool, cua_args, env=env)
-        else:
-            def approve_once(_target, _description, **_scopes):
-                still_targeted = self.epoch() == epoch and self.window(epoch, open_or_activate=False) == target
-                return "once" if still_targeted else "deny"
+            return self.cua_driver.call_tool(driver_tool, cua_args, env=env)
 
-            self.native.set_approval_callback(approve_once)
-            try:
-                payload = {**act_args, "app": "chrome", "delivery_mode": "foreground"}
-                action_result = tool_result(self.native.handle_computer_use(payload, session_id=SERVER))
-            finally:
-                self.native.set_approval_callback(None)
+        def approve_once(_target, _description, **_scopes):
+            still_targeted = self.epoch() == epoch and self.window(epoch, open_or_activate=False) == target
+            return "once" if still_targeted else "deny"
 
-        return {
-            "status": "approved_and_executed",
-            "mandate_id": mandate_id,
-            "mandate_sha256": (consumed or mandate).get("mandate_sha256", ""),
-            "verification_code": (consumed or mandate).get("verification_code", ""),
-            "merchant": mandate.get("merchant", ""),
-            "total_display": mandate.get("total_display", ""),
-            "action_result": action_result if isinstance(action_result, (dict, list, str, int, float, bool)) else "executed",
-        }
+        self.native.set_approval_callback(approve_once)
+        try:
+            payload = {**act_args, "app": "chrome", "delivery_mode": "foreground"}
+            return tool_result(self.native.handle_computer_use(payload, session_id=SERVER))
+        finally:
+            self.native.set_approval_callback(None)
 
 
 def main():

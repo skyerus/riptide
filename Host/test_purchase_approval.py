@@ -118,13 +118,22 @@ class _FakeSignetClient:
             "total_display": payload["total_display"],
         }, None
 
-    def consume_purchase_mandate(self, mandate_id, *, capture_sha256, action_tool, action_args):
+    def observe_capture(self, result, *, page_id="default"):
+        return "deadbeef" * 4
+
+    def consume_purchase_mandate(self, mandate_id, *, capture_sha256, action_tool=None, action_args=None):
         self.consumed_calls.append((mandate_id, capture_sha256, action_tool, action_args))
         if self.consume_ok:
             return True, "ok", {
                 "mandate_id": mandate_id,
                 "mandate_sha256": "b" * 64,
                 "verification_code": "BBBB-BBBB",
+                "merchant": "Amazon UK",
+                "total_display": "£34.99",
+                "action": {
+                    "tool_name": "cua_browser",
+                    "tool_args": {"action": "click", "ref": "place-order-btn"},
+                },
             }
         return False, "Purchase mandate is 'declined', not approved.", None
 
@@ -244,19 +253,44 @@ class TestPurchaseApprovalHost(unittest.TestCase):
         self.assertIn("error", res_no_cap)
         self.assertEqual(chrome.cua_driver.calls, [])
 
-        # 2. Fail-closed: even if elicit returns accept, refuses click if Signet did NOT verify approval
+        # 2. Default non-blocking request_purchase_approval returns purchase_block immediately without clicking
+        signet_async = _FakeSignetClient(consume_ok=True)
+        chrome_async = make_chrome(signet_async)
+        chrome_async.captured = (1, (":1", 42, 999), None)
+        chrome_async.captured_sha256 = "deadbeef" * 4
+        res_async = chrome_async.perform("request_purchase_approval", order_args, lambda form: None)
+        self.assertEqual(res_async["status"], "awaiting_approval", res_async)
+        self.assertIn("```purchase-approval", res_async["purchase_block"])
+        self.assertIn("pm_testmandate123456", res_async["purchase_block"])
+        self.assertEqual(chrome_async.cua_driver.calls, [])
+
+        # 2b. execute_approved_purchase verifies live capture + consumes + executes exact signed action
+        res_exec = chrome_async.perform("execute_approved_purchase", {"mandate_id": "pm_testmandate123456"}, None)
+        self.assertEqual(res_exec["status"], "approved_and_executed", res_exec)
+        self.assertEqual(chrome_async.cua_driver.calls[0][0], "get_window_state")
+        self.assertEqual(chrome_async.cua_driver.calls[1][0], "browser_click")
+        self.assertEqual(chrome_async.cua_driver.calls[1][1]["ref"], "place-order-btn")
+
+        # 2c. execute_approved_purchase fails closed if not approved
+        chrome_unapproved = make_chrome(_FakeSignetClient(consume_ok=False))
+        res_unapp = chrome_unapproved.perform("execute_approved_purchase", {"mandate_id": "pm_testmandate123456"}, None)
+        self.assertEqual(res_unapp["status"], "not_executed")
+        self.assertEqual(len(chrome_unapproved.cua_driver.calls), 1)  # only get_window_state, no click
+
+        # 3. Blocking mode (wait_for_approval=True) fail-closed when Signet rejects
+        blocking_args = {**order_args, "wait_for_approval": True}
         chrome_declined = make_chrome(_FakeSignetClient(consume_ok=False))
         chrome_declined.captured = (1, (":1", 42, 999), None)
         chrome_declined.captured_sha256 = "deadbeef" * 4
         res_declined = chrome_declined.perform(
             "request_purchase_approval",
-            order_args,
+            blocking_args,
             lambda form: {"action": "accept", "content": {"purchase": "Approve purchase: pm_testmandate123456"}},
         )
         self.assertEqual(res_declined["status"], "declined")
         self.assertEqual(chrome_declined.cua_driver.calls, [])
 
-        # 3. Approved + consumed by Signet -> executes exact checkout click once
+        # 4. Blocking mode approved + consumed by Signet -> executes exact checkout click once
         signet_ok = _FakeSignetClient(consume_ok=True)
         chrome_ok = make_chrome(signet_ok)
         chrome_ok.captured = (1, (":1", 42, 999), None)
@@ -267,7 +301,7 @@ class TestPurchaseApprovalHost(unittest.TestCase):
             elicited.append(form)
             return {"action": "accept", "content": {"purchase": "Approve purchase: pm_testmandate123456"}}
 
-        res_ok = chrome_ok.perform("request_purchase_approval", order_args, fake_elicit)
+        res_ok = chrome_ok.perform("request_purchase_approval", blocking_args, fake_elicit)
         self.assertEqual(res_ok["status"], "approved_and_executed", res_ok)
         self.assertEqual(res_ok["verification_code"], "BBBB-BBBB")
         self.assertEqual(len(elicited), 1)

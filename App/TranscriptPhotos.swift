@@ -146,12 +146,21 @@ struct TranscriptAssistantMessage: View {
     var imageLoader: ((UUID) async throws -> Data)?
     var openLink: ((URL) -> Void)?
     var requestBuy: ((ShoppingCardItem) -> Void)?
+    var purchaseApprovalModel: AgentChatModel?
+    var onPurchaseApproved: ((PurchaseMandate) -> Void)?
     var timestamp: Date?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !text.isEmpty {
-                ChatMarkdown(source: text, streaming: streaming, openLink: openLink, requestBuy: requestBuy)
+                ChatMarkdown(
+                    source: text,
+                    streaming: streaming,
+                    openLink: openLink,
+                    requestBuy: requestBuy,
+                    purchaseApprovalModel: purchaseApprovalModel,
+                    onPurchaseApproved: onPurchaseApproved
+                )
             }
             ForEach(photos.indices, id: \.self) { index in
                 AssistantPhoto(photo: photos[index], client: photoClient, imageLoader: imageLoader)
