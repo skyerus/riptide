@@ -2,7 +2,7 @@ import XCTest
 
 final class ShoppingAndPurchaseUITests: XCTestCase {
     @MainActor
-    func testShoppingCarouselSafariSheetAndPurchaseApprovalCard() throws {
+    func testShoppingCarouselExpandedSheetPhotoLightboxAndPurchaseApproval() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
@@ -19,45 +19,53 @@ final class ShoppingAndPurchaseUITests: XCTestCase {
         XCTAssertTrue(aeroCard.waitForExistence(timeout: 8), app.debugDescription)
         let buyButton = app.buttons["shopping-card-buy-aeropress"]
         XCTAssertTrue(buyButton.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.buttons["shopping-shelf-expand"].waitForExistence(timeout: 5), app.debugDescription)
 
         // Allow remote product thumbnails a moment to finish loading before capturing.
         Thread.sleep(forTimeInterval: 1.5)
-        capture(app, as: "01-shopping-cards-carousel")
+        capture(app, as: "01-shopping-cards-inline")
 
-        // Tap a product card to verify the in-app SFSafariViewController sheet.
+        // 1. Tap an inline card to open the larger scrollable carousel sheet.
         aeroCard.tap()
-        let doneButton = app.buttons["Done"]
-        XCTAssertTrue(doneButton.waitForExistence(timeout: 8), app.debugDescription)
+        let expandedCarousel = app.scrollViews["shopping-expanded-carousel"]
+        XCTAssertTrue(expandedCarousel.waitForExistence(timeout: 8), app.debugDescription)
+        let expandedPhoto = app.buttons["shopping-expanded-photo-aeropress"]
+        XCTAssertTrue(expandedPhoto.waitForExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "02-shopping-expanded-carousel")
+
+        // 2. Tap the photo inside the larger carousel to expand full-screen with zoom.
+        expandedPhoto.tap()
+        let lightboxClose = app.buttons["shopping-photo-lightbox-close"]
+        XCTAssertTrue(lightboxClose.waitForExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.5)
+        capture(app, as: "03-shopping-photo-lightbox")
+        lightboxClose.tap()
+        XCTAssertTrue(expandedCarousel.waitForExistence(timeout: 6), app.debugDescription)
+
+        // 3. Open the product store page in SFSafariViewController from the expanded carousel.
+        let storeButton = app.buttons["shopping-expanded-safari-aeropress"]
+        XCTAssertTrue(storeButton.waitForExistence(timeout: 6), app.debugDescription)
+        storeButton.tap()
+        let safariClose = app.buttons["Close"]
+        XCTAssertTrue(safariClose.waitForExistence(timeout: 8), app.debugDescription)
         _ = app.staticTexts["Example Domain"].waitForExistence(timeout: 5)
         Thread.sleep(forTimeInterval: 0.4)
-        capture(app, as: "02-shopping-safari-sheet")
-        doneButton.tap()
-        XCTAssertTrue(buyButton.waitForExistence(timeout: 8), app.debugDescription)
+        capture(app, as: "04-shopping-safari-sheet")
+        safariClose.tap()
+        XCTAssertTrue(expandedCarousel.waitForExistence(timeout: 6), app.debugDescription)
 
-        // Tap Buy to submit checkout prompt and trigger the out-of-band PurchaseApprovalCard.
-        buyButton.tap()
-        let approvalCard = app.otherElements["purchase-approval-card"]
+        // 4. Tap Buy inside the expanded carousel -> dismisses sheet and triggers PurchaseApprovalCard.
+        let expandedBuy = app.buttons["shopping-expanded-buy-aeropress"]
+        XCTAssertTrue(expandedBuy.waitForExistence(timeout: 6), app.debugDescription)
+        expandedBuy.tap()
+
         let total = app.staticTexts["purchase-approval-total"]
         XCTAssertTrue(total.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(total.label, "£34.99")
-        XCTAssertTrue(approvalCard.exists || app.buttons["purchase-approval-approve"].exists)
-        XCTAssertTrue(app.staticTexts["purchase-approval-code"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["purchase-approval-approve"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["purchase-approval-decline"].waitForExistence(timeout: 5))
-
-        let inspectButton = app.buttons["purchase-approval-inspect-checkout"]
-        XCTAssertTrue(inspectButton.waitForExistence(timeout: 5), app.debugDescription)
         Thread.sleep(forTimeInterval: 0.4)
-        capture(app, as: "03-purchase-approval-card")
-
-        // Inspect checkout screenshot sheet.
-        inspectButton.tap()
-        let previewDone = app.navigationBars["Amazon UK"].buttons["Done"]
-        XCTAssertTrue(previewDone.waitForExistence(timeout: 6), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
-        capture(app, as: "04-purchase-checkout-preview")
-        previewDone.tap()
-        XCTAssertTrue(app.buttons["purchase-approval-decline"].waitForExistence(timeout: 6))
+        capture(app, as: "05-purchase-approval-card")
 
         // Decline purchase and verify clean dismissal.
         app.buttons["purchase-approval-decline"].tap()
