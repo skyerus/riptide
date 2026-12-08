@@ -30,7 +30,7 @@ PURCHASE_APPROVAL_FIELDS = {
 }
 INPUT_ACTIONS = {"click", "scroll", "type", "key"}
 INPUT_FIELDS = {"action", "element", "element_token", "coordinate", "direction", "amount", "text", "keys"}
-CUA_OBSERVE_TARGETS = {"window": "get_window_state", "browser": "get_browser_state",
+CUA_OBSERVE_TARGETS = {"status": None, "window": "get_window_state", "browser": "get_browser_state",
                        "desktop": "get_desktop_state", "windows": "list_windows", "apps": "list_apps"}
 CUA_OBSERVE_FIELDS = {"target", "pid", "window_id", "target_id", "tab_id", "query",
                       "include_screenshot", "max_elements", "format"}
@@ -313,40 +313,45 @@ def connector(python, source, home, *, signet_reviewed_input=None):
     return {"name": SERVER, "command": str(python), "args": args, "env": []}
 
 
-def tool_definitions(schema):
+def tool_definitions(schema, *, cua_available=False):
     properties = schema["parameters"]["properties"]
     input_properties = {key: value for key, value in properties.items() if key in INPUT_FIELDS}
     input_properties["action"] = {**properties["action"], "enum": sorted(INPUT_ACTIONS)}
-    return [
+    mcp_first = (
+        "API/MCP-FIRST: Before using browser or desktop computer use for any connected service "
+        "(Gmail, Google Workspace, GitHub, Netlify, FreeAgent, etc.), check Agent Signet (signet_search). "
+        "If an integration is missing an API endpoint or OAuth scope, prefer expanding the Signet MCP server "
+        "or asking the user to add/re-authorize it rather than grinding through slow multi-step browser clicking. "
+    )
+    legacy_tools = [
         {"name": "computer_use",
-         "description": "Use action=status before sign-in or when the user asks for an existing Chrome profile or login. "
-         "It reports this chat's desktop route and whether shared Chrome is configured, without opening Chrome. "
-         "Confirm the Chrome profile independently before navigating. "
-         "Use action=capture for a fresh view before chrome_input and chrome_handoff for manual steps.",
+         "description": mcp_first
+         + "Legacy pixel-capture fallback (only when cua-driver is unavailable). "
+         "Use action=status before sign-in to check the Chrome route, action=capture before chrome_input, "
+         "and chrome_handoff for manual steps.",
          "inputSchema": {"type": "object", "properties": {
              "action": {**properties["action"], "enum": ["status", "capture"]}, "mode": properties["mode"],
          }, "required": ["action"], "additionalProperties": False}},
         {"name": "chrome_input",
-         "description": "Click, scroll, type or send a foreground key to the paired Chrome window after a fresh capture. "
-         "Use Chrome's address bar for navigation. Use chrome_handoff for credentials, payment, verification "
-         "or steps that require the user.",
+         "description": mcp_first
+         + "Legacy pixel-input fallback (only when cua-driver is unavailable). "
+         "Click, scroll, type or send a foreground key to the paired Chrome window after a fresh capture. "
+         "Use chrome_handoff for credentials, payment, verification or steps that require the user.",
          "inputSchema": {"type": "object", "properties": input_properties, "required": ["action"],
                          "additionalProperties": False}},
-        {"name": "chrome_handoff",
-         "description": "Pause while the user completes a manual step in the same Chrome window. "
-         "Riptide shows the browser controls and resumes after handback.",
-         "inputSchema": {"type": "object", "properties": {"reason": {
-             "type": "string", "maxLength": 120,
-             "description": "Name the site and describe only what the user needs to do inside Chrome.",
-         }},
-                         "required": ["reason"], "additionalProperties": False}},
+    ]
+    checkout_tools = ["cua_browser", "cua_desktop"] if cua_available else ["cua_browser", "cua_desktop", "chrome_input"]
+    cua_tools = [
         {"name": "cua_observe",
-         "description": "Read-only desktop or browser observation via cua-driver. "
-         "Use target='window' (accessibility tree + element_token + screenshot), "
-         "target='browser' (semantic DOM refs for Chrome via CDP), target='desktop', target='windows', or target='apps'. "
+         "description": mcp_first
+         + "Read-only desktop or browser observation via cua-driver. "
+         "Use target='status' before sign-in to check whether shared Chrome is configured without opening Chrome, "
+         "target='browser' for semantic DOM refs via CDP (preferred for web pages), "
+         "target='window' for accessibility tree + element_token + screenshot, "
+         "or target='desktop', 'windows', 'apps'. "
          "Pushes fresh trusted observations to Agent Signet before cua_browser / cua_desktop actions.",
          "inputSchema": {"type": "object", "properties": {
-             "target": {"type": "string", "enum": sorted(CUA_OBSERVE_TARGETS), "default": "window"},
+             "target": {"type": "string", "enum": sorted(CUA_OBSERVE_TARGETS), "default": "browser"},
              "pid": {"type": "integer"},
              "window_id": {"type": "integer"},
              "target_id": {"type": "string"},
@@ -357,8 +362,9 @@ def tool_definitions(schema):
              "format": {"type": "string"},
          }, "additionalProperties": False}},
         {"name": "cua_browser",
-         "description": "Typed Chromium CDP browser actions via cua-driver (prepare, navigate, click, type, select, pointer, dialog). "
-         "Prefer semantic refs from cua_observe(target='browser') over coordinates. "
+         "description": mcp_first
+         + "Typed Chromium CDP browser actions via cua-driver (prepare, navigate, click, type, select, pointer, dialog). "
+         "Always prefer semantic refs from cua_observe(target='browser') over pixel coordinates. "
          "Use chrome_handoff for credentials, 2FA, payment, or manual steps.",
          "inputSchema": {"type": "object", "properties": {
              "action": {"type": "string", "enum": sorted(CUA_BROWSER_ACTIONS)},
@@ -392,7 +398,8 @@ def tool_definitions(schema):
              "session": {"type": "string"},
          }, "required": ["action"], "additionalProperties": False}},
         {"name": "cua_desktop",
-         "description": "Native desktop window actions via cua-driver (click, double_click, right_click, type_text, "
+         "description": mcp_first
+         + "Native desktop window actions via cua-driver (click, double_click, right_click, type_text, "
          "set_value, press_key, hotkey, scroll, drag, invoke_menu, launch_app, bring_to_front). "
          "Prefer element_token from cua_observe(target='window') over pixel coordinates.",
          "inputSchema": {"type": "object", "properties": {
@@ -421,13 +428,20 @@ def tool_definitions(schema):
              "app_name": {"type": "string"},
              "session": {"type": "string"},
          }, "required": ["action"], "additionalProperties": False}},
+        {"name": "chrome_handoff",
+         "description": "Pause while the user completes a manual step in the same Chrome window. "
+         "Riptide shows the browser controls and resumes after handback.",
+         "inputSchema": {"type": "object", "properties": {"reason": {
+             "type": "string", "maxLength": 120,
+             "description": "Name the site and describe only what the user needs to do inside Chrome.",
+         }},
+                         "required": ["reason"], "additionalProperties": False}},
         {"name": "request_purchase_approval",
          "description": (
              "Request cryptographic Face ID purchase approval in Riptide for the EXACT order shown on the "
              "latest observed checkout screenshot, then execute the final Place Order click only after "
              "Agent Signet verifies the user's signature and single-use Cart Mandate. "
-             "Always call cua_observe or computer_use(action='capture') on the final checkout screen immediately "
-             "before calling this tool."
+             "Always call cua_observe on the final checkout screen immediately before calling this tool."
          ),
          "inputSchema": {"type": "object", "properties": {
              "merchant": {"type": "string", "maxLength": 120},
@@ -456,7 +470,7 @@ def tool_definitions(schema):
              "checkout_action": {
                  "type": "object",
                  "properties": {
-                     "tool": {"type": "string", "enum": ["cua_browser", "cua_desktop", "chrome_input"]},
+                     "tool": {"type": "string", "enum": checkout_tools},
                      "args": {"type": "object"},
                  },
                  "required": ["tool", "args"],
@@ -465,6 +479,7 @@ def tool_definitions(schema):
          }, "required": ["merchant", "items", "total_minor", "currency", "total_display", "checkout_action"],
             "additionalProperties": False}},
     ]
+    return cua_tools if cua_available else [*legacy_tools, *cua_tools]
 
 
 def ask_handoff_via_socket(socket_path, token, message, *, timeout=HANDOFF_BRIDGE_TIMEOUT):
@@ -840,6 +855,7 @@ class Chrome:
                "shared_desktop_configured": route.sharing_configured}
         if self.cua_driver is not None:
             out["cua_driver"] = "available"
+            out["recommended_tools"] = ["cua_observe", "cua_browser", "cua_desktop"]
         return out
 
     def epoch(self):
@@ -908,7 +924,9 @@ class Chrome:
         if name == "cua_observe":
             if not args.keys() <= CUA_OBSERVE_FIELDS:
                 return {"error": "Invalid cua_observe fields."}
-            obs_target = str(args.get("target") or "window").strip().lower()
+            obs_target = str(args.get("target") or "browser").strip().lower()
+            if obs_target == "status":
+                return self.route_status()
             if obs_target not in CUA_OBSERVE_TARGETS:
                 return {"error": f"Unsupported cua_observe target: {obs_target}"}
             driver_tool = CUA_OBSERVE_TARGETS[obs_target]
@@ -984,7 +1002,9 @@ class Chrome:
 
     def call(self, name, args, elicit):
         try:
-            if name == "computer_use" and args == {"action": "status"}:
+            if (name == "computer_use" and args == {"action": "status"}) or (
+                name == "cua_observe" and args == {"target": "status"}
+            ):
                 return self.route_status()
             if self.route_status()["status"] != "ready":
                 self.captured = None
@@ -1038,6 +1058,17 @@ class Chrome:
 
         if name in ("cua_observe", "cua_browser", "cua_desktop"):
             return self._perform_cua(name, args, epoch, turn=turn)
+
+        if self.cua_driver is not None and name in ("computer_use", "chrome_input"):
+            return {
+                "error": (
+                    "Legacy pixel-only computer_use/chrome_input is disabled because cua-driver is available. "
+                    "First check Agent Signet MCP tools (prefer expanding MCP API tools over browser clicking); "
+                    "if browser UI is genuinely required, use cua_observe(target='browser' or 'window') "
+                    "with cua_browser or cua_desktop."
+                ),
+                "code": "use_cua_tools",
+            }
 
         action = args.get("action")
         capture = name == "computer_use" and action == "capture" and args.keys() <= {"action", "mode"}
@@ -1261,7 +1292,13 @@ def main():
                     shared=shared, paired_home=args.profile,
                     cua_driver=cua_client)
     try:
-        MCPServer(SERVER, tool_definitions(schema), chrome.call, sys.stdin.buffer, writer).serve()
+        MCPServer(
+            SERVER,
+            tool_definitions(schema, cua_available=(cua_client is not None)),
+            chrome.call,
+            sys.stdin.buffer,
+            writer,
+        ).serve()
     finally:
         if cua_client is not None:
             cua_client.close()

@@ -560,3 +560,53 @@ class ChromeComputerUseTests(unittest.TestCase):
         self.assertIn('"cua_desktop"', joined)
         self.assertIn('mcp_servers.riptide_hermes_browser.tools.cua_browser.approval_mode="prompt"', upgraded)
         self.assertIn('mcp_servers.riptide_hermes_browser.tools.cua_desktop.approval_mode="prompt"', upgraded)
+
+    def test_cua_available_hides_and_redirects_legacy_pixel_tools_and_supports_status(self):
+        schema = {
+            "parameters": {
+                "properties": {
+                    "action": {"type": "string"},
+                    "mode": {"type": "string"},
+                    "element": {"type": "integer"},
+                    "element_token": {"type": "string"},
+                    "coordinate": {"type": "array"},
+                    "direction": {"type": "string"},
+                    "amount": {"type": "integer"},
+                    "text": {"type": "string"},
+                    "keys": {"type": "string"},
+                }
+            }
+        }
+        cua_tools = tool_definitions(schema, cua_available=True)
+        cua_names = {t["name"] for t in cua_tools}
+        self.assertEqual(
+            cua_names,
+            {"cua_observe", "cua_browser", "cua_desktop", "chrome_handoff", "request_purchase_approval"},
+        )
+        self.assertIn("API/MCP-FIRST", next(t for t in cua_tools if t["name"] == "cua_observe")["description"])
+        self.assertIn("status", next(t for t in cua_tools if t["name"] == "cua_observe")["inputSchema"]["properties"]["target"]["enum"])
+
+        fallback_names = {t["name"] for t in tool_definitions(schema, cua_available=False)}
+        self.assertTrue({"computer_use", "chrome_input", "cua_observe"} <= fallback_names)
+
+        cua = Mock()
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=Mock(), cua_driver=cua,
+        )
+        status = chrome.call("cua_observe", {"target": "status"}, None)
+        self.assertEqual(status["status"], "ready")
+        self.assertEqual(status["cua_driver"], "available")
+        self.assertEqual(status["recommended_tools"], ["cua_observe", "cua_browser", "cua_desktop"])
+        cua.call_tool.assert_not_called()
+
+        legacy_status = chrome.call("computer_use", {"action": "status"}, None)
+        self.assertEqual(legacy_status["cua_driver"], "available")
+
+        cap_err = chrome.call("computer_use", {"action": "capture"}, None)
+        self.assertEqual(cap_err.get("code"), "use_cua_tools")
+        self.assertIn("Agent Signet MCP", cap_err["error"])
+
+        inp_err = chrome.call("chrome_input", {"action": "click", "coordinate": [10, 20]}, None)
+        self.assertEqual(inp_err.get("code"), "use_cua_tools")
+        self.native.handle_computer_use.assert_not_called()
