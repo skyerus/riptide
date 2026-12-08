@@ -581,7 +581,14 @@ class ChromeComputerUseTests(unittest.TestCase):
         cua_names = {t["name"] for t in cua_tools}
         self.assertEqual(
             cua_names,
-            {"cua_observe", "cua_browser", "cua_desktop", "chrome_handoff", "request_purchase_approval"},
+            {
+                "cua_observe",
+                "cua_browser",
+                "cua_desktop",
+                "chrome_handoff",
+                "request_purchase_approval",
+                "execute_approved_purchase",
+            },
         )
         self.assertIn("API/MCP-FIRST", next(t for t in cua_tools if t["name"] == "cua_observe")["description"])
         self.assertIn("status", next(t for t in cua_tools if t["name"] == "cua_observe")["inputSchema"]["properties"]["target"]["enum"])

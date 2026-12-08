@@ -508,7 +508,10 @@ def ask_handoff_via_socket(socket_path, token, message, *, timeout=HANDOFF_BRIDG
             conn.settimeout(timeout)
             conn.connect(socket_path)
             conn.sendall(payload)
-            conn.shutdown(socket.SHUT_WR)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
             chunks = []
             received = 0
             while received < 4096:
@@ -560,7 +563,10 @@ def ask_purchase_approval_via_socket(socket_path, token, mandate_id, summary, *,
             conn.settimeout(timeout)
             conn.connect(socket_path)
             conn.sendall(payload)
-            conn.shutdown(socket.SHUT_WR)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
             chunks = []
             received = 0
             while received < 4096:

@@ -73,6 +73,36 @@ final class ShoppingAndPurchaseUITests: XCTestCase {
     }
 
     @MainActor
+    func testInlinePurchaseApprovalCardRendersAndDeclinesCleanly() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_FIXTURE_INLINE_PURCHASE_DEMO"] = "1"
+        app.launch()
+
+        app.openAgentMainChat("hermes")
+        XCTAssertTrue(app.chatHeading.waitForExistence(timeout: 8))
+
+        let total = app.staticTexts["purchase-approval-total"]
+        XCTAssertTrue(total.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(total.label, "£34.99")
+        XCTAssertTrue(app.staticTexts["purchase-approval-code"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["purchase-approval-inspect-checkout"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["purchase-approval-approve"].waitForExistence(timeout: 5), app.debugDescription)
+        let decline = app.buttons["purchase-approval-decline"]
+        XCTAssertTrue(decline.waitForExistence(timeout: 5), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "06-inline-purchase-approval-card")
+
+        decline.tap()
+        let status = app.staticTexts["purchase-approval-status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.buttons["purchase-approval-approve"].waitForNonExistence(timeout: 8), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "07-inline-purchase-approval-declined")
+    }
+
+    @MainActor
     private func capture(_ app: XCUIApplication, as name: String) {
         let screenshot = app.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)
