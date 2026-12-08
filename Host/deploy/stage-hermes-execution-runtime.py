@@ -22,6 +22,7 @@ TURN_RESUME_REPUBLISH_PATCH = HOST / "compat" / "hermes-acp-turn-resume-republis
 MCP_CONFLICT_BUSY_FALLBACK_PATCH = HOST / "compat" / "hermes-acp-mcp-conflict-busy-fallback.patch"
 EXECUTION_STEERING_PATCH = HOST / "compat" / "hermes-acp-execution-steering.patch"
 TOOL_PROGRESS_RESUME_PATCH = HOST / "compat" / "hermes-acp-tool-progress-resume.patch"
+GENERATED_IMAGES_PATCH = HOST / "compat" / "hermes-codex-generated-images.patch"
 VOICE_PATCH = HOST / "compat" / "hermes-owned-codex-call.patch"
 MODULES = HOST / "hermes-runtime"
 
@@ -118,6 +119,7 @@ def install(source, releases, owned_codex_voice=False):
         MCP_CONFLICT_BUSY_FALLBACK_PATCH,
         EXECUTION_STEERING_PATCH,
         TOOL_PROGRESS_RESUME_PATCH,
+        GENERATED_IMAGES_PATCH,
     )
     patches = (*base_patches, VOICE_PATCH) if owned_codex_voice else base_patches
     staged_patches = []
