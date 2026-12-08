@@ -20,6 +20,7 @@ MODEL_STATE_CACHE_PATCH = HOST / "compat" / "hermes-acp-model-state-cache.patch"
 TURN_STARTED_AT_PATCH = HOST / "compat" / "hermes-acp-turn-started-at.patch"
 TURN_RESUME_REPUBLISH_PATCH = HOST / "compat" / "hermes-acp-turn-resume-republish.patch"
 MCP_CONFLICT_BUSY_FALLBACK_PATCH = HOST / "compat" / "hermes-acp-mcp-conflict-busy-fallback.patch"
+EXECUTION_STEERING_PATCH = HOST / "compat" / "hermes-acp-execution-steering.patch"
 VOICE_PATCH = HOST / "compat" / "hermes-owned-codex-call.patch"
 MODULES = HOST / "hermes-runtime"
 
@@ -114,6 +115,7 @@ def install(source, releases, owned_codex_voice=False):
         TURN_STARTED_AT_PATCH,
         TURN_RESUME_REPUBLISH_PATCH,
         MCP_CONFLICT_BUSY_FALLBACK_PATCH,
+        EXECUTION_STEERING_PATCH,
     )
     patches = (*base_patches, VOICE_PATCH) if owned_codex_voice else base_patches
     staged_patches = []

@@ -189,6 +189,11 @@ class ACPProcess:
         self._auto_mode_enabled = False
         self._idle = False
         self._idle_fault = False
+        self._send_lock = Lock()
+        self._prompt_lock = Lock()
+        self._active_prompt_id = None
+        self._superseded_prompt_ids = set()
+        self._on_steer = None
 
     def _touch(self, description):
         if callable(self.activity):
@@ -213,7 +218,7 @@ class ACPProcess:
                     self.frames.put(None)
                 break
 
-    def rebind(self, *, interrupted, update, approve, activity=None, skip_permissions=None):
+    def rebind(self, *, interrupted, update, approve, activity=None, skip_permissions=None, on_steer=None):
         self.set_idle(False)
         self.interrupted = interrupted
         self.update = update
@@ -221,6 +226,41 @@ class ACPProcess:
         self.activity = activity
         if skip_permissions is not None:
             self.skip_permissions = bool(skip_permissions)
+        with self._prompt_lock:
+            self._on_steer = on_steer
+
+    def set_steer_callback(self, on_steer):
+        with self._prompt_lock:
+            self._on_steer = on_steer
+
+    def request_steer(self, text):
+        """Steer an active Antigravity ACP turn by sending a concurrent ``session/prompt``."""
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return False
+        with self._prompt_lock:
+            if (self._active_prompt_id is None or self.session_id is None
+                    or not self.is_alive() or self.interrupted()):
+                return False
+            previous_id = self._active_prompt_id
+            self.next_id += 1
+            steer_id = self.next_id
+            try:
+                self.send(
+                    id=steer_id,
+                    method="session/prompt",
+                    params={"sessionId": self.session_id, "prompt": [{"type": "text", "text": cleaned}]},
+                )
+            except OSError:
+                return False
+            self._superseded_prompt_ids.add(previous_id)
+            self._active_prompt_id = steer_id
+            on_steer = self._on_steer
+        self._touch("antigravity acp: steer")
+        if callable(on_steer):
+            with suppress(Exception):
+                on_steer(cleaned)
+        return True
 
     def start(self):
         if self.process is not None:
@@ -240,6 +280,10 @@ class ACPProcess:
 
     def close(self):
         self._idle = False
+        with self._prompt_lock:
+            self._active_prompt_id = None
+            self._superseded_prompt_ids.clear()
+            self._on_steer = None
         if self.process is None:
             return
         if self.process.poll() is None:
@@ -298,51 +342,75 @@ class ACPProcess:
         return False
 
     def send(self, **frame):
-        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=True).encode() + b"\n")
-        self.process.stdin.flush()
+        payload = json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=True).encode() + b"\n"
+        with self._send_lock:
+            if self.process is None or self.process.stdin is None:
+                raise OSError("Antigravity ACP stdin is closed")
+            self.process.stdin.write(payload)
+            self.process.stdin.flush()
 
     def call(self, method, params):
-        self.next_id += 1
-        request_id = self.next_id
-        self.send(id=request_id, method=method, params=params)
         renew_on_event = method == "session/prompt"
+        with self._prompt_lock:
+            self.next_id += 1
+            request_id = self.next_id
+            if renew_on_event:
+                self._active_prompt_id = request_id
+                self._superseded_prompt_ids.clear()
+            self.send(id=request_id, method=method, params=params)
         started_at = time.monotonic()
         idle_deadline = started_at + self.timeout
         hard_deadline = (
             started_at + max(self.max_turn_duration, self.timeout)
             if renew_on_event else idle_deadline
         )
-        while time.monotonic() < min(idle_deadline, hard_deadline):
-            if self.interrupted():
-                if self.session_id is not None:
-                    with suppress(OSError):
-                        self.send(method="session/cancel", params={"sessionId": self.session_id})
-                raise InterruptedError()
-            try:
-                line = self.frames.get(timeout=0.1)
-            except Empty:
-                continue
-            if line is None:
-                raise ACPFailure(f"Antigravity closed during {method}")
-            data = json.loads(line)
-            if data.get("jsonrpc") != "2.0":
-                raise ACPFailure("Antigravity returned an invalid ACP message")
-            if "method" in data:
-                self._event(data)
+        try:
+            while time.monotonic() < min(idle_deadline, hard_deadline):
+                if self.interrupted():
+                    if self.session_id is not None:
+                        with suppress(OSError):
+                            self.send(method="session/cancel", params={"sessionId": self.session_id})
+                    raise InterruptedError()
+                try:
+                    line = self.frames.get(timeout=0.1)
+                except Empty:
+                    continue
+                if line is None:
+                    raise ACPFailure(f"Antigravity closed during {method}")
+                data = json.loads(line)
+                if data.get("jsonrpc") != "2.0":
+                    raise ACPFailure("Antigravity returned an invalid ACP message")
+                if "method" in data:
+                    self._event(data)
+                    if renew_on_event:
+                        idle_deadline = time.monotonic() + self.timeout
+                    continue
                 if renew_on_event:
-                    idle_deadline = time.monotonic() + self.timeout
-                continue
-            if data.get("id") != request_id:
-                raise ACPFailure("Antigravity returned a different request ID")
-            if "error" in data:
-                code = data["error"].get("code")
-                if code == -32000:
-                    raise ACPFailure("Google sign-in is required on the Antigravity host", code)
-                raise ACPFailure(f"Antigravity rejected {method} (ACP error {code})", code)
-            if not isinstance(data.get("result"), dict):
-                raise ACPFailure("Antigravity returned an invalid ACP result")
-            return data["result"]
-        raise ACPFailure(f"Antigravity timed out during {method}")
+                    with self._prompt_lock:
+                        if data.get("id") in self._superseded_prompt_ids:
+                            self._superseded_prompt_ids.discard(data.get("id"))
+                            idle_deadline = time.monotonic() + self.timeout
+                            continue
+                        if data.get("id") != self._active_prompt_id:
+                            raise ACPFailure("Antigravity returned a different request ID")
+                        self._active_prompt_id = None
+                        self._superseded_prompt_ids.clear()
+                elif data.get("id") != request_id:
+                    raise ACPFailure("Antigravity returned a different request ID")
+                if "error" in data:
+                    code = data["error"].get("code")
+                    if code == -32000:
+                        raise ACPFailure("Google sign-in is required on the Antigravity host", code)
+                    raise ACPFailure(f"Antigravity rejected {method} (ACP error {code})", code)
+                if not isinstance(data.get("result"), dict):
+                    raise ACPFailure("Antigravity returned an invalid ACP result")
+                return data["result"]
+            raise ACPFailure(f"Antigravity timed out during {method}")
+        finally:
+            if renew_on_event:
+                with self._prompt_lock:
+                    self._active_prompt_id = None
+                    self._superseded_prompt_ids.clear()
 
     def _event(self, data):
         params = data.get("params") or {}
@@ -464,6 +532,10 @@ class TurnOutput:
         self.text = []
         self.tools = {}
         self.compactions = {}
+        self._lock = Lock()
+        self._segments = []
+        self._current_text = []
+        self._has_steers = False
 
     def _emit_compaction(self, compaction_id, *, running, started_at_ms=None, completed_at_ms=None,
                          status=None, error=None):
@@ -484,7 +556,9 @@ class TurnOutput:
         kind = event.get("sessionUpdate")
         if kind == "agent_message_chunk" and event.get("content", {}).get("type") == "text":
             text = event["content"]["text"]
-            self.text.append(text)
+            with self._lock:
+                self.text.append(text)
+                self._current_text.append(text)
             self.stream(text)
         if kind == "compaction_update":
             compaction_id = event.get("compactionId") or event.get("id")
@@ -527,6 +601,17 @@ class TurnOutput:
                 tool["status"] = status
                 self.finished(tool["id"], tool["name"], {}, {"status": status})
 
+    def record_steer(self, text):
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._has_steers = True
+            if prior := "".join(self._current_text):
+                self._segments.append({"role": "assistant", "content": prior})
+                self._current_text.clear()
+            self._segments.append({"role": "user", "content": cleaned})
+
     def rows(self):
         for tool in self.tools.values():
             yield {"role": "assistant", "content": None, "tool_calls": [
@@ -534,3 +619,17 @@ class TurnOutput:
             ]}
             yield {"role": "tool", "tool_call_id": tool["id"],
                    "content": json.dumps({"status": tool["status"]})}
+
+    def projected_messages_and_final(self):
+        with self._lock:
+            rows = list(self.rows())
+            if not self._has_steers:
+                final_text = "".join(self.text)
+                if final_text:
+                    rows.append({"role": "assistant", "content": final_text})
+                return rows, final_text
+            rows.extend(self._segments)
+            final_text = "".join(self._current_text)
+            if final_text:
+                rows.append({"role": "assistant", "content": final_text})
+            return rows, final_text

@@ -1,0 +1,26 @@
+diff --git a/agent/interrupt_control.py b/agent/interrupt_control.py
+--- a/agent/interrupt_control.py
++++ b/agent/interrupt_control.py
+@@ -122,6 +122,10 @@ def requeue_drained_steer(agent, steer_text: str) -> None:
+ 
+ def _ic_codex_method(agent, name: str):
+     """Codex app-server owns its model/tool loop; return its ``name`` hook or None."""
++    runtime = getattr(agent, "_riptide_execution_session", None)
++    if runtime is not None:
++        method = getattr(runtime, name, None)
++        return method if callable(method) else None
+     if getattr(agent, "api_mode", None) != "codex_app_server":
+         return None
+     method = getattr(getattr(agent, "_codex_session", None), name, None)
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -248,6 +248,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             return {"status": "idle", "delivered": False}
+         if result.get("status") != "redirected":
+             raise acp.RequestError(-32000, "Hermes could not steer this turn.")
++        self._close_segment(admission_id)
++        self._end_message(session_id)
+         return {"status": "steered"}
+ 
+     async def _riptide_workspace_info(self, client, session_id, cwd):
