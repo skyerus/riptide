@@ -46,6 +46,63 @@ REQUESTS = {
 }
 BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
 CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
+SENDER_METADATA_KEY = "riptide.app/sender"
+SENDER_PREFIX = "[Riptide sender: "
+SENDER_SUFFIX = "]"
+SENDER_MAX_LENGTH = 64
+_FORBIDDEN_SENDER_CHARS = frozenset('[]"`\\$')
+
+
+def validate_sender(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Invalid sender name.")
+    name = value.strip()
+    if not (1 <= len(name) <= SENDER_MAX_LENGTH):
+        raise ValueError("Sender name must be 1 to 64 characters.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f or ch in _FORBIDDEN_SENDER_CHARS for ch in name):
+        raise ValueError("Sender name contains unsupported characters.")
+    return name
+
+
+def format_sender_header(sender):
+    name = validate_sender(sender)
+    if name is None:
+        raise ValueError("A sender name is required.")
+    return f"{SENDER_PREFIX}{name}{SENDER_SUFFIX}"
+
+
+def stamp_sender_text(text, sender):
+    header = format_sender_header(sender)
+    if not text:
+        return header
+    return f"{header}\n{text}"
+
+
+def stamp_sender_packet(packet, sender):
+    name = validate_sender(sender)
+    if not name or not isinstance(packet, dict):
+        return packet
+    method = packet.get("method")
+    params = packet.get("params")
+    if not isinstance(params, dict):
+        return packet
+    if method == "session/prompt":
+        blocks = params.get("prompt")
+        if isinstance(blocks, list) and blocks:
+            stamped_blocks = list(blocks)
+            first = stamped_blocks[0]
+            if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+                stamped_blocks[0] = {**first, "text": stamp_sender_text(first["text"], name)}
+            else:
+                stamped_blocks.insert(0, {"type": "text", "text": format_sender_header(name)})
+            return {**packet, "params": {**params, "prompt": stamped_blocks}}
+    elif method == "_riptide/session/steer":
+        text = params.get("text")
+        if isinstance(text, str):
+            return {**packet, "params": {**params, "text": stamp_sender_text(text, name)}}
+    return packet
 
 
 def rpc_id(value):
@@ -53,7 +110,8 @@ def rpc_id(value):
 
 
 def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                                antigravity_call_enabled=False, usage_enabled=False, purchase_enabled=False):
+                                antigravity_call_enabled=False, usage_enabled=False, purchase_enabled=False,
+                                sender=None):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -74,6 +132,11 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
             metadata.pop(key, None)
     if usage_enabled:
         metadata["riptide.app/usage"] = 1
+    sender_name = validate_sender(sender)
+    if sender_name is not None:
+        metadata[SENDER_METADATA_KEY] = sender_name
+    else:
+        metadata.pop(SENDER_METADATA_KEY, None)
     return True
 
 
@@ -474,7 +537,8 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                         pairing_config=None, profile_state=None, attention_scope=None, *, dictation_enabled=False,
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
                         antigravity_audio_probe=None, usage_config=None, purchase_config=None, daemon_socket=None,
-                        hermes_talk_config=None, hermes_screen_home=None, on_ready=None):
+                        hermes_talk_config=None, hermes_screen_home=None, sender=None, on_ready=None):
+    sender = validate_sender(sender)
     if purchase_config is None:
         try:
             from purchase_approval import default_config as default_purchase_config
@@ -578,6 +642,8 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                 if connectors and method in SESSION_OPENINGS:
                     # Only the host can attach connectors to a validated ACP request.
                     packet["params"]["mcpServers"] = connectors
+                if sender is not None:
+                    packet = stamp_sender_packet(packet, sender)
                 agent.stdin.write(json.dumps(packet, allow_nan=False).encode() + b"\n")
                 await agent.stdin.drain()
             elif isinstance(packet, dict) and rpc_id(packet.get("id")):
@@ -604,7 +670,8 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                                                antigravity_dictation_enabled=antigravity_dictation_enabled,
                                                antigravity_call_enabled=antigravity_call_enabled,
                                                usage_enabled=bool(usage_config and usage_config.enabled),
-                                               purchase_enabled=bool(purchase_config and purchase_config.enabled)):
+                                               purchase_enabled=bool(purchase_config and purchase_config.enabled),
+                                               sender=sender):
                     initialized.set()
                 line = json.dumps(packet).encode() + b"\n"
             if rpc_id(request_id) and "method" not in packet and request_id in config_requests:
@@ -675,7 +742,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
                 profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
                 antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None,
-                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None):
+                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
@@ -695,6 +762,7 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             antigravity_audio_probe=antigravity_audio_probe,
             usage_config=usage_config, daemon_socket=daemon_socket,
             hermes_talk_config=hermes_talk_config, hermes_screen_home=hermes_screen_home,
+            sender=sender,
         )
     finally:
         stdin.close()
@@ -703,6 +771,7 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
 def build_parser():
     parser = argparse.ArgumentParser(description="Narrow a dedicated OpenSSH key to Riptide’s ACP client.")
     parser.add_argument("--workspace", required=True)
+    parser.add_argument("--sender", help="Authenticated human sender name bound to this SSH key.")
     parser.add_argument("--hermes-groups", nargs=2, metavar=("PROFILE_HOME", "HERMES"))
     parser.add_argument("--hermes-screen", nargs=2, metavar=("PROFILE_HOME", "HERMES"))
     parser.add_argument("--codex-dictation-auth", metavar="CODEX_AUTH_FILE")
@@ -727,6 +796,7 @@ def build_parser():
 
 
 def resolve_channel_kwargs(args, command):
+    sender = validate_sender(args.sender)
     if args.agent_profile_state and not args.agent_profile_state.is_absolute():
         raise ValueError("An absolute agent profile state path is required.")
     if args.pairing_config and not args.pairing_config.is_absolute():
@@ -785,12 +855,17 @@ def resolve_channel_kwargs(args, command):
         "daemon_socket": None if args.no_daemon else args.daemon_socket,
         "hermes_talk_config": args.hermes_talk_config,
         "hermes_screen_home": args.hermes_screen[0] if args.hermes_screen else None,
+        "sender": sender,
     }
 
 
 if __name__ == "__main__":
     parser = build_parser()
     args = parser.parse_args()
+    try:
+        sender = validate_sender(args.sender)
+    except ValueError as error:
+        parser.error(str(error))
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     requested = os.environ.get("SSH_ORIGINAL_COMMAND")
     if args.agent_profile_state and not args.agent_profile_state.is_absolute():
@@ -847,7 +922,7 @@ if __name__ == "__main__":
         from hermes_pairing import serve as serve_pairing
         sys.exit(serve_pairing(args.pairing_config, Path(__file__).resolve(),
                                codex_dictation_auth=args.codex_dictation_auth, attention_socket=args.attention_socket,
-                               hermes_talk_config=args.hermes_talk_config))
+                               hermes_talk_config=args.hermes_talk_config, sender=sender))
     if requested == "riptide-attention":
         if args.attention_socket is None:
             print('{"ok":false}')
@@ -958,6 +1033,7 @@ if __name__ == "__main__":
                           usage_config=usage_config if usage_config.enabled else None,
                           daemon_socket=None if args.no_daemon else args.daemon_socket,
                           hermes_talk_config=args.hermes_talk_config,
-                          hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None))
+                          hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None,
+                          sender=sender))
     except (OSError, ValueError):
         parser.exit(1, "The ACP transport closed.\n")

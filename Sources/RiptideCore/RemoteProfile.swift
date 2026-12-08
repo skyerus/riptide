@@ -52,12 +52,13 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public let workspace: String
     public let mainSessionID: String?
     public let sshHostFingerprint: String?
+    public private(set) var senderName: String?
     public private(set) var accountFingerprint: String?
     public let codexHostID: UUID?
     public let codexProjectID: String?
 
     public init?(kind: RemoteKind, name: String, address: String, workspace: String, mainSessionID: String?,
-                 sshHostFingerprint: String? = nil) {
+                 sshHostFingerprint: String? = nil, senderName: String? = nil) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let workspace = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
         let mainSessionID = mainSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,6 +80,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         self.name = name
         self.workspace = workspace
         self.mainSessionID = kind.chatProtocol == .acpV1 ? mainSessionID : nil
+        self.senderName = SenderAttribution.validName(senderName)
         codexHostID = nil
         codexProjectID = nil
     }
@@ -91,6 +93,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         workspace = project.roots.first ?? ""
         mainSessionID = nil
         sshHostFingerprint = host.sshHostFingerprint
+        senderName = nil
         accountFingerprint = host.accountFingerprint
         codexHostID = host.id
         codexProjectID = project.id
@@ -98,6 +101,10 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
 
     public mutating func updateDisplayName(_ proposed: String) {
         if let name = Self.validDisplayName(proposed) { self.name = name }
+    }
+
+    public mutating func updateSenderName(_ proposed: String?) {
+        senderName = SenderAttribution.validName(proposed)
     }
 
     static func validDisplayName(_ proposed: String) -> String? {
@@ -154,7 +161,8 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public func makeACPClient(credential: String,
                               hostPool: SSHHostPool = .shared,
                               onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
-                              onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil) -> ACPClient? {
+                              onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil,
+                              onSenderIdentity: (@MainActor @Sendable (String?) -> Void)? = nil) -> ACPClient? {
         guard kind.chatProtocol == .acpV1, mainSessionID != nil else { return nil }
         if sshHostFingerprint != nil {
             guard let hostKey = sshHostKey,
@@ -167,13 +175,15 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             )
             return ACPClient(transport: transport, restrictedSSH: true, requestsFastResume: kind == .hermes,
                              usesLegacyRiptideExtensions: !kind.usesGenericACP,
-                             onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
+                             onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto,
+                             onSenderIdentity: onSenderIdentity)
         }
         guard let url = Self.secureURL(address), Self.validBearer(credential) else { return nil }
         let transport = RemoteWebSocketTransport(url: url, bearer: credential, maximumMessageSize: 2 * 1024 * 1024)
         return ACPClient(transport: transport,
                          usesLegacyRiptideExtensions: !kind.usesGenericACP,
-                         onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto)
+                         onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto,
+                         onSenderIdentity: onSenderIdentity)
     }
 
     public func makeACPDictation(credential: String) -> CodexDictation? {
@@ -334,6 +344,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             let name: String?
             let workspace: String?
             let mainSessionID: String?
+            let sender: String?
             let error: String?
         }
         guard kind == .hermes, let sshHostFingerprint,
@@ -357,7 +368,8 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             guard let name = reply.name, let workspace = reply.workspace, let id = reply.mainSessionID,
                   let remote = RemoteProfile(kind: .hermes, name: name, address: address,
                                              workspace: workspace, mainSessionID: id,
-                                             sshHostFingerprint: sshHostFingerprint) else {
+                                             sshHostFingerprint: sshHostFingerprint,
+                                             senderName: reply.sender) else {
                 break
             }
             return remote

@@ -148,6 +148,7 @@ struct EnvironmentsScreen: View {
         let id = profile.id.uuidString
         let status = workspace.connectionStatus(for: id)
         let isPinned = workspace.favorites.contains(id)
+        let senderName = workspace.senderName(for: id) ?? profile.senderName
         let agent = workspace.agent(id) ?? WorkspaceAgent(
             id: id,
             name: profile.name,
@@ -176,6 +177,23 @@ struct EnvironmentsScreen: View {
                                 .padding(.vertical, 1.5)
                                 .background(ChatTheme.raised, in: Capsule())
                                 .fixedSize(horizontal: true, vertical: false)
+
+                            if let senderName {
+                                Label(senderName, systemImage: "person.fill")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(ChatTheme.ink)
+                                    .labelStyle(.titleAndIcon)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(ChatTheme.raised, in: Capsule())
+                                    .overlay {
+                                        Capsule()
+                                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                                            .allowsHitTesting(false)
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .accessibilityIdentifier("environment-sender-\(id)")
+                            }
                         }
 
                         HStack(spacing: 6) {

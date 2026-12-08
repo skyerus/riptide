@@ -32,6 +32,8 @@ public actor FixtureTransport: ACPTransport {
     private let antigravityDemo: Bool
     private let shoppingDemo: Bool
     private let inlinePurchaseDemo: Bool
+    private let multiUserDemo: Bool
+    private let localSender: String?
     private let purchaseScreenshotBase64: String?
     private let reportsContextOnLoad: Bool
     private var timeoutOnSteer: Bool
@@ -70,6 +72,7 @@ public actor FixtureTransport: ACPTransport {
                 catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
+                multiUserDemo: Bool = false, localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
@@ -83,6 +86,8 @@ public actor FixtureTransport: ACPTransport {
         self.antigravityDemo = antigravityDemo
         self.shoppingDemo = shoppingDemo
         self.inlinePurchaseDemo = inlinePurchaseDemo
+        self.multiUserDemo = multiUserDemo
+        self.localSender = SenderAttribution.validName(localSender) ?? (multiUserDemo ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.timeoutOnSteer = timeoutOnSteer
         self.reportsContextOnLoad = reportsContextOnLoad
@@ -92,12 +97,22 @@ public actor FixtureTransport: ACPTransport {
         if let file, FileManager.default.fileExists(atPath: file.path) {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
-            sessions = [
-                SavedSession(id: target.mainSessionID, title: "Main Chat", updates: inlinePurchaseDemo ? Self.inlinePurchaseWelcomeUpdates : (shoppingDemo ? Self.shoppingWelcomeUpdates : [
+            let initialUpdates: [JSON]
+            if multiUserDemo {
+                initialUpdates = Self.multiUserWelcomeUpdates
+            } else if inlinePurchaseDemo {
+                initialUpdates = Self.inlinePurchaseWelcomeUpdates
+            } else if shoppingDemo {
+                initialUpdates = Self.shoppingWelcomeUpdates
+            } else {
+                initialUpdates = [
                     Self.chunk("agent_message_chunk", id: "welcome", text:
                         "**This is your main chat.** Come back here to pick up where you left off.\n\n"
                         + "Ask me for a quick project rundown, or start another chat to keep a topic separate.")
-                ]))
+                ]
+            }
+            sessions = [
+                SavedSession(id: target.mainSessionID, title: "Main Chat", updates: initialUpdates)
             ]
             if compactionDemo {
                 sessions[0].updates += [
@@ -146,6 +161,9 @@ public actor FixtureTransport: ACPTransport {
                 ]
                 if shoppingDemo || inlinePurchaseDemo {
                     meta["riptide.app/purchase-approval"] = .integer(1)
+                }
+                if let localSender {
+                    meta[SenderAttribution.wireMetadataKey] = .string(localSender)
                 }
                 emit(.reply(id, result: [
                     "protocolVersion": .integer(1),
@@ -250,7 +268,8 @@ public actor FixtureTransport: ACPTransport {
                         finish(sessionID, reason: "end_turn", timedOut: true)
                         return
                     }
-                    try record(Self.chunk("user_message_chunk", id: UUID().uuidString, text: text),
+                    let stampedSteer = localSender.map { SenderAttribution.stamp(text, sender: $0) } ?? text
+                    try record(Self.chunk("user_message_chunk", id: UUID().uuidString, text: stampedSteer),
                                in: sessionID, live: false)
                     emit(.reply(id, result: ["status": "steered"]))
                 } else {
@@ -274,7 +293,8 @@ public actor FixtureTransport: ACPTransport {
                 if sessions[index].title == "Untitled chat" { sessions[index].title = String(text.prefix(48)) }
                 let item = sessions.remove(at: index)
                 sessions.insert(item, at: 0)
-                try record(Self.chunk("user_message_chunk", id: UUID().uuidString, text: history), in: sessionID, live: false)
+                let stampedHistory = localSender.map { SenderAttribution.stamp(history, sender: $0) } ?? history
+                try record(Self.chunk("user_message_chunk", id: UUID().uuidString, text: stampedHistory), in: sessionID, live: false)
                 let toolID = UUID().uuidString
                 try record([
                     "sessionUpdate": "tool_call", "toolCallId": .string(toolID),
@@ -473,6 +493,42 @@ public actor FixtureTransport: ACPTransport {
             ```purchase-approval
             {"mandate_id": "\(fixtureMandateID)"}
             ```
+            """)
+    ]
+
+    private static let multiUserWelcomeUpdates: [JSON] = [
+        chunk("user_message_chunk", id: "multi-user-1",
+              text: SenderAttribution.stamp(
+                  "Can you draft three carousel hooks for tomorrow’s studio launch post?",
+                  sender: "Eric"
+              )),
+        chunk("agent_message_chunk", id: "multi-assistant-1", text: """
+            Here are three tight openers for tomorrow’s drop:
+
+            1. **Built for quiet focus.** One studio system, zero template noise.
+            2. **Design that holds up at 2x zoom.** How we stripped the homepage down to signal.
+            3. **Before & after the rebrand.** Four details that changed conversion overnight.
+
+            Let me know which angle you both want to run with and I’ll draft slides 2–5.
+            """),
+        chunk("user_message_chunk", id: "multi-user-2",
+              text: SenderAttribution.stamp(
+                  "Love #2 — let’s lead with the obsidian hero crop and tighten the subline.",
+                  sender: "Skye"
+              )),
+        chunk("user_message_chunk", id: "multi-user-3",
+              text: SenderAttribution.stamp(
+                  "Agreed on #2. Can we also point the final slide CTA straight to the case study?",
+                  sender: "Eric"
+              )),
+        chunk("agent_message_chunk", id: "multi-assistant-2", text: """
+            Locked in **#2** with both notes:
+
+            - **Slide 1:** Obsidian hero crop + *“Design that holds up at 2x zoom.”*
+            - **Slides 2–4:** Typography, motion craft, and responsive grid breakdown.
+            - **Slide 5 CTA:** Direct link to the full case study.
+
+            Ready to queue for 9:00 AM GMT once you give the nod.
             """)
     ]
 

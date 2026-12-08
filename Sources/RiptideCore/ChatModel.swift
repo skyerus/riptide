@@ -37,6 +37,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
     public fileprivate(set) var id = UUID()
     var messageID: String?
     public fileprivate(set) var content: Content
+    public fileprivate(set) var sender: String?
     public fileprivate(set) var photos: [TranscriptPhoto] = []
     public fileprivate(set) var receipt: MessageReceipt?
     public fileprivate(set) var timestamp: Date?
@@ -49,6 +50,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
 
     fileprivate struct MessageKey: Hashable {
         let role: ChatRole
+        let sender: String?
         let text: String
     }
 
@@ -62,7 +64,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
 
     fileprivate var messageKey: MessageKey? {
         guard !isAssistantProgress, case .message(let role, let text) = content else { return nil }
-        return MessageKey(role: role, text: text)
+        return MessageKey(role: role, sender: sender, text: text)
     }
 }
 
@@ -82,6 +84,13 @@ public struct Transcript: Equatable, Sendable {
     public var latestUserMessageID: UUID? {
         guard let latestPromptIndex else { return nil }
         return entries[latestPromptIndex].id
+    }
+
+    public func latestLocalUserMessageID(localSender: String?) -> UUID? {
+        entries.last(where: { entry in
+            guard case .message(.user, _) = entry.content, !entry.isAssistantProgress else { return false }
+            return SenderAttribution.isLocalSender(entry.sender, localSender: localSender)
+        })?.id
     }
 
     public var firstActiveOutputID: UUID? {
@@ -158,20 +167,37 @@ public struct Transcript: Equatable, Sendable {
         return earliest
     }
 
-    mutating func appendCachedMessage(id: UUID, messageID: String?, role: ChatRole, text: String, timestamp: Date?) {
+    mutating func appendCachedMessage(id: UUID, messageID: String?, role: ChatRole, text: String,
+                                      sender: String? = nil, timestamp: Date?) {
         let index = entries.count
         openMessage = nil
         if let messageID { messageIndices[messageID] = index }
         if role == .user { latestPromptIndex = index }
+        let resolvedSender: String?
+        let resolvedText: String
+        if role == .user {
+            if let valid = SenderAttribution.validName(sender) {
+                resolvedSender = valid
+                resolvedText = text
+            } else {
+                let parsed = SenderAttribution.parse(text)
+                resolvedSender = parsed.sender
+                resolvedText = parsed.body
+            }
+        } else {
+            resolvedSender = nil
+            resolvedText = text
+        }
         var entry = ChatEntry(
             messageID: messageID,
-            content: .message(role, text),
+            content: .message(role, resolvedText),
+            sender: resolvedSender,
             receipt: role == .user ? .delivered : nil,
             timestamp: timestamp
         )
         entry.id = id
         entries.append(entry)
-        if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        if role == .assistant, !resolvedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let latestPromptIndex, index > latestPromptIndex {
             markPromptSeen()
         }
@@ -232,6 +258,7 @@ public struct Transcript: Equatable, Sendable {
         let truncated = recentText.unicodeScalars.count == 8192
         return entries.contains { existing in
             guard !existing.isAssistantProgress, existing.photos == entry.photos,
+                  existing.sender == entry.sender,
                   case .message(let existingRole, let existingText) = existing.content,
                   existingRole == recentRole else { return false }
             if existingText == recentText { return true }
@@ -256,8 +283,17 @@ public struct Transcript: Equatable, Sendable {
             if matchesExistingConversationEntry(entry) { continue }
             openMessage = nil
             if !text.isEmpty || entry.photos.isEmpty {
-                apply(.message(sessionID: sessionID, messageID: entry.messageID, role: role, text: text,
-                               timestamp: entry.timestamp))
+                let messageIndex = entries.count
+                openMessage = messageIndex
+                if let id = entry.messageID { messageIndices[id] = messageIndex }
+                if role == .user { latestPromptIndex = messageIndex }
+                entries.append(ChatEntry(messageID: entry.messageID, content: .message(role, text),
+                                         sender: entry.sender, receipt: role == .user ? .delivered : nil,
+                                         timestamp: entry.timestamp))
+                if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let latestPromptIndex, messageIndex > latestPromptIndex {
+                    markPromptSeen()
+                }
             }
             for photo in entry.photos {
                 apply(.photo(sessionID: sessionID, messageID: entry.messageID, role: role, photo: photo,
@@ -312,11 +348,12 @@ public struct Transcript: Equatable, Sendable {
         return latest
     }
 
-    public mutating func addPrompt(_ text: String, photos: [TranscriptPhoto] = []) {
+    public mutating func addPrompt(_ text: String, photos: [TranscriptPhoto] = [], sender: String? = nil) {
         openMessage = nil
         latestPromptIndex = entries.count
         activePromptIndex = entries.count
-        entries.append(ChatEntry(content: .message(.user, text), photos: photos, timestamp: .now))
+        entries.append(ChatEntry(content: .message(.user, text), sender: SenderAttribution.validName(sender),
+                                 photos: photos, timestamp: .now))
     }
 
     fileprivate mutating func restorePhotos(from store: SentPhotoStore, in sessionID: String) {
@@ -381,7 +418,12 @@ public struct Transcript: Equatable, Sendable {
 
     fileprivate mutating func markPromptSeen() {
         guard let latestPromptIndex else { return }
-        entries[latestPromptIndex].receipt = .seen
+        for index in stride(from: latestPromptIndex, through: entries.startIndex, by: -1) {
+            guard case .message(let role, _) = entries[index].content else { continue }
+            if role == .assistant { break }
+            if entries[index].receipt == .seen { break }
+            entries[index].receipt = .seen
+        }
     }
 
     fileprivate mutating func beginObservedTurn() {
@@ -394,10 +436,11 @@ public struct Transcript: Equatable, Sendable {
         visibleProgress.removeAll()
     }
 
-    fileprivate mutating func addSteering(_ text: String) {
+    fileprivate mutating func addSteering(_ text: String, sender: String? = nil) {
         openMessage = nil
         latestPromptIndex = entries.count
-        entries.append(ChatEntry(content: .message(.user, text), receipt: .delivered, timestamp: .now))
+        entries.append(ChatEntry(content: .message(.user, text), sender: SenderAttribution.validName(sender),
+                                 receipt: .delivered, timestamp: .now))
     }
 
     public mutating func apply(_ event: ACPEvent) {
@@ -407,14 +450,22 @@ public struct Transcript: Equatable, Sendable {
             let messageIndex: Int
             if let index, case .message(let existingRole, let existing) = entries[index].content, existingRole == role {
                 messageIndex = index
-                entries[index].content = .message(role, existing + text)
+                if role == .user && entries[index].sender == nil {
+                    let parsed = SenderAttribution.parse(existing + text)
+                    entries[index].sender = parsed.sender
+                    entries[index].content = .message(role, parsed.body)
+                } else {
+                    entries[index].content = .message(role, existing + text)
+                }
                 if entries[index].timestamp == nil { entries[index].timestamp = timestamp }
             } else {
                 messageIndex = entries.count
                 openMessage = messageIndex
                 if let messageID { messageIndices[messageID] = messageIndex }
                 if role == .user { latestPromptIndex = messageIndex }
-                entries.append(ChatEntry(messageID: messageID, content: .message(role, text),
+                let parsed = role == .user ? SenderAttribution.parse(text) : ParsedSenderMessage(sender: nil, body: text)
+                entries.append(ChatEntry(messageID: messageID, content: .message(role, parsed.body),
+                                         sender: parsed.sender,
                                          receipt: role == .user ? .delivered : nil, timestamp: timestamp))
             }
             if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -511,6 +562,7 @@ public final class AgentChatModel {
     public private(set) var workingChats = Set<String>()
     public private(set) var connectionPhase: ConnectionPhase = .idle
     public private(set) var lastSyncedAt: Date?
+    public private(set) var localSender: String?
     private var newlyCreatedOpenClawKeys: [String: String] = [:]
     private var unlistedNewChats = Set<String>()
     @ObservationIgnored private var client: ACPClient?
@@ -619,7 +671,7 @@ public final class AgentChatModel {
             return min(candidate, now)
         }
 
-        fileprivate mutating func receive(_ event: ACPEvent, replaying: Bool = false) {
+        fileprivate mutating func receive(_ event: ACPEvent, replaying: Bool = false, localSender: String? = nil) {
             switch event {
             case .turnActivity(_, let active, let admissionID, let startedAt):
                 let wasWorking = working
@@ -662,8 +714,10 @@ public final class AgentChatModel {
             case .replyTimedOut:
                 replyTimedOut = true
                 queuePaused = !queuedMessages.isEmpty
-            case .message(_, _, .user, _, _) where submittingPrompt,
-                 .photo(_, _, .user, _, _) where submittingPrompt:
+            case .message(_, _, .user, let text, _) where submittingPrompt
+                && SenderAttribution.isLocalSender(SenderAttribution.parse(text).sender, localSender: localSender):
+                transcript.acknowledgePrompt()
+            case .photo(_, _, .user, _, _) where submittingPrompt:
                 transcript.acknowledgePrompt()
             case .assistantProgress where !working:
                 break
@@ -697,16 +751,19 @@ public final class AgentChatModel {
         }
     }
 
-    public init(target: AgentTarget, client: ACPClient, snapshotCache: WorkspaceSnapshotCache? = nil) {
+    public init(target: AgentTarget, client: ACPClient, snapshotCache: WorkspaceSnapshotCache? = nil,
+                initialLocalSender: String? = nil) {
         self.target = target
         self.client = client
         self.snapshotCache = snapshotCache
+        self.localSender = SenderAttribution.validName(initialLocalSender)
         selectedID = target.mainSessionID
         hydrateFromSnapshotCache()
     }
 
     public init(target: AgentTarget, idleTimeout: Duration = .seconds(3_600), historyCache: ChatHistoryCache? = nil,
                 snapshotCache: WorkspaceSnapshotCache? = nil,
+                initialLocalSender: String? = nil,
                 recentSideChats: @escaping @MainActor () -> [(id: String, title: String)] = { [] },
                 connect: @escaping @Sendable () -> ACPClient) {
         self.target = target
@@ -714,14 +771,16 @@ public final class AgentChatModel {
         self.idleTimeout = idleTimeout
         self.historyCache = historyCache
         self.snapshotCache = snapshotCache
+        self.localSender = SenderAttribution.validName(initialLocalSender)
         self.recentSideChats = recentSideChats
         makeClient = connect
         hydrateFromSnapshotCache()
     }
 
-    public init(target: AgentTarget, unavailable message: String) {
+    public init(target: AgentTarget, unavailable message: String, initialLocalSender: String? = nil) {
         self.target = target
         selectedID = target.mainSessionID
+        self.localSender = SenderAttribution.validName(initialLocalSender)
         client = nil
         connectionPhase = .offline(message)
         chats[selectedID, default: ChatState()].error = message
@@ -1132,6 +1191,9 @@ public final class AgentChatModel {
             sessions = scoped.map(\.sessionSummary)
             cachedSessionMetadata = Dictionary(uniqueKeysWithValues: shell.sessions.map { ($0.id, $0) })
             lastSyncedAt = shell.updatedAt
+            if localSender == nil, let cachedSender = shell.localSender {
+                localSender = cachedSender
+            }
             if !shell.lastConfigOptions.isEmpty || shell.lastModelName != nil {
                 var main = chats[target.mainSessionID] ?? ChatState()
                 if !shell.lastConfigOptions.isEmpty { main.configOptions = shell.lastConfigOptions }
@@ -1238,6 +1300,7 @@ public final class AgentChatModel {
             sessions: cachedSessions,
             lastModelName: main?.modelName,
             lastConfigOptions: main?.configOptions ?? [],
+            localSender: localSender,
             updatedAt: lastSyncedAt ?? .now
         )
         snapshotCache.saveShell(snapshot)
@@ -1674,7 +1737,7 @@ public final class AgentChatModel {
             let outcome = try await client.steerOutcome(text, sessionID: sessionID, observedAdmissionID: observedAdmissionID)
             guard self.client === client else { return false }
             if outcome == .accepted {
-                chats[sessionID]?.transcript.addSteering(text)
+                chats[sessionID]?.transcript.addSteering(text, sender: localSender)
                 return true
             }
             if outcome == .notDelivered {
@@ -1810,7 +1873,7 @@ public final class AgentChatModel {
                                              nativeSessionKey: row.nativeSessionKey)
         }
         observe(client)
-        chats[sessionID]?.transcript.addPrompt(text, photos: photos)
+        chats[sessionID]?.transcript.addPrompt(text, photos: photos, sender: localSender)
         let turnStart = Date.now
         chats[sessionID]?.submittingPrompt = true
         chats[sessionID]?.turnStartedAt = turnStart
@@ -2073,7 +2136,7 @@ public final class AgentChatModel {
     private func receiveLive(_ event: ACPEvent) {
         let sessionID = event.sessionID
         if case .agentActivity = event, chats[sessionID]?.transcript.hasUnseenPrompt != true { return }
-        chats[sessionID, default: ChatState()].receive(event)
+        chats[sessionID, default: ChatState()].receive(event, localSender: localSender)
         switch event {
         case .message, .photo, .assistantProgress:
             attachmentDeliveries.removeValue(forKey: sessionID)?()
@@ -2113,6 +2176,7 @@ public final class AgentChatModel {
         reconnectAttempt = 0
         connectionPhase = .connected
         lastSyncedAt = .now
+        localSender = opened.localSender
         var chat = chats[opened.id] ?? ChatState()
         let previous = chat.availableHistory
         let previousReply = previous.latestAssistantReply
@@ -2134,7 +2198,7 @@ public final class AgentChatModel {
             chat.transcript = Transcript()
             chat.provisionalTranscript = nil
             chat.replyTimedOut = false
-            for event in opened.events { chat.receive(event, replaying: true) }
+            for event in opened.events { chat.receive(event, replaying: true, localSender: localSender) }
             if !chat.replyTimedOut { chat.uncertainFollowUp = nil }
             chat.transcript.restorePhotos(from: photoStore, in: opened.id)
             chat.transcript.preserveEntryIDs(from: previous)

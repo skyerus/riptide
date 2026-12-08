@@ -1390,6 +1390,13 @@ final class WorkspaceState {
         relayedInbox.removeAll { now.timeIntervalSince1970 - $0.observedAt > 3_600 }
     }
 
+    func senderName(for workspaceID: String) -> String? {
+        if let live = remoteModels[workspaceID]?.localSender ?? roster.first(where: { $0.target.id == workspaceID })?.localSender {
+            return live
+        }
+        return profile(workspaceID)?.senderName
+    }
+
     func configuredModel(_ profile: RemoteProfile, bearer: String) -> AgentChatModel? {
         let id = profile.id.uuidString
         if let existing = remoteModels[id] { return existing }
@@ -1397,7 +1404,9 @@ final class WorkspaceState {
         let target = AgentTarget(id: id, name: profile.name, mainSessionID: main, cwd: profile.workspace)
         let historyCache = profile.kind == .hermes && profile.sshHostFingerprint != nil ? ChatHistoryCache(workspace: id) : nil
         let snapshotCache = WorkspaceSnapshotCache(workspace: id)
-        let model = AgentChatModel(target: target, historyCache: historyCache, snapshotCache: snapshotCache, recentSideChats: { [weak self] in
+        let model = AgentChatModel(target: target, historyCache: historyCache, snapshotCache: snapshotCache,
+                                   initialLocalSender: profile.senderName,
+                                   recentSideChats: { [weak self] in
             self?.recent.filter { $0.id.workspace == id && $0.id.chat != main }.map { ($0.id.chat, $0.title) } ?? []
         }, connect: { [remotes, avatars] in
             profile.makeACPClient(credential: bearer, onDisplayName: { [weak remotes] name in
@@ -1405,6 +1414,8 @@ final class WorkspaceState {
             }, onProfilePhoto: { [weak remotes, weak avatars] revision, data in
                 guard remotes?.profiles.contains(where: { $0.id == profile.id }) == true else { return }
                 await avatars?.applyProfilePhoto(data, revision: revision, for: id)
+            }, onSenderIdentity: { [weak remotes] sender in
+                remotes?.updateSenderName(sender, for: profile.id)
             }) ?? ACPClient(transport: UnavailableWorkspaceTransport())
         })
         model.setSceneActive(sceneIsActive)

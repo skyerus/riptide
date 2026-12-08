@@ -36,6 +36,7 @@ final class RemoteStore {
     func pair(_ profile: RemoteProfile, credential: String) async throws {
         guard let mainSessionID = profile.mainSessionID,
               let client = profile.makeACPClient(credential: credential) else { throw PairingFailure.invalid }
+        var pairedProfile = profile
         do {
             if profile.kind.usesGenericACP {
                 try await client.validatePairing(sessionID: mainSessionID, cwd: profile.workspace)
@@ -46,16 +47,19 @@ final class RemoteStore {
                 }
                 guard try await client.canLoadSessions() else { throw ACPError.historyUnavailable }
             }
+            if let advertisedSender = try? await client.advertisedSender() {
+                pairedProfile.updateSenderName(advertisedSender)
+            }
             await client.close()
         } catch {
             await client.close()
             throw error
         }
         try Task.checkCancellation()
-        let metadata = try encodePairings(profiles + [profile], codexHosts)
-        try KeychainToken.save(credential, for: profile.id)
+        let metadata = try encodePairings(profiles + [pairedProfile], codexHosts)
+        try KeychainToken.save(credential, for: pairedProfile.id)
         defaults.set(metadata, forKey: metadataKey)
-        profiles.append(profile)
+        profiles.append(pairedProfile)
     }
 
     func updateDisplayName(_ name: String, for id: UUID) {
@@ -63,6 +67,16 @@ final class RemoteStore {
         var updated = profiles
         updated[index].updateDisplayName(name)
         guard updated[index].name != profiles[index].name, let metadata = try? encodePairings(updated, codexHosts) else { return }
+        defaults.set(metadata, forKey: metadataKey)
+        profiles = updated
+    }
+
+    func updateSenderName(_ sender: String?, for id: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        var updated = profiles
+        updated[index].updateSenderName(sender)
+        guard updated[index].senderName != profiles[index].senderName,
+              let metadata = try? encodePairings(updated, codexHosts) else { return }
         defaults.set(metadata, forKey: metadataKey)
         profiles = updated
     }
