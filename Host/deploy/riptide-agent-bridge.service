@@ -1,0 +1,16 @@
+[Unit]
+Description=Riptide loopback HTTP bridge for VPS Hermes agents
+After=network-online.target hermes-gateway.service riptide-acp-daemon.service
+Wants=riptide-acp-daemon.service
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=/etc/riptide/agent-bridge.env
+ExecStart=/usr/bin/python3 -B ${RIPTIDE_AGENT_BRIDGE_RELEASE}/Host/riptide_bridge_server.py --host 127.0.0.1 --port ${RIPTIDE_AGENT_BRIDGE_PORT} --token-file /etc/riptide/riptide-bridge.token --daemon-socket /run/riptide-acp/daemon.sock --daemon-config /etc/riptide/acp-daemon.json --pairing-manifest /root/.hermes/riptide-pairing-manifest.json
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
