@@ -332,6 +332,22 @@ class TestPurchaseApprovalHost(unittest.TestCase):
             self.assertEqual(received[0]["mandate_id"], "pm_testmandate123456")
             self.assertEqual(received[1]["reason"], "Sign in to Missoma")
 
+    def test_attention_surfaces_purchase_summary_preview_in_push_notification(self) -> None:
+        import hermes_attention
+
+        event = {
+            "type": "clarify.request",
+            "payload": {
+                "prompt_id": "abc123",
+                "question": "Approve £125.00 purchase at Missoma UK",
+                "choices": ["Approve purchase: pm_testmandate123456"],
+            },
+        }
+        self.assertEqual(
+            hermes_attention.attention(event),
+            ("input", "abc123", "active", "Approve £125.00 purchase at Missoma UK"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

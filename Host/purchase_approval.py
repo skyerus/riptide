@@ -134,7 +134,10 @@ def read_purchase_sync(config: PurchaseBridgeConfig, mandate_id: str) -> dict:
     token = config.resolve_admin_token()
     if not token:
         return {"ok": False, "error": "Agent Signet admin token is not configured on this host."}
-    url = f"{config.base_url}/admin/api/purchases/mandates/{urllib.parse.quote(mandate_id, safe='')}?include_screenshot=1"
+    url = (
+        f"{config.base_url}/admin/api/purchases/mandates/"
+        f"{urllib.parse.quote(mandate_id, safe='')}?include_screenshot=1&mark_viewed=1"
+    )
     status, body = _http_json(url, token, None)
     if status != 200 or not isinstance(body.get("mandate"), dict):
         return {"ok": False, "error": str(body.get("error") or "Purchase mandate not found.")}
