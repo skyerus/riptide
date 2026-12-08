@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from antigravity_call import ACCOUNT, AGENT, PREVIEW_AGENT, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall, write_agent, write_preview_agent
+from antigravity_call_media import SILENCE_FRAME, SPEAKER_FRAME_BYTES, SPEAKER_MAX_BUFFERED_FRAMES, SpeakerFrameBuffer, pump_speaker
 from antigravity_dictation import DictationTerminal
 from antigravity_handoff import (
     SESSION_CONFIG_ID, SessionBinding, fingerprint, parse_session_binding, plan_handoff, stage_call_home,
@@ -294,6 +295,71 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TalkError, "invalidRequest"):
             await fresh.preview("NotARealVoice", "v=0 offer")
 
+    async def test_speaker_buffer_drains_pre_connect_silence_so_live_speech_is_not_delayed(self):
+        reader = asyncio.StreamReader()
+        # Simulate 5 seconds (250 x 20ms frames) of pre-connect silence followed by 2 speech frames.
+        for _ in range(250):
+            reader.feed_data(SILENCE_FRAME)
+        speech_a = b"\x01\x10" * (SPEAKER_FRAME_BYTES // 2)
+        speech_b = b"\x02\x20" * (SPEAKER_FRAME_BYTES // 2)
+        reader.feed_data(speech_a + speech_b)
+        reader.feed_eof()
+
+        buffer = SpeakerFrameBuffer()
+        await pump_speaker(reader, buffer)
+
+        # At most SPEAKER_MAX_BUFFERED_FRAMES remain, and speech arrives within that bound.
+        drained = []
+        while (frame := buffer.pop_or_silence()) is not None:
+            drained.append(frame)
+        self.assertLessEqual(len(drained), SPEAKER_MAX_BUFFERED_FRAMES)
+        self.assertEqual(drained[-2:], [speech_a, speech_b])
+
+    async def test_wait_for_voice_input_retries_start_key_until_microphone_attaches(self):
+        media = CallMedia(Path("/tmp"), os.getuid(), os.getgid())
+        cli = SimpleNamespace(returncode=None)
+        retries = 0
+        polls = 0
+
+        async def fake_pulse(*args):
+            nonlocal polls
+            if args == ("--format=json", "list", "sources"):
+                return json.dumps([{"index": 7, "name": "riptide_microphone.monitor"}]).encode()
+            polls += 1
+            if retries >= 1:
+                return json.dumps([{"source": 7, "corked": False}]).encode()
+            return b"[]"
+
+        async def fake_retry():
+            nonlocal retries
+            retries += 1
+
+        with patch.object(media, "pulse_command", side_effect=fake_pulse):
+            await media.wait_for_voice_input(cli, retry=fake_retry, retry_interval=0.05)
+
+        self.assertGreaterEqual(retries, 1)
+        self.assertGreaterEqual(polls, 2)
+
+    async def test_cli_output_disables_agy_auto_update(self):
+        captured = {}
+
+        class FakeProc:
+            returncode = 0
+            pid = 999999
+
+            async def communicate(self):
+                return b"[]", b""
+
+        async def fake_exec(*args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            return FakeProc()
+
+        with patch("antigravity_call.asyncio.create_subprocess_exec", side_effect=fake_exec):
+            out = await GoogleCall.cli_output(Path("/tmp"), "plugin", "list", "--json")
+
+        self.assertEqual(out, b"[]")
+        self.assertEqual(captured["env"].get("AGY_CLI_DISABLE_AUTO_UPDATE"), "true")
+
 
 @unittest.skipUnless(os.environ.get("RIPTIDE_TEST_GOOGLE_MEDIA") == "1", "runs in the isolated Linux audio fixture")
 class GoogleCallMediaTests(unittest.IsolatedAsyncioTestCase):
@@ -354,6 +420,51 @@ class GoogleCallMediaTests(unittest.IsolatedAsyncioTestCase):
                         break
                 else:
                     self.fail("The phone received only silence from the virtual CLI speaker")
+            finally:
+                await peer.close()
+                await media.close()
+
+    async def test_speaker_audio_stays_low_latency_after_startup_delay(self):
+        from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+
+        def volume(data):
+            return max((abs(item[0]) for item in struct.iter_unpack("<h", data)), default=0)
+
+        account = pwd.getpwnam(ACCOUNT)
+        peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        received = asyncio.Queue()
+        peer.on("track", received.put_nowait)
+        peer.addTrack(AudioStreamTrack())
+        await peer.setLocalDescription(await peer.createOffer())
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            os.chown(path, -1, account.pw_gid)
+            path.chmod(0o750)
+            media = CallMedia(path, account.pw_uid, account.pw_gid)
+            try:
+                answer = await media.start(peer.localDescription.sdp)
+                # Simulate CLI boot + voice startup occurring before the SDP answer reaches the phone.
+                await asyncio.sleep(3.0)
+                await peer.setRemoteDescription(RTCSessionDescription(type="answer", sdp=answer))
+                async with asyncio.timeout(7):
+                    while peer.connectionState != "connected" or not media.connected:
+                        await asyncio.sleep(0.05)
+                speaker = await asyncio.wait_for(received.get(), 3)
+                # Drain any initial frames already queued on the receiver before injecting the tone.
+                for _ in range(15):
+                    await asyncio.wait_for(speaker.recv(), 2)
+                playback = await media.process("/usr/bin/aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1",
+                                               stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
+                playback.stdin.write(b"".join(struct.pack("<h", round(5500 * math.sin(index * 0.23)))
+                                               for index in range(12000)))
+                await playback.stdin.drain()
+                playback.stdin.close()
+                for _ in range(35):  # 700 ms ceiling; would fail with multi-second pre-connect backlog.
+                    frame = await asyncio.wait_for(speaker.recv(), 2)
+                    if volume(bytes(frame.planes[0])) > 500:
+                        break
+                else:
+                    self.fail("Speaker audio was delayed past 700 ms after a 3-second startup wait")
             finally:
                 await peer.close()
                 await media.close()

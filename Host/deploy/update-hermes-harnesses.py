@@ -33,6 +33,7 @@ ANTIGRAVITY_MIRROR_BINS = (
 )
 APPARMOR_DEST = Path("/etc/apparmor.d/riptide-antigravity-root")
 DEFAULT_CODEX_BIN = Path("/root/.local/bin/codex")
+CODEX_MIRROR_BINS = (Path("/usr/local/bin/codex"),)
 INSTALL_DIR = Path("/usr/local/libexec/riptide/harness-updater")
 SYSTEMD_DIR = Path("/etc/systemd/system")
 
@@ -286,23 +287,54 @@ def update_antigravity(
     }
 
 
-def update_codex(*, codex_bin: Path = DEFAULT_CODEX_BIN, check_only: bool = False) -> dict[str, object]:
+def update_codex(
+    *,
+    codex_bin: Path = DEFAULT_CODEX_BIN,
+    mirror_bins: tuple[Path, ...] = CODEX_MIRROR_BINS,
+    check_only: bool = False,
+) -> dict[str, object]:
     resolved = codex_bin if codex_bin.exists() else Path(shutil.which("codex") or str(codex_bin))
     if not resolved.exists():
         return {"harness": "codex", "installed": None, "changed": False, "skipped": "binary_not_found"}
     before = read_cli_version(resolved)
+    resolved_real = resolved.resolve()
     if check_only:
-        return {"harness": "codex", "installed": before, "changed": False, "check_only": True}
+        stale_mirrors = []
+        for mirror in mirror_bins:
+            if not mirror.exists() or mirror.resolve() == resolved_real:
+                continue
+            mver = read_cli_version(mirror)
+            if mver != before:
+                stale_mirrors.append({"path": str(mirror), "version": mver})
+        return {
+            "harness": "codex",
+            "installed": before,
+            "stale_mirrors": stale_mirrors,
+            "changed": False,
+            "check_only": True,
+        }
     res = subprocess.run([str(resolved), "update"], capture_output=True, text=True, timeout=180, check=False)
     after = read_cli_version(resolved)
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()[:400]
         raise RuntimeError(f"codex update exited {res.returncode}: {detail}")
+    updated_real = resolved.resolve()
+    mirrors_updated: list[str] = []
+    for mirror in mirror_bins:
+        if not mirror.exists() or mirror.resolve() == updated_real:
+            continue
+        mver = read_cli_version(mirror)
+        if mver == after:
+            continue
+        st = mirror.stat()
+        _atomic_copy(updated_real, mirror, mode=st.st_mode & 0o777, uid=st.st_uid, gid=st.st_gid)
+        mirrors_updated.append(str(mirror))
     return {
         "harness": "codex",
         "previous": before,
         "installed": after,
-        "changed": bool(after and after != before),
+        "changed": bool(after and after != before) or bool(mirrors_updated),
+        "mirrors_updated": mirrors_updated,
         "output": (res.stdout or res.stderr or "").strip()[:400],
     }
 

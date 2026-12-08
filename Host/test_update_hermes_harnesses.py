@@ -166,14 +166,21 @@ class TestHarnessUpdater(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(codex, 0o755)
-            check = self.updater.update_codex(codex_bin=codex, check_only=True)
+            mirror = Path(tmp) / "mirror-codex"
+            mirror.write_text("#!/bin/sh\necho codex-cli 0.171.0\n", encoding="utf-8")
+            os.chmod(mirror, 0o755)
+
+            check = self.updater.update_codex(codex_bin=codex, mirror_bins=(mirror,), check_only=True)
             self.assertEqual(check["installed"], "codex-cli 0.172.0")
+            self.assertEqual(check["stale_mirrors"], [{"path": str(mirror), "version": "codex-cli 0.171.0"}])
             self.assertFalse(check["changed"])
 
-            res = self.updater.update_codex(codex_bin=codex, check_only=False)
+            res = self.updater.update_codex(codex_bin=codex, mirror_bins=(mirror,), check_only=False)
             self.assertTrue(res["changed"])
             self.assertEqual(res["previous"], "codex-cli 0.172.0")
             self.assertEqual(res["installed"], "codex-cli 0.173.0")
+            self.assertEqual(res["mirrors_updated"], [str(mirror)])
+            self.assertEqual(self.updater.read_cli_version(mirror), "codex-cli 0.173.0")
 
     def test_owner_prefers_current_symlink_and_falls_back_to_1_5_22(self) -> None:
         owner = _load_owner()
