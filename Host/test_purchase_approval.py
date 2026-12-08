@@ -279,6 +279,59 @@ class TestPurchaseApprovalHost(unittest.TestCase):
         self.assertEqual(chrome_ok.cua_driver.calls[0][0], "browser_click")
         self.assertEqual(chrome_ok.cua_driver.calls[0][1]["ref"], "place-order-btn")
 
+    def test_prefers_handoff_socket_over_elicit_when_both_available(self) -> None:
+        import os
+        import socket as sock_mod
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = str(Path(td) / "s")
+            received = []
+            srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(4)
+
+            def serve_two():
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    data = conn.recv(4096).decode("utf-8").strip()
+                    received.append(json.loads(data))
+                    conn.sendall(b'{"accepted": true}\n')
+                    conn.close()
+
+            thread = threading.Thread(target=serve_two, daemon=True)
+            thread.start()
+            elicit_called = []
+
+            def fail_elicit(_form):
+                elicit_called.append(True)
+                return None
+
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        hermes_browser_mcp.HANDOFF_SOCKET_ENV: sock_path,
+                        hermes_browser_mcp.HANDOFF_TOKEN_ENV: "tok123",
+                    },
+                ):
+                    self.assertTrue(
+                        hermes_browser_mcp.ask_purchase_approval(
+                            fail_elicit, "pm_testmandate123456", "Approve £125.00 purchase at Missoma UK"
+                        )
+                    )
+                    self.assertTrue(hermes_browser_mcp.ask_handoff(fail_elicit, "Sign in to Missoma"))
+            finally:
+                thread.join(timeout=2)
+                srv.close()
+
+            self.assertEqual(elicit_called, [])
+            self.assertEqual(len(received), 2)
+            self.assertEqual(received[0]["kind"], "purchase_approval")
+            self.assertEqual(received[0]["mandate_id"], "pm_testmandate123456")
+            self.assertEqual(received[1]["reason"], "Sign in to Missoma")
+
 
 if __name__ == "__main__":
     unittest.main()
