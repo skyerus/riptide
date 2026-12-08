@@ -510,16 +510,19 @@ def ask_handoff_via_socket(socket_path, token, message, *, timeout=HANDOFF_BRIDG
 
 
 def ask_handoff(elicit, message):
+    # Prefer the explicit Riptide handoff socket when injected (e.g. Antigravity ACP 1.5.26+,
+    # which advertises MCP elicitation capabilities during initialize but rejects elicitation/create
+    # in headless ACP mode).
+    sock_path = os.environ.get(HANDOFF_SOCKET_ENV, "").strip()
+    token = os.environ.get(HANDOFF_TOKEN_ENV, "").strip()
+    if sock_path and token:
+        return ask_handoff_via_socket(sock_path, token, message)
     if elicit is not None:
         reply = elicit({"mode": "form", "message": message,
                        "requestedSchema": {"type": "object", "properties": {
                            "browser": {"type": "string", "enum": [HANDOFF]},
                        }}}) or {}
         return reply.get("action") == "accept" and reply.get("content") == {"browser": HANDOFF}
-    sock_path = os.environ.get(HANDOFF_SOCKET_ENV, "").strip()
-    token = os.environ.get(HANDOFF_TOKEN_ENV, "").strip()
-    if sock_path and token:
-        return ask_handoff_via_socket(sock_path, token, message)
     return False
 
 
@@ -559,6 +562,13 @@ def ask_purchase_approval_via_socket(socket_path, token, mandate_id, summary, *,
 
 
 def ask_purchase_approval(elicit, mandate_id, summary):
+    # Prefer the explicit Riptide handoff socket when injected (e.g. Antigravity ACP 1.5.26+,
+    # which advertises MCP elicitation capabilities during initialize but rejects elicitation/create
+    # in headless ACP mode).
+    sock_path = os.environ.get(HANDOFF_SOCKET_ENV, "").strip()
+    token = os.environ.get(HANDOFF_TOKEN_ENV, "").strip()
+    if sock_path and token:
+        return ask_purchase_approval_via_socket(sock_path, token, mandate_id, summary)
     choice = f"{PURCHASE_CHOICE_PREFIX}{mandate_id}"
     if elicit is not None:
         reply = elicit({
@@ -572,10 +582,6 @@ def ask_purchase_approval(elicit, mandate_id, summary):
             },
         }) or {}
         return reply.get("action") == "accept" and reply.get("content") == {"purchase": choice}
-    sock_path = os.environ.get(HANDOFF_SOCKET_ENV, "").strip()
-    token = os.environ.get(HANDOFF_TOKEN_ENV, "").strip()
-    if sock_path and token:
-        return ask_purchase_approval_via_socket(sock_path, token, mandate_id, summary)
     return False
 
 
