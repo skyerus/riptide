@@ -25,7 +25,8 @@ struct RiptideApp: App {
         var targets = AgentTarget.demos
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
         let showMultiUserDemo = demos && environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
-        if showMultiUserDemo {
+        let showActionCardDemo = demos && environment["RIPTIDE_FIXTURE_ACTION_CARD_DEMO"] == "1"
+        if showMultiUserDemo || showActionCardDemo {
             targets = [
                 AgentTarget(id: "sable-socials", name: "Sable Socials", mainSessionID: "demo-sable-socials-main", cwd: "/demo")
             ]
@@ -124,7 +125,9 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_INLINE_PURCHASE_DEMO"] == "1"
             let multiUserDemo = target.id == "sable-socials"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
-            let fixtureLocalSender = multiUserDemo
+            let actionCardDemo = target.id == "sable-socials"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_ACTION_CARD_DEMO"] == "1"
+            let fixtureLocalSender = (multiUserDemo || actionCardDemo)
                 ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
                 : nil
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
@@ -137,6 +140,7 @@ struct RiptideApp: App {
                                                 shoppingDemo: shoppingDemo,
                                                 inlinePurchaseDemo: inlinePurchaseDemo,
                                                 multiUserDemo: multiUserDemo,
+                                                actionCardDemo: actionCardDemo,
                                                 localSender: fixtureLocalSender,
                                                 purchaseScreenshotData: (shoppingDemo || inlinePurchaseDemo) ? Self.fixtureCheckoutScreenshotPNG() : nil,
                                                 timeoutOnSteer: target.id == "hermes"

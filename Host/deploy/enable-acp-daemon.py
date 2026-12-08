@@ -123,6 +123,7 @@ def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
                 pairing_config=parsed.pairing_config,
                 profile_state=parsed.agent_profile_state,
                 workspace=workspace,
+                ui_cards=parsed.enable_ui_cards,
                 python_executable=py_exe,
                 host_dir=base_dir,
             )

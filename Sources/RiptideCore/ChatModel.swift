@@ -21,7 +21,8 @@ public struct QueuedChatMessage: Identifiable, Sendable {
     }
 
     public var displayText: String {
-        let message = ChatAttachment.messageText(text, attachments: attachments)
+        let baseText = ActionCardSubmission.parse(text)?.displaySummary ?? text
+        let message = ChatAttachment.messageText(baseText, attachments: attachments)
         return ([message] + codexTools.map(\.label)).filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }

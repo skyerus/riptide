@@ -9,6 +9,8 @@ struct ChatMarkdown: View {
     var requestBuy: ((ShoppingCardItem) -> Void)? = nil
     var purchaseApprovalModel: AgentChatModel? = nil
     var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
+    var actionCardResolutions: [String: ActionCardResolution] = [:]
+    var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
 
     var body: some View {
         let split = MarkdownStreamSource(source, streaming: streaming)
@@ -24,7 +26,11 @@ struct ChatMarkdown: View {
                     requestBuy: requestBuy,
                     canApprovePurchase: purchaseApprovalModel != nil,
                     purchaseApprovalModel: purchaseApprovalModel,
-                    onPurchaseApproved: onPurchaseApproved
+                    onPurchaseApproved: onPurchaseApproved,
+                    openLink: openLink,
+                    actionCardResolutions: actionCardResolutions,
+                    canSubmitActionCard: onActionCardSubmit != nil,
+                    onActionCardSubmit: onActionCardSubmit
                 ).equatable()
             }
             if !stream.pending.isEmpty {
@@ -59,6 +65,10 @@ private struct FormattedMarkdown: View, Equatable {
     let canApprovePurchase: Bool
     let purchaseApprovalModel: AgentChatModel?
     let onPurchaseApproved: ((PurchaseMandate) -> Void)?
+    let openLink: ((URL) -> Void)?
+    let actionCardResolutions: [String: ActionCardResolution]
+    let canSubmitActionCard: Bool
+    let onActionCardSubmit: ((ActionCardSubmission) -> Void)?
     @Environment(\.openURL) private var openURL
     @State private var selection: ChatSourceSelection?
     @State private var pendingURL: URL?
@@ -68,6 +78,8 @@ private struct FormattedMarkdown: View, Equatable {
             && lhs.streaming == rhs.streaming
             && lhs.canRequestBuy == rhs.canRequestBuy
             && lhs.canApprovePurchase == rhs.canApprovePurchase
+            && lhs.actionCardResolutions == rhs.actionCardResolutions
+            && lhs.canSubmitActionCard == rhs.canSubmitActionCard
     }
 
     var body: some View {
@@ -81,7 +93,10 @@ private struct FormattedMarkdown: View, Equatable {
                 footer: footer,
                 requestBuy: requestBuy,
                 purchaseApprovalModel: purchaseApprovalModel,
-                onPurchaseApproved: onPurchaseApproved
+                onPurchaseApproved: onPurchaseApproved,
+                openLink: openLink,
+                actionCardResolutions: actionCardResolutions,
+                onActionCardSubmit: onActionCardSubmit
             )
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "riptide-citation" else {
@@ -130,6 +145,9 @@ private struct MarkdownBlocks: View {
     var requestBuy: ((ShoppingCardItem) -> Void)? = nil
     var purchaseApprovalModel: AgentChatModel? = nil
     var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
+    var openLink: ((URL) -> Void)? = nil
+    var actionCardResolutions: [String: ActionCardResolution] = [:]
+    var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
     @ScaledMetric(relativeTo: .subheadline) private var minimumColumnWidth: CGFloat = 104
 
     var body: some View {
@@ -151,6 +169,15 @@ private struct MarkdownBlocks: View {
                             onApproved: onPurchaseApproved
                         )
                         .id(approvalBlock.mandateID)
+                    } else if language == "action-card", isClosed(code),
+                              let actionCard = ActionCard(jsonSource: code.code) {
+                        ChatActionCardView(
+                            card: actionCard,
+                            resolution: actionCardResolutions[actionCard.id],
+                            openLink: openLink,
+                            onSubmit: onActionCardSubmit
+                        )
+                        .id(actionCard.id)
                     } else if language == "mermaid", isClosed(code) {
                         DiagramPreview(source: code.code).id(code.code)
                     } else if language == "diff" || language == "patch" {
@@ -192,7 +219,10 @@ private struct MarkdownBlocks: View {
             footer: footer,
             requestBuy: requestBuy,
             purchaseApprovalModel: purchaseApprovalModel,
-            onPurchaseApproved: onPurchaseApproved
+            onPurchaseApproved: onPurchaseApproved,
+            openLink: openLink,
+            actionCardResolutions: actionCardResolutions,
+            onActionCardSubmit: onActionCardSubmit
         )
     }
 

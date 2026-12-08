@@ -508,7 +508,7 @@ async def _connect_daemon(socket_path, workspace, command, *, talk_config=None, 
 
 
 def build_connectors(browser_mcp=None, pairing_config=None, profile_state=None, workspace=None,
-                     *, python_executable=None, host_dir=None):
+                     *, ui_cards=False, python_executable=None, host_dir=None):
     base = Path(host_dir).resolve() if host_dir is not None else Path(__file__).resolve().parent
     py = str(python_executable or sys.executable)
     connectors = [browser_mcp] if browser_mcp else []
@@ -530,6 +530,9 @@ def build_connectors(browser_mcp=None, pairing_config=None, profile_state=None, 
                          "--workspace", str(workspace)],
             }
         connectors.append(conn)
+    if ui_cards:
+        from riptide_ui_mcp import connector as ui_connector
+        connectors.append(ui_connector(python_executable=py, host_dir=base))
     return connectors
 
 
@@ -537,7 +540,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                         pairing_config=None, profile_state=None, attention_scope=None, *, dictation_enabled=False,
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
                         antigravity_audio_probe=None, usage_config=None, purchase_config=None, daemon_socket=None,
-                        hermes_talk_config=None, hermes_screen_home=None, sender=None, on_ready=None):
+                        hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False, on_ready=None):
     sender = validate_sender(sender)
     if purchase_config is None:
         try:
@@ -570,6 +573,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
         pairing_config=pairing_config,
         profile_state=profile_state,
         workspace=workspace,
+        ui_cards=ui_cards,
     )
     pending = set()
     openings = {}
@@ -742,7 +746,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
                 profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
                 antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None,
-                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None):
+                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
@@ -762,7 +766,7 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             antigravity_audio_probe=antigravity_audio_probe,
             usage_config=usage_config, daemon_socket=daemon_socket,
             hermes_talk_config=hermes_talk_config, hermes_screen_home=hermes_screen_home,
-            sender=sender,
+            sender=sender, ui_cards=ui_cards,
         )
     finally:
         stdin.close()
@@ -782,6 +786,8 @@ def build_parser():
     parser.add_argument("--notification-device")
     parser.add_argument("--pairing-config", type=Path)
     parser.add_argument("--agent-profile-state", type=Path)
+    parser.add_argument("--enable-ui-cards", action="store_true",
+                        help="Attach the generic Riptide interactive UI card MCP server.")
     parser.add_argument("--usage-provider", choices=("antigravity", "codex", "http"))
     parser.add_argument("--usage-source")
     parser.add_argument("--usage-token-file", type=Path)
@@ -856,6 +862,7 @@ def resolve_channel_kwargs(args, command):
         "hermes_talk_config": args.hermes_talk_config,
         "hermes_screen_home": args.hermes_screen[0] if args.hermes_screen else None,
         "sender": sender,
+        "ui_cards": args.enable_ui_cards,
     }
 
 
@@ -1034,6 +1041,7 @@ if __name__ == "__main__":
                           daemon_socket=None if args.no_daemon else args.daemon_socket,
                           hermes_talk_config=args.hermes_talk_config,
                           hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None,
-                          sender=sender))
+                          sender=sender,
+                          ui_cards=args.enable_ui_cards))
     except (OSError, ValueError):
         parser.exit(1, "The ACP transport closed.\n")

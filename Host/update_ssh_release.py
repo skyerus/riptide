@@ -22,7 +22,7 @@ HOST = Path(__file__).resolve().parent
 PAYLOAD = ("ssh_acp.py", "ssh_acp_mux.py", "riptide_acp_daemon.py", "hermes_screen.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
            "antigravity_call.py", "antigravity_call_media.py", "antigravity_handoff.py", "agent_usage.py", "purchase_approval.py",
            "attention_relay.py", "hermes_attention.py", "hermes_reply_feed.py", "hermes_pairing.py", "hermes_ssh_talk.py",
-           "agent_pairing_mcp.py", "agent_profile.py", "mcp_stdio.py", "mcp_http_bridge.py", "riptide_bridge_server.py",
+           "agent_pairing_mcp.py", "agent_profile.py", "riptide_ui_mcp.py", "mcp_stdio.py", "mcp_http_bridge.py", "riptide_bridge_server.py",
            "ssh_pairing_files.py", "hermes_chrome_profile.py",
            "hermes_gateway_talk.py", "hermes_codex_voice.py")
 RESOURCES = ("hermes-browser-handoff/SKILL.md", "antigravity-call-openssl.cnf")
@@ -152,6 +152,15 @@ def verify(argv, verify_talk=False):
         require(RENAME in names, "The staged agent profile tool is missing.")
         if SET_PHOTO not in names:
             print("Agent profile photos require Pillow in the paired Python interpreter.")
+    if "--enable-ui-cards" in prefix:
+        wrapper = next(Path(arg) for arg in prefix if Path(arg).name == "ssh_acp.py")
+        frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        result = subprocess.run([prefix[0], "-BE", str(wrapper.with_name("riptide_ui_mcp.py"))],
+                                input=json.dumps(frame) + "\n", text=True, capture_output=True, timeout=8)
+        require(result.returncode == 0, "The staged Riptide UI card tool could not start.")
+        tools = json.loads(result.stdout).get("result", {}).get("tools", [])
+        names = {tool.get("name") for tool in tools}
+        require("present_ui_card" in names, "The staged Riptide UI card tool is missing.")
     if "--hermes-groups" in argv:
         probe = {"jsonrpc": "2.0", "id": "verify-groups", "method": "groups.capabilities", "params": {}}
         groups = json.loads(run("riptide-hermes-groups", json.dumps(probe) + "\n"))
@@ -161,7 +170,8 @@ def verify(argv, verify_talk=False):
 
 def update(keys, fingerprint, releases, previous, revision, attention_socket=None, pairing_config=None,
            enable_hermes_groups=False, agent_profile_state=None, browser_mcp=None, previous_releases=None,
-           hermes_screen=None, codex_dictation_auth=None, hermes_talk_config=None, sender=None, clear_sender=False):
+           hermes_screen=None, codex_dictation_auth=None, hermes_talk_config=None, sender=None, clear_sender=False,
+           enable_ui_cards=False):
     require(not (sender is not None and clear_sender), "Cannot set and clear --sender in the same update.")
     directory = releases.lstat()
     require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.getuid() and not directory.st_mode & 0o022,
@@ -237,6 +247,8 @@ def update(keys, fingerprint, releases, previous, revision, attention_socket=Non
                 prefix[option + 1:option + 3] = [str(browser_python), str(browser_source)]
             else:
                 prefix.extend(["--hermes-browser-mcp", str(browser_python), str(browser_source)])
+        if enable_ui_cards and "--enable-ui-cards" not in prefix:
+            prefix.append("--enable-ui-cards")
         if clear_sender and "--sender" in prefix:
             index = prefix.index("--sender")
             require(prefix.count("--sender") == 1 and len(prefix) > index + 1,
@@ -282,6 +294,8 @@ def main():
                         help="Give Codex access to this pairing's existing Hermes Bot Screen Chrome.")
     parser.add_argument("--enable-hermes-groups", action="store_true",
                         help="Let this key access group chats on its paired Hermes gateway.")
+    parser.add_argument("--enable-ui-cards", action="store_true",
+                        help="Attach the generic Riptide interactive UI card MCP server to this key.")
     sender_group = parser.add_mutually_exclusive_group()
     sender_group.add_argument("--sender",
                               help="Bind or update the authenticated human sender name on this key.")
@@ -297,7 +311,7 @@ def main():
                args.attention_socket, args.pairing_config, args.enable_hermes_groups, args.agent_profile_state,
                args.hermes_browser_mcp, args.previous_releases_dir, args.hermes_screen,
                codex_dictation_auth=args.codex_dictation_auth, hermes_talk_config=args.hermes_talk_config,
-               sender=args.sender, clear_sender=args.clear_sender)
+               sender=args.sender, clear_sender=args.clear_sender, enable_ui_cards=args.enable_ui_cards)
     except subprocess.TimeoutExpired:
         parser.exit(1, "The staged SSH command timed out during verification.\n")
     except (OSError, ValueError) as error:
