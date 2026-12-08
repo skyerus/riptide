@@ -1315,10 +1315,15 @@ public final class AgentChatModel {
         }
         let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
         let fastResume = allowFastResume && historyCache != nil
+        let needsImmediateFullReply = chats[sessionID]?.notificationReply.map { !$0.complete } ?? false
         // Delay the provisional recent-history fetch briefly so fast daemon-cached resumes
-        // (<100ms) never emit a redundant `_riptide/session/recent` RPC to the gateway.
+        // (<100ms) never emit a redundant `_riptide/session/recent` RPC. When opened from a
+        // notification with only a truncated preview, fetch immediately so the daemon's <1ms
+        // SQLite recent-history fast path swaps in the full reply in the first RTT.
         let preview = fastResume ? Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            if !needsImmediateFullReply {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
             guard let self, !Task.isCancelled, self.client === client, chats[sessionID]?.loading == true else { return }
             guard let events = try? await client.recentHistory(sessionID: sessionID, cwd: cwd),
                   !Task.isCancelled, self.client === client, chats[sessionID]?.loading == true else { return }
