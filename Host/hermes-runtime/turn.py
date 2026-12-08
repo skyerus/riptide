@@ -96,6 +96,7 @@ def _context(agent, messages):
 
 BROWSER_SERVER_NAME = "riptide_hermes_browser"
 BROWSER_HANDOFF_CHOICE = "Browser handoff complete"
+PURCHASE_APPROVAL_PREFIX = "Approve purchase: "
 HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
 HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
 
@@ -199,28 +200,53 @@ class _PersistentBrowserHandoffBridge:
             raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
             req = json.loads(raw) if raw else {}
             req_tok = req.get("token") if isinstance(req, dict) else None
+            kind = req.get("kind") if isinstance(req, dict) else None
             reason = req.get("reason") if isinstance(req, dict) else None
             with self._lock:
                 clarify = self._clarify
                 touch = self._touch
-            if (callable(clarify) and isinstance(req_tok, str) and secrets.compare_digest(req_tok, self._token)
-                    and isinstance(reason, str) and 0 < len(reason.strip()) <= 120):
-                touch("antigravity acp: waiting for browser handoff")
-                try:
-                    reply = clarify([{
-                        "qid": "q0",
-                        "question": reason.strip(),
-                        "choices": [BROWSER_HANDOFF_CHOICE],
-                        "choices_offered": [BROWSER_HANDOFF_CHOICE],
-                        "multi_select": False,
-                    }])
-                finally:
-                    touch("antigravity acp: browser handoff resolved")
-                accepted = (
-                    isinstance(reply, dict)
-                    and reply.get("outcome") == "submitted"
-                    and (reply.get("answers") or {}).get("q0") == BROWSER_HANDOFF_CHOICE
-                )
+            if callable(clarify) and isinstance(req_tok, str) and secrets.compare_digest(req_tok, self._token):
+                if kind == "purchase_approval":
+                    mandate_id = req.get("mandate_id")
+                    summary = req.get("summary")
+                    if (isinstance(mandate_id, str) and mandate_id.startswith("pm_")
+                            and 11 <= len(mandate_id) <= 67
+                            and all(ch.isalnum() or ch in "_-" for ch in mandate_id)
+                            and isinstance(summary, str) and 0 < len(summary.strip()) <= 160):
+                        choice = f"{PURCHASE_APPROVAL_PREFIX}{mandate_id}"
+                        touch("antigravity acp: waiting for purchase approval")
+                        try:
+                            reply = clarify([{
+                                "qid": "q0",
+                                "question": summary.strip(),
+                                "choices": [choice],
+                                "choices_offered": [choice],
+                                "multi_select": False,
+                            }])
+                        finally:
+                            touch("antigravity acp: purchase approval resolved")
+                        accepted = (
+                            isinstance(reply, dict)
+                            and reply.get("outcome") == "submitted"
+                            and (reply.get("answers") or {}).get("q0") == choice
+                        )
+                elif isinstance(reason, str) and 0 < len(reason.strip()) <= 120:
+                    touch("antigravity acp: waiting for browser handoff")
+                    try:
+                        reply = clarify([{
+                            "qid": "q0",
+                            "question": reason.strip(),
+                            "choices": [BROWSER_HANDOFF_CHOICE],
+                            "choices_offered": [BROWSER_HANDOFF_CHOICE],
+                            "multi_select": False,
+                        }])
+                    finally:
+                        touch("antigravity acp: browser handoff resolved")
+                    accepted = (
+                        isinstance(reply, dict)
+                        and reply.get("outcome") == "submitted"
+                        and (reply.get("answers") or {}).get("q0") == BROWSER_HANDOFF_CHOICE
+                    )
         except Exception:
             accepted = False
         finally:

@@ -521,6 +521,70 @@ public actor ACPClient {
         }
     }
 
+    public func readPurchaseMandate(_ mandateID: String) async throws -> PurchaseMandate {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/purchase-approval"] == .integer(1) else {
+            throw PurchaseApprovalError.unavailable
+        }
+        let result: JSON
+        do {
+            result = try await call("_riptide/purchase/read", ["mandateId": .string(mandateID)])
+        } catch ACPError.methodUnavailable {
+            throw PurchaseApprovalError.unavailable
+        }
+        guard result["ok"] == .boolean(true),
+              let rawMandate = result["mandate"],
+              let mandate = PurchaseMandate(wire: rawMandate) else {
+            let reason = result["error"]?.string ?? "Could not load purchase approval details."
+            throw PurchaseApprovalError.rejected(reason)
+        }
+        return mandate
+    }
+
+    public func decidePurchaseMandate(
+        _ mandateID: String,
+        approve: Bool,
+        mandateSHA256: String? = nil,
+        signatureBase64: String? = nil,
+        publicKeyBase64: String? = nil,
+        deviceID: String? = nil,
+        authMethod: String? = nil,
+        note: String? = nil
+    ) async throws -> PurchaseApprovalDecisionResult {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/purchase-approval"] == .integer(1) else {
+            throw PurchaseApprovalError.unavailable
+        }
+        var params: [String: JSON] = [
+            "mandateId": .string(mandateID),
+            "decision": .string(approve ? "approve" : "decline"),
+        ]
+        if let mandateSHA256, !mandateSHA256.isEmpty { params["mandateSha256"] = .string(mandateSHA256) }
+        if let signatureBase64, !signatureBase64.isEmpty { params["signatureBase64"] = .string(signatureBase64) }
+        if let publicKeyBase64, !publicKeyBase64.isEmpty { params["publicKeyBase64"] = .string(publicKeyBase64) }
+        if let deviceID, !deviceID.isEmpty { params["deviceId"] = .string(deviceID) }
+        if let authMethod, !authMethod.isEmpty { params["authMethod"] = .string(authMethod) }
+        if let note, !note.isEmpty { params["note"] = .string(note) }
+
+        let result: JSON
+        do {
+            result = try await call("_riptide/purchase/decide", .object(params))
+        } catch ACPError.methodUnavailable {
+            throw PurchaseApprovalError.unavailable
+        }
+        guard result["ok"] == .boolean(true),
+              let status = result["status"]?.string else {
+            let reason = result["error"]?.string ?? "The host rejected this purchase decision."
+            throw PurchaseApprovalError.rejected(reason)
+        }
+        return PurchaseApprovalDecisionResult(
+            mandateID: result["mandateId"]?.string ?? mandateID,
+            mandateSHA256: result["mandateSha256"]?.string ?? (mandateSHA256 ?? ""),
+            verificationCode: result["verificationCode"]?.string ?? "",
+            status: status
+        )
+    }
+
     public func prompt(_ text: String, sessionID: String, attachments: [ChatAttachment] = []) async throws -> String {
         try await runPrompt(text, sessionID: sessionID, collectReply: false, attachments: attachments).reason
     }

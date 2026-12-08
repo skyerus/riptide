@@ -13,6 +13,9 @@ from websockets.exceptions import ConnectionClosed
 
 from agent_profile import PROFILE_UPDATE, connector as profile_connector, publish_changes, validate_state
 from agent_usage import USAGE_READ, UsageConfig, read_usage, validate_config as validate_usage_config
+from purchase_approval import (
+    PURCHASE_DECIDE, PURCHASE_READ, decide_purchase, default_config as default_purchase_config, read_purchase,
+)
 from ssh_acp import STAGE_ATTACHMENTS, advertise_host_capabilities, rpc_id, stage_attachments
 
 MAX_FRAME = 2 * 1024 * 1024
@@ -37,9 +40,11 @@ def rpc_packet(text):
 
 
 def bridge_server(port, token, command, dictation_auth=None, profile_state=None, profile_workspace=None,
-                  usage_config=None):
+                  usage_config=None, purchase_config=None):
     active = set()
     connector = profile_connector(profile_state, profile_workspace) if profile_state is not None else None
+    if purchase_config is None:
+        purchase_config = default_purchase_config()
 
     def authenticate(connection, request):
         if not ((request.path == "/acp" and command) or (request.path == DICTATION_PATH and dictation_auth)):
@@ -96,6 +101,30 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
                         await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
                                                      ensure_ascii=False, separators=(",", ":")))
                         continue
+                    if (method == PURCHASE_READ and purchase_config is not None and purchase_config.enabled
+                            and initialized.is_set() and rpc_id(packet.get("id"))):
+                        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                        result = await read_purchase(purchase_config, params.get("mandateId", ""))
+                        await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
+                                                     ensure_ascii=False, separators=(",", ":")))
+                        continue
+                    if (method == PURCHASE_DECIDE and purchase_config is not None and purchase_config.enabled
+                            and initialized.is_set() and rpc_id(packet.get("id"))):
+                        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                        result = await decide_purchase(
+                            purchase_config,
+                            mandate_id=params.get("mandateId", ""),
+                            decision=params.get("decision", ""),
+                            mandate_sha256=params.get("mandateSha256", ""),
+                            signature_b64=params.get("signatureBase64", ""),
+                            public_key_b64=params.get("publicKeyBase64", ""),
+                            device_id=params.get("deviceId", ""),
+                            auth_method=params.get("authMethod", "face_id_secure_enclave"),
+                            note=params.get("note", ""),
+                        )
+                        await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
+                                                     ensure_ascii=False, separators=(",", ":")))
+                        continue
                     if method == "initialize" and rpc_id(packet.get("id")):
                         initialize_id = packet["id"]
                     if connector and method in ("session/new", "session/load"):
@@ -112,7 +141,8 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
                         continue
                     if rpc_id(packet.get("id")) and packet["id"] == initialize_id and "method" not in packet:
                         if advertise_host_capabilities(packet, dictation_enabled=bool(dictation_auth),
-                                                       usage_enabled=bool(usage_config and usage_config.enabled)):
+                                                       usage_enabled=bool(usage_config and usage_config.enabled),
+                                                       purchase_enabled=bool(purchase_config and purchase_config.enabled)):
                             initialized.set()
                     await socket.send(json.dumps(packet, ensure_ascii=False, separators=(",", ":")))
 

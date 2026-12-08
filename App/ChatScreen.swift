@@ -734,7 +734,11 @@ struct ChatScreen: View {
                                 streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
                                     chat.transcript.latestAssistantEntryID == entry.id,
                                 imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
-                                openLink: { openURL($0) }, timestamp: entry.timestamp
+                                openLink: { openURL($0) },
+                                requestBuy: chat.loaded && !chat.working ? { item in
+                                    _ = model.submit(item.checkoutPrompt)
+                                } : nil,
+                                timestamp: entry.timestamp
                             )
                         case .tool(let activity):
                             CollapsibleWorkLogGroup(
@@ -849,7 +853,9 @@ struct ChatScreen: View {
 
     @ViewBuilder
     private func permissionCard(_ request: PermissionRequest) -> some View {
-        if let invitation = HermesPairingInvitation(request), let connector = pairingConnector(for: request.id) {
+        if let purchase = PurchaseApprovalInvitation(request) {
+            PurchaseApprovalCard(request: request, invitation: purchase, model: model)
+        } else if let invitation = HermesPairingInvitation(request), let connector = pairingConnector(for: request.id) {
             AgentPairingCard(
                 name: invitation.displayName,
                 connecting: connectingHermes == request.id,
