@@ -17,7 +17,8 @@ package.__path__ = [str(MODULES)]
 sys.modules[package.__name__] = package
 
 from riptide_execution_test import (
-    antigravity_media_recovery, antigravity_session, owner, transport as runtime_transport, turn as runtime_turn,
+    antigravity_generated_images, antigravity_media_recovery, antigravity_session,
+    owner, transport as runtime_transport, turn as runtime_turn,
 )
 from riptide_execution_test.transport import ACPFailure, ACPProcess, TurnOutput, approval_reply
 from riptide_execution_test.turn import _prompt_blocks
@@ -1904,6 +1905,250 @@ class PoisonedMediaRecoveryTests(unittest.TestCase):
                 self.assertEqual(skipped, {"profile": "sable-socials", "status": "skipped"})
             finally:
                 bridge.close()
+
+
+class AntigravityGeneratedImageTests(unittest.TestCase):
+    PNG_A = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + b"image-a"
+    JPEG_B = b"\xff\xd8\xff\xe0" + b"image-b"
+    WEBP_C = b"RIFF\x10\x00\x00\x00WEBP" + b"image-c"
+
+    def test_stages_markdown_embedded_brain_image_and_skips_discarded_drafts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile"
+            workspace = profile / "workspace"
+            workspace.mkdir(parents=True)
+            brain = root / ".riptide-antigravity" / "antigravity-cli" / "brain" / "conv-img-1"
+            brain.mkdir(parents=True)
+            draft = brain / "avatar_v1_100.jpg"
+            final = brain / "avatar_v2_200.jpg"
+            draft.write_bytes(self.PNG_A)
+            final.write_bytes(self.JPEG_B)
+            # Duplicate copy in workspace should deduplicate cleanly by SHA-256.
+            ws_copy = workspace / "avatar.jpg"
+            ws_copy.write_bytes(self.JPEG_B)
+
+            text = (
+                f"Here is your avatar:\n\n"
+                f"![Sable Socials avatar]({final})\n\n"
+                f"Also copied to ![Workspace copy](avatar.jpg)"
+            )
+            refs = antigravity_generated_images.collect_and_stage_turn_images(
+                text=text,
+                workspace=workspace,
+                brain_dir=brain,
+                before_brain_snapshot={},
+                profile_home=profile,
+            )
+            self.assertEqual(len(refs), 1)
+            staged = profile / "riptide-generated-images" / refs[0]
+            self.assertTrue(staged.is_file())
+            self.assertEqual(staged.read_bytes(), self.JPEG_B)
+
+    def test_falls_back_to_new_brain_images_and_ignores_prior_or_hidden_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile"
+            workspace = profile / "workspace"
+            workspace.mkdir(parents=True)
+            brain = root / ".riptide-antigravity" / "antigravity-cli" / "brain" / "conv-img-2"
+            (brain / ".user_uploaded").mkdir(parents=True)
+            old_img = brain / "old_100.png"
+            old_img.write_bytes(self.PNG_A)
+            before = antigravity_generated_images.snapshot_brain_images(brain)
+
+            # User upload inside hidden folder must never be staged.
+            (brain / ".user_uploaded" / "upload.jpg").write_bytes(self.JPEG_B)
+            # New generated image directly inside brain_dir should be staged.
+            new_img = brain / "fresh_200.webp"
+            new_img.write_bytes(self.WEBP_C)
+
+            refs = antigravity_generated_images.collect_and_stage_turn_images(
+                text="Done! Generated a fresh avatar for you.",
+                workspace=workspace,
+                brain_dir=brain,
+                before_brain_snapshot=before,
+                profile_home=profile,
+            )
+            self.assertEqual(len(refs), 1)
+            self.assertEqual((profile / "riptide-generated-images" / refs[0]).read_bytes(), self.WEBP_C)
+
+    def test_refuses_symlinks_outside_roots_and_hidden_brain_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile"
+            workspace = profile / "workspace"
+            workspace.mkdir(parents=True)
+            brain = root / ".riptide-antigravity" / "antigravity-cli" / "brain" / "conv-img-3"
+            (brain / ".user_uploaded").mkdir(parents=True)
+            outside = root / "outside.png"
+            outside.write_bytes(self.PNG_A)
+            symlink_escape = workspace / "leak.png"
+            symlink_escape.symlink_to(outside)
+            uploaded = brain / ".user_uploaded" / "user.png"
+            uploaded.write_bytes(self.JPEG_B)
+
+            text = (
+                f"![Outside]({outside})\n"
+                f"![Symlink]({symlink_escape})\n"
+                f"![Uploaded]({uploaded})\n"
+                f"![Web](https://example.com/pic.png)\n"
+            )
+            refs = antigravity_generated_images.collect_and_stage_turn_images(
+                text=text,
+                workspace=workspace,
+                brain_dir=brain,
+                before_brain_snapshot={},
+                profile_home=profile,
+            )
+            self.assertEqual(refs, [])
+
+    def test_run_selected_turn_stages_image_notifies_callback_and_keeps_resumable_binding(self):
+        import base64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile"
+            workspace = profile / "workspace"
+            workspace.mkdir(parents=True)
+            gemini_root = root / ".riptide-antigravity"
+            conv_id = "conv-img-turn-1"
+            brain = gemini_root / "antigravity-cli" / "brain" / conv_id
+            brain.mkdir(parents=True)
+            generated = brain / "sable_socials_avatar_v2_1796766731178.jpg"
+
+            state_meta = {}
+            store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+            published_images = []
+            persisted_rows = []
+            streamed = []
+
+            class ImageFakeACP:
+                def __init__(self, argv, ws, interrupted, update, approve, **kwargs):
+                    self.update = update
+                    self.session_id = conv_id
+                    self._alive = False
+
+                def start(self):
+                    self._alive = True
+                    return self
+
+                def is_alive(self):
+                    return self._alive
+
+                def set_idle(self, idle):
+                    pass
+
+                def rebind(self, *, interrupted, update, approve, activity=None, skip_permissions=None):
+                    self.update = update
+
+                def close(self):
+                    self._alive = False
+
+                def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                    if before_prompt:
+                        before_prompt()
+                    generated.write_bytes(AntigravityGeneratedImageTests.JPEG_B)
+                    self.update({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": f"Here is your avatar.\n\n![Sable Socials avatar]({generated})",
+                        },
+                    })
+                    return "end_turn"
+
+            staged_by_hermes = {}
+
+            def fake_stage_image(item, codex_home):
+                self.assertIsNone(codex_home)
+                raw = base64.b64decode(item["result"], validate=True)
+                ref = "11111111-2222-3333-4444-555555555555"
+                staged_by_hermes[ref] = raw
+                return ref
+
+            fake_codex = SimpleNamespace(
+                _close_codex_session=lambda _: None,
+                _consume_user_interrupt=lambda _: (False, None),
+                _persist_projected_messages=lambda _a, turn, msgs: (persisted_rows.extend(turn.projected_messages), msgs.extend(turn.projected_messages), True)[-1],
+                _stored_codex_thread_id=lambda _: None,
+                _store_codex_thread_id=lambda *_: None,
+                _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+                _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+                _codex_developer_instructions=lambda _: "",
+            )
+            fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+            fake_gen_mod = SimpleNamespace(stage_image=fake_stage_image)
+            agent = SimpleNamespace(
+                _interrupt_requested=False,
+                _fire_stream_delta=streamed.append,
+                codex_generated_image_callback=published_images.append,
+                _session_db=object(),
+            )
+            messages = [{"role": "user", "content": "Generate an avatar"}]
+            state = SimpleNamespace(turn_id="t-img", user_message="Generate an avatar", messages=messages)
+            argv = ("/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "/usr/bin/agy", "acp", "--sandbox", "--gemini-dir", str(gemini_root))
+            token = owner.CURRENT.set((str(workspace), {
+                "argv": argv,
+                "settings": {},
+                "session_store": store,
+                "hermes_session_id": "hermes-img-1",
+                "profile_home": str(profile),
+            }))
+            try:
+                runtime_turn._ACP_POOL.close_all()
+                with patch.object(runtime_turn, "ACPProcess", ImageFakeACP), \
+                     patch.dict(sys.modules, {
+                         "agent.codex_runtime": fake_codex,
+                         "agent.codex_runtime_history_seed": fake_seed,
+                         "agent.riptide_generated_image": fake_gen_mod,
+                     }):
+                    result = runtime_turn.run_selected_turn(agent, state)
+            finally:
+                runtime_turn._ACP_POOL.close_all()
+                owner.CURRENT.reset(token)
+
+            self.assertTrue(result["completed"])
+            self.assertEqual(published_images, ["11111111-2222-3333-4444-555555555555"])
+            self.assertEqual(staged_by_hermes["11111111-2222-3333-4444-555555555555"], self.JPEG_B)
+            image_rows = [
+                r for r in persisted_rows
+                if (r.get("display_metadata") or {}).get(antigravity_generated_images.GENERATED_IMAGE)
+            ]
+            self.assertEqual(len(image_rows), 1)
+            self.assertEqual(
+                image_rows[0]["display_metadata"][antigravity_generated_images.GENERATED_IMAGE],
+                "11111111-2222-3333-4444-555555555555",
+            )
+            # Resumable conversation binding matches persisted messages on the next turn.
+            binding = antigravity_session.read_binding(store, "hermes-img-1")
+            next_prior = antigravity_session.prior_turns_before_user(
+                [*messages, {"role": "user", "content": "looks great"}],
+                "looks great",
+            )
+            self.assertEqual(
+                antigravity_session.resumable_conversation(binding, str(workspace), next_prior),
+                conv_id,
+            )
+
+    def test_turn_output_captures_inline_acp_image_block(self):
+        import base64
+
+        out = TurnOutput(lambda _: None, lambda *_: None, lambda *_: None, "t-inline")
+        encoded = base64.b64encode(self.PNG_A).decode("ascii")
+        out.update({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "image", "mimeType": "image/png", "data": encoded},
+        })
+        self.assertEqual(out.inline_images, [encoded])
+        staged = []
+        refs = antigravity_generated_images.collect_and_stage_turn_images(
+            text="",
+            inline_images=out.inline_images,
+            stager=lambda raw: (staged.append(raw), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")[-1],
+        )
+        self.assertEqual(refs, ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
+        self.assertEqual(staged, [self.PNG_A])
 
 
 if __name__ == "__main__":
