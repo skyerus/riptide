@@ -266,15 +266,6 @@ struct ChatScreen: View {
                 .accessibilityIdentifier("chat-heading")
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if workspace.canOpenTerminal(for: chatKey.workspace) {
-                    Button("Open terminal", systemImage: "terminal") {
-                        showModelPicker = false
-                        composerFocused = false
-                        workspace.openTerminal(for: chatKey.workspace, chat: chatKey)
-                    }
-                    .labelStyle(.iconOnly)
-                    .accessibilityIdentifier("chat-open-terminal")
-                }
                 Button("New thread", systemImage: "square.and.pencil") {
                     showModelPicker = false
                     composerFocused = false

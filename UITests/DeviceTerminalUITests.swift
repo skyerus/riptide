@@ -44,18 +44,23 @@ final class DeviceTerminalUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("01-agents-terminal-button.png", app: app)
 
-        // 2. Open Hermes chat and verify Terminal button in thread toolbar
+        // 2. Open Hermes chat and verify terminal lives in the ellipsis menu (keeping header clean for Call)
         let hermesCard = app.buttons["sidebar-agent-hermes"]
         XCTAssertTrue(hermesCard.waitForExistence(timeout: 8), app.debugDescription)
         hermesCard.tap()
 
-        let chatTerminalBtn = app.buttons["chat-open-terminal"]
-        XCTAssertTrue(chatTerminalBtn.waitForExistence(timeout: 8), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.5)
-        saveScreenshot("02-chat-with-terminal-button.png", app: app)
+        let chatActionsBtn = app.buttons["chat-actions"]
+        XCTAssertTrue(chatActionsBtn.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.buttons["chat-open-terminal"].exists)
+        chatActionsBtn.tap()
 
-        // 3. Tap Terminal button -> open GhosttyVt terminal screen with keyboard + T3 accessory bar
-        chatTerminalBtn.tap()
+        let menuTerminalBtn = app.buttons["chat-menu-open-terminal"]
+        XCTAssertTrue(menuTerminalBtn.waitForExistence(timeout: 5), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        saveScreenshot("02-chat-ellipsis-menu-terminal.png", app: app)
+
+        // 3. Tap Open terminal from ellipsis menu -> open GhosttyVt terminal screen with keyboard + T3 accessory bar
+        menuTerminalBtn.tap()
         let terminalHeader = app.descendants(matching: .any).matching(identifier: "terminal-header-title").firstMatch
         XCTAssertTrue(terminalHeader.waitForExistence(timeout: 8), app.debugDescription)
         let optionsBtn = app.buttons["terminal-options-menu"]
@@ -91,7 +96,7 @@ final class DeviceTerminalUITests: XCTestCase {
 
         attachBtn.tap()
         // Dismisses terminal and returns to chat with attached terminal output in composer
-        XCTAssertTrue(chatTerminalBtn.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(chatActionsBtn.waitForExistence(timeout: 8), app.debugDescription)
         Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("06-chat-with-attached-output.png", app: app)
     }
