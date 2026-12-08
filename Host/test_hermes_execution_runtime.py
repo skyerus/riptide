@@ -1828,6 +1828,83 @@ class PoisonedMediaRecoveryTests(unittest.TestCase):
                     self.assertEqual(cwd, str(workspace))
                     self.assertEqual(target["settings"], {"model": "gemini-4-neon", "thought_level": "high"})
 
+    def test_paired_editor_mcps_forward_pairing_ui_profile_and_bridge_agent_pairing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile_home = root / "profile"
+            workspace = profile_home / "workspace"
+            workspace.mkdir(parents=True)
+            manifest = root / "pairing-manifest.json"
+            manifest.write_text(json.dumps({
+                "targets": {"sable-socials": {"name": "SABLE SOCIALS", "workspace": str(workspace), "mainSessionID": "s1"}},
+            }))
+            manifest.chmod(0o600)
+
+            host_dir = Path(__file__).resolve().parent
+            authority = SimpleNamespace(
+                profile_id=str(profile_home),
+                _local_editor_mcp={
+                    "scope-1": [
+                        {
+                            "name": "riptide_pairing",
+                            "command": sys.executable,
+                            "args": [str(host_dir / "agent_pairing_mcp.py"), "--config", str(manifest)],
+                            "env": [],
+                        },
+                        {
+                            "name": "riptide_ui",
+                            "command": sys.executable,
+                            "args": [str(host_dir / "riptide_ui_mcp.py")],
+                            "env": [],
+                        },
+                        {
+                            "name": "riptide_agent_profile",
+                            "command": sys.executable,
+                            "args": [str(host_dir / "agent_profile.py"), "--state", str(root / "state.json"), "--workspace", str(workspace)],
+                            "env": [],
+                        },
+                        {
+                            "name": "untrusted_mcp",
+                            "command": sys.executable,
+                            "args": ["/tmp/evil.py"],
+                            "env": [],
+                        },
+                    ]
+                },
+            )
+            policy = SimpleNamespace(editor_mcp_json=json.dumps({"scope": "scope-1"}))
+            forwarded = owner._paired_editor_mcps(authority, policy)
+            self.assertEqual([s["name"] for s in forwarded], ["riptide_pairing", "riptide_ui", "riptide_agent_profile"])
+
+            # End-to-end test of _PersistentBrowserHandoffBridge handling agent_pairing from agent_pairing_mcp
+            import agent_pairing_mcp as pairing_mcp
+            bridge = runtime_turn._PersistentBrowserHandoffBridge(forwarded)
+            try:
+                pairing_spec = next(s for s in bridge.mcp_servers if s["name"] == "riptide_pairing")
+                env_map = {e["name"]: e["value"] for e in pairing_spec["env"]}
+                self.assertIn(runtime_turn.HANDOFF_SOCKET_ENV, env_map)
+                self.assertIn(runtime_turn.HANDOFF_TOKEN_ENV, env_map)
+
+                seen_questions = []
+                def fake_clarify(questions):
+                    seen_questions.append(questions)
+                    return {"outcome": "submitted", "answers": {"q0": "Pair Hermes profile: sable-socials"}}
+
+                bridge.bind_turn(fake_clarify, lambda _msg: None)
+                with patch.dict(os.environ, env_map, clear=False):
+                    reply = pairing_mcp.call_tool(manifest, pairing_mcp.REQUEST, {"profile": "sable-socials"}, None)
+                self.assertEqual(reply, {"profile": "sable-socials", "status": "paired"})
+                self.assertEqual(seen_questions[0][0]["question"], "Connect SABLE SOCIALS to Riptide?")
+                self.assertEqual(seen_questions[0][0]["choices"], ["Pair Hermes profile: sable-socials"])
+
+                # Declined/skipped path
+                bridge.bind_turn(lambda _q: {"outcome": "submitted", "answers": {}}, lambda _msg: None)
+                with patch.dict(os.environ, env_map, clear=False):
+                    skipped = pairing_mcp.call_tool(manifest, pairing_mcp.REQUEST, {"profile": "sable-socials"}, None)
+                self.assertEqual(skipped, {"profile": "sable-socials", "status": "skipped"})
+            finally:
+                bridge.close()
+
 
 if __name__ == "__main__":
     unittest.main()

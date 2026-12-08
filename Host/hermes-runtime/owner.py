@@ -212,44 +212,83 @@ async def runtime_config(connection, ref, params, write):
     return {"key": CONFIG_ID, "value": current, "options": OPTIONS if target else {CODEX: OPTIONS[CODEX]}}
 
 
-def _paired_browser_mcp(authority, policy):
-    """Extract the paired Riptide Chrome MCP connector from this session's admitted editor manifest."""
+def _paired_editor_mcps(authority, policy):
+    """Extract trusted Riptide editor MCP connectors from this session's admitted editor manifest."""
     raw = getattr(policy, "editor_mcp_json", None)
     if not raw or not isinstance(raw, str):
-        return None
+        return []
     try:
         data = json.loads(raw)
     except (TypeError, ValueError):
-        return None
+        return []
     scope = data.get("scope") if isinstance(data, dict) else None
     servers = (getattr(authority, "_local_editor_mcp", None) or {}).get(scope)
     if not isinstance(servers, list):
-        return None
+        return []
     profile = str(getattr(authority, "profile_id", "") or "")
+    forwarded = []
+    seen = set()
     for spec in servers:
         if not isinstance(spec, dict) or spec.get("type", "stdio") != "stdio":
             continue
-        if spec.get("name") != "riptide_hermes_browser":
+        name = spec.get("name")
+        if not isinstance(name, str) or name in seen:
             continue
         command = spec.get("command")
         args = spec.get("args")
         if not isinstance(command, str) or not Path(command).is_absolute() or not isinstance(args, list):
             continue
-        if (len(args) not in (5, 6)
-                or not all(isinstance(item, str) for item in args)
-                or Path(args[0]).name != "hermes_browser_mcp.py"
-                or args[1] != "--hermes-source" or args[3] != "--profile"
-                or not all(Path(path).is_absolute() for path in (args[0], args[2], args[4]))):
+        if not all(isinstance(item, str) for item in args):
             continue
-        if len(args) == 6 and args[5] != "--signet-reviewed-input":
-            continue
-        if profile and args[4] != profile:
-            continue
-        out_args = list(args)
-        if len(out_args) == 5 and profile_has_signet(Path(args[4])):
-            out_args.append("--signet-reviewed-input")
         env = list(spec.get("env") or []) if isinstance(spec.get("env"), list) else []
-        return {"name": "riptide_hermes_browser", "command": command, "args": out_args, "env": env}
+
+        if name == "riptide_hermes_browser":
+            if (len(args) not in (5, 6)
+                    or Path(args[0]).name != "hermes_browser_mcp.py"
+                    or args[1] != "--hermes-source" or args[3] != "--profile"
+                    or not all(Path(path).is_absolute() for path in (args[0], args[2], args[4]))):
+                continue
+            if len(args) == 6 and args[5] != "--signet-reviewed-input":
+                continue
+            if profile and args[4] != profile:
+                continue
+            out_args = list(args)
+            if len(out_args) == 5 and profile_has_signet(Path(args[4])):
+                out_args.append("--signet-reviewed-input")
+            forwarded.append({"name": name, "command": command, "args": out_args, "env": env})
+            seen.add(name)
+        elif name == "riptide_pairing":
+            if (len(args) != 3
+                    or Path(args[0]).name != "agent_pairing_mcp.py"
+                    or args[1] != "--config"
+                    or not all(Path(path).is_absolute() for path in (args[0], args[2]))):
+                continue
+            forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
+            seen.add(name)
+        elif name == "riptide_ui":
+            script_args = args[1:] if len(args) == 2 and args[0] == "-B" else args
+            if (len(script_args) != 1
+                    or Path(script_args[0]).name != "riptide_ui_mcp.py"
+                    or not Path(script_args[0]).is_absolute()):
+                continue
+            forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
+            seen.add(name)
+        elif name == "riptide_agent_profile":
+            if (len(args) != 5
+                    or Path(args[0]).name != "agent_profile.py"
+                    or args[1] != "--state" or args[3] != "--workspace"
+                    or not all(Path(path).is_absolute() for path in (args[0], args[2], args[4]))):
+                continue
+            forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
+            seen.add(name)
+    return forwarded
+
+
+def _paired_browser_mcp(authority, policy):
+    """Extract the paired Riptide Chrome MCP connector from this session's admitted editor manifest."""
+    for spec in _paired_editor_mcps(authority, policy):
+        if spec.get("name") == "riptide_hermes_browser":
+            return spec
     return None
 
 
@@ -279,13 +318,14 @@ def execution_scope(approval_owner, workspace):
                                 if not (isinstance(s, dict) and s.get("name") in profile_names)
                             ]
                             servers.extend(profile_servers)
-                    browser_mcp = _paired_browser_mcp(authority, policy)
-                    if browser_mcp is not None:
+                    editor_mcps = _paired_editor_mcps(authority, policy)
+                    if editor_mcps:
+                        editor_names = {s["name"] for s in editor_mcps}
                         servers = [
                             s for s in servers
-                            if not (isinstance(s, dict) and s.get("name") == "riptide_hermes_browser")
+                            if not (isinstance(s, dict) and s.get("name") in editor_names)
                         ]
-                        servers.append(browser_mcp)
+                        servers.extend(editor_mcps)
                     if servers:
                         config = {**config, "mcp_servers": servers}
             selection = (

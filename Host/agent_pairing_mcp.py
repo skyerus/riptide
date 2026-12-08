@@ -3,7 +3,9 @@
 import argparse
 import json
 from functools import partial
+import os
 from pathlib import Path
+import socket
 import sys
 
 from hermes_chrome_profile import PROFILE
@@ -13,6 +15,9 @@ from mcp_stdio import MCPServer
 SERVER = "riptide_pairing"
 LIST = "list_pairable_agents"
 REQUEST = "request_agent_pairing"
+HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
+HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
+PAIRING_BRIDGE_TIMEOUT = 300
 TOOLS = [
     {
         "name": LIST,
@@ -54,8 +59,51 @@ def pairing_form(profile, name):
     }
 
 
+def ask_pairing_via_socket(socket_path, token, profile, name, *, timeout=PAIRING_BRIDGE_TIMEOUT):
+    payload = json.dumps(
+        {
+            "token": token,
+            "kind": "agent_pairing",
+            "profile": profile,
+            "name": name,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8") + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(socket_path)
+            conn.sendall(payload)
+            chunks = []
+            received = 0
+            while received < 4096:
+                chunk = conn.recv(4096 - received)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+                if b"\n" in chunk:
+                    break
+        line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            return "cancelled"
+        reply = json.loads(line)
+        if not isinstance(reply, dict):
+            return "cancelled"
+        if reply.get("accepted") is True:
+            return "paired"
+        status = reply.get("status")
+        return status if status in ("paired", "skipped", "cancelled") else "cancelled"
+    except (OSError, ValueError):
+        return "cancelled"
+
+
 def call_tool(config, name, arguments, elicit):
-    if name == REQUEST and elicit is None:
+    sock_path = os.environ.get(HANDOFF_SOCKET_ENV, "").strip()
+    token = os.environ.get(HANDOFF_TOKEN_ENV, "").strip()
+    has_socket_bridge = bool(sock_path and token)
+    if name == REQUEST and elicit is None and not has_socket_bridge:
         return {"error": "This chat does not support pairing approval."}
     try:
         configured = targets(config)
@@ -68,6 +116,12 @@ def call_tool(config, name, arguments, elicit):
     profile = arguments["profile"]
     if not isinstance(profile, str) or profile not in configured:
         return {"error": "Choose a profile from the agents available to this Riptide connection."}
+    # Prefer the explicit Riptide handoff socket when injected (e.g. Antigravity ACP 1.5.26+,
+    # which advertises MCP elicitation capabilities during initialize but rejects elicitation/create
+    # in headless ACP mode).
+    if has_socket_bridge:
+        status = ask_pairing_via_socket(sock_path, token, profile, configured[profile])
+        return {"profile": profile, "status": status}
     form = pairing_form(profile, configured[profile])
     answer = elicit(form) or {}
     content = answer.get("content")

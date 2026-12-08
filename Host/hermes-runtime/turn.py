@@ -7,6 +7,7 @@ from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -101,8 +102,12 @@ def _context(agent, messages):
 
 
 BROWSER_SERVER_NAME = "riptide_hermes_browser"
+PAIRING_SERVER_NAME = "riptide_pairing"
+BRIDGED_HANDOFF_SERVERS = (BROWSER_SERVER_NAME, PAIRING_SERVER_NAME)
 BROWSER_HANDOFF_CHOICE = "Browser handoff complete"
 PURCHASE_APPROVAL_PREFIX = "Approve purchase: "
+PAIRING_CHOICE_PREFIX = "Pair Hermes profile: "
+PAIRING_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
 HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
 
@@ -139,8 +144,11 @@ class _PersistentBrowserHandoffBridge:
         self._thread = None
         self.mcp_servers = list(mcp_servers or ())
 
-        has_browser = any(isinstance(s, dict) and s.get("name") == BROWSER_SERVER_NAME for s in self.mcp_servers)
-        if not has_browser:
+        has_bridged = any(
+            isinstance(s, dict) and s.get("name") in BRIDGED_HANDOFF_SERVERS
+            for s in self.mcp_servers
+        )
+        if not has_bridged:
             return
 
         base_tmp = "/tmp" if Path("/tmp").is_dir() else None
@@ -167,7 +175,7 @@ class _PersistentBrowserHandoffBridge:
 
         enriched = []
         for server in self.mcp_servers:
-            if isinstance(server, dict) and server.get("name") == BROWSER_SERVER_NAME:
+            if isinstance(server, dict) and server.get("name") in BRIDGED_HANDOFF_SERVERS:
                 env_list = [
                     item for item in (server.get("env") or [])
                     if not (isinstance(item, dict) and item.get("name") in {HANDOFF_SOCKET_ENV, HANDOFF_TOKEN_ENV})
@@ -191,6 +199,7 @@ class _PersistentBrowserHandoffBridge:
 
     def _handle_conn(self, conn):
         accepted = False
+        response_payload = None
         try:
             conn.settimeout(5.0)
             chunks = []
@@ -212,7 +221,33 @@ class _PersistentBrowserHandoffBridge:
                 clarify = self._clarify
                 touch = self._touch
             if callable(clarify) and isinstance(req_tok, str) and secrets.compare_digest(req_tok, self._token):
-                if kind == "purchase_approval":
+                if kind == "agent_pairing":
+                    profile = req.get("profile")
+                    name = req.get("name")
+                    status = "cancelled"
+                    if (isinstance(profile, str) and PAIRING_PROFILE_RE.fullmatch(profile)
+                            and isinstance(name, str) and 0 < len(name.strip()) <= 80):
+                        choice = f"{PAIRING_CHOICE_PREFIX}{profile}"
+                        touch("antigravity acp: waiting for agent pairing")
+                        try:
+                            reply = clarify([{
+                                "qid": "q0",
+                                "question": f"Connect {name.strip()} to Riptide?",
+                                "choices": [choice],
+                                "choices_offered": [choice],
+                                "multi_select": False,
+                            }])
+                        finally:
+                            touch("antigravity acp: agent pairing resolved")
+                        if isinstance(reply, dict):
+                            outcome = reply.get("outcome")
+                            if outcome == "submitted" and (reply.get("answers") or {}).get("q0") == choice:
+                                accepted = True
+                                status = "paired"
+                            elif outcome in ("submitted", "declined", "rejected"):
+                                status = "skipped"
+                    response_payload = {"accepted": accepted, "status": status}
+                elif kind == "purchase_approval":
                     mandate_id = req.get("mandate_id")
                     summary = req.get("summary")
                     if (isinstance(mandate_id, str) and mandate_id.startswith("pm_")
@@ -257,7 +292,8 @@ class _PersistentBrowserHandoffBridge:
             accepted = False
         finally:
             with suppress(OSError):
-                conn.sendall((json.dumps({"accepted": accepted}) + "\n").encode("utf-8"))
+                out = response_payload if response_payload is not None else {"accepted": accepted}
+                conn.sendall((json.dumps(out) + "\n").encode("utf-8"))
             with suppress(OSError):
                 conn.close()
 
@@ -288,10 +324,13 @@ class _PersistentBrowserHandoffBridge:
 
 @contextmanager
 def _browser_handoff_bridge(agent, mcp_servers, touch):
-    """Bridge chrome_handoff from Antigravity's browser MCP to Hermes's turn-bound clarify UI."""
+    """Bridge chrome_handoff, purchase_approval, and agent_pairing MCP prompts to Hermes's turn-bound clarify UI."""
     clarify = getattr(agent, "clarify_callback", None)
-    has_browser = any(isinstance(s, dict) and s.get("name") == BROWSER_SERVER_NAME for s in (mcp_servers or ()))
-    if not has_browser or not callable(clarify):
+    has_bridged = any(
+        isinstance(s, dict) and s.get("name") in BRIDGED_HANDOFF_SERVERS
+        for s in (mcp_servers or ())
+    )
+    if not has_bridged or not callable(clarify):
         yield mcp_servers
         return
     bridge = _PersistentBrowserHandoffBridge(mcp_servers)
