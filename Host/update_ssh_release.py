@@ -103,7 +103,8 @@ def verify(argv, verify_talk=False):
                                 input=json.dumps(frame) + "\n", text=True, capture_output=True, timeout=12)
         require(result.returncode == 0, "The staged Chrome connector could not start.")
         tools = json.loads(result.stdout).get("result", {}).get("tools", [])
-        require({"computer_use", "chrome_input", "chrome_handoff", "cua_observe", "cua_browser", "cua_desktop"} <= {tool.get("name") for tool in tools},
+        tool_names = {tool.get("name") for tool in tools}
+        require({"chrome_handoff", "cua_observe", "cua_browser", "cua_desktop"} <= tool_names,
                 "The staged Chrome connector is missing required tools.")
     if "--pairing-config" in argv:
         prefix = argv[:argv.index("--")]

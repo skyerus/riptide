@@ -1,0 +1,201 @@
+diff --git a/acp_adapter/gateway_reply.py b/acp_adapter/gateway_reply.py
+index 0000001..0000002 100644
+--- a/acp_adapter/gateway_reply.py
++++ b/acp_adapter/gateway_reply.py
+@@ -23,6 +23,8 @@ class GatewayReplyMixin:
+         # In-process turns publish ``tool_name``; managed workers publish ``name``.
+         tool_name = payload.get("tool_name") or payload.get("name") or "tool"
+         call_id = payload["tool_call_id"]
++        if snapshot := self._snapshots.get(sid):
++            snapshot.setdefault("_live_tool_ids", set()).add(call_id)
+         if kind == "tool.start":
+             # Deltas before a tool call are commentary the final reply does not repeat: close
+             # that segment so ``message.complete`` measures only the final's own stream, and end
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index 0000001..0000002 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -628,6 +628,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                     await self._conn.ext_notification("riptide/session/history", {
+                         "sessionId": held_id, "update": _riptide_history_update(update)})
+                 history = {"riptide_history": {"checkpoint": checkpoint, "reuseHistory": reuse}}
++            await self._restore_tool_progress(session_id, held_id, snapshot)
+             await self._restore_assistant_progress(session_id, held_id, snapshot)
+             last_message = next((m for m in reversed(live) if m.get("role") in {"user", "assistant"}), {})
+             if (last_message.get("display_kind") == "failed_turn"
+@@ -640,6 +641,37 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         await self._request_live_reasoning(client, session_id)
+         return {**await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id), **history}
+ 
++    async def _restore_tool_progress(self, sid, editor_id, snapshot):
++        items = snapshot.get("tool_progress")
++        if not items or not self._conn or self._snapshots.get(sid) is not snapshot:
++            return
++        generation = snapshot.get("execution_generation")
++        active = self._riptide_turns.get(sid)
++        if not active or not any(row["admission_id"] == active and row["status"] == "started"
++                                 and row.get("execution_generation") == generation
++                                 for row in snapshot.get("pending", [])):
++            return
++        from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
++        live_ids = snapshot.get("_live_tool_ids") or ()
++        for item in items:
++            if not isinstance(item, dict):
++                continue
++            call_id = str(item.get("id") or "")
++            if not call_id or call_id in live_ids:
++                continue
++            name = str(item.get("name") or "tool")
++            args = coerce_tool_args(item.get("args"))
++            status = item.get("status")
++            await self._conn.session_update(session_id=editor_id, update=build_tool_start(call_id, name, args))
++            if status == "in_progress":
++                self._tool_args[(sid, call_id)] = (name, args, active)
++            else:
++                is_error = status == "failed" or item.get("is_error") is True
++                await self._conn.session_update(
++                    session_id=editor_id,
++                    update=build_tool_complete(call_id, name, result=None, function_args=args, is_error=is_error),
++                )
++
+     async def _restore_assistant_progress(self, sid, editor_id, snapshot):
+         progress = snapshot.get("assistant_progress")
+         if (not self._assistant_progress or not progress or self._snapshots.get(sid) is not snapshot
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index 0000001..0000002 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -418,7 +418,8 @@ class SessionAuthority:
+                                         transcript_target=target,
+                                         context_compaction=live.event_stream.compaction_for(active_generation),
+                                         assistant_progress=live.event_stream.assistant_progress_for(active_generation),
+-                                        turn_started_at=live.event_stream.turn_started_at_for(active_generation))
++                                        turn_started_at=live.event_stream.turn_started_at_for(active_generation),
++                                        tool_progress=tuple(live.event_stream.tool_progress_for(active_generation)))
+         from gateway.session_viewer_close import cancel_persisted_close
+         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
+         from gateway.session_deferred_pick import reask_on_attach
+diff --git a/gateway/session_contract.py b/gateway/session_contract.py
+index 0000001..0000002 100644
+--- a/gateway/session_contract.py
++++ b/gateway/session_contract.py
+@@ -85,6 +85,7 @@ class SubscriptionSnapshot:
+     context_compaction: JsonObject | None = None
+     assistant_progress: JsonObject | None = None
+     turn_started_at: float | None = None
++    tool_progress: tuple[JsonObject, ...] = ()
+ 
+ 
+ class SessionAuthority(Protocol):
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index 0000001..0000002 100644
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -781,6 +781,7 @@ class AuthorityConnection:
+                 'context_compaction': snapshot.context_compaction,
+                 **({'assistant_progress': snapshot.assistant_progress} if snapshot.assistant_progress else {}),
+                 **({'turn_started_at': snapshot.turn_started_at} if snapshot.turn_started_at is not None else {}),
++                **({'tool_progress': list(snapshot.tool_progress)} if snapshot.tool_progress else {}),
+                 'pending_connection': pending_connection(self.authority, ref.session_id),
+                 # Still-waiting server→client requests: the event ring cannot say "still open".
+                 'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
+diff --git a/gateway/session_events.py b/gateway/session_events.py
+index 0000001..0000002 100644
+--- a/gateway/session_events.py
++++ b/gateway/session_events.py
+@@ -37,14 +37,51 @@ class SessionEvents:
+     def note_progress(self, generation, event_type, payload):
+         """Record one execution frame (the caller holds ``lock`` and passed the generation fence)."""
+         progress = self._progress
+         if progress is None or progress['generation'] != generation:
+-            progress = self._progress = {'generation': generation, 'tools': {}}
++            progress = self._progress = {'generation': generation, 'tools': {}, 'tool_history': []}
+         payload = payload if isinstance(payload, dict) else {}
+-        tool_id = str(payload.get('tool_id') or '')
++        tool_id = str(payload.get('tool_call_id') or payload.get('tool_id') or '')
++        tool_name = str(payload.get('tool_name') or payload.get('name') or '') or 'tool'
++        history = progress.setdefault('tool_history', [])
+         if event_type == 'tool.start':
+-            progress['tools'][tool_id] = str(payload.get('name') or '') or 'tool'
++            progress['tools'][tool_id] = tool_name
++            if tool_id:
++                raw_args = payload.get('args')
++                compact_args = {}
++                if isinstance(raw_args, dict):
++                    for key, value in list(raw_args.items())[:6]:
++                        if isinstance(value, str):
++                            compact_args[str(key)] = value[:160]
++                        elif isinstance(value, (int, float, bool)) or value is None:
++                            compact_args[str(key)] = value
++                existing = next((row for row in history if row['id'] == tool_id), None)
++                if existing is not None:
++                    existing.update(name=tool_name, args=compact_args, status='in_progress', is_error=False)
++                else:
++                    history.append({
++                        'id': tool_id, 'name': tool_name, 'status': 'in_progress',
++                        'args': compact_args, 'is_error': False,
++                    })
++                    if len(history) > 64:
++                        done_idx = next((i for i, row in enumerate(history) if row['status'] != 'in_progress'), 0)
++                        history.pop(done_idx)
+         elif event_type == 'tool.complete':
+             progress['tools'].pop(tool_id, None)
++            if tool_id:
++                is_error = payload.get('is_error') is True
++                status = 'failed' if is_error else 'completed'
++                existing = next((row for row in history if row['id'] == tool_id), None)
++                if existing is not None:
++                    existing['status'] = status
++                    existing['is_error'] = is_error
++                else:
++                    history.append({
++                        'id': tool_id, 'name': tool_name, 'status': status,
++                        'args': {}, 'is_error': is_error,
++                    })
++                    if len(history) > 64:
++                        done_idx = next((i for i, row in enumerate(history) if row['status'] != 'in_progress'), 0)
++                        history.pop(done_idx)
+         elif event_type == 'context.compaction':
+             if payload.get('running'):
+                 progress['context_compaction'] = payload
+@@ -63,6 +97,13 @@ class SessionEvents:
+                 return None
+             return progress.get('assistant_progress')
+ 
++    def tool_progress_for(self, generation):
++        with self.lock:
++            progress = self._progress
++            if progress is None or progress['generation'] != generation:
++                return []
++            return [dict(item) for item in progress.get('tool_history') or ()]
++
+     def compaction_for(self, generation):
+         with self.lock:
+             progress = self._progress
+diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
+index 0000001..0000002 100644
+--- a/tui_gateway/contracts/canonical_sessions.py
++++ b/tui_gateway/contracts/canonical_sessions.py
+@@ -154,6 +154,14 @@ class CanonicalAssistantProgress(Result):
+     text: str
+ 
+ 
++class CanonicalToolProgress(Result):
++    id: str
++    name: str
++    status: Literal['in_progress', 'completed', 'failed']
++    args: dict[str, JsonValue] = {}
++    is_error: bool = False
++
++
+ class CanonicalSnapshot(Result):
+     session_id: str
+     stored_session_id: str
+@@ -177,6 +185,7 @@ class CanonicalSnapshot(Result):
+     context_compaction: CanonicalContextCompaction | None = None
+     assistant_progress: CanonicalAssistantProgress | None = None
+     turn_started_at: float | None = None
++    tool_progress: list[CanonicalToolProgress] | None = None
+     # The open ``manage_connections`` card, so a resume restores it while the tool waits.
+     pending_connection: ConnectionRequestPayload | None = None
+     # The session's todo snapshot (its transcript's newest todo result); null when it has none.

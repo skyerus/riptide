@@ -5,6 +5,21 @@ description: Browse in the shared Hermes Chrome window and hand it to the user f
 
 # Chrome handoff
 
+## Prefer Agent Signet MCP & API expansion over browser computer use
+
+Before opening Chrome for any SaaS or API-backed service (Gmail, Google Workspace,
+GitHub, Netlify, FreeAgent, Sentry, Linear, Slack, etc.):
+
+1. Check `agent-signet` (`signet_search`) first and batch reads/writes in
+   `signet_execute` instead of clicking through web UIs.
+2. If the service is connected in Agent Signet (or exposes a REST/GraphQL/MCP
+   API) but lacks the specific endpoint or OAuth scope needed for the task,
+   **prefer expanding the Agent Signet MCP server or asking the user to add /
+   re-authorize the scope** rather than running a slow multi-step browser
+   clicking loop.
+3. Reserve browser/desktop computer use for genuinely UI-only tasks (OAuth/2FA
+   sign-in, visual verification, sites without an API, or checkout confirmation).
+
 ## Check the route before opening a sign-in page
 
 Riptide can route multiple Hermes agents to one existing Chrome desktop.
@@ -12,7 +27,8 @@ The host owner can allow individual profiles or opt into sharing with the
 trusted targets in the Riptide pairing manifest. A shared route grants access
 to the owner's desktop and its signed-in Chrome sessions.
 
-1. Call `computer_use(action="status")` before capture. `shared` means this
+1. Call `cua_observe(target="status")` (or `computer_use(action="status")` on
+   older connectors) before observing or navigating. `shared` means this
    chat reaches the configured owner's desktop. `isolated` means it reaches
    the paired agent's desktop. If `shared_desktop_configured` is true and the
    route is isolated, tell the user shared Chrome exists and access for this
@@ -27,11 +43,11 @@ to the owner's desktop and its signed-in Chrome sessions.
 3. Verify the requested Chrome profile on that desktop before navigating.
    The Chrome profile and the signed-in website account are separate checks.
 
-When `computer_use(action="status")` reports `cua_driver: "available"`, prefer the typed CUA tools over pixel guessing:
-- Call `cua_observe(target="window")` (or `cua_observe(target="browser")` after `cua_browser(action="prepare")`) before every mutating action to capture both semantic element tokens (`element_token` / `ref`) and a fresh screenshot.
-- Use `cua_browser` (`prepare`, `navigate`, `click`, `type`, `select`, `pointer`, `dialog`) for Chromium pages — prefer semantic `ref` tokens over pixel coordinates.
+When `cua_driver: "available"`, legacy pixel-only `computer_use(action="capture")` and `chrome_input` are hidden/disabled — use the typed CUA tools instead:
+- Call `cua_observe(target="browser")` (after `cua_browser(action="prepare")` if needed) for semantic DOM `ref` handles on Chromium pages, or `cua_observe(target="window")` for accessibility `element_token` handles + screenshot.
+- Use `cua_browser` (`prepare`, `navigate`, `click`, `type`, `select`, `pointer`, `dialog`) for Chromium pages — always prefer semantic `ref` tokens over pixel coordinates.
 - Use `cua_desktop` (`click`, `double_click`, `right_click`, `type_text`, `set_value`, `press_key`, `hotkey`, `scroll`, `drag`, `invoke_menu`, `launch_app`, `bring_to_front`) for native desktop windows, file dialogs, or non-browser apps on the paired desktop.
-- Fall back to `computer_use(action="capture")` and `chrome_input` if `cua-driver` is unavailable. Every mutating browser or desktop input is reviewed by Agent Signet or the Codex approval reviewer.
+- Only fall back to `computer_use(action="capture")` and `chrome_input` on older hosts where `cua-driver` is unavailable. Every mutating browser or desktop input is reviewed by Agent Signet or the Codex approval reviewer.
 
 When a task reaches a password, two-factor code, or other manual step, use `chrome_handoff` in Riptide. Use `reason` for the site and the action the user needs to complete inside Chrome. Riptide provides **Open Hermes browser**, **Take over**, and **Hand back** controls. Wait for the result, then capture the same window and continue. If the handoff is cancelled, report where you stopped.
 
