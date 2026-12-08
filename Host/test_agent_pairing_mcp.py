@@ -115,3 +115,57 @@ class PairingMCPTests(unittest.TestCase):
                 if previous is not None:
                     self.assertEqual(previous, enabled)
                 previous = enabled
+
+    def test_handoff_socket_bridge_supports_paired_skipped_and_cancelled(self):
+        import socket as _socket
+        from threading import Thread
+        import agent_pairing_mcp as pairing_mcp
+
+        def serve_once(sock_path, reply_obj, captured):
+            srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+            def _run():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        raw = conn.recv(4096).decode("utf-8").strip()
+                        captured.append(json.loads(raw))
+                        conn.sendall((json.dumps(reply_obj) + "\n").encode("utf-8"))
+                finally:
+                    srv.close()
+            t = Thread(target=_run, daemon=True)
+            t.start()
+            return t
+
+        for idx, (reply_obj, expected_status) in enumerate((
+            ({"accepted": True, "status": "paired"}, "paired"),
+            ({"accepted": False, "status": "skipped"}, "skipped"),
+            ({"accepted": False, "status": "cancelled"}, "cancelled"),
+        )):
+            sock_path = self.root / f"pairing-{idx}.sock"
+            captured = []
+            t = serve_once(sock_path, reply_obj, captured)
+            old_sock = os.environ.get(pairing_mcp.HANDOFF_SOCKET_ENV)
+            old_tok = os.environ.get(pairing_mcp.HANDOFF_TOKEN_ENV)
+            try:
+                os.environ[pairing_mcp.HANDOFF_SOCKET_ENV] = str(sock_path)
+                os.environ[pairing_mcp.HANDOFF_TOKEN_ENV] = "tok-123"
+                result = pairing_mcp.call_tool(self.config, REQUEST, {"profile": "first-accountant"}, None)
+            finally:
+                if old_sock is None:
+                    os.environ.pop(pairing_mcp.HANDOFF_SOCKET_ENV, None)
+                else:
+                    os.environ[pairing_mcp.HANDOFF_SOCKET_ENV] = old_sock
+                if old_tok is None:
+                    os.environ.pop(pairing_mcp.HANDOFF_TOKEN_ENV, None)
+                else:
+                    os.environ[pairing_mcp.HANDOFF_TOKEN_ENV] = old_tok
+            t.join(timeout=2.0)
+            self.assertEqual(result, {"profile": "first-accountant", "status": expected_status})
+            self.assertEqual(captured[0], {
+                "token": "tok-123",
+                "kind": "agent_pairing",
+                "profile": "first-accountant",
+                "name": "First accountant",
+            })
