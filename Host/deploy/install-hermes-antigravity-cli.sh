@@ -26,6 +26,7 @@ test -s "$scratch/agy"
 
 install -d -o root -g root -m 0755 "$release"
 install -o root -g root -m 0700 "$scratch/agy" "$release/agy"
+ln -sfn "$version" "/usr/local/libexec/riptide/antigravity/current"
 install -o root -g root -m 0644 "$policy" /etc/apparmor.d/riptide-antigravity-root
 apparmor_parser --replace --skip-read-cache /etc/apparmor.d/riptide-antigravity-root
-printf 'Installed Google Antigravity CLI %s at %s/agy\n' "$version" "$release"
+printf 'Installed Google Antigravity CLI %s at %s/agy (current -> %s)\n' "$version" "$release" "$version"

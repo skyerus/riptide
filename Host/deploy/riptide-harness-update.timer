@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily update check for Riptide Hermes execution harnesses (Antigravity CLI and Codex CLI)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+Unit=riptide-harness-update.service
+
+[Install]
+WantedBy=timers.target
