@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -90,6 +91,75 @@ class BrowserWindow:
                 return self.send_window_message(window, "_NET_ACTIVE_WINDOW", 2)
         return False
 
+    @staticmethod
+    def _find_at_spi_launcher():
+        for candidate in (
+            "/usr/libexec/at-spi-bus-launcher",
+            "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+            shutil.which("at-spi-bus-launcher"),
+        ):
+            if candidate and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    @classmethod
+    def ensure_at_spi(cls, env):
+        """Ensure the isolated bot-desktop D-Bus has a live AT-SPI bus for Chrome/cua-driver."""
+        if not isinstance(env, dict):
+            return env
+        env.pop("NO_AT_BRIDGE", None)
+        env.pop("GTK_A11Y", None)
+        env["ACCESSIBILITY_ENABLED"] = "1"
+        if not sys.platform.startswith("linux") or not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            return env
+
+        dbus_send = shutil.which("dbus-send")
+
+        def a11y_ready():
+            if not dbus_send:
+                return False
+            try:
+                proc = subprocess.run(
+                    [dbus_send, "--session", "--print-reply", "--dest=org.a11y.Bus",
+                     "/org/a11y/bus", "org.a11y.Bus.GetAddress"],
+                    env=env, capture_output=True, text=True, timeout=1.5,
+                )
+                return proc.returncode == 0 and "unix:" in proc.stdout
+            except (OSError, subprocess.SubprocessError):
+                return False
+
+        if not a11y_ready():
+            launcher = cls._find_at_spi_launcher()
+            if launcher:
+                try:
+                    subprocess.Popen(
+                        [launcher, "--launch-immediately"],
+                        env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        if a11y_ready():
+                            break
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+
+        if dbus_send:
+            for prop in ("IsEnabled", "ScreenReaderEnabled"):
+                try:
+                    subprocess.run(
+                        [dbus_send, "--session", "--type=method_call", "--dest=org.a11y.Bus",
+                         "/org/a11y/bus", "org.freedesktop.DBus.Properties.Set",
+                         "string:org.a11y.Status", f"string:{prop}", "variant:boolean:true"],
+                        env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    break
+        return env
+
     def open_or_activate(self):
         if self.active_browser() or self.activate_existing():
             return
@@ -103,6 +173,7 @@ class BrowserWindow:
                 env[key] = value
         env.pop("WAYLAND_DISPLAY", None)
         env.update(GDK_BACKEND="x11", XDG_SESSION_TYPE="x11")
+        self.ensure_at_spi(env)
         subprocess.run(["gio", "launch", str(launcher)], env=env, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
 
