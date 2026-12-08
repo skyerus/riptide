@@ -122,6 +122,7 @@ public actor ACPClient {
     private let usesLegacyRiptideExtensions: Bool
     private let onDisplayName: (@MainActor @Sendable (String) -> Void)?
     private let onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)?
+    private let onSenderIdentity: (@MainActor @Sendable (String?) -> Void)?
     private var reader: Task<Void, Never>?
     private var initialization: Task<JSON, any Error>?
     private var initFirstRequestWritten = false
@@ -141,13 +142,15 @@ public actor ACPClient {
     public init(transport: any ACPTransport, restrictedSSH: Bool = false, requestsFastResume: Bool = false,
                 usesLegacyRiptideExtensions: Bool = true,
                 onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
-                onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil) {
+                onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil,
+                onSenderIdentity: (@MainActor @Sendable (String?) -> Void)? = nil) {
         self.transport = transport
         self.restrictedSSH = restrictedSSH
         self.requestsFastResume = requestsFastResume
         self.usesLegacyRiptideExtensions = usesLegacyRiptideExtensions
         self.onDisplayName = onDisplayName
         self.onProfilePhoto = onProfilePhoto
+        self.onSenderIdentity = onSenderIdentity
         (events, emit) = AsyncStream.makeStream()
     }
 
@@ -155,6 +158,10 @@ public actor ACPClient {
 
     public func warmInitialize() async throws {
         _ = try await initialize()
+    }
+
+    public func advertisedSender() async throws -> String? {
+        SenderAttribution.validName(try await initialize()["_meta"]?[SenderAttribution.wireMetadataKey]?.string)
     }
 
     public func supportsInitializationPipelining() async -> Bool {
@@ -454,6 +461,7 @@ public actor ACPClient {
                              supportsAntigravityCall: metadata?["riptide.app/antigravity-call"] == .integer(1),
                              supportsSteering: usesLegacyRiptideExtensions || metadata?["riptide.app/steering"] == .integer(1),
                              supportsUsage: metadata?["riptide.app/usage"] == .integer(1),
+                             localSender: SenderAttribution.validName(metadata?[SenderAttribution.wireMetadataKey]?.string),
                              historySnapshot: historySnapshot)
     }
 
@@ -761,7 +769,12 @@ public actor ACPClient {
                     "clientInfo": ["name": "riptide", "version": "0.1.0"]
                 ], onWritten: onWritten)
                 guard reply["protocolVersion"] == .integer(1) else { throw ACPError.protocolVersion }
-                return reply["agentCapabilities"] ?? [:]
+                let agentCapabilities = reply["agentCapabilities"] ?? [:]
+                if let onSenderIdentity {
+                    let advertised = SenderAttribution.validName(agentCapabilities["_meta"]?[SenderAttribution.wireMetadataKey]?.string)
+                    await onSenderIdentity(advertised)
+                }
+                return agentCapabilities
             }
             var metadata: [String: JSON] = [:]
             if usesLegacyRiptideExtensions {

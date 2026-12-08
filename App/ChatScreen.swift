@@ -297,6 +297,12 @@ struct ChatScreen: View {
                         }
                 }
                 Menu {
+                    if let sender = model.localSender {
+                        Section {
+                            Label("Sending as \(sender)", systemImage: "person.fill")
+                                .accessibilityIdentifier("chat-local-sender")
+                        }
+                    }
                     if let showSideChats {
                         SideChatsButton(action: showSideChats)
                     }
@@ -654,26 +660,28 @@ struct ChatScreen: View {
     }
 
     private enum TranscriptBlock: Identifiable {
-        case entry(ChatEntry, position: Int)
+        case entry(ChatEntry, position: Int, showsSenderHeader: Bool)
         case toolGroup(id: UUID, tools: [ToolActivity])
 
         var id: UUID {
             switch self {
-            case .entry(let entry, _): entry.id
+            case .entry(let entry, _, _): entry.id
             case .toolGroup(let id, _): id
             }
         }
     }
 
-    private func buildTranscriptBlocks(from entries: [ChatEntry]) -> (blocks: [TranscriptBlock], messageCount: Int) {
+    private func buildTranscriptBlocks(from entries: [ChatEntry], localSender: String?) -> (blocks: [TranscriptBlock], messageCount: Int) {
         var blocks: [TranscriptBlock] = []
         var messageCount = 0
         var pendingToolID: UUID?
         var pendingTools: [ToolActivity] = []
+        var previousPeerSender: String?
 
         func flushTools() {
             if let groupID = pendingToolID, !pendingTools.isEmpty {
                 blocks.append(.toolGroup(id: groupID, tools: pendingTools))
+                previousPeerSender = nil
             }
             pendingToolID = nil
             pendingTools.removeAll(keepingCapacity: true)
@@ -686,7 +694,17 @@ struct ChatScreen: View {
             } else {
                 flushTools()
                 if entry.isConversationMessage { messageCount += 1 }
-                blocks.append(.entry(entry, position: messageCount))
+                let showsSenderHeader: Bool
+                if case .message(.user, _) = entry.content,
+                   let sender = entry.sender,
+                   !SenderAttribution.isLocalSender(sender, localSender: localSender) {
+                    showsSenderHeader = previousPeerSender?.localizedCaseInsensitiveCompare(sender) != .orderedSame
+                    previousPeerSender = sender
+                } else {
+                    showsSenderHeader = false
+                    previousPeerSender = nil
+                }
+                blocks.append(.entry(entry, position: messageCount, showsSenderHeader: showsSenderHeader))
             }
         }
         flushTools()
@@ -696,9 +714,10 @@ struct ChatScreen: View {
     private var transcript: some View {
         let chat = chatState
         let history = chat.displayTranscript
-        let latestUserMessageID = history.latestUserMessageID
+        let localSender = model.localSender
+        let latestLocalUserMessageID = history.latestLocalUserMessageID(localSender: localSender)
         let entries = history.visibleEntries(showCompletedToolCalls: true)
-        let built = buildTranscriptBlocks(from: entries)
+        let built = buildTranscriptBlocks(from: entries, localSender: localSender)
         let blocks = built.blocks
         let messageCount = built.messageCount
         let calls = workspace.calls.records(in: chatKey)
@@ -722,12 +741,23 @@ struct ChatScreen: View {
                             defaultExpanded: showsCompletedToolCalls
                         )
                         .id("\(groupID.uuidString)-\(showsCompletedToolCalls)")
-                    case .entry(let entry, let position):
+                    case .entry(let entry, let position, let showsSenderHeader):
                         switch entry.content {
                         case .message(.user, let text):
-                            TranscriptUserMessage(text: text, photos: entry.photos,
-                                                  receipt: entry.id == latestUserMessageID ? entry.receipt : nil,
-                                                  timestamp: entry.timestamp)
+                            if let peerSender = entry.sender,
+                               !SenderAttribution.isLocalSender(peerSender, localSender: localSender) {
+                                TranscriptPeerUserMessage(
+                                    sender: peerSender,
+                                    text: text,
+                                    photos: entry.photos,
+                                    showsSenderHeader: showsSenderHeader,
+                                    timestamp: entry.timestamp
+                                )
+                            } else {
+                                TranscriptUserMessage(text: text, photos: entry.photos,
+                                                      receipt: entry.id == latestLocalUserMessageID ? entry.receipt : nil,
+                                                      timestamp: entry.timestamp)
+                            }
                         case .message(.assistant, let text):
                             TranscriptAssistantMessage(
                                 text: text, photos: entry.photos,

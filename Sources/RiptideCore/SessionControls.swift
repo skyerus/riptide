@@ -192,6 +192,7 @@ public struct OpenedSession: Sendable {
     var supportsAntigravityCall = false
     var supportsSteering = false
     var supportsUsage = false
+    public var localSender: String? = nil
     var historySnapshot: ChatHistorySnapshot? = nil
     var reusedCachedHistoryUnchanged = false
 }

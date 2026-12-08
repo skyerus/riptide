@@ -54,6 +54,65 @@ struct TranscriptUserMessage: View {
     }
 }
 
+struct TranscriptPeerUserMessage: View {
+    let sender: String
+    let text: String
+    var photos: [TranscriptPhoto] = []
+    var photoClient: CodexLiveClient? = nil
+    var showsSenderHeader: Bool = true
+    var timestamp: Date?
+
+    private var initial: String {
+        sender.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if showsSenderHeader {
+                HStack(spacing: 6) {
+                    Text(initial)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ChatTheme.ink)
+                        .frame(width: 18, height: 18)
+                        .background(ChatTheme.raised, in: Circle())
+                        .overlay {
+                            Circle()
+                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityHidden(true)
+                    Text(sender)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("peer-sender-label")
+                }
+                .padding(.leading, 2)
+            }
+            TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
+            if !text.isEmpty {
+                let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                Text(ChatLinks.styled(AttributedString(text)))
+                    .textSelection(.enabled)
+                    .environment(\.openURL, ChatLinks.openURL)
+                    .foregroundStyle(ChatTheme.ink)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(ChatTheme.surface, in: shape)
+                    .overlay {
+                        shape
+                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("peer-user-message")
+            }
+        }
+        .padding(.trailing, 32)
+        .transcriptTimestamp(timestamp, outgoing: false)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct ContextCompactionLine: View {
     let compaction: ContextCompaction
 

@@ -37,12 +37,14 @@ public struct WorkspaceShellSnapshot: Codable, Equatable, Sendable {
     public let sessions: [CachedSessionSummary]
     public let lastModelName: String?
     public let lastConfigOptions: [SessionConfigOption]
+    public let localSender: String?
     public let updatedAt: Date
 
     public init(
         sessions: [CachedSessionSummary],
         lastModelName: String? = nil,
         lastConfigOptions: [SessionConfigOption] = [],
+        localSender: String? = nil,
         updatedAt: Date = .now,
         schemaVersion: Int = WorkspaceShellSnapshot.currentSchemaVersion
     ) {
@@ -50,6 +52,7 @@ public struct WorkspaceShellSnapshot: Codable, Equatable, Sendable {
         self.sessions = sessions
         self.lastModelName = lastModelName
         self.lastConfigOptions = lastConfigOptions
+        self.localSender = SenderAttribution.validName(localSender)
         self.updatedAt = updatedAt
     }
 }
@@ -59,6 +62,7 @@ public struct CachedTranscriptMessage: Identifiable, Codable, Equatable, Sendabl
     public let messageID: String?
     public let role: ChatRole
     public let text: String
+    public let sender: String?
     public let timestamp: Date?
 
     public init(
@@ -66,12 +70,14 @@ public struct CachedTranscriptMessage: Identifiable, Codable, Equatable, Sendabl
         messageID: String? = nil,
         role: ChatRole,
         text: String,
+        sender: String? = nil,
         timestamp: Date? = nil
     ) {
         self.id = id
         self.messageID = messageID
         self.role = role
         self.text = text
+        self.sender = SenderAttribution.validName(sender)
         self.timestamp = timestamp
     }
 }
@@ -142,6 +148,7 @@ public struct CachedChatTranscript: Codable, Equatable, Sendable {
                     messageID: entry.messageID,
                     role: role,
                     text: text,
+                    sender: entry.sender,
                     timestamp: entry.timestamp
                 ))
             case .tool(let activity):
@@ -180,6 +187,7 @@ public struct CachedChatTranscript: Codable, Equatable, Sendable {
                     messageID: message.messageID,
                     role: message.role,
                     text: message.text,
+                    sender: message.sender,
                     timestamp: message.timestamp
                 )
             case .tool(let id, let activity):

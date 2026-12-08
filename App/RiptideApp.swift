@@ -24,6 +24,12 @@ struct RiptideApp: App {
         let showGroupFixture = demos && namespace != nil && environment["RIPTIDE_HERMES_GROUP_FIXTURE"] == "1"
         var targets = AgentTarget.demos
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
+        let showMultiUserDemo = demos && environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
+        if showMultiUserDemo {
+            targets = [
+                AgentTarget(id: "sable-socials", name: "Sable Socials", mainSessionID: "demo-sable-socials-main", cwd: "/demo")
+            ]
+        }
         if showAntigravityDemo {
             targets.insert(AgentTarget(id: "antigravity", name: "Hermes", mainSessionID: "demo-antigravity-main", cwd: "/demo"), at: 0)
         }
@@ -116,6 +122,11 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SHOPPING_DEMO"] == "1"
             let inlinePurchaseDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_INLINE_PURCHASE_DEMO"] == "1"
+            let multiUserDemo = target.id == "sable-socials"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
+            let fixtureLocalSender = multiUserDemo
+                ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
+                : nil
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
                                                 historyDelay: historyDelay,
                                                 catalogDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_CATALOG"] == "1" ? .seconds(5) : .zero,
@@ -125,12 +136,15 @@ struct RiptideApp: App {
                                                 antigravityDemo: antigravityDemo,
                                                 shoppingDemo: shoppingDemo,
                                                 inlinePurchaseDemo: inlinePurchaseDemo,
+                                                multiUserDemo: multiUserDemo,
+                                                localSender: fixtureLocalSender,
                                                 purchaseScreenshotData: (shoppingDemo || inlinePurchaseDemo) ? Self.fixtureCheckoutScreenshotPNG() : nil,
                                                 timeoutOnSteer: target.id == "hermes"
                                                     && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1",
                                                 reportsContextOnLoad:
                                                     ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_OMIT_CONTEXT_ON_LOAD"] != "1")
-            return AgentChatModel(target: target, client: ACPClient(transport: transport))
+            return AgentChatModel(target: target, client: ACPClient(transport: transport),
+                                  initialLocalSender: fixtureLocalSender)
         } catch {
             return AgentChatModel(target: target, unavailable: "Saved demo chats could not be opened.")
         }

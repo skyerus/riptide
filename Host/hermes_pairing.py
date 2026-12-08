@@ -1,5 +1,6 @@
 """Authorize a device-generated key for one operator-configured Hermes profile."""
 
+import argparse
 import asyncio
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 
 from hermes_chrome_profile import ChromePolicy, PROFILE, absolute_path
 from hermes_ssh_talk import shared_gateway_for
+from ssh_acp import validate_sender
 from ssh_pairing_files import Edit, key_identity, lock_keys, read_owned, require
 MAX_REQUEST = 4096
 
@@ -79,7 +81,8 @@ def register_key(path, public_key, command, profile):
         Edit(path, content, (source + separator + entry + "\n").encode(), mode).apply()
 
 
-def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_socket=None, hermes_talk_config=None):
+def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_socket=None, hermes_talk_config=None,
+         sender=None):
     require(isinstance(request, dict) and set(request) == {"profile", "publicKey"}, "Invalid pairing request.")
     profile = request["profile"]
     raw_key = request["publicKey"]
@@ -96,9 +99,14 @@ def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_
     require(isinstance(name, str) and 0 < len(name) <= 80
             and isinstance(chat_id, str) and 0 < len(chat_id) <= 256 and workspace.is_dir(),
             "Invalid on-host pairing configuration.")
+    resolved_sender = validate_sender(
+        sender if sender is not None else target.get("sender", config.get("sender"))
+    )
     hermes = absolute_path(config["hermes"])
     keys = absolute_path(config["authorizedKeys"])
     options = []
+    if resolved_sender is not None:
+        options.extend(["--sender", resolved_sender])
     if codex_dictation_auth is not None:
         auth = absolute_path(codex_dictation_auth)
         options.extend(["--codex-dictation-auth", str(auth)])
@@ -121,18 +129,59 @@ def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_
         options.extend(["--hermes-talk-config", str(hermes_talk_config)])
     register_key(keys, key, [sys.executable, str(wrapper), "--workspace", str(workspace), *options, "--", *command],
                  profile)
-    return {"name": name, "workspace": str(workspace), "mainSessionID": chat_id}
+    reply = {"name": name, "workspace": str(workspace), "mainSessionID": chat_id}
+    if resolved_sender is not None:
+        reply["sender"] = resolved_sender
+    return reply
 
 
-def serve(config_path, wrapper, *, codex_dictation_auth=None, attention_socket=None, hermes_talk_config=None):
+def serve(config_path, wrapper, *, codex_dictation_auth=None, attention_socket=None, hermes_talk_config=None,
+          sender=None):
     try:
         frame = sys.stdin.buffer.readline(MAX_REQUEST + 1)
         require(len(frame) <= MAX_REQUEST and frame.endswith(b"\n"), "Invalid pairing request.")
         reply = pair(config_path, wrapper, json.loads(frame), codex_dictation_auth=codex_dictation_auth,
-                     attention_socket=attention_socket, hermes_talk_config=hermes_talk_config)
+                     attention_socket=attention_socket, hermes_talk_config=hermes_talk_config, sender=sender)
     except ValueError as error:
         reply = {"error": str(error)}
     except (KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
         reply = {"error": "The host could not complete this Hermes pairing."}
     print(json.dumps(reply), flush=True)
     return int("error" in reply)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True, help="Absolute Hermes pairing manifest path.")
+    parser.add_argument("--wrapper", type=Path, default=Path(__file__).resolve().with_name("ssh_acp.py"),
+                        help="Absolute versioned ssh_acp.py wrapper path.")
+    parser.add_argument("--profile", required=True, help="Configured Hermes profile ID to authorize.")
+    parser.add_argument("--public-key", required=True, help="Device ssh-ed25519 public key.")
+    parser.add_argument("--sender", help="Authenticated human sender name bound to this device key.")
+    parser.add_argument("--codex-dictation-auth", type=Path)
+    parser.add_argument("--attention-socket", type=Path)
+    parser.add_argument("--hermes-talk-config", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        wrapper = absolute_path(str(args.wrapper))
+        require(wrapper.name == "ssh_acp.py" and wrapper.is_file(),
+                "Use an existing absolute ssh_acp.py wrapper path.")
+        reply = pair(
+            args.config,
+            wrapper,
+            {"profile": args.profile, "publicKey": args.public_key.strip()},
+            codex_dictation_auth=str(args.codex_dictation_auth) if args.codex_dictation_auth else None,
+            attention_socket=args.attention_socket,
+            hermes_talk_config=args.hermes_talk_config,
+            sender=args.sender,
+        )
+    except ValueError as error:
+        parser.exit(1, f"Hermes pairing enrollment failed. {error}\n")
+    except (KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"Hermes pairing enrollment failed ({type(error).__name__}).\n")
+    print(json.dumps(reply))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

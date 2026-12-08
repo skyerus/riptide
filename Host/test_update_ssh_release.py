@@ -230,3 +230,64 @@ class SSHReleaseTests(unittest.TestCase):
             update(keys, fingerprint, releases, "a" * 40, "b" * 40, agent_profile_state=state)
         self.assertIn(f"--agent-profile-state {state} --", keys.read_text())
         self.assertFalse(state.exists(), "Release verification must leave the state untouched.")
+
+    def test_versioned_update_preserves_sets_updates_and_clears_sender_for_selected_key(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        keys = home / "authorized_keys"
+        releases = home / "releases"
+        releases.mkdir()
+        previous, revision = "a" * 40, "b" * 40
+        old = releases / previous / "Host" / "ssh_acp.py"
+        new = releases / revision / "Host" / "ssh_acp.py"
+
+        skye = home / "skye"
+        eric = home / "eric"
+        for identity in (skye, eric):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(identity)], check=True)
+        skye_pub = skye.with_suffix(".pub").read_text().strip()
+        eric_pub = eric.with_suffix(".pub").read_text().strip()
+        skye_fp = subprocess.check_output(["ssh-keygen", "-lf", str(skye.with_suffix(".pub"))], text=True).split()[1]
+        eric_fp = subprocess.check_output(["ssh-keygen", "-lf", str(eric.with_suffix(".pub"))], text=True).split()[1]
+
+        skye_argv = [sys.executable, str(old), "--workspace", str(home), "--sender", "Skye Gill", "--", sys.executable]
+        eric_argv = [sys.executable, str(old), "--workspace", str(home), "--", sys.executable]
+        keys.write_text(
+            f'restrict,command="{shlex.join(skye_argv)}" {skye_pub}\n'
+            f'restrict,command="{shlex.join(eric_argv)}" {eric_pub}\n'
+        )
+        keys.chmod(0o600)
+
+        # Updating Skye's key preserves existing `--sender 'Skye Gill'` without touching Eric's key.
+        with redirect_stdout(io.StringIO()):
+            update(keys, skye_fp, releases, previous, revision)
+        lines = keys.read_text().splitlines()
+        self.assertIn(str(new), lines[0])
+        self.assertIn("--sender 'Skye Gill' --", lines[0])
+        self.assertIn(str(old), lines[1])
+
+        # Setting `--sender Eric` on Eric's key updates only Eric's key.
+        with redirect_stdout(io.StringIO()):
+            update(keys, eric_fp, releases, previous, revision, sender="Eric")
+        lines = keys.read_text().splitlines()
+        self.assertIn("--sender 'Skye Gill' --", lines[0])
+        self.assertIn("--sender Eric --", lines[1])
+
+        # Updating Skye's `--sender` replaces the previous value cleanly.
+        with redirect_stdout(io.StringIO()):
+            update(keys, skye_fp, releases, previous, revision, sender="Skye")
+        lines = keys.read_text().splitlines()
+        self.assertIn("--sender Skye --", lines[0])
+        self.assertNotIn("Skye Gill", lines[0])
+
+        # Invalid sender values fail closed without modifying authorized_keys.
+        before_invalid = keys.read_text()
+        with self.assertRaises(ValueError):
+            update(keys, eric_fp, releases, previous, revision, sender="Bad]Name")
+        self.assertEqual(keys.read_text(), before_invalid)
+
+        # Clearing `--sender` removes only the sender option from the selected key.
+        with redirect_stdout(io.StringIO()):
+            update(keys, eric_fp, releases, previous, revision, clear_sender=True)
+        lines = keys.read_text().splitlines()
+        self.assertIn("--sender Skye --", lines[0])
+        self.assertNotIn("--sender", lines[1])

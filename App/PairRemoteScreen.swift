@@ -110,7 +110,7 @@ struct PairRemoteScreen: View {
             Text(usesSSH ? "ACP over SSH" : "Private ACP endpoint")
         } footer: {
             if usesSSH {
-                Text("On the server, authorize this public key for a forced ACP command. Verify the server’s host fingerprint separately. Your device key stays in Keychain.")
+                Text("On the server, authorize this public key for a forced ACP command (add --sender <name> for shared multi-user agents). Verify the server’s host fingerprint separately. Your device key stays in Keychain.")
             } else {
                 Text("Use a TLS endpoint you control over your private network. The host token goes in this device’s Keychain; it isn’t a model API key.")
             }

@@ -344,6 +344,107 @@ class SSHACPMuxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("handle /mux {", block)
         self.assertIn("respond 404", block)
 
+    async def test_mux_channels_bind_distinct_authenticated_senders_on_shared_workspace(self):
+        echo_agent = """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+    else:
+        result = {"method": method, "params": req.get("params")}
+    print(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": result}), flush=True)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared_ws = root / "sable-socials"
+            shared_ws.mkdir()
+            agent = root / "agent.py"
+            agent.write_text(echo_agent, encoding="utf-8")
+
+            skye_priv, skye_pub = _make_keypair()
+            eric_priv, eric_pub = _make_keypair()
+            wrapper = Path(__file__).resolve().parent / "ssh_acp.py"
+            agent_cmd = [sys.executable, str(agent)]
+
+            def key_line(pub, sender, label):
+                full = [sys.executable, str(wrapper), "--workspace", str(shared_ws),
+                        "--sender", sender, "--no-daemon", "--", *agent_cmd]
+                quoted = shlex.join(full).replace('"', r'\"')
+                return f'restrict,command="{quoted}" {pub} {label}\n'
+
+            auth_keys = root / "authorized_keys"
+            auth_keys.write_text(
+                key_line(skye_pub, "Skye", "skye-device") + key_line(eric_pub, "Eric", "eric-device"),
+                encoding="utf-8",
+            )
+            os.chmod(auth_keys, 0o600)
+
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(wrapper), "--workspace", str(shared_ws),
+                "--no-daemon", "--authorized-keys", str(auth_keys), "--", *agent_cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, "SSH_ORIGINAL_COMMAND": "riptide-acp-mux"},
+            )
+
+            async def read_frame():
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout=5.0)
+                self.assertTrue(line, "Unexpected EOF from mux process")
+                return json.loads(line)
+
+            async def write_frame(obj):
+                proc.stdin.write(json.dumps(obj, separators=(",", ":")).encode("utf-8") + b"\n")
+                await proc.stdin.drain()
+
+            try:
+                hello = await read_frame()
+                challenge = hello["challenge"]
+
+                await write_frame({
+                    "mux": "open", "ch": "skye", "workspace": str(shared_ws),
+                    "publicKey": skye_pub, "signature": _sign(skye_priv, challenge, "skye", str(shared_ws)),
+                })
+                await write_frame({
+                    "mux": "open", "ch": "eric", "workspace": str(shared_ws),
+                    "publicKey": eric_pub, "signature": _sign(eric_priv, challenge, "eric", str(shared_ws)),
+                })
+                opened = {(await read_frame())["ch"], (await read_frame())["ch"]}
+                self.assertEqual(opened, {"skye", "eric"})
+
+                init_req = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": 1, "clientCapabilities": {}}}
+                await write_frame({"mux": "data", "ch": "skye", "msg": init_req})
+                await write_frame({"mux": "data", "ch": "eric", "msg": init_req})
+                inits = {}
+                for _ in range(2):
+                    pkt = await read_frame()
+                    inits[pkt["ch"]] = pkt["msg"]["result"]
+                self.assertEqual(inits["skye"]["agentCapabilities"]["_meta"]["riptide.app/sender"], "Skye")
+                self.assertEqual(inits["eric"]["agentCapabilities"]["_meta"]["riptide.app/sender"], "Eric")
+
+                await write_frame({
+                    "mux": "data", "ch": "skye",
+                    "msg": {"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "Ready to post"}]}},
+                })
+                await write_frame({
+                    "mux": "data", "ch": "eric",
+                    "msg": {"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "Looks good"}]}},
+                })
+                prompts = {}
+                for _ in range(2):
+                    pkt = await read_frame()
+                    prompts[pkt["ch"]] = pkt["msg"]["result"]["params"]["prompt"][0]["text"]
+                self.assertEqual(prompts["skye"], "[Riptide sender: Skye]\nReady to post")
+                self.assertEqual(prompts["eric"], "[Riptide sender: Eric]\nLooks good")
+            finally:
+                proc.stdin.close()
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

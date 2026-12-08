@@ -38,8 +38,11 @@ for line in sys.stdin:
             "targets": {"accountant": {"name": "Accountant", "workspace": str(self.workspace),
                                        "mainSessionID": self.chat_id}}}))
 
-    def request(self, profile="accountant", key=None, enabled=True, dictation_auth=None, attention=None, talk=None):
+    def request(self, profile="accountant", key=None, enabled=True, dictation_auth=None, attention=None, talk=None,
+                sender=None):
         flags = ["--pairing-config", str(self.routes)] if enabled else []
+        if sender is not None:
+            flags.extend(["--sender", sender])
         if dictation_auth is not None:
             flags.extend(["--codex-dictation-auth", str(dictation_auth)])
         if attention is not None:
@@ -173,3 +176,58 @@ for line in sys.stdin:
     def test_key_is_not_registered_from_a_pairing_without_broker_access(self):
         self.assertNotEqual(self.request(enabled=False)[0].returncode, 0)
         self.assertNotIn(self.public_key, self.keys.read_text())
+
+    def test_pairing_inherits_authenticated_sender_and_cli_enrolls_second_human(self):
+        completed, reply = self.request(sender="Skye")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(reply, {
+            "name": "Accountant",
+            "workspace": str(self.workspace),
+            "mainSessionID": self.chat_id,
+            "sender": "Skye",
+        })
+        lines = self.keys.read_text().splitlines()
+        prefix, _ = lines[1].split(" ssh-ed25519 ")
+        argv = shlex.split(prefix[len('restrict,command="'):-1])
+        self.assertEqual(
+            argv,
+            [sys.executable, str(self.wrapper), "--workspace", str(self.workspace),
+             "--sender", "Skye", "--", str(self.agent), "-p", "accountant", "acp"],
+        )
+
+        # Enroll a second human (Eric) via the operator CLI onto the same profile without hand-editing authorized_keys.
+        eric_key_path = self.root / "eric"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(eric_key_path)], check=True)
+        eric_public = " ".join(eric_key_path.with_suffix(".pub").read_text().split()[:2])
+        pairing_script = Path(__file__).with_name("hermes_pairing.py").resolve()
+        enrolled = subprocess.run(
+            [sys.executable, str(pairing_script), "--config", str(self.routes),
+             "--wrapper", str(self.wrapper), "--profile", "accountant",
+             "--public-key", eric_public, "--sender", "Eric"],
+            capture_output=True, text=True, timeout=12,
+        )
+        self.assertEqual(enrolled.returncode, 0, enrolled.stderr)
+        self.assertEqual(json.loads(enrolled.stdout), {
+            "name": "Accountant",
+            "workspace": str(self.workspace),
+            "mainSessionID": self.chat_id,
+            "sender": "Eric",
+        })
+        lines = self.keys.read_text().splitlines()
+        self.assertEqual(len(lines), 3)
+        eric_prefix, _ = lines[2].split(" ssh-ed25519 ")
+        eric_argv = shlex.split(eric_prefix[len('restrict,command="'):-1])
+        self.assertEqual(
+            eric_argv,
+            [sys.executable, str(self.wrapper), "--workspace", str(self.workspace),
+             "--sender", "Eric", "--", str(self.agent), "-p", "accountant", "acp"],
+        )
+
+    def test_pairing_manifest_target_sender_is_used_when_calling_key_has_no_sender(self):
+        config = json.loads(self.routes.read_text())
+        config["targets"]["accountant"]["sender"] = "Eric"
+        self.routes.write_text(json.dumps(config))
+        completed, reply = self.request()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(reply["sender"], "Eric")
+        self.assertIn("--sender Eric --", self.keys.read_text())

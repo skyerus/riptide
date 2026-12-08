@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 
 from agent_profile import RENAME, SET_PHOTO, read_name
+from ssh_acp import validate_sender
 from ssh_pairing_files import Edit, key_command, lock_keys, read_owned, require
 
 
@@ -77,6 +78,13 @@ def stage(releases, revision):
 
 
 def verify(argv, verify_talk=False):
+    prefix = argv[:argv.index("--")]
+    if "--sender" in prefix:
+        index = prefix.index("--sender")
+        require(prefix.count("--sender") == 1 and len(prefix) > index + 1,
+                "Invalid sender option in the pairing.")
+        validate_sender(prefix[index + 1])
+
     def run(route, request):
         result = subprocess.run(argv, env={**os.environ, "SSH_ORIGINAL_COMMAND": route},
                                 input=request, text=True, capture_output=True,
@@ -153,7 +161,8 @@ def verify(argv, verify_talk=False):
 
 def update(keys, fingerprint, releases, previous, revision, attention_socket=None, pairing_config=None,
            enable_hermes_groups=False, agent_profile_state=None, browser_mcp=None, previous_releases=None,
-           hermes_screen=None, codex_dictation_auth=None, hermes_talk_config=None):
+           hermes_screen=None, codex_dictation_auth=None, hermes_talk_config=None, sender=None, clear_sender=False):
+    require(not (sender is not None and clear_sender), "Cannot set and clear --sender in the same update.")
     directory = releases.lstat()
     require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.getuid() and not directory.st_mode & 0o022,
             "Use an existing release directory controlled by the deployment account.")
@@ -228,6 +237,20 @@ def update(keys, fingerprint, releases, previous, revision, attention_socket=Non
                 prefix[option + 1:option + 3] = [str(browser_python), str(browser_source)]
             else:
                 prefix.extend(["--hermes-browser-mcp", str(browser_python), str(browser_source)])
+        if clear_sender and "--sender" in prefix:
+            index = prefix.index("--sender")
+            require(prefix.count("--sender") == 1 and len(prefix) > index + 1,
+                    "Invalid sender option in the pairing.")
+            del prefix[index:index + 2]
+        if sender is not None:
+            validated_sender = validate_sender(sender)
+            if "--sender" in prefix:
+                index = prefix.index("--sender")
+                require(prefix.count("--sender") == 1 and len(prefix) > index + 1,
+                        "Invalid sender option in the pairing.")
+                prefix[index + 1] = validated_sender
+            else:
+                prefix.extend(["--sender", validated_sender])
         argv = [*prefix, "--", *agent]
         verify(argv, verify_talk=hermes_talk_config is not None)
         command = shlex.join(argv).replace('"', r'\"')
@@ -259,6 +282,11 @@ def main():
                         help="Give Codex access to this pairing's existing Hermes Bot Screen Chrome.")
     parser.add_argument("--enable-hermes-groups", action="store_true",
                         help="Let this key access group chats on its paired Hermes gateway.")
+    sender_group = parser.add_mutually_exclusive_group()
+    sender_group.add_argument("--sender",
+                              help="Bind or update the authenticated human sender name on this key.")
+    sender_group.add_argument("--clear-sender", action="store_true",
+                              help="Remove the authenticated human sender name from this key.")
     args = parser.parse_args()
     if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (args.previous, args.revision)):
         parser.error("Pass full Git revisions for --previous and --revision.")
@@ -268,7 +296,8 @@ def main():
         update(args.authorized_keys, args.fingerprint, args.releases_dir, args.previous, args.revision,
                args.attention_socket, args.pairing_config, args.enable_hermes_groups, args.agent_profile_state,
                args.hermes_browser_mcp, args.previous_releases_dir, args.hermes_screen,
-               codex_dictation_auth=args.codex_dictation_auth, hermes_talk_config=args.hermes_talk_config)
+               codex_dictation_auth=args.codex_dictation_auth, hermes_talk_config=args.hermes_talk_config,
+               sender=args.sender, clear_sender=args.clear_sender)
     except subprocess.TimeoutExpired:
         parser.exit(1, "The staged SSH command timed out during verification.\n")
     except (OSError, ValueError) as error:
