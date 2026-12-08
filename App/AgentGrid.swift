@@ -216,6 +216,13 @@ struct AgentGrid: View {
                     }
                 }
 
+                if workspace.canOpenTerminal(for: agent.id) {
+                    Button("Open terminal", systemImage: "terminal") {
+                        workspace.openTerminal(for: agent.id)
+                    }
+                    .accessibilityIdentifier("agent-context-open-terminal-\(agent.id)")
+                }
+
                 if let profile {
                     Button(isPinned ? "Unpin agent" : "Pin agent", systemImage: isPinned ? "pin.slash" : "pin") {
                         workspace.toggleFavorite(agent.id)
@@ -234,26 +241,50 @@ struct AgentGrid: View {
             }
 
             if !isCodexConnector {
-                Button {
-                    workspace.presentNewThread(workspaceID: agent.id)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ChatTheme.ink)
-                        .frame(width: 34, height: 34)
-                        .background(ChatTheme.raised, in: Circle())
-                        .overlay {
-                            Circle()
-                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                                .allowsHitTesting(false)
+                HStack(spacing: 4) {
+                    if workspace.canOpenTerminal(for: agent.id) {
+                        Button {
+                            workspace.openTerminal(for: agent.id)
+                        } label: {
+                            Image(systemName: "terminal")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ChatTheme.ink)
+                                .frame(width: 34, height: 34)
+                                .background(ChatTheme.raised, in: Circle())
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                                        .allowsHitTesting(false)
+                                }
+                                .frame(width: 40, height: 44)
+                                .contentShape(Rectangle())
                         }
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open terminal on \(agent.name)")
+                        .accessibilityIdentifier("agent-open-terminal-\(agent.id)")
+                    }
+
+                    Button {
+                        workspace.presentNewThread(workspaceID: agent.id)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ChatTheme.ink)
+                            .frame(width: 34, height: 34)
+                            .background(ChatTheme.raised, in: Circle())
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                                    .allowsHitTesting(false)
+                            }
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New thread in \(agent.name)")
+                    .accessibilityIdentifier("agent-new-thread-\(agent.id)")
                 }
-                .buttonStyle(.plain)
                 .padding(.trailing, 6)
-                .accessibilityLabel("New thread in \(agent.name)")
-                .accessibilityIdentifier("agent-new-thread-\(agent.id)")
             }
         }
         .background(ChatTheme.surface, in: shape)

@@ -226,6 +226,12 @@ struct EnvironmentsScreen: View {
                 Button("Open Main Chat", systemImage: "bubble.left") {
                     workspace.openMainChat(id)
                 }
+                if workspace.canOpenTerminal(for: id) {
+                    Button("Open terminal", systemImage: "terminal") {
+                        workspace.openTerminal(for: id)
+                    }
+                    .accessibilityIdentifier("environment-open-terminal-\(id)")
+                }
                 Button("Reconnect", systemImage: "arrow.clockwise") {
                     workspace.reconnectWorkspace(id)
                 }

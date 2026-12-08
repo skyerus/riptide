@@ -260,6 +260,13 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         return sshTransport(credential: credential, command: "riptide-hermes-screen")
     }
 
+    public var canOpenTerminal: Bool { kind.chatProtocol == .acpV1 && sshHostFingerprint != nil }
+
+    public func makeTerminalTransport(credential: String) -> (any JSONMessageTransport)? {
+        guard canOpenTerminal else { return nil }
+        return sshTransport(credential: credential, command: "riptide-terminal")
+    }
+
     public func registerHermesNotifications(credential: String, token: String?, environment: String,
                                             policy: AttentionPolicy, replyPreloadKey: String? = nil) async throws {
         struct Registration: Encodable {

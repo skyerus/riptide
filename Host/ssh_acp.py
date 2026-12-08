@@ -994,6 +994,11 @@ if __name__ == "__main__":
             sys.exit(1)
         adapter = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hermes_screen.py")
         os.execv(sys.executable, [sys.executable, adapter, hermes, str(shared.home if shared else paired_home)])
+    if requested == "riptide-terminal":
+        if not os.path.isabs(args.workspace) or not os.path.isdir(args.workspace):
+            parser.error("An existing absolute workspace is required.")
+        adapter = os.path.join(os.path.dirname(os.path.realpath(__file__)), "riptide_terminal.py")
+        os.execv(sys.executable, [sys.executable, adapter, os.path.realpath(args.workspace)])
     if requested not in ("riptide-acp", "riptide-private-file") or not command or not os.path.isabs(command[0]):
         parser.exit(1, "This key is only authorized for Riptide ACP.\n")
     if not os.path.isabs(args.workspace) or not os.path.isdir(args.workspace):

@@ -266,6 +266,15 @@ struct ChatScreen: View {
                 .accessibilityIdentifier("chat-heading")
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if workspace.canOpenTerminal(for: chatKey.workspace) {
+                    Button("Open terminal", systemImage: "terminal") {
+                        showModelPicker = false
+                        composerFocused = false
+                        workspace.openTerminal(for: chatKey.workspace, chat: chatKey)
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("chat-open-terminal")
+                }
                 Button("New thread", systemImage: "square.and.pencil") {
                     showModelPicker = false
                     composerFocused = false
@@ -305,6 +314,35 @@ struct ChatScreen: View {
                     }
                     if let showSideChats {
                         SideChatsButton(action: showSideChats)
+                    }
+                    if workspace.canOpenTerminal(for: chatKey.workspace) {
+                        let liveTerminals = workspace.terminals.liveSessions(for: chatKey.workspace)
+                        if liveTerminals.isEmpty {
+                            Button("Open terminal", systemImage: "terminal") {
+                                showModelPicker = false
+                                composerFocused = false
+                                workspace.openTerminal(for: chatKey.workspace, chat: chatKey)
+                            }
+                            .accessibilityIdentifier("chat-menu-open-terminal")
+                        } else {
+                            Menu("Terminal (\(liveTerminals.count))", systemImage: "terminal") {
+                                ForEach(liveTerminals) { session in
+                                    Button(session.displayLabel, systemImage: "terminal") {
+                                        showModelPicker = false
+                                        composerFocused = false
+                                        workspace.openTerminal(for: chatKey.workspace, chat: chatKey, terminalID: session.terminalId)
+                                    }
+                                }
+                                Divider()
+                                Button("Open new terminal", systemImage: "plus") {
+                                    showModelPicker = false
+                                    composerFocused = false
+                                    let nextID = TerminalMenuLogic.nextTerminalID(existingIDs: liveTerminals.map(\.terminalId))
+                                    workspace.openTerminal(for: chatKey.workspace, chat: chatKey, terminalID: nextID)
+                                }
+                            }
+                            .accessibilityIdentifier("chat-menu-open-terminal")
+                        }
                     }
                     let isPinned = workspace.isPinnedThread(chatKey)
                     Button(isPinned ? "Unpin thread" : "Pin thread",
