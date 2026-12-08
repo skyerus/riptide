@@ -3,12 +3,17 @@
 
 1. Validates the versioned release directory containing `Host/riptide_bridge_server.py`
    and `Host/mcp_http_bridge.py`.
-2. Ensures mode-0600 bearer tokens exist at `/etc/riptide/riptide-bridge.token`
-   (Mac -> VPS) and `/etc/riptide/t3-bridge.token` (VPS -> Mac).
+2. Ensures a mode-0600 bearer token exists at `/etc/riptide/riptide-bridge.token`
+   (workstations -> VPS) and registers/updates one named workstation peer in
+   `/etc/riptide/t3-peers.json` (with its mode-0600 token under
+   `/etc/riptide/t3-peers/<peer-id>.token`). Adding another workstation (e.g.
+   `--peer-id eric-laptop --peer-name "Eric's Laptop" --peer-port 8793`) appends
+   it to the peer registry without disturbing existing peers.
 3. Installs and restarts `riptide-agent-bridge.service` on `127.0.0.1:8792` and
    verifies `/health`.
-4. Registers the `t3-local` stdio MCP server in each configured Hermes profile's
-   `config.yaml` (preserving existing `mcp_servers` such as `agent-signet`).
+4. Registers the `t3-local` stdio MCP server (backed by `--peers-file`) in each
+   configured Hermes profile's `config.yaml`, preserving existing `mcp_servers`
+   such as `agent-signet`.
 """
 
 from __future__ import annotations
@@ -17,9 +22,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -30,10 +37,12 @@ UNIT_TEMPLATE = DEPLOY / "riptide-agent-bridge.service"
 DEFAULT_ENV = Path("/etc/riptide/agent-bridge.env")
 DEFAULT_UNIT_TARGET = Path("/etc/systemd/system/riptide-agent-bridge.service")
 DEFAULT_RIPTIDE_TOKEN = Path("/etc/riptide/riptide-bridge.token")
-DEFAULT_T3_TOKEN = Path("/etc/riptide/t3-bridge.token")
+DEFAULT_PEERS_FILE = Path("/etc/riptide/t3-peers.json")
+DEFAULT_PEERS_TOKEN_DIR = Path("/etc/riptide/t3-peers")
 DEFAULT_HERMES_HOME = Path("/root/.hermes")
 DEFAULT_PORT = 8792
 DEFAULT_T3_PORT = 8791
+PEER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 def _write_mode(path: Path, content: str, mode: int = 0o600) -> None:
@@ -70,7 +79,39 @@ def ensure_token(path: Path, provided_value: str | None = None) -> str:
     return token
 
 
-def t3_local_mcp_entry(release_dir: Path, t3_port: int, t3_token_file: Path) -> dict:
+def upsert_peer_registry(
+    peers_file: Path,
+    *,
+    peer_id: str,
+    peer_name: str,
+    peer_port: int,
+    token_file: Path,
+    set_default: bool = False,
+) -> dict:
+    if not PEER_ID_RE.fullmatch(peer_id):
+        raise ValueError(f"Invalid peer_id '{peer_id}'. Use lowercase letters, digits, '.', '_' or '-'.")
+    data = {"defaultPeer": peer_id, "peers": {}}
+    if peers_file.is_file():
+        try:
+            loaded = json.loads(peers_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("peers"), dict):
+                data["peers"] = dict(loaded["peers"])
+                if isinstance(loaded.get("defaultPeer"), str) and loaded["defaultPeer"] in data["peers"]:
+                    data["defaultPeer"] = loaded["defaultPeer"]
+        except (OSError, ValueError):
+            pass
+    data["peers"][peer_id] = {
+        "name": peer_name.strip() or peer_id,
+        "url": f"http://127.0.0.1:{peer_port}/rpc",
+        "tokenFile": str(token_file),
+    }
+    if set_default or not data.get("defaultPeer") or data["defaultPeer"] not in data["peers"]:
+        data["defaultPeer"] = peer_id
+    _write_mode(peers_file, json.dumps(data, indent=2) + "\n", 0o600)
+    return data
+
+
+def t3_local_mcp_entry(release_dir: Path, peers_file: Path) -> dict:
     bridge_script = str((release_dir / "Host" / "mcp_http_bridge.py").resolve())
     return {
         "command": "/usr/bin/python3",
@@ -79,14 +120,10 @@ def t3_local_mcp_entry(release_dir: Path, t3_port: int, t3_token_file: Path) -> 
             bridge_script,
             "--name",
             "t3-local",
-            "--url",
-            f"http://127.0.0.1:{t3_port}/rpc",
-            "--token-file",
-            str(t3_token_file),
+            "--peers-file",
+            str(peers_file),
             "--fallback-manifest",
             "t3",
-            "--offline-hint",
-            "Local laptop T3 Code bridge is currently offline (Mac may be asleep or SSH tunnel disconnected).",
         ],
         "timeout": 240,
     }
@@ -153,13 +190,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-dir", type=Path, required=True,
                         help="Versioned Riptide release directory containing Host/riptide_bridge_server.py")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--t3-port", type=int, default=DEFAULT_T3_PORT)
+    parser.add_argument("--peer-id", default="skye-laptop", help="Workstation peer ID (e.g. 'skye-laptop', 'eric-laptop')")
+    parser.add_argument("--peer-name", default="Skye's Laptop", help="Display name for the workstation peer")
+    parser.add_argument("--peer-port", "--t3-port", dest="peer_port", type=int, default=DEFAULT_T3_PORT)
+    parser.add_argument("--set-default-peer", action="store_true", help="Make --peer-id the default workstation peer")
+    parser.add_argument("--peers-file", type=Path, default=DEFAULT_PEERS_FILE)
+    parser.add_argument("--peers-token-dir", type=Path, default=DEFAULT_PEERS_TOKEN_DIR)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV)
     parser.add_argument("--unit-target", type=Path, default=DEFAULT_UNIT_TARGET)
     parser.add_argument("--riptide-token-file", type=Path, default=DEFAULT_RIPTIDE_TOKEN)
-    parser.add_argument("--t3-token-file", type=Path, default=DEFAULT_T3_TOKEN)
     parser.add_argument("--t3-token-from-stdin", action="store_true",
-                        help="Read the Mac T3 bridge bearer token from stdin and save it to --t3-token-file")
+                        help="Read the workstation peer bearer token from stdin and save it under --peers-token-dir")
     parser.add_argument("--hermes-home", type=Path, default=DEFAULT_HERMES_HOME)
     parser.add_argument("--include-browser-profile", action="store_true")
     parser.add_argument("--skip-systemd", action="store_true",
@@ -174,8 +215,22 @@ def main(argv: list[str] | None = None) -> int:
         compile(script.read_bytes(), str(script), "exec")
 
     ensure_token(args.riptide_token_file)
+    if not PEER_ID_RE.fullmatch(args.peer_id):
+        parser.exit(1, f"Invalid --peer-id: {args.peer_id}\n")
+    args.peers_token_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(args.peers_token_dir, 0o700)
+    peer_token_file = args.peers_token_dir / f"{args.peer_id}.token"
     t3_token_in = sys.stdin.read().strip() if args.t3_token_from_stdin else None
-    ensure_token(args.t3_token_file, provided_value=t3_token_in)
+    ensure_token(peer_token_file, provided_value=t3_token_in)
+
+    registry = upsert_peer_registry(
+        args.peers_file,
+        peer_id=args.peer_id,
+        peer_name=args.peer_name,
+        peer_port=args.peer_port,
+        token_file=peer_token_file,
+        set_default=args.set_default_peer,
+    )
 
     env_text = (
         f"RIPTIDE_AGENT_BRIDGE_RELEASE={release_dir}\n"
@@ -193,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         health = {"ok": True, "skipped": True}
 
-    entry = t3_local_mcp_entry(release_dir, args.t3_port, args.t3_token_file)
+    entry = t3_local_mcp_entry(release_dir, args.peers_file)
     updated_configs: list[str] = []
     for cfg in discover_hermes_configs(args.hermes_home, include_browser=args.include_browser_profile):
         changed = upsert_t3_local_mcp(cfg, entry)
@@ -203,7 +258,8 @@ def main(argv: list[str] | None = None) -> int:
         "ok": True,
         "releaseDir": str(release_dir),
         "port": args.port,
-        "t3Port": args.t3_port,
+        "defaultPeer": registry["defaultPeer"],
+        "peers": sorted(registry["peers"]),
         "health": health,
         "hermesConfigs": updated_configs,
     }))
@@ -211,5 +267,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    import sys
     raise SystemExit(main())

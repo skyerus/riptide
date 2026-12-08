@@ -235,7 +235,8 @@ class T3BridgeService:
             return {"error": str(exc)}
 
 
-def make_handler(service: T3BridgeService, token: str):
+def make_handler(service: T3BridgeService, token: str, *, peer_id: str = "local-workstation",
+                 peer_name: str = "Local Workstation"):
     expected = f"Bearer {token}".encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
@@ -257,7 +258,12 @@ def make_handler(service: T3BridgeService, token: str):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send_json(200, {"ok": True, "service": "t3-bridge"})
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "t3-bridge",
+                    "peerId": peer_id,
+                    "peerName": peer_name,
+                })
                 return
             self._send_json(404, {"error": "Not found."})
 
@@ -312,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--t3-bin", type=Path, default=Path.home() / ".t3" / "bin" / "t3")
     parser.add_argument("--config", type=Path, help="Optional JSON file with known T3 projects")
     parser.add_argument("--base-dir", type=Path, help="Optional T3CODE_HOME override")
+    parser.add_argument("--peer-id", default="local-workstation", help="Stable identifier for this workstation peer")
+    parser.add_argument("--peer-name", default="Local Workstation", help="Human-readable name for this workstation peer")
     args = parser.parse_args(argv)
 
     if args.host not in ("127.0.0.1", "::1", "localhost"):
@@ -319,7 +327,10 @@ def main(argv: list[str] | None = None) -> int:
 
     token = load_token(args.token_file)
     service = T3BridgeService(args.t3_bin, config_path=args.config, base_dir=args.base_dir)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(service, token))
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(service, token, peer_id=args.peer_id, peer_name=args.peer_name),
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -110,6 +110,8 @@ def build_launch_agent_plist(
     t3_bin: Path,
     port: int,
     log_dir: Path,
+    peer_id: str = "skye-laptop",
+    peer_name: str = "Skye's Laptop",
 ) -> dict:
     return {
         "Label": label,
@@ -127,6 +129,10 @@ def build_launch_agent_plist(
             str(t3_bin),
             "--config",
             str(config_file),
+            "--peer-id",
+            peer_id,
+            "--peer-name",
+            peer_name,
         ],
         "EnvironmentVariables": {
             "HOME": str(Path.home()),
@@ -169,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG_DIR)
     parser.add_argument("--t3-port", type=int, default=8791)
     parser.add_argument("--riptide-port", type=int, default=8792)
+    parser.add_argument("--peer-id", default="skye-laptop", help="Stable workstation peer ID")
+    parser.add_argument("--peer-name", default="Skye's Laptop", help="Human-readable workstation peer name")
     parser.add_argument("--t3-bin", type=Path, default=DEFAULT_T3_BIN)
     parser.add_argument("--python-bin", type=Path, default=Path(shutil.which("python3") or "/usr/bin/python3"))
     parser.add_argument("--tunnel-script", type=Path, default=DEFAULT_TUNNEL_SCRIPT)
@@ -200,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         t3_bin=args.t3_bin,
         port=args.t3_port,
         log_dir=log_dir,
+        peer_id=args.peer_id,
+        peer_name=args.peer_name,
     )
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     with plist_path.open("wb") as handle:

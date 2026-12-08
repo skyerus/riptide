@@ -81,7 +81,10 @@ class T3BridgeTests(unittest.TestCase):
         )
 
         service = t3_bridge_server.T3BridgeService(self.fake_t3, config_path=self.config_file)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), t3_bridge_server.make_handler(service, self.token))
+        self.httpd = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            t3_bridge_server.make_handler(service, self.token, peer_id="skye-laptop", peer_name="Skye's Laptop"),
+        )
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -93,7 +96,10 @@ class T3BridgeTests(unittest.TestCase):
 
     def test_health_and_auth_enforcement(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5) as resp:
-            self.assertEqual(json.loads(resp.read()), {"ok": True, "service": "t3-bridge"})
+            self.assertEqual(
+                json.loads(resp.read()),
+                {"ok": True, "service": "t3-bridge", "peerId": "skye-laptop", "peerName": "Skye's Laptop"},
+            )
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/rpc",
@@ -163,6 +169,51 @@ class T3BridgeTests(unittest.TestCase):
         self.assertEqual(len(responses[1]["tools"]), len(mcp_http_bridge.T3_TOOLS))
         self.assertTrue(responses[2]["isError"])
         self.assertIn("Laptop is asleep", responses[2]["content"][0]["text"])
+
+    def test_multi_peer_registry_routing_by_id_and_display_name(self):
+        peers_file = self.root / "t3-peers.json"
+        peers_file.write_text(json.dumps({
+            "defaultPeer": "skye-laptop",
+            "peers": {
+                "skye-laptop": {
+                    "name": "Skye's Laptop",
+                    "url": f"http://127.0.0.1:{self.port}/rpc",
+                    "tokenFile": str(self.token_file),
+                },
+                "eric-laptop": {
+                    "name": "Eric's Laptop",
+                    "url": "http://127.0.0.1:1/rpc",
+                    "tokenFile": str(self.token_file),
+                },
+            },
+        }), encoding="utf-8")
+
+        registry = mcp_http_bridge.PeerRegistry(peers_file)
+        frames = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t3_list_peers", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "t3_list_projects", "arguments": {"peer": "Skye's Laptop"}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "t3_list_projects", "arguments": {"peer": "eric-laptop"}}},
+        ]
+        reader = io.BytesIO(("".join(json.dumps(f) + "\n" for f in frames)).encode("utf-8"))
+        writer = io.BytesIO()
+        server = mcp_http_bridge.ProxyMCPServer("t3-local", None, mcp_http_bridge.T3_TOOLS, reader, writer, peer_registry=registry)
+        server.serve()
+
+        responses = {r["id"]: r["result"] for r in (json.loads(line) for line in writer.getvalue().decode().splitlines())}
+        peers_reply = json.loads(responses[1]["content"][0]["text"])
+        by_id = {p["id"]: p for p in peers_reply["peers"]}
+        self.assertTrue(by_id["skye-laptop"]["online"])
+        self.assertEqual(by_id["skye-laptop"]["name"], "Skye's Laptop")
+        self.assertFalse(by_id["eric-laptop"]["online"])
+
+        skye_projects = json.loads(responses[2]["content"][0]["text"])
+        self.assertEqual(skye_projects["peer"], {"id": "skye-laptop", "name": "Skye's Laptop"})
+        self.assertEqual(skye_projects["projects"][0]["title"], "riptide")
+
+        self.assertTrue(responses[3]["isError"])
+        self.assertIn("Eric's Laptop (eric-laptop)", responses[3]["content"][0]["text"])
 
 
 class RiptideBridgeTests(unittest.TestCase):
@@ -347,7 +398,19 @@ class DeployHelpersTests(unittest.TestCase):
             configs = mod.discover_hermes_configs(hermes)
             self.assertEqual(configs, [hermes / "config.yaml", hermes / "profiles" / "rack" / "config.yaml"])
 
-            entry = mod.t3_local_mcp_entry(HOST.parent, 8791, Path("/etc/riptide/t3-bridge.token"))
+            peers_file = root / "t3-peers.json"
+            mod.upsert_peer_registry(
+                peers_file, peer_id="skye-laptop", peer_name="Skye's Laptop",
+                peer_port=8791, token_file=root / "skye.token", set_default=True,
+            )
+            reg = mod.upsert_peer_registry(
+                peers_file, peer_id="eric-laptop", peer_name="Eric's Laptop",
+                peer_port=8793, token_file=root / "eric.token", set_default=False,
+            )
+            self.assertEqual(reg["defaultPeer"], "skye-laptop")
+            self.assertEqual(sorted(reg["peers"]), ["eric-laptop", "skye-laptop"])
+
+            entry = mod.t3_local_mcp_entry(HOST.parent, peers_file)
             self.assertTrue(mod.upsert_t3_local_mcp(configs[0], entry))
             self.assertFalse(mod.upsert_t3_local_mcp(configs[0], entry))
 
