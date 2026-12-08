@@ -29,6 +29,7 @@ CODEX_RUNTIME = "codex_app_server"
 ANTIGRAVITY_RUNTIME = "antigravity_acp"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 OFFICIAL_AGY_PATHS = (
+    "/usr/local/libexec/riptide/antigravity/current/agy",
     "/usr/local/libexec/riptide/antigravity/1.5.22/agy",
     "/var/lib/riptide-antigravity/.local/bin/agy",
 )

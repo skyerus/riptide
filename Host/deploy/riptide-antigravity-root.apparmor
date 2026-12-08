@@ -3,6 +3,6 @@ abi <abi/4.0>,
 include <tunables/global>
 
 # Leave the host's default restrictions in place for other executables.
-profile riptide-antigravity-root /usr/local/libexec/riptide/antigravity/1.5.22/agy flags=(unconfined) {
+profile riptide-antigravity-root /usr/local/libexec/riptide/antigravity/*/agy flags=(unconfined) {
   userns,
 }

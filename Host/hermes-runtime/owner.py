@@ -23,21 +23,33 @@ ACP = "antigravity_acp"
 OPTIONS = {CODEX: "Codex", ACP: "Google Antigravity"}
 CURRENT = contextvars.ContextVar("hermes_execution_runtime", default=None)
 CONFIG = Path("/etc/riptide/hermes-execution-runtime.json")
-OFFICIAL_ACP_COMMAND = (
-    "/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-    "/usr/local/libexec/riptide/antigravity/1.5.22/agy",
-    "acp", "--sandbox", "--gemini-dir", ACP_GEMINI_DIR,
-)
-OFFICIAL_ACP_BYPASS_COMMAND = (
-    "/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-    "/usr/local/libexec/riptide/antigravity/1.5.22/agy",
-    "acp", "--dangerously-skip-permissions", "--gemini-dir", ACP_GEMINI_DIR,
-)
+ANTIGRAVITY_ROOT = Path("/usr/local/libexec/riptide/antigravity")
+ANTIGRAVITY_CURRENT_BIN = ANTIGRAVITY_ROOT / "current" / "agy"
+ANTIGRAVITY_FALLBACK_BIN = ANTIGRAVITY_ROOT / "1.5.22" / "agy"
+
+
+def resolve_antigravity_bin() -> str:
+    if ANTIGRAVITY_CURRENT_BIN.is_file():
+        return str(ANTIGRAVITY_CURRENT_BIN)
+    return str(ANTIGRAVITY_FALLBACK_BIN)
+
+
+def _official_acp_command(binary: str, *, bypass: bool = False) -> tuple[str, ...]:
+    flag = "--dangerously-skip-permissions" if bypass else "--sandbox"
+    return (
+        "/usr/bin/env", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+        binary,
+        "acp", flag, "--gemini-dir", ACP_GEMINI_DIR,
+    )
+
+
+OFFICIAL_ACP_COMMAND = _official_acp_command(resolve_antigravity_bin(), bypass=False)
+OFFICIAL_ACP_BYPASS_COMMAND = _official_acp_command(resolve_antigravity_bin(), bypass=True)
 
 
 def acp_argv(argv, *, bypass=False):
-    if bypass and tuple(argv) == OFFICIAL_ACP_COMMAND:
-        return OFFICIAL_ACP_BYPASS_COMMAND
+    if bypass and len(argv) >= 3 and tuple(argv) == _official_acp_command(str(argv[2]), bypass=False):
+        return _official_acp_command(str(argv[2]), bypass=True)
     return argv
 
 
@@ -64,7 +76,7 @@ def runtime_target(profile, workspace):
     enabled = config.get("enabled", legacy_manifest)
     if enabled is not True:
         return None
-    target = {"argv": OFFICIAL_ACP_COMMAND}
+    target = {"argv": _official_acp_command(resolve_antigravity_bin(), bypass=False)}
     if tool_scope == (str(profile), workspace) and "mcp_servers" in config:
         target["mcp_servers"] = config["mcp_servers"]
     return target

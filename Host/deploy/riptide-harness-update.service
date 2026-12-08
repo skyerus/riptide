@@ -1,0 +1,16 @@
+[Unit]
+Description=Update Riptide Hermes execution harnesses (Antigravity CLI and Codex CLI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 /usr/local/libexec/riptide/harness-updater/update-hermes-harnesses.py
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
