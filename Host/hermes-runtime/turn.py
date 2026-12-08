@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 from .antigravity_session import (
     clear_binding, prior_turns_before_user, read_binding, resumable_conversation,
-    turns_after_reply, write_binding,
+    turns_after_reply, turns_after_rows, write_binding,
 )
 from .owner import CURRENT, acp_argv
 from .profile_mcp import hydrate_signet_turn_context, profile_signet_env
@@ -365,6 +365,21 @@ def _mcp_signature(mcp_servers):
     return json.dumps(mcp_servers or [], sort_keys=True, separators=(",", ":"))
 
 
+@contextmanager
+def _active_execution_session(agent, process, on_steer):
+    set_steer = getattr(process, "set_steer_callback", None)
+    if callable(set_steer):
+        set_steer(on_steer)
+    previous = getattr(agent, "_riptide_execution_session", None)
+    agent._riptide_execution_session = process
+    try:
+        yield
+    finally:
+        agent._riptide_execution_session = previous
+        if callable(set_steer):
+            set_steer(None)
+
+
 def run_selected_turn(agent, state):
     """Return None when the configured Hermes execution route should handle this turn."""
     selection = CURRENT.get()
@@ -458,10 +473,11 @@ def run_selected_turn(agent, state):
                 cur.bridge.bind_turn(clarify_cb, touch)
                 keep = False
                 try:
-                    reason = cur.process.turn(
-                        blocks, cur.bridge.mcp_servers, before_prompt=prepare_handoff,
-                        settings=settings, resume_session_id=target_resume_id,
-                    )
+                    with _active_execution_session(agent, cur.process, output.record_steer):
+                        reason = cur.process.turn(
+                            blocks, cur.bridge.mcp_servers, before_prompt=prepare_handoff,
+                            settings=settings, resume_session_id=target_resume_id,
+                        )
                     conv_id = cur.process.session_id
                     if reason == "end_turn" and conv_id and cur.process.is_alive():
                         keep = True
@@ -499,22 +515,25 @@ def run_selected_turn(agent, state):
                     try:
                         with ACPProcess(argv, workspace, interrupted_fn,
                                         output.update, _approve, **acp_kwargs) as process:
-                            stop_reason = process.turn(prompt_blocks, active_mcp_servers, before_prompt=prepare_handoff,
-                                                       settings=settings, resume_session_id=resume_id)
+                            with _active_execution_session(agent, process, output.record_steer):
+                                stop_reason = process.turn(prompt_blocks, active_mcp_servers, before_prompt=prepare_handoff,
+                                                           settings=settings, resume_session_id=resume_id)
                             antigravity_conversation_id = process.session_id
                     except ACPFailure as exc:
                         if exc.code != -32002 or prompt_dispatched:
                             raise
                         with ACPProcess(argv, workspace, interrupted_fn,
                                         output.update, _approve, **acp_kwargs) as process:
-                            stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
-                                                       settings=settings)
+                            with _active_execution_session(agent, process, output.record_steer):
+                                stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
+                                                           settings=settings)
                             antigravity_conversation_id = process.session_id
                 else:
                     with ACPProcess(argv, workspace, interrupted_fn,
                                     output.update, _approve, **acp_kwargs) as process:
-                        stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
-                                                   settings=settings)
+                        with _active_execution_session(agent, process, output.record_steer):
+                            stop_reason = process.turn(seeded_blocks(), active_mcp_servers, before_prompt=prepare_handoff,
+                                                       settings=settings)
                         antigravity_conversation_id = process.session_id
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
@@ -525,9 +544,7 @@ def run_selected_turn(agent, state):
     except (OSError, KeyError, ValueError, TypeError):
         error = "The official Antigravity ACP connection failed."
     interrupted = _consume_user_interrupt(agent)
-    rows = list(output.rows())
-    if text := "".join(output.text):
-        rows.append({"role": "assistant", "content": text})
+    rows, text = output.projected_messages_and_final()
     turn = SimpleNamespace(final_text=text, interrupted=interrupted[0] or stop_reason == "cancelled",
                            projected_messages=rows)
     reply = _transform_codex_reply(agent, turn, state.turn_id)
@@ -537,7 +554,7 @@ def run_selected_turn(agent, state):
     if store is not None and hermes_session_id:
         if stop_reason == "end_turn" and not error and antigravity_conversation_id:
             write_binding(store, hermes_session_id, antigravity_conversation_id, workspace,
-                          turns_after_reply(prior_turns, state.user_message, text))
+                          turns_after_rows(prior_turns, state.user_message, rows))
         elif prompt_dispatched:
             clear_binding(store, hermes_session_id)
     result = _turn_result((turn.interrupted, interrupted[1]), state.messages, api_calls=int(attempted),

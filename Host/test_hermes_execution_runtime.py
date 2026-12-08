@@ -1170,6 +1170,186 @@ while True:
                 with owner.cron_execution_scope(job, agent, profile_home=profile):
                     self.assertIsNone(owner.CURRENT.get())
 
+    def test_acp_process_steers_active_turn_via_concurrent_prompt_and_records_transcript(self):
+        steer_fixture = """
+import json
+import sys
+
+def read():
+    return json.loads(sys.stdin.readline())
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+def answer(request, **result):
+    send(id=request["id"], result=result)
+def event(update):
+    send(method="session/update", params={"sessionId": "agy-steer", "update": update})
+
+hello = read()
+answer(hello, protocolVersion=1, agentInfo={"name": "Antigravity ACP Server"})
+opening = read()
+answer(opening, sessionId="agy-steer", modes={
+    "currentModeId": "auto",
+    "availableModes": [{"id": "auto", "name": "Auto"}],
+})
+first = read()
+assert first["method"] == "session/prompt"
+event({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Working on initial task."}})
+steer1 = read()
+assert steer1["method"] == "session/prompt"
+assert steer1["params"]["sessionId"] == "agy-steer"
+assert steer1["params"]["prompt"] == [{"type": "text", "text": "Actually switch to task B."}]
+answer(first, stopReason="end_turn")
+event({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Switching to B."}})
+steer2 = read()
+assert steer2["method"] == "session/prompt"
+assert steer2["params"]["prompt"] == [{"type": "text", "text": "And keep it brief."}]
+answer(steer1, stopReason="end_turn")
+event({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done with B."}})
+answer(steer2, stopReason="end_turn")
+"""
+        import threading
+
+        with tempfile.TemporaryDirectory() as workspace:
+            streamed = []
+            first_chunk = threading.Event()
+            second_chunk = threading.Event()
+            output = TurnOutput(
+                lambda chunk: (
+                    streamed.append(chunk),
+                    first_chunk.set() if "initial" in chunk else None,
+                    second_chunk.set() if "Switching" in chunk else None,
+                ),
+                lambda *_: None,
+                lambda *_: None,
+                "hermes-steer-turn",
+            )
+            steer_results = []
+            with ACPProcess([sys.executable, "-c", steer_fixture], workspace, lambda: False,
+                            output.update, lambda _: None, timeout=5) as client:
+                client.set_steer_callback(output.record_steer)
+                self.assertFalse(client.request_steer("too early"))
+
+                def driver():
+                    assert first_chunk.wait(3)
+                    steer_results.append(client.request_steer("   "))
+                    steer_results.append(client.request_steer("Actually switch to task B."))
+                    assert second_chunk.wait(3)
+                    steer_results.append(client.request_steer("And keep it brief."))
+
+                thread = threading.Thread(target=driver, daemon=True)
+                thread.start()
+                stopped = client.turn(_prompt_blocks("Do task A"), [])
+                thread.join(timeout=3)
+                self.assertFalse(client.request_steer("too late"))
+
+            self.assertEqual(stopped, "end_turn")
+            self.assertEqual(steer_results, [False, True, True])
+            self.assertEqual(streamed, ["Working on initial task.", "Switching to B.", "Done with B."])
+            rows, final_text = output.projected_messages_and_final()
+            self.assertEqual(final_text, "Done with B.")
+            self.assertEqual(rows, [
+                {"role": "assistant", "content": "Working on initial task."},
+                {"role": "user", "content": "Actually switch to task B."},
+                {"role": "assistant", "content": "Switching to B."},
+                {"role": "user", "content": "And keep it brief."},
+                {"role": "assistant", "content": "Done with B."},
+            ])
+            # Binding fingerprint built from rows matches the persisted transcript on the next turn.
+            persisted_messages = [{"role": "user", "content": "Do task A"}, *rows, {"role": "user", "content": "Next turn"}]
+            turns_saved = antigravity_session.turns_after_rows([], "Do task A", rows)
+            prior_next = antigravity_session.prior_turns_before_user(persisted_messages, "Next turn")
+            self.assertEqual(turns_saved, prior_next)
+
+    def test_run_selected_turn_registers_active_session_for_steering_and_clears_after(self):
+        import threading
+
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        persisted_rows = []
+        steered_ok = []
+        agent = SimpleNamespace(
+            _interrupt_requested=False,
+            _fire_stream_delta=lambda _: None,
+            _session_db=object(),
+        )
+
+        class SteeringFakeACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = "conv-steer-1"
+                self._on_steer = None
+                self.steered = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def set_steer_callback(self, cb):
+                self._on_steer = cb
+
+            def request_steer(self, text):
+                self.steered.append(text)
+                if self._on_steer:
+                    self._on_steer(text)
+                return True
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                if before_prompt:
+                    before_prompt()
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Part 1."}})
+                session = getattr(agent, "_riptide_execution_session", None)
+                steered_ok.append(session is self and session.request_steer("Focus on part 2"))
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Part 2."}})
+                return "end_turn"
+
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _a, turn, msgs: (persisted_rows.extend(turn.projected_messages), msgs.extend(turn.projected_messages), True)[-1],
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        state = SimpleNamespace(
+            turn_id="t1",
+            user_message="Start task",
+            messages=[{"role": "user", "content": "Start task"}],
+        )
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": store,
+            "hermes_session_id": "hermes-s1",
+        }))
+        try:
+            with patch.object(runtime_turn, "ACPProcess", SteeringFakeACP), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+        finally:
+            owner.CURRENT.reset(token)
+
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["final_response"], "Part 2.")
+        self.assertEqual(steered_ok, [True])
+        self.assertIsNone(getattr(agent, "_riptide_execution_session", None))
+        self.assertEqual(persisted_rows, [
+            {"role": "assistant", "content": "Part 1."},
+            {"role": "user", "content": "Focus on part 2"},
+            {"role": "assistant", "content": "Part 2."},
+        ])
+        binding = antigravity_session.read_binding(store, "hermes-s1")
+        next_messages = [*state.messages, {"role": "user", "content": "Next"}]
+        prior = antigravity_session.prior_turns_before_user(next_messages, "Next")
+        self.assertEqual(antigravity_session.resumable_conversation(binding, "/tmp/work", prior), "conv-steer-1")
+
 
 if __name__ == "__main__":
     unittest.main()

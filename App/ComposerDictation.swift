@@ -1,6 +1,9 @@
 import AVFoundation
 import RiptideCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 typealias DictationTranscriber = @Sendable (Data) async throws -> String
 
@@ -123,13 +126,20 @@ struct MessageComposer<Options: View, Actions: View>: View {
             reset()
         }
         .onChange(of: canDictate) { if !canDictate { reset() } }
-        .onChange(of: scenePhase) { if scenePhase == .background { reset() } }
+        .onChange(of: scenePhase) {
+            if scenePhase == .background {
+                if dictation.recording {
+                    dictation.stopRecording()
+                } else if !dictation.canFinish {
+                    reset()
+                }
+            }
+        }
         .onDisappear(perform: reset)
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
             if dictation.recording, note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ==
                 AVAudioSession.InterruptionType.began.rawValue {
-                dictation.cancel()
-                dictation.error = "Recording was interrupted. Tap Dictate to start again."
+                dictation.stopRecording()
             }
         }
         .alert("Dictation", isPresented: Binding(
@@ -149,7 +159,8 @@ struct MessageComposer<Options: View, Actions: View>: View {
                     .fill(dictation.recording ? Color.red : ChatTheme.muted)
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
-                Text(dictation.elapsed, format: .time(pattern: .minuteSecond))
+                Text(dictation.elapsed,
+                     format: .time(pattern: dictation.elapsed >= .seconds(3600) ? .hourMinuteSecond : .minuteSecond))
                     .monospacedDigit()
                     .accessibilityHidden(true)
                 GeometryReader { geometry in
@@ -226,6 +237,14 @@ private final class ComposerDictation {
     private var recordingStarted: ContinuousClock.Instant?
     private var recordingURL: URL?
     private var sessionActive = false
+    private var idleTimerDisabledByDictation = false
+
+    private var recordingLimit: TimeInterval? {
+        if let fixtureLimit = DictationFixture.recordingLimit {
+            return fixtureLimit
+        }
+        return OnDeviceSpeechTranscriber.isAvailable ? nil : CodexDictation.maximumDuration
+    }
 
     var error: String?
     private(set) var levels: [CGFloat] = []
@@ -275,7 +294,12 @@ private final class ComposerDictation {
                 ])
                 recorder = input
                 input.isMeteringEnabled = true
-                guard input.record(forDuration: CodexDictation.maximumDuration) else {
+                let started = if let limit = recordingLimit {
+                    input.record(forDuration: limit)
+                } else {
+                    input.record()
+                }
+                guard started else {
                     throw CodexDictationError.invalidAudio
                 }
                 beginRecording()
@@ -290,6 +314,12 @@ private final class ComposerDictation {
         elapsed = .zero
         levels = Array(repeating: 0, count: 64)
         recordingStarted = .now
+        #if canImport(UIKit)
+        if !UIApplication.shared.isIdleTimerDisabled {
+            UIApplication.shared.isIdleTimerDisabled = true
+            idleTimerDisabledByDictation = true
+        }
+        #endif
         phase = .recording
     }
 
@@ -300,8 +330,10 @@ private final class ComposerDictation {
         let power = recorder?.averagePower(forChannel: 0) ?? -32
         levels.removeFirst()
         levels.append(CGFloat(min(1, max(0, (power + 55) / 55))))
-        let limit = DictationFixture.recordingLimit ?? CodexDictation.maximumDuration
-        return elapsed >= .seconds(limit) || recorder?.isRecording == false
+        if let limit = recordingLimit, elapsed >= .seconds(limit) {
+            return true
+        }
+        return recorder?.isRecording == false
     }
 
     func stopRecording() {
@@ -331,8 +363,11 @@ private final class ComposerDictation {
                     } catch OnDeviceSpeechError.noSpeech {
                         throw OnDeviceSpeechError.noSpeech
                     } catch {
-                        // Fall through to remote transcriber if on-device speech cannot run.
-                        if transcribe == nil { throw error }
+                        // Fall through to remote transcriber if on-device speech cannot run and audio fits the relay.
+                        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                        if transcribe == nil || fileSize > CodexDictation.maximumAudioBytes {
+                            throw error
+                        }
                     }
                 }
                 guard let transcribe else { throw OnDeviceSpeechError.unavailable }
@@ -367,6 +402,12 @@ private final class ComposerDictation {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             sessionActive = false
         }
+        #if canImport(UIKit)
+        if idleTimerDisabledByDictation {
+            UIApplication.shared.isIdleTimerDisabled = false
+            idleTimerDisabledByDictation = false
+        }
+        #endif
     }
 }
 

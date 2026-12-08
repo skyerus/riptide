@@ -73,6 +73,15 @@ def turns_after_reply(prior_turns, user_message, reply_text):
     return turns
 
 
+def turns_after_rows(prior_turns, user_message, rows):
+    turns = list(prior_turns)
+    incoming = text_content(user_message).strip()
+    if incoming:
+        turns.append(("user", incoming))
+    turns.extend(visible_turns(rows))
+    return turns
+
+
 def _meta_key(session_id):
     return f"{SESSION_META_PREFIX}{session_id}"
 
