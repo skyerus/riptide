@@ -12,6 +12,8 @@ import tempfile
 
 PROFILE_UPDATE = "_riptide/agent/profile"
 USAGE_READ = "_riptide/usage/read"
+PURCHASE_READ = "_riptide/purchase/read"
+PURCHASE_DECIDE = "_riptide/purchase/decide"
 
 MAX_FRAME = 2 * 1024 * 1024
 MAX_ATTACHMENT_BYTES = 1024 * 1024
@@ -36,6 +38,11 @@ REQUESTS = {
     "session/cancel": {"sessionId"},
     "session/set_config_option": {"sessionId", "configId", "type", "value"},
     USAGE_READ: {"sessionId", "runtime"},
+    PURCHASE_READ: {"mandateId"},
+    PURCHASE_DECIDE: {
+        "mandateId", "decision", "mandateSha256", "signatureBase64",
+        "publicKeyBase64", "deviceId", "authMethod", "note",
+    },
 }
 BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
 CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
@@ -46,7 +53,7 @@ def rpc_id(value):
 
 
 def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                                antigravity_call_enabled=False, usage_enabled=False):
+                                antigravity_call_enabled=False, usage_enabled=False, purchase_enabled=False):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -59,7 +66,8 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
     metadata["riptide.app/attachments"] = 1
     for key, enabled in (("riptide.app/dictation", dictation_enabled),
                          ("riptide.app/antigravity-dictation", antigravity_dictation_enabled),
-                         ("riptide.app/antigravity-call", antigravity_call_enabled)):
+                         ("riptide.app/antigravity-call", antigravity_call_enabled),
+                         ("riptide.app/purchase-approval", purchase_enabled)):
         if enabled:
             metadata[key] = 1
         else:
@@ -313,6 +321,20 @@ def admitted(packet, workspace, pending, session_settings=None):
     if method == USAGE_READ:
         return (("sessionId" not in params or isinstance(params.get("sessionId"), str))
                 and ("runtime" not in params or isinstance(params.get("runtime"), str)))
+    if method == PURCHASE_READ:
+        mandate_id = params.get("mandateId")
+        return isinstance(mandate_id, str) and bool(re.fullmatch(r"pm_[A-Za-z0-9_-]{8,64}", mandate_id))
+    if method == PURCHASE_DECIDE:
+        mandate_id = params.get("mandateId")
+        decision = params.get("decision")
+        if not (isinstance(mandate_id, str) and bool(re.fullmatch(r"pm_[A-Za-z0-9_-]{8,64}", mandate_id))):
+            return False
+        if decision not in ("approve", "decline"):
+            return False
+        for key in ("mandateSha256", "signatureBase64", "publicKeyBase64", "deviceId", "authMethod", "note"):
+            if key in params and not isinstance(params[key], str):
+                return False
+        return True
     if method in SESSION_OPENINGS:
         if params.get("cwd") != workspace or params.get("mcpServers") != []:
             return False
@@ -451,8 +473,14 @@ def build_connectors(browser_mcp=None, pairing_config=None, profile_state=None, 
 async def serve_channel(read_line, write_line, workspace, command, browser_mcp=None, attention_socket=None,
                         pairing_config=None, profile_state=None, attention_scope=None, *, dictation_enabled=False,
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
-                        antigravity_audio_probe=None, usage_config=None, daemon_socket=None,
+                        antigravity_audio_probe=None, usage_config=None, purchase_config=None, daemon_socket=None,
                         hermes_talk_config=None, hermes_screen_home=None, on_ready=None):
+    if purchase_config is None:
+        try:
+            from purchase_approval import default_config as default_purchase_config
+            purchase_config = default_purchase_config()
+        except Exception:
+            purchase_config = None
     agent = None
     daemon_audio_caps = None
     if daemon_socket is not None:
@@ -508,6 +536,28 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                 runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
                 result = await read_usage(usage_config, runtime=runtime)
                 write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            elif (method == PURCHASE_READ and purchase_config is not None and purchase_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from purchase_approval import read_purchase
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                result = await read_purchase(purchase_config, params.get("mandateId", ""))
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            elif (method == PURCHASE_DECIDE and purchase_config is not None and purchase_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from purchase_approval import decide_purchase
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                result = await decide_purchase(
+                    purchase_config,
+                    mandate_id=params.get("mandateId", ""),
+                    decision=params.get("decision", ""),
+                    mandate_sha256=params.get("mandateSha256", ""),
+                    signature_b64=params.get("signatureBase64", ""),
+                    public_key_b64=params.get("publicKeyBase64", ""),
+                    device_id=params.get("deviceId", ""),
+                    auth_method=params.get("authMethod", "face_id_secure_enclave"),
+                    note=params.get("note", ""),
+                )
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
             elif admitted(packet, workspace, pending, session_settings):
                 if method == "initialize":
                     initialize_id = packet["id"]
@@ -553,7 +603,8 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                 if advertise_host_capabilities(packet, dictation_enabled=dictation_enabled,
                                                antigravity_dictation_enabled=antigravity_dictation_enabled,
                                                antigravity_call_enabled=antigravity_call_enabled,
-                                               usage_enabled=bool(usage_config and usage_config.enabled)):
+                                               usage_enabled=bool(usage_config and usage_config.enabled),
+                                               purchase_enabled=bool(purchase_config and purchase_config.enabled)):
                     initialized.set()
                 line = json.dumps(packet).encode() + b"\n"
             if rpc_id(request_id) and "method" not in packet and request_id in config_requests:

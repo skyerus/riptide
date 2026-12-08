@@ -145,12 +145,13 @@ struct TranscriptAssistantMessage: View {
     var photoClient: CodexLiveClient?
     var imageLoader: ((UUID) async throws -> Data)?
     var openLink: ((URL) -> Void)?
+    var requestBuy: ((ShoppingCardItem) -> Void)?
     var timestamp: Date?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !text.isEmpty {
-                ChatMarkdown(source: text, streaming: streaming, openLink: openLink)
+                ChatMarkdown(source: text, streaming: streaming, openLink: openLink, requestBuy: requestBuy)
             }
             ForEach(photos.indices, id: \.self) { index in
                 AssistantPhoto(photo: photos[index], client: photoClient, imageLoader: imageLoader)

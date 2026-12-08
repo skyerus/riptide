@@ -6,6 +6,7 @@ struct ChatMarkdown: View {
     let source: String
     var streaming = false
     var openLink: ((URL) -> Void)? = nil
+    var requestBuy: ((ShoppingCardItem) -> Void)? = nil
 
     var body: some View {
         let split = MarkdownStreamSource(source, streaming: streaming)
@@ -14,7 +15,7 @@ struct ChatMarkdown: View {
             : split
         VStack(alignment: .leading, spacing: 4) {
             if !stream.committed.isEmpty {
-                FormattedMarkdown(source: stream.committed, streaming: streaming).equatable()
+                FormattedMarkdown(source: stream.committed, streaming: streaming, requestBuy: requestBuy).equatable()
             }
             if !stream.pending.isEmpty {
                 Text(stream.pending)
@@ -43,12 +44,15 @@ struct ChatMarkdown: View {
 private struct FormattedMarkdown: View, Equatable {
     let source: String
     let streaming: Bool
+    var requestBuy: ((ShoppingCardItem) -> Void)? = nil
     @Environment(\.openURL) private var openURL
     @State private var selection: ChatSourceSelection?
     @State private var pendingURL: URL?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.source == rhs.source && lhs.streaming == rhs.streaming
+        lhs.source == rhs.source
+            && lhs.streaming == rhs.streaming
+            && (lhs.requestBuy == nil) == (rhs.requestBuy == nil)
     }
 
     var body: some View {
@@ -59,7 +63,8 @@ private struct FormattedMarkdown: View, Equatable {
                 blocks: Array(blocks.dropLast(footer?.blockCount ?? 0)),
                 sourceLines: source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline),
                 streaming: streaming,
-                footer: footer
+                footer: footer,
+                requestBuy: requestBuy
             )
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "riptide-citation" else {
@@ -105,6 +110,7 @@ private struct MarkdownBlocks: View {
     let sourceLines: [Substring]
     let streaming: Bool
     let footer: ChatSourceFooter?
+    var requestBuy: ((ShoppingCardItem) -> Void)? = nil
     @ScaledMetric(relativeTo: .subheadline) private var minimumColumnWidth: CGFloat = 104
 
     var body: some View {
@@ -114,7 +120,10 @@ private struct MarkdownBlocks: View {
                     tableView(table)
                 } else if let code = block as? CodeBlock {
                     let language = code.language?.split(whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
-                    if language == "mermaid", isClosed(code) {
+                    if (language == "shopping" || language == "products"), isClosed(code),
+                       let shelf = ShoppingShelf(jsonSource: code.code) {
+                        ChatShoppingCardsView(shelf: shelf, requestBuy: requestBuy).id(code.code)
+                    } else if language == "mermaid", isClosed(code) {
                         DiagramPreview(source: code.code).id(code.code)
                     } else if language == "diff" || language == "patch" {
                         DiffPreview(source: code.code)
@@ -148,7 +157,7 @@ private struct MarkdownBlocks: View {
     }
 
     private func nested(_ block: any Markup) -> MarkdownBlocks {
-        MarkdownBlocks(blocks: Array(block.children), sourceLines: sourceLines, streaming: streaming, footer: footer)
+        MarkdownBlocks(blocks: Array(block.children), sourceLines: sourceLines, streaming: streaming, footer: footer, requestBuy: requestBuy)
     }
 
     private func list(_ block: any Markup, start: Int?) -> some View {

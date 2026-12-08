@@ -1873,6 +1873,50 @@ public final class AgentChatModel {
         }
     }
 
+    public func readPurchaseMandate(_ mandateID: String) async throws -> PurchaseMandate {
+        guard let client else { throw PurchaseApprovalError.unavailable }
+        return try await client.readPurchaseMandate(mandateID)
+    }
+
+    public func approvePurchase(
+        _ request: PermissionRequest,
+        mandate: PurchaseMandate,
+        signatureBase64: String,
+        publicKeyBase64: String,
+        deviceID: String,
+        authMethod: String
+    ) async throws -> PurchaseApprovalDecisionResult {
+        guard let client, let invitation = PurchaseApprovalInvitation(request),
+              chats[request.sessionID]?.permissions.contains(request) == true else {
+            throw PurchaseApprovalError.unavailable
+        }
+        let result = try await client.decidePurchaseMandate(
+            invitation.mandateID,
+            approve: true,
+            mandateSHA256: mandate.mandateSHA256,
+            signatureBase64: signatureBase64,
+            publicKeyBase64: publicKeyBase64,
+            deviceID: deviceID,
+            authMethod: authMethod
+        )
+        guard result.status == "approved" else {
+            throw PurchaseApprovalError.rejected("Host returned status '\(result.status)' instead of approved.")
+        }
+        try await client.resolve(request.id, optionID: invitation.optionID)
+        return result
+    }
+
+    public func declinePurchase(_ request: PermissionRequest, note: String = "Declined from Riptide") async {
+        guard let client, let invitation = PurchaseApprovalInvitation(request),
+              chats[request.sessionID]?.permissions.contains(request) == true else { return }
+        _ = try? await client.decidePurchaseMandate(invitation.mandateID, approve: false, note: note)
+        do {
+            try await client.resolve(request.id, optionID: "skip")
+        } catch {
+            chats[request.sessionID]?.error = error.localizedDescription
+        }
+    }
+
     private func observe(_ client: ACPClient) {
         guard observer == nil else { return }
         scheduleIdleExpiration()
