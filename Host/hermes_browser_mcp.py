@@ -63,6 +63,7 @@ HANDOFF_ACTIVITY_INTERVAL = 2
 HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
 HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
 HANDOFF_BRIDGE_TIMEOUT = 300
+PURCHASE_APPROVAL_BRIDGE_TIMEOUT = 1800
 
 
 def find_cua_driver(explicit=None, home=None):
@@ -526,7 +527,7 @@ def ask_handoff(elicit, message):
     return False
 
 
-def ask_purchase_approval_via_socket(socket_path, token, mandate_id, summary, *, timeout=HANDOFF_BRIDGE_TIMEOUT):
+def ask_purchase_approval_via_socket(socket_path, token, mandate_id, summary, *, timeout=PURCHASE_APPROVAL_BRIDGE_TIMEOUT):
     payload = json.dumps(
         {
             "token": token,
@@ -1186,7 +1187,8 @@ class Chrome:
             "total_display": args.get("total_display"),
             "shipping_address": args.get("shipping_address") or "",
             "payment_method": args.get("payment_method") or "",
-            "ttl_seconds": args.get("ttl_seconds", 180),
+            "review_ttl_seconds": args.get("ttl_seconds", 90),
+            "await_ttl_seconds": PURCHASE_APPROVAL_BRIDGE_TIMEOUT,
             "capture_sha256": was_sha256,
             "action_tool": act_tool,
             "action_args": act_args,

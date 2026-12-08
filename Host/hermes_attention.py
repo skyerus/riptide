@@ -123,8 +123,13 @@ def attention(event):
         return "reply", admission, "active", reply_preview(payload.get("text"))
     if kind in ("approval.request", "approval.settled", "clarify.request", "clarify.settled"):
         control, stage = kind.split(".")
+        preview = None
+        if kind == "clarify.request":
+            choices = payload.get("choices") or []
+            if any(isinstance(choice, str) and choice.startswith("Approve purchase: pm_") for choice in choices):
+                preview = reply_preview(payload.get("question"))
         return ("approval" if control == "approval" else "input", payload.get("prompt_id"),
-                "active" if stage == "request" else "resolved", None)
+                "active" if stage == "request" else "resolved", preview)
     return None
 
 
