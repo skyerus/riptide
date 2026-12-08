@@ -39,16 +39,20 @@ for line in sys.stdin:
                                        "mainSessionID": self.chat_id}}}))
 
     def request(self, profile="accountant", key=None, enabled=True, dictation_auth=None, attention=None, talk=None,
-                sender=None):
+                sender=None, profile_state=None, enable_ui_cards=False):
         flags = ["--pairing-config", str(self.routes)] if enabled else []
         if sender is not None:
             flags.extend(["--sender", sender])
         if dictation_auth is not None:
             flags.extend(["--codex-dictation-auth", str(dictation_auth)])
+        if profile_state is not None:
+            flags.extend(["--agent-profile-state", str(profile_state)])
         if attention is not None:
             flags.extend(["--attention-socket", str(attention), "--attention-profile", "default"])
         if talk is not None:
             flags.extend(["--hermes-talk-config", str(talk)])
+        if enable_ui_cards:
+            flags.append("--enable-ui-cards")
         result = subprocess.run(
             [sys.executable, str(self.wrapper), "--workspace", str(self.workspace),
              *flags, "--", sys.executable],
@@ -231,3 +235,53 @@ for line in sys.stdin:
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(reply["sender"], "Eric")
         self.assertIn("--sender Eric --", self.keys.read_text())
+
+    def test_future_pairing_inherits_profile_state_and_ui_cards(self):
+        profiles_dir = self.root / "agent-profiles"
+        profiles_dir.mkdir(mode=0o700)
+        profiles_dir.chmod(0o700)
+        parent_state = profiles_dir / "hermes-vps.json"
+
+        completed, reply = self.request(profile_state=parent_state, enable_ui_cards=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(reply, {"name": "Accountant", "workspace": str(self.workspace), "mainSessionID": self.chat_id})
+        prefix, _ = self.keys.read_text().splitlines()[1].split(" ssh-ed25519 ")
+        argv = shlex.split(prefix[len('restrict,command="'):-1])
+        self.assertEqual(
+            argv,
+            [sys.executable, str(self.wrapper), "--workspace", str(self.workspace),
+             "--agent-profile-state", str(profiles_dir / "accountant.json"),
+             "--enable-ui-cards", "--", str(self.agent), "-p", "accountant", "acp"],
+        )
+
+    def test_pairing_rejects_world_accessible_profile_state_dir(self):
+        bad_dir = self.root / "shared-profiles"
+        bad_dir.mkdir()
+        bad_dir.chmod(0o755)
+        completed, reply = self.request(profile_state=bad_dir / "hermes-vps.json")
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("error", reply)
+        self.assertNotIn(self.public_key, self.keys.read_text())
+
+    def test_cli_pairing_inherits_manifest_profile_state_dir_and_ui_cards(self):
+        profiles_dir = self.root / "manifest-profiles"
+        profiles_dir.mkdir(mode=0o700)
+        profiles_dir.chmod(0o700)
+        config = json.loads(self.routes.read_text())
+        config["agentProfileStateDir"] = str(profiles_dir)
+        config["enableUiCards"] = True
+        self.routes.write_text(json.dumps(config))
+
+        pairing_script = Path(__file__).with_name("hermes_pairing.py").resolve()
+        enrolled = subprocess.run(
+            [sys.executable, str(pairing_script), "--config", str(self.routes),
+             "--wrapper", str(self.wrapper), "--profile", "accountant",
+             "--public-key", self.public_key],
+            capture_output=True, text=True, timeout=12,
+        )
+        self.assertEqual(enrolled.returncode, 0, enrolled.stderr)
+        prefix, _ = self.keys.read_text().splitlines()[1].split(" ssh-ed25519 ")
+        argv = shlex.split(prefix[len('restrict,command="'):-1])
+        self.assertIn("--agent-profile-state", argv)
+        self.assertIn(str(profiles_dir / "accountant.json"), argv)
+        self.assertIn("--enable-ui-cards", argv)

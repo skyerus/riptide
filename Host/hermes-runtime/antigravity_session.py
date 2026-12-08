@@ -9,28 +9,48 @@ SESSION_CONFIG_ID = "antigravity_session"
 ACP_GEMINI_DIR = ".riptide-antigravity"
 SESSION_META_PREFIX = "riptide.antigravity_session.v1:"
 _CONVERSATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SCREENSHOT_MARKER = re.compile(r"^\[screenshot(?:\s+detail=[A-Za-z0-9_-]+)?\]$")
 
 
 def valid_conversation_id(value):
     return isinstance(value, str) and bool(_CONVERSATION_ID.fullmatch(value))
 
 
+def _strip_image_markers(text):
+    if not text:
+        return ""
+    lines = [line for line in text.splitlines() if not _SCREENSHOT_MARKER.fullmatch(line.strip())]
+    return "\n".join(lines).strip()
+
+
 def text_content(content):
     if isinstance(content, str):
-        return content
+        return _strip_image_markers(content)
     if not isinstance(content, list):
         return ""
-    return "\n".join(
+    joined = "\n".join(
         part["text"]
         for part in content
         if isinstance(part, dict)
         and part.get("type") in ("text", "input_text", "output_text")
         and isinstance(part.get("text"), str)
     )
+    return _strip_image_markers(joined)
 
 
-def visible_turns(messages):
-    """Extract canonical user/assistant text turns in chronological order."""
+def _coalesce_turns(turns):
+    """Merge adjacent same-role text entries so binding digests match Hermes's conversation coalescing."""
+    coalesced = []
+    for role, text in turns:
+        if coalesced and coalesced[-1][0] == role:
+            coalesced[-1] = (role, coalesced[-1][1] + "\n" + text)
+        else:
+            coalesced.append((role, text))
+    return coalesced
+
+
+def _raw_visible_turns(messages):
+    """Extract canonical user/assistant text entries in chronological order prior to coalescing."""
     items = [message for message in (messages or ()) if isinstance(message, dict)]
     if any(isinstance(message.get("row_id"), int) for message in items):
         items = [message for _, message in sorted(
@@ -43,10 +63,15 @@ def visible_turns(messages):
             continue
         if message.get("display_kind") or message.get("_compressed_summary") or message.get("archived"):
             continue
-        text = text_content(message.get("content")).strip()
+        text = text_content(message.get("content"))
         if text:
             turns.append((role, text))
     return turns
+
+
+def visible_turns(messages):
+    """Extract canonical user/assistant text turns in chronological order."""
+    return _coalesce_turns(_raw_visible_turns(messages))
 
 
 def fingerprint(turns):
@@ -55,31 +80,31 @@ def fingerprint(turns):
 
 
 def prior_turns_before_user(messages, user_message):
-    turns = visible_turns(messages)
-    incoming = text_content(user_message).strip()
+    turns = _raw_visible_turns(messages)
+    incoming = text_content(user_message)
     if incoming and turns and turns[-1] == ("user", incoming):
-        return turns[:-1]
-    return turns
+        turns = turns[:-1]
+    return _coalesce_turns(turns)
 
 
 def turns_after_reply(prior_turns, user_message, reply_text):
     turns = list(prior_turns)
-    incoming = text_content(user_message).strip()
+    incoming = text_content(user_message)
     if incoming:
         turns.append(("user", incoming))
-    final_reply = reply_text.strip() if isinstance(reply_text, str) else ""
+    final_reply = _strip_image_markers(reply_text) if isinstance(reply_text, str) else ""
     if final_reply:
         turns.append(("assistant", final_reply))
-    return turns
+    return _coalesce_turns(turns)
 
 
 def turns_after_rows(prior_turns, user_message, rows):
     turns = list(prior_turns)
-    incoming = text_content(user_message).strip()
+    incoming = text_content(user_message)
     if incoming:
         turns.append(("user", incoming))
-    turns.extend(visible_turns(rows))
-    return turns
+    turns.extend(_raw_visible_turns(rows))
+    return _coalesce_turns(turns)
 
 
 def _meta_key(session_id):

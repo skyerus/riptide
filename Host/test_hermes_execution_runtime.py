@@ -2120,7 +2120,7 @@ class AntigravityGeneratedImageTests(unittest.TestCase):
                 image_rows[0]["display_metadata"][antigravity_generated_images.GENERATED_IMAGE],
                 "11111111-2222-3333-4444-555555555555",
             )
-            # Resumable conversation binding matches persisted messages on the next turn.
+            # Resumable conversation binding matches both raw persisted rows and Hermes-coalesced assistant rows.
             binding = antigravity_session.read_binding(store, "hermes-img-1")
             next_prior = antigravity_session.prior_turns_before_user(
                 [*messages, {"role": "user", "content": "looks great"}],
@@ -2130,6 +2130,96 @@ class AntigravityGeneratedImageTests(unittest.TestCase):
                 antigravity_session.resumable_conversation(binding, str(workspace), next_prior),
                 conv_id,
             )
+            coalesced_messages = [
+                messages[0],
+                {
+                    "role": "assistant",
+                    "content": (
+                        f"Here is your avatar.\n\n![Sable Socials avatar]({generated})\n"
+                        f"{antigravity_generated_images.IMAGE_NOTICE}"
+                    ),
+                },
+                {"role": "user", "content": "looks great"},
+            ]
+            coalesced_prior = antigravity_session.prior_turns_before_user(coalesced_messages, "looks great")
+            self.assertEqual(
+                antigravity_session.resumable_conversation(binding, str(workspace), coalesced_prior),
+                conv_id,
+            )
+
+    def test_resumable_binding_survives_multimodal_screenshot_markers_and_coalesced_rows(self):
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        workspace = "/workspace"
+        prior = [("user", "hi"), ("assistant", "hello")]
+        user_blocks = [
+            {"type": "text", "text": "[Riptide sender: Skye]\nSet this as your avatar\nAttached image: Photo-1.jpg"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+        ]
+        rows = [
+            {"role": "assistant", "content": "Updated your profile photo."},
+            {"role": "assistant", "content": antigravity_generated_images.IMAGE_NOTICE},
+        ]
+        turns = antigravity_session.turns_after_rows(prior, user_blocks, rows)
+        antigravity_session.write_binding(store, "chat-mm", "conv-mm-1", workspace, turns)
+        binding = antigravity_session.read_binding(store, "chat-mm")
+
+        # Next turn: Hermes persisted image_url as trailing "[screenshot]" and coalesced adjacent assistant rows.
+        reloaded = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {
+                "role": "user",
+                "content": (
+                    "[Riptide sender: Skye]\nSet this as your avatar\nAttached image: Photo-1.jpg\n"
+                    "[screenshot]"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": f"Updated your profile photo.\n{antigravity_generated_images.IMAGE_NOTICE}",
+            },
+            {"role": "user", "content": "thanks!\n[screenshot detail=low]"},
+        ]
+        next_user = [
+            {"type": "text", "text": "thanks!"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+        ]
+        next_prior = antigravity_session.prior_turns_before_user(reloaded, next_user)
+        self.assertEqual(
+            antigravity_session.resumable_conversation(binding, workspace, next_prior),
+            "conv-mm-1",
+        )
+
+    def test_stage_prunes_legacy_global_signet_mcp_and_preserves_other_servers(self):
+        stage_path = Path(__file__).parent / "deploy" / "stage-hermes-execution-runtime.py"
+        stage_spec = importlib.util.spec_from_file_location("stage_hermes_execution_runtime_test", stage_path)
+        stage_mod = importlib.util.module_from_spec(stage_spec)
+        stage_spec.loader.exec_module(stage_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            gemini = Path(tmp) / ".riptide-antigravity"
+            cfg_dir = gemini / "config"
+            cfg_dir.mkdir(parents=True)
+            cfg_path = cfg_dir / "mcp_config.json"
+            cfg_path.write_text(json.dumps({
+                "mcpServers": {
+                    "agent-signet": {
+                        "command": "/usr/bin/python3",
+                        "args": ["/opt/agent-signet/adapters/codemode_bridge.py"],
+                        "env": {"SIGNET_TOKEN_FILE": "/root/.hermes/signet.token"},
+                    },
+                    "custom-tool": {
+                        "command": "/usr/bin/python3",
+                        "args": ["/opt/custom/tool.py"],
+                    },
+                }
+            }))
+            self.assertTrue(stage_mod.prune_legacy_global_signet_mcp(gemini))
+            updated = json.loads(cfg_path.read_text())
+            self.assertNotIn("agent-signet", updated["mcpServers"])
+            self.assertIn("custom-tool", updated["mcpServers"])
+            # Idempotent on second call.
+            self.assertFalse(stage_mod.prune_legacy_global_signet_mcp(gemini))
 
     def test_turn_output_captures_inline_acp_image_block(self):
         import base64

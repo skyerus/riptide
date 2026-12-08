@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 
+from agent_profile import validate_state
 from hermes_chrome_profile import ChromePolicy, PROFILE, absolute_path
 from hermes_ssh_talk import shared_gateway_for
 from ssh_acp import validate_sender
@@ -82,7 +83,7 @@ def register_key(path, public_key, command, profile):
 
 
 def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_socket=None, hermes_talk_config=None,
-         sender=None):
+         sender=None, agent_profile_state_dir=None, enable_ui_cards=False):
     require(isinstance(request, dict) and set(request) == {"profile", "publicKey"}, "Invalid pairing request.")
     profile = request["profile"]
     raw_key = request["publicKey"]
@@ -110,6 +111,16 @@ def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_
     if codex_dictation_auth is not None:
         auth = absolute_path(codex_dictation_auth)
         options.extend(["--codex-dictation-auth", str(auth)])
+    raw_profile_dir = (
+        agent_profile_state_dir
+        if agent_profile_state_dir is not None
+        else config.get("agentProfileStateDir")
+    )
+    if raw_profile_dir is not None:
+        profile_dir = absolute_path(str(raw_profile_dir))
+        profile_state = profile_dir / f"{profile}.json"
+        validate_state(profile_state)
+        options.extend(["--agent-profile-state", str(profile_state)])
     if attention_socket is not None:
         options.extend(["--attention-socket", str(attention_socket), "--attention-profile", profile])
     command = [str(hermes), "-p", profile, "acp"]
@@ -127,6 +138,8 @@ def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_
         options.extend(policy.options(home, hermes))
     if shared_gateway_for(hermes_talk_config, hermes):
         options.extend(["--hermes-talk-config", str(hermes_talk_config)])
+    if enable_ui_cards or config.get("enableUiCards") is True:
+        options.append("--enable-ui-cards")
     register_key(keys, key, [sys.executable, str(wrapper), "--workspace", str(workspace), *options, "--", *command],
                  profile)
     reply = {"name": name, "workspace": str(workspace), "mainSessionID": chat_id}
@@ -136,12 +149,13 @@ def pair(config_path, wrapper, request, *, codex_dictation_auth=None, attention_
 
 
 def serve(config_path, wrapper, *, codex_dictation_auth=None, attention_socket=None, hermes_talk_config=None,
-          sender=None):
+          sender=None, agent_profile_state_dir=None, enable_ui_cards=False):
     try:
         frame = sys.stdin.buffer.readline(MAX_REQUEST + 1)
         require(len(frame) <= MAX_REQUEST and frame.endswith(b"\n"), "Invalid pairing request.")
         reply = pair(config_path, wrapper, json.loads(frame), codex_dictation_auth=codex_dictation_auth,
-                     attention_socket=attention_socket, hermes_talk_config=hermes_talk_config, sender=sender)
+                     attention_socket=attention_socket, hermes_talk_config=hermes_talk_config, sender=sender,
+                     agent_profile_state_dir=agent_profile_state_dir, enable_ui_cards=enable_ui_cards)
     except ValueError as error:
         reply = {"error": str(error)}
     except (KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
@@ -161,6 +175,10 @@ def main(argv=None):
     parser.add_argument("--codex-dictation-auth", type=Path)
     parser.add_argument("--attention-socket", type=Path)
     parser.add_argument("--hermes-talk-config", type=Path)
+    parser.add_argument("--agent-profile-state-dir", type=Path,
+                        help="Owner-only directory for per-profile Riptide agent profile state files.")
+    parser.add_argument("--enable-ui-cards", action="store_true",
+                        help="Enable the Riptide interactive action-card MCP tool for the paired route.")
     args = parser.parse_args(argv)
     try:
         wrapper = absolute_path(str(args.wrapper))
@@ -174,6 +192,8 @@ def main(argv=None):
             attention_socket=args.attention_socket,
             hermes_talk_config=args.hermes_talk_config,
             sender=args.sender,
+            agent_profile_state_dir=args.agent_profile_state_dir,
+            enable_ui_cards=args.enable_ui_cards,
         )
     except ValueError as error:
         parser.exit(1, f"Hermes pairing enrollment failed. {error}\n")
