@@ -540,9 +540,25 @@ struct CodexSavedChatScreen: View {
                     if case .codexMessage(let id, _) = $0.anchor { return id.map { !turnIDs.contains($0) } ?? true }
                     return false
                 }) { ChatCallReceipt(record: $0) }
+                let actionCardResolutions = ActionCardResolution.resolve(
+                    messages: turns.flatMap(\.messages).filter { $0.role == .user }.map { (nil, $0.text) }
+                )
+                let onActionCardSubmit: ((ActionCardSubmission) -> Void)? = session.flatMap { activeSession in
+                    guard ready, activeSession.canManageWorkflow else { return nil }
+                    return { submission in
+                        let prompt = submission.formattedPrompt()
+                        if working {
+                            activeSession.enqueue(prompt)
+                        } else {
+                            Task { _ = await activeSession.send(prompt) }
+                        }
+                    }
+                }
                 ForEach(turns) { turn in
                     turnRows(turn, latestUserMessage: latestUserMessage, firstActiveOutput: firstActiveOutput?.id,
-                             startedAt: startedAt, calls: calls)
+                             startedAt: startedAt, calls: calls,
+                             actionCardResolutions: actionCardResolutions,
+                             onActionCardSubmit: onActionCardSubmit)
                 }
                 if workspace.calls.saveFailure == chatKey, chatKey != nil {
                     Text("This call couldn’t be saved on this device.").font(.footnote).foregroundStyle(.secondary)
@@ -600,7 +616,9 @@ struct CodexSavedChatScreen: View {
 
     @ViewBuilder
     private func turnRows(_ turn: CodexTranscriptTurn, latestUserMessage: (turnID: String, messageID: String)?,
-                          firstActiveOutput: CodexTranscriptEntry.ID?, startedAt: Date?, calls: [ChatCallRecord]) -> some View {
+                          firstActiveOutput: CodexTranscriptEntry.ID?, startedAt: Date?, calls: [ChatCallRecord],
+                          actionCardResolutions: [String: ActionCardResolution],
+                          onActionCardSubmit: ((ActionCardSubmission) -> Void)?) -> some View {
         let visibleEntries = turn.visibleEntries(isActive: turn.id == activeTurnID)
         let visibleIDs = Set(visibleEntries.map(\.id))
         let turnCalls = calls.filter {
@@ -620,7 +638,9 @@ struct CodexSavedChatScreen: View {
                         let showsReceipt = turn.id == latestUserMessage?.turnID &&
                             message.id == latestUserMessage?.messageID
                         CodexTranscriptMessage(message: message, receipt: showsReceipt ? message.receipt : nil,
-                                               photoClient: session?.client)
+                                               photoClient: session?.client,
+                                               actionCardResolutions: actionCardResolutions,
+                                               onActionCardSubmit: onActionCardSubmit)
                         if ready, let chatKey, chat?.canHaveAttachedChats == true,
                            message.role != .user, !message.streaming, !message.text.isEmpty {
                             Button {
@@ -779,13 +799,17 @@ private struct CodexTranscriptMessage: View {
     let message: CodexChatMessage
     var receipt: MessageReceipt?
     var photoClient: CodexLiveClient?
+    var actionCardResolutions: [String: ActionCardResolution] = [:]
+    var onActionCardSubmit: ((ActionCardSubmission) -> Void)?
 
     var body: some View {
         if message.role == .user {
             TranscriptUserMessage(text: message.text, photos: message.photos, receipt: receipt, photoClient: photoClient)
         } else if !message.text.isEmpty || !message.photos.isEmpty {
             TranscriptAssistantMessage(text: message.text, photos: message.photos,
-                                       streaming: message.streaming, photoClient: photoClient)
+                                       streaming: message.streaming, photoClient: photoClient,
+                                       actionCardResolutions: actionCardResolutions,
+                                       onActionCardSubmit: onActionCardSubmit)
         }
     }
 }

@@ -716,6 +716,7 @@ struct ChatScreen: View {
         let history = chat.displayTranscript
         let localSender = model.localSender
         let latestLocalUserMessageID = history.latestLocalUserMessageID(localSender: localSender)
+        let actionCardResolutions = ActionCardResolution.resolve(entries: history.entries)
         let entries = history.visibleEntries(showCompletedToolCalls: true)
         let built = buildTranscriptBlocks(from: entries, localSender: localSender)
         let blocks = built.blocks
@@ -775,6 +776,13 @@ struct ChatScreen: View {
                                         _ = model.enqueue(prompt, in: model.selectedID)
                                     }
                                 },
+                                actionCardResolutions: actionCardResolutions,
+                                onActionCardSubmit: chat.loaded ? { submission in
+                                    let prompt = submission.formattedPrompt()
+                                    if !model.submit(prompt) {
+                                        _ = model.enqueue(prompt, in: model.selectedID)
+                                    }
+                                } : nil,
                                 timestamp: entry.timestamp
                             )
                         case .tool(let activity):

@@ -71,11 +71,34 @@ struct CodexLiveScreen: View {
                         .padding(12)
                         .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 12))
                     }
+                    let actionCardResolutions = ActionCardResolution.resolve(
+                        messages: (session?.turns ?? [])
+                            .flatMap(\.messages)
+                            .filter { $0.role == .user }
+                            .map { (nil, $0.text) }
+                    )
+                    let onActionCardSubmit: ((ActionCardSubmission) -> Void)? = session.flatMap { activeSession in
+                        guard activeSession.ready, activeSession.canManageWorkflow else { return nil }
+                        return { submission in
+                            let prompt = submission.formattedPrompt()
+                            if active || activeSession.working {
+                                activeSession.enqueue(prompt)
+                            } else {
+                                Task { _ = await activeSession.send(prompt) }
+                            }
+                        }
+                    }
                     ForEach(replies.visibleEntries(isActive: active)) { entry in
                         switch entry {
                         case .message(let reply):
-                            TranscriptAssistantMessage(text: reply.text, photos: reply.photos,
-                                                       streaming: active && reply.streaming, photoClient: session?.client)
+                            TranscriptAssistantMessage(
+                                text: reply.text,
+                                photos: reply.photos,
+                                streaming: active && reply.streaming,
+                                photoClient: session?.client,
+                                actionCardResolutions: actionCardResolutions,
+                                onActionCardSubmit: onActionCardSubmit
+                            )
                                 .accessibilityIdentifier("codex-assistant-reply")
                         case .contextCompaction(let compaction):
                             ContextCompactionLine(compaction: compaction)
@@ -99,8 +122,14 @@ struct CodexLiveScreen: View {
                                                                   receipt: showsReceipt ? message.receipt : nil, photoClient: session.client)
                                         }
                                     } else if followUp.id != turn.turnID {
-                                        TranscriptAssistantMessage(text: message.text, photos: message.photos,
-                                                                   streaming: message.streaming, photoClient: session.client)
+                                        TranscriptAssistantMessage(
+                                            text: message.text,
+                                            photos: message.photos,
+                                            streaming: message.streaming,
+                                            photoClient: session.client,
+                                            actionCardResolutions: actionCardResolutions,
+                                            onActionCardSubmit: onActionCardSubmit
+                                        )
                                     }
                                 case .contextCompaction(let compaction):
                                     if followUp.id != turn.turnID {

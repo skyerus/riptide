@@ -32,13 +32,17 @@ struct TranscriptUserMessage: View {
         VStack(alignment: .trailing, spacing: 4) {
             TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
             if !text.isEmpty {
-                Text(ChatLinks.styled(AttributedString(text)))
-                    .textSelection(.enabled)
-                    .environment(\.openURL, ChatLinks.openURL)
-                    .foregroundStyle(ChatTheme.ink)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                if let action = ActionCardSubmission.parse(text) {
+                    TranscriptActionCardResponseBubble(submission: action, outgoing: true)
+                } else {
+                    Text(ChatLinks.styled(AttributedString(text)))
+                        .textSelection(.enabled)
+                        .environment(\.openURL, ChatLinks.openURL)
+                        .foregroundStyle(ChatTheme.ink)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                }
             }
             if let receipt {
                 Text(receipt.rawValue)
@@ -91,25 +95,75 @@ struct TranscriptPeerUserMessage: View {
             }
             TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
             if !text.isEmpty {
-                let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                Text(ChatLinks.styled(AttributedString(text)))
-                    .textSelection(.enabled)
-                    .environment(\.openURL, ChatLinks.openURL)
-                    .foregroundStyle(ChatTheme.ink)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(ChatTheme.surface, in: shape)
-                    .overlay {
-                        shape
-                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .accessibilityIdentifier("peer-user-message")
+                if let action = ActionCardSubmission.parse(text) {
+                    TranscriptActionCardResponseBubble(submission: action, outgoing: false)
+                        .accessibilityIdentifier("peer-user-message")
+                } else {
+                    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    Text(ChatLinks.styled(AttributedString(text)))
+                        .textSelection(.enabled)
+                        .environment(\.openURL, ChatLinks.openURL)
+                        .foregroundStyle(ChatTheme.ink)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(ChatTheme.surface, in: shape)
+                        .overlay {
+                            shape
+                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                        .accessibilityIdentifier("peer-user-message")
+                }
             }
         }
         .padding(.trailing, 32)
         .transcriptTimestamp(timestamp, outgoing: false)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct TranscriptActionCardResponseBubble: View {
+    let submission: ActionCardSubmission
+    let outgoing: Bool
+
+    private var isNegative: Bool {
+        let lowered = submission.actionID.lowercased()
+        return lowered == "reject" || lowered == "dismiss" || lowered == "skip" || lowered == "cancel"
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let accent = isNegative ? ChatTheme.warning : ChatTheme.sidebarAccent
+        let symbol = isNegative ? "xmark.circle.fill" : "checkmark.circle.fill"
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+                Text(submission.actionLabel)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ChatTheme.ink)
+            }
+            if let submittedText = submission.submittedText {
+                Text(submittedText)
+                    .font(.subheadline)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.92))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(outgoing ? ChatTheme.raised : ChatTheme.surface, in: shape)
+        .overlay {
+            shape
+                .strokeBorder(outgoing ? accent.opacity(0.28) : ChatTheme.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("action-card-user-response")
     }
 }
 

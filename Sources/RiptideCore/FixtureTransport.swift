@@ -33,6 +33,7 @@ public actor FixtureTransport: ACPTransport {
     private let shoppingDemo: Bool
     private let inlinePurchaseDemo: Bool
     private let multiUserDemo: Bool
+    private let actionCardDemo: Bool
     private let localSender: String?
     private let purchaseScreenshotBase64: String?
     private let reportsContextOnLoad: Bool
@@ -72,7 +73,7 @@ public actor FixtureTransport: ACPTransport {
                 catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
-                multiUserDemo: Bool = false, localSender: String? = nil,
+                multiUserDemo: Bool = false, actionCardDemo: Bool = false, localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
@@ -87,7 +88,8 @@ public actor FixtureTransport: ACPTransport {
         self.shoppingDemo = shoppingDemo
         self.inlinePurchaseDemo = inlinePurchaseDemo
         self.multiUserDemo = multiUserDemo
-        self.localSender = SenderAttribution.validName(localSender) ?? (multiUserDemo ? "Skye" : nil)
+        self.actionCardDemo = actionCardDemo
+        self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.timeoutOnSteer = timeoutOnSteer
         self.reportsContextOnLoad = reportsContextOnLoad
@@ -98,7 +100,9 @@ public actor FixtureTransport: ACPTransport {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             let initialUpdates: [JSON]
-            if multiUserDemo {
+            if actionCardDemo {
+                initialUpdates = Self.actionCardWelcomeUpdates
+            } else if multiUserDemo {
                 initialUpdates = Self.multiUserWelcomeUpdates
             } else if inlinePurchaseDemo {
                 initialUpdates = Self.inlinePurchaseWelcomeUpdates
@@ -419,6 +423,16 @@ public actor FixtureTransport: ACPTransport {
     }
 
     private static func response(to text: String) -> [String] {
+        if let submission = ActionCardSubmission.parse(text) {
+            if let edited = submission.submittedText {
+                return [
+                    "Saved **\(submission.actionLabel)** for `\(submission.cardID)` with your updated copy:\n\n> \(edited)"
+                ]
+            }
+            return [
+                "Confirmed **\(submission.actionLabel)** for `\(submission.cardID)`. Everything is queued."
+            ]
+        }
         if text.localizedCaseInsensitiveContains("streaming demo") { return longStreamChunks }
         if text.localizedCaseInsensitiveContains("tables demo") { return tableChunks }
         if text.localizedCaseInsensitiveContains("formatting demo") { return richContentChunks }
@@ -530,6 +544,70 @@ public actor FixtureTransport: ACPTransport {
 
             Ready to queue for 9:00 AM GMT once you give the nod.
             """)
+    ]
+
+    private static let actionCardWelcomeUpdates: [JSON] = [
+        chunk("agent_message_chunk", id: "action-card-assistant-1", text: """
+            Two items are ready in your queue:
+
+            ```action-card
+            {
+              "card_id": "card_changelog_brief",
+              "kind": "review",
+              "title": "v2.4 release notes",
+              "subtitle": "Ready to publish",
+              "badge": "GitHub",
+              "body": "Summarises signed webhooks, faster reconnects, and multi-user attribution.",
+              "metadata": [
+                { "label": "Repo", "value": "acme/core" },
+                { "label": "Tag", "value": "v2.4.0" }
+              ]
+            }
+            ```
+
+            ```action-card
+            {
+              "card_id": "card_launch_post",
+              "kind": "approval",
+              "title": "Launch thread opener",
+              "subtitle": "Scheduled · Tomorrow 09:00 GMT",
+              "badge": "X Feed",
+              "body": "Ready for tomorrow’s drop. Approve to schedule or edit inline.",
+              "metadata": [
+                { "label": "Channel", "value": "@sablehouse" },
+                { "label": "Window", "value": "09:00 GMT" }
+              ],
+              "media": [
+                {
+                  "label": "Preview asset",
+                  "url": "https://example.com/posts/launch-01"
+                }
+              ],
+              "editable_text": {
+                "label": "Post copy",
+                "value": "Design that holds up at 2x zoom. We stripped the homepage down to signal.",
+                "placeholder": "Edit post copy…"
+              },
+              "actions": [
+                { "id": "approve_schedule", "label": "Approve & Schedule", "style": "primary" },
+                { "id": "edit", "label": "Edit", "style": "secondary", "collects_input": true, "input_placeholder": "Revise post copy…" },
+                { "id": "post_now", "label": "Post now", "style": "secondary" },
+                { "id": "skip", "label": "Skip", "style": "destructive" }
+              ]
+            }
+            ```
+            """),
+        chunk("user_message_chunk", id: "action-card-eric-approval",
+              text: SenderAttribution.stamp(
+                  ActionCardSubmission(
+                      cardID: "card_changelog_brief",
+                      actionID: "approve",
+                      actionLabel: "Approve"
+                  ).formattedPrompt(),
+                  sender: "Eric"
+              )),
+        chunk("agent_message_chunk", id: "action-card-assistant-2",
+              text: "Locked in **v2.4 release notes** from Eric’s approval. Waiting on your call for **Launch thread opener**.")
     ]
 
     private static let shoppingApprovalCompletion = [

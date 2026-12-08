@@ -148,6 +148,8 @@ struct TranscriptAssistantMessage: View {
     var requestBuy: ((ShoppingCardItem) -> Void)?
     var purchaseApprovalModel: AgentChatModel?
     var onPurchaseApproved: ((PurchaseMandate) -> Void)?
+    var actionCardResolutions: [String: ActionCardResolution] = [:]
+    var onActionCardSubmit: ((ActionCardSubmission) -> Void)?
     var timestamp: Date?
 
     var body: some View {
@@ -159,7 +161,9 @@ struct TranscriptAssistantMessage: View {
                     openLink: openLink,
                     requestBuy: requestBuy,
                     purchaseApprovalModel: purchaseApprovalModel,
-                    onPurchaseApproved: onPurchaseApproved
+                    onPurchaseApproved: onPurchaseApproved,
+                    actionCardResolutions: actionCardResolutions,
+                    onActionCardSubmit: onActionCardSubmit
                 )
             }
             ForEach(photos.indices, id: \.self) { index in
