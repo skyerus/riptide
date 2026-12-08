@@ -27,7 +27,11 @@ to the owner's desktop and its signed-in Chrome sessions.
 3. Verify the requested Chrome profile on that desktop before navigating.
    The Chrome profile and the signed-in website account are separate checks.
 
-Capture the paired Chrome window with `computer_use` and act on it with `chrome_input`. Use Chrome’s address bar to navigate. Capture a fresh view before every input. Chrome input uses the Codex approval reviewer.
+When `computer_use(action="status")` reports `cua_driver: "available"`, prefer the typed CUA tools over pixel guessing:
+- Call `cua_observe(target="window")` (or `cua_observe(target="browser")` after `cua_browser(action="prepare")`) before every mutating action to capture both semantic element tokens (`element_token` / `ref`) and a fresh screenshot.
+- Use `cua_browser` (`prepare`, `navigate`, `click`, `type`, `select`, `pointer`, `dialog`) for Chromium pages — prefer semantic `ref` tokens over pixel coordinates.
+- Use `cua_desktop` (`click`, `double_click`, `right_click`, `type_text`, `set_value`, `press_key`, `hotkey`, `scroll`, `drag`, `invoke_menu`, `launch_app`, `bring_to_front`) for native desktop windows, file dialogs, or non-browser apps on the paired desktop.
+- Fall back to `computer_use(action="capture")` and `chrome_input` if `cua-driver` is unavailable. Every mutating browser or desktop input is reviewed by Agent Signet or the Codex approval reviewer.
 
 When a task reaches a password, two-factor code, or other manual step, use `chrome_handoff` in Riptide. Use `reason` for the site and the action the user needs to complete inside Chrome. Riptide provides **Open Hermes browser**, **Take over**, and **Hand back** controls. Wait for the result, then capture the same window and continue. If the handoff is cancelled, report where you stopped.
 

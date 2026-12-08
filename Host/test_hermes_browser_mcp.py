@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from hermes_browser_mcp import HANDOFF, Chrome, SignetBrowserClient, connector, tool_result
+from hermes_browser_mcp import CuaDriverClient, HANDOFF, Chrome, SignetBrowserClient, connector, tool_definitions, tool_result
 from hermes_chrome_profile import SHARED_BROWSER, browser_route
 
 
@@ -420,3 +420,143 @@ class ChromeComputerUseTests(unittest.TestCase):
                 self.assertEqual(res2, {"status": "cancelled"})
             t.join(timeout=2.0)
             self.assertEqual(seen[0], {"token": "tok-123", "reason": "Sign in to Google."})
+
+    def test_cua_observe_and_actions_fence_lease_signet_and_disallow_scripts(self):
+        cua = Mock()
+        cua.call_tool.side_effect = [
+            {
+                "snapshot_id": "0000002a",
+                "window_id": 33,
+                "pid": 123,
+                "window_title": "Chrome",
+                "screenshot": {"data": "iVBORw0KGgo=", "width": 1280, "height": 800},
+                "elements": [{"element_token": "s0000002a:0", "role": "AXButton", "label": "Reload"}],
+            },
+            {"ok": True, "clicked": "s0000002a:0"},
+        ]
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-cua-1"
+        signet.verify_lease.return_value = True
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20", "XAUTHORITY": "/profile/bot-desktop/Xauthority"}
+
+        # Status advertises cua-driver availability
+        self.assertEqual(chrome.call("computer_use", {"action": "status"}, None)["cua_driver"], "available")
+
+        # Mutating cua_desktop without prior observation is blocked
+        blocked = chrome.call("cua_desktop", {"action": "click", "element_token": "s0000002a:0"}, None)
+        self.assertIn("Observe the paired window again", blocked["error"])
+
+        # Observe pushes structured CUA state to Agent Signet
+        obs = chrome.call("cua_observe", {"target": "window"}, None)
+        self.assertEqual(obs["window_id"], 33)
+        signet.observe_capture.assert_called_once()
+        self.assertEqual(chrome.captured_sha256, "sha-cua-1")
+        self.assertEqual(cua.call_tool.call_args_list[0].args[0], "get_window_state")
+        self.assertEqual(cua.call_tool.call_args_list[0].args[1], {"pid": 123, "window_id": 33, "include_screenshot": True})
+
+        # Approved cua_desktop click verifies Signet lease and dispatches with window defaults
+        clicked = chrome.call("cua_desktop", {"action": "click", "element_token": "s0000002a:0"}, None)
+        self.assertTrue(clicked["ok"])
+        signet.verify_lease.assert_called_once_with(
+            "cua_desktop", {"action": "click", "element_token": "s0000002a:0"}, "sha-cua-1"
+        )
+        self.assertEqual(cua.call_tool.call_args_list[1].args[0], "click")
+        self.assertEqual(
+            cua.call_tool.call_args_list[1].args[1],
+            {"element_token": "s0000002a:0", "pid": 123, "window_id": 33},
+        )
+
+        # Disallowed script/batch actions are refused fail-closed
+        bad = chrome.call("cua_desktop", {"action": "run_script"}, None)
+        self.assertIn("Invalid cua_desktop action", bad["error"])
+
+    def test_cua_browser_prepare_and_navigate_enforce_signet_lease(self):
+        cua = Mock()
+        cua.call_tool.side_effect = [
+            {"target_id": "t1", "tab_id": "tab1", "url": "https://example.com"},
+            {"ok": True, "url": "https://example.org"},
+        ]
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-tab-1"
+        signet.verify_lease.return_value = False
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20"}
+
+        chrome.call("cua_observe", {"target": "browser", "target_id": "t1", "tab_id": "tab1"}, None)
+        denied = chrome.call("cua_browser", {"action": "navigate", "target_id": "t1", "tab_id": "tab1", "url": "https://example.org"}, None)
+        self.assertIn("not approved by Agent Signet", denied["error"])
+        self.assertEqual(cua.call_tool.call_count, 1)
+
+        # Re-observe and approve
+        signet.verify_lease.return_value = True
+        cua.call_tool.side_effect = [
+            {"target_id": "t1", "tab_id": "tab1", "url": "https://example.com"},
+            {"ok": True, "url": "https://example.org"},
+        ]
+        chrome.call("cua_observe", {"target": "browser", "target_id": "t1", "tab_id": "tab1"}, None)
+        nav = chrome.call("cua_browser", {"action": "navigate", "target_id": "t1", "tab_id": "tab1", "url": "https://example.org"}, None)
+        self.assertTrue(nav["ok"])
+        self.assertEqual(cua.call_tool.call_args.args[0], "browser_navigate")
+
+    def test_cua_driver_missing_returns_clear_error(self):
+        res = self.chrome.call("cua_observe", {"target": "window"}, None)
+        self.assertIn("cua-driver is not installed", res["error"])
+
+    def test_cua_driver_client_stdio_mcp_roundtrip(self):
+        import stat
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fake-cua-driver"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "assert sys.argv[1:] == ['mcp']\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2024-11-05'}}), flush=True)\n"
+                "    elif msg.get('method') == 'tools/call':\n"
+                "        params = msg['params']\n"
+                "        out = {'window_id': params['arguments'].get('window_id'), 'tool': params['name']}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'type': 'text', 'text': json.dumps(out)}, {'type': 'image', 'mimeType': 'image/png', 'data': 'AA=='}]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            client = CuaDriverClient(fake_bin, timeout=5.0)
+            try:
+                res = client.call_tool("get_window_state", {"window_id": 77}, env={"DISPLAY": ":20"})
+                self.assertEqual(res.content[1], {"type": "image", "mimeType": "image/png", "data": "AA=="})
+                self.assertEqual(json.loads(res.content[0]["text"]), {"window_id": 77, "tool": "get_window_state"})
+            finally:
+                client.close()
+
+    def test_codex_profile_mcp_args_upgrades_riptide_browser_cua_tools(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "riptide_profile_mcp",
+            Path(__file__).resolve().parent / "hermes-runtime" / "profile_mcp.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        base = (
+            "-c", 'mcp_servers.riptide_hermes_browser.enabled_tools=["computer_use","chrome_input","chrome_handoff"]',
+            "-c", 'mcp_servers.riptide_hermes_browser.tools.chrome_input.approval_mode="prompt"',
+        )
+        upgraded = mod.codex_profile_mcp_args(SimpleNamespace(session_id="s1"), base, home=None)
+        joined = " ".join(upgraded)
+        self.assertIn('"cua_observe"', joined)
+        self.assertIn('"cua_browser"', joined)
+        self.assertIn('"cua_desktop"', joined)
+        self.assertIn('mcp_servers.riptide_hermes_browser.tools.cua_browser.approval_mode="prompt"', upgraded)
+        self.assertIn('mcp_servers.riptide_hermes_browser.tools.cua_desktop.approval_mode="prompt"', upgraded)

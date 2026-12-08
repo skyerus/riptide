@@ -61,6 +61,21 @@ if [[ ! -x "$chrome" ]]; then
 fi
 "$chrome" --version
 "$hermes" computer-use install
+cua_bin=""
+for candidate in "$HERMES_HOME/bin/cua-driver" "$HOME/.hermes/bin/cua-driver" "$HOME/.local/bin/cua-driver" /usr/local/bin/cua-driver; do
+    if [[ -x "$candidate" ]]; then
+        cua_bin="$candidate"
+        break
+    fi
+done
+if [[ -z "$cua_bin" ]] && command -v cua-driver >/dev/null 2>&1; then
+    cua_bin=$(command -v cua-driver)
+fi
+if [[ -z "$cua_bin" ]]; then
+    echo "cua-driver was not found after 'hermes computer-use install'." >&2
+    exit 1
+fi
+echo "cua-driver available at $cua_bin"
 
 previous=$("$hermes" config get "$setting")
 if [[ "$previous" == "$chrome" ]] && dock_uses_stable; then
