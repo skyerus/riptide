@@ -16,6 +16,13 @@ from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
 
+from .antigravity_generated_images import (
+    GENERATED_IMAGE,
+    IMAGE_NOTICE,
+    collect_and_stage_turn_images,
+    conversation_brain_dir,
+    snapshot_brain_images,
+)
 from .antigravity_media_recovery import (
     conversation_db_path,
     ends_with_poisoned_media_error,
@@ -484,6 +491,11 @@ def run_selected_turn(agent, state):
     antigravity_conversation_id = None
     prompt_dispatched = False
     poisoned_unhealed = False
+    argv = None
+    profile_home = None
+    pre_brain_dir = None
+    pre_brain_snapshot = {}
+    resume_id = None
     try:
         if not config:
             raise ACPFailure("Antigravity is unavailable in this Hermes workspace")
@@ -515,6 +527,8 @@ def run_selected_turn(agent, state):
         settings = config["settings"]
         bypass = _approval_bypass_active()
         argv = acp_argv(config["argv"], bypass=bypass)
+        pre_brain_dir = conversation_brain_dir(resume_id, argv=argv) if resume_id else None
+        pre_brain_snapshot = snapshot_brain_images(pre_brain_dir)
         touch = lambda description: _touch_activity(agent, description)
         profile_home = config.get("profile_home")
         extra_env = _browser_signet_env(mcp_servers, profile_home=profile_home)
@@ -670,6 +684,31 @@ def run_selected_turn(agent, state):
     output.flush()
     interrupted = _consume_user_interrupt(agent)
     rows, text = output.projected_messages_and_final()
+    if stop_reason == "end_turn" and not error and not poisoned_unhealed:
+        active_brain_dir = conversation_brain_dir(antigravity_conversation_id or resume_id, argv=argv)
+        before_snap = pre_brain_snapshot if (active_brain_dir is not None and active_brain_dir == pre_brain_dir) else {}
+        all_text = "".join(output.text) or text
+        staged_refs = collect_and_stage_turn_images(
+            text=all_text,
+            inline_images=output.inline_images,
+            workspace=workspace,
+            brain_dir=active_brain_dir,
+            before_brain_snapshot=before_snap,
+            profile_home=profile_home,
+        )
+        if staged_refs:
+            image_cb = getattr(agent, "codex_generated_image_callback", None)
+            for ref in staged_refs:
+                if callable(image_cb):
+                    with suppress(Exception):
+                        image_cb(ref)
+                rows.append({
+                    "role": "assistant",
+                    "content": IMAGE_NOTICE,
+                    "display_metadata": {GENERATED_IMAGE: ref},
+                })
+            if not text.strip():
+                text = IMAGE_NOTICE
     turn = SimpleNamespace(final_text=text, interrupted=interrupted[0] or stop_reason == "cancelled",
                            projected_messages=rows)
     reply = _transform_codex_reply(agent, turn, state.turn_id)

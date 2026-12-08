@@ -532,6 +532,7 @@ class TurnOutput:
         self.turn_id = turn_id
         self.compaction = compaction
         self.text = []
+        self.inline_images = []
         self.tools = {}
         self.compactions = {}
         self._lock = Lock()
@@ -568,26 +569,34 @@ class TurnOutput:
 
     def update(self, event):
         kind = event.get("sessionUpdate")
-        if kind == "agent_message_chunk" and event.get("content", {}).get("type") == "text":
-            text = event["content"]["text"]
-            to_stream = []
-            with self._lock:
-                self.text.append(text)
-                self._current_text.append(text)
-                if self._defer_poisoned_error and not self._streamed_any and not self.tools:
-                    candidate = "".join(self._deferred_error_chunks) + text
-                    if could_be_poisoned_media_prefix(candidate):
-                        self._deferred_error_chunks.append(text)
+        if kind == "agent_message_chunk":
+            content = event.get("content") or {}
+            if content.get("type") == "image":
+                encoded = content.get("data")
+                if isinstance(encoded, str) and encoded:
+                    with self._lock:
+                        self.inline_images.append(encoded)
+                return
+            if content.get("type") == "text":
+                text = content["text"]
+                to_stream = []
+                with self._lock:
+                    self.text.append(text)
+                    self._current_text.append(text)
+                    if self._defer_poisoned_error and not self._streamed_any and not self.tools:
+                        candidate = "".join(self._deferred_error_chunks) + text
+                        if could_be_poisoned_media_prefix(candidate):
+                            self._deferred_error_chunks.append(text)
+                        else:
+                            to_stream = list(self._deferred_error_chunks)
+                            self._deferred_error_chunks.clear()
+                            to_stream.append(text)
+                            self._streamed_any = True
                     else:
-                        to_stream = list(self._deferred_error_chunks)
-                        self._deferred_error_chunks.clear()
-                        to_stream.append(text)
+                        to_stream = [text]
                         self._streamed_any = True
-                else:
-                    to_stream = [text]
-                    self._streamed_any = True
-            for chunk in to_stream:
-                self.stream(chunk)
+                for chunk in to_stream:
+                    self.stream(chunk)
         if kind == "compaction_update":
             compaction_id = event.get("compactionId") or event.get("id")
             status = event.get("status")
