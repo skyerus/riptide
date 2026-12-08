@@ -89,7 +89,7 @@ final class SSHACPTransport: ACPTransport {
                         try channel.pipeline.syncOperations.addHandler(SSHConnectionErrors())
                     }
                 }
-            if command == "riptide-acp" || command == "riptide-acp-mux" || command == "riptide-codex" {
+            if command == "riptide-acp" || command == "riptide-acp-mux" || command == "riptide-codex" || command == "riptide-terminal" {
                 // Kernel keepalives can preserve the SSH socket while app code is suspended.
                 _ = bootstrap
                     .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)

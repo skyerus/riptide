@@ -22,6 +22,10 @@ struct WorkspaceNavigation: View {
                             .id(route)
                     }
             }
+            .fullScreenCover(item: $workspace.terminalPresentation) { presentation in
+                TerminalScreen(presentation: presentation)
+                    .environment(workspace)
+            }
         }
         .fullScreenCover(item: Binding(
             get: { workspace.calls.presentation }, set: { workspace.calls.presentation = $0 }

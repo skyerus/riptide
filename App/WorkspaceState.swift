@@ -113,6 +113,7 @@ final class WorkspaceState {
     let drafts = WorkspaceDrafts()
     let alerts: WorkspaceAlerts
     let calls: WorkspaceVoiceCalls
+    let terminals = TerminalWorkspaceStore()
     let avatars: AgentAvatarStore
     private let defaults: UserDefaults
     private struct ReportedContext: Codable {
@@ -134,6 +135,7 @@ final class WorkspaceState {
     var showingAlerts = false
     var showingNewThread = false
     var newThreadInitialWorkspaceID: String? = nil
+    var terminalPresentation: TerminalPresentation? = nil
     var sidebarRequested: WorkspaceTab?
     var alertsRequested = false
     private(set) var visibleChat: WorkspaceChatID? {
@@ -1612,8 +1614,48 @@ final class WorkspaceState {
         if savedAttention.count != original { persistAttention() }
     }
 
+    func canOpenTerminal(for workspaceID: String) -> Bool {
+        if let profile = profile(workspaceID) {
+            return profile.canOpenTerminal && remotes.bearer(for: profile) != nil
+        }
+        return roster.contains { $0.target.id == workspaceID }
+    }
+
+    func openTerminal(for workspaceID: String, chat: WorkspaceChatID? = nil, terminalID: String? = nil) {
+        guard canOpenTerminal(for: workspaceID) else { return }
+        let name = agent(workspaceID)?.name ?? profile(workspaceID)?.name ?? "Device"
+        terminalPresentation = TerminalPresentation(
+            workspaceID: workspaceID,
+            deviceName: name,
+            sourceChat: chat,
+            initialTerminalID: terminalID
+        )
+    }
+
+    func makeTerminalTransport(for workspaceID: String) -> (any JSONMessageTransport)? {
+        if let profile = profile(workspaceID),
+           profile.canOpenTerminal,
+           let credential = remotes.bearer(for: profile) {
+            return profile.makeTerminalTransport(credential: credential)
+        }
+        if let model = roster.first(where: { $0.target.id == workspaceID }) {
+            let slug = model.target.id.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
+            let path = "/srv/\(slug.isEmpty ? "workspace" : slug)"
+            return FixtureTerminalTransport(
+                deviceName: agent(workspaceID)?.name ?? model.target.name,
+                workspace: path,
+                hostPlatform: .linux
+            )
+        }
+        return nil
+    }
+
     func forgot(_ workspaceID: String) {
         calls.forget(workspaceID)
+        terminals.forget(workspaceID)
+        if terminalPresentation?.workspaceID == workspaceID {
+            terminalPresentation = nil
+        }
         reportedContexts.removeAll { $0.chat.workspace == workspaceID }
         persistReportedContexts()
         hermesGroupsClients[workspaceID] = nil

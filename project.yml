@@ -5,6 +5,8 @@ options:
 packages:
   RiptideCore:
     path: .
+  RiptideTerminal:
+    path: Packages/RiptideTerminal
   SwiftMarkdown:
     url: https://github.com/swiftlang/swift-markdown.git
     exactVersion: 0.8.0
@@ -27,6 +29,7 @@ targets:
         buildPhase: resources
     dependencies:
       - package: RiptideCore
+      - package: RiptideTerminal
       - package: SwiftMarkdown
         product: Markdown
       - package: WebRTC
@@ -50,6 +53,7 @@ targets:
         RIPTIDE_PUSH_ENTITLEMENTS: App/Riptide.entitlements
         RIPTIDE_PUSH_ENVIRONMENT: ""
         SWIFT_VERSION: "6.0"
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
       configs:
         Release:
           RIPTIDE_PUSH_ENTITLEMENTS: App/RiptidePush.entitlements
@@ -72,6 +76,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         SKIP_INSTALL: YES
         SWIFT_VERSION: "6.0"
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
   RiptideUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -83,6 +88,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: app.riptide.client.uitests
         SWIFT_VERSION: "6.0"
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 schemes:
   Riptide:
     build:
