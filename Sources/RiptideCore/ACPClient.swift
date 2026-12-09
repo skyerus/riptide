@@ -343,6 +343,28 @@ public actor ACPClient {
         return Self.historyEvents(response["updates"]?.array ?? [], sessionID: sessionID)
     }
 
+    func fastResumeHistory(
+        sessionID: String,
+        cwd: String,
+        cachedHistory: ChatHistorySnapshot?
+    ) async throws -> OpenedSession? {
+        guard initialization != nil, resumingHistory[sessionID] == nil else { return nil }
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1),
+              resumingHistory[sessionID] == nil else { return nil }
+        do {
+            return try await resume(
+                sessionID: sessionID,
+                cwd: cwd,
+                cache: cachedHistory,
+                capabilities: capabilities,
+                skipEventDecodingWhenUnchanged: false
+            )
+        } catch ACPError.methodUnavailable, ACPError.invalidParameters {
+            return nil
+        }
+    }
+
     private func pipelinedInitializeAndResume(
         sessionID: String,
         cwd: String,

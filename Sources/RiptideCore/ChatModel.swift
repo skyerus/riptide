@@ -587,6 +587,7 @@ public final class AgentChatModel {
     @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
     @ObservationIgnored private var liveEventsDuringLoad: [String: [ACPEvent]] = [:]
     @ObservationIgnored private var openings: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var observedReconciliations: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogRefresh: (maximumPages: Int?, client: ACPClient, task: Task<Void, Never>)?
     private var photoStore: SentPhotoStore { SentPhotoStore(workspace: target.id) }
     @ObservationIgnored private var attachmentDeliveries: [String: @MainActor () -> Void] = [:]
@@ -1383,6 +1384,7 @@ public final class AgentChatModel {
         hydrateCachedTranscript(for: sessionID)
         chats[sessionID, default: ChatState()].loading = true
         chats[sessionID]?.error = nil
+        observedReconciliations.removeValue(forKey: sessionID)?.cancel()
         liveEventsDuringLoad[sessionID] = []
         defer {
             if self.client === client {
@@ -1653,6 +1655,7 @@ public final class AgentChatModel {
         let text = AssistantCitation.expandForProvider(rawText)
         let message = SentPhotoMessage(text: text, attachments: attachments)
         guard let client = preparePrompt(message.text, photos: message.photos, for: sessionID) else { return false }
+        observedReconciliations.removeValue(forKey: sessionID)?.cancel()
         let entryID = chats[sessionID]?.transcript.activePromptID
         let photoID = message.photos.isEmpty ? nil : entryID
         attachmentDeliveries[sessionID] = onSent
@@ -2097,6 +2100,8 @@ public final class AgentChatModel {
         pendingApprovalSince.removeAll()
         workingChats.removeAll()
         prompts.removeAll()
+        for task in observedReconciliations.values { task.cancel() }
+        observedReconciliations.removeAll()
         attachmentDeliveries.removeAll()
         liveEventsDuringLoad.removeAll()
         hydratedHistoryCheckpoints.removeAll()
@@ -2157,13 +2162,16 @@ public final class AgentChatModel {
     private func receiveLive(_ event: ACPEvent) {
         let sessionID = event.sessionID
         if case .agentActivity = event, chats[sessionID]?.transcript.hasUnseenPrompt != true { return }
+        let wasWorking = chats[sessionID]?.working == true
         chats[sessionID, default: ChatState()].receive(event, localSender: localSender)
         switch event {
         case .message, .photo, .assistantProgress:
             attachmentDeliveries.removeValue(forKey: sessionID)?()
         case .turnActivity(_, let working, _, _):
             recordWorkingState(sessionID)
-            if !working {
+            if working {
+                observedReconciliations.removeValue(forKey: sessionID)?.cancel()
+            } else {
                 if prompts[sessionID] == nil,
                    let reply = chats[sessionID]?.transcript.latestAssistantReply {
                     let replyDate = reply.timestamp ?? .now
@@ -2176,11 +2184,79 @@ public final class AgentChatModel {
                 persistShellSnapshot()
             }
             drainQueue(in: sessionID)
+            if wasWorking && !working && prompts[sessionID] == nil {
+                scheduleObservedTurnReconciliation(for: sessionID)
+            }
         case .permission, .permissionClosed:
             recordApprovalState(sessionID)
         default:
             break
         }
+    }
+
+    private func scheduleObservedTurnReconciliation(for sessionID: String) {
+        guard let client,
+              let chat = chats[sessionID],
+              chat.loaded, !chat.loading, !chat.working, !chat.submittingPrompt, !chat.preparingPrompt,
+              prompts[sessionID] == nil else { return }
+        observedReconciliations.removeValue(forKey: sessionID)?.cancel()
+        let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
+        let cached = readCachedHistory(sessionID)
+        observedReconciliations[sessionID] = Task { [weak self] in
+            defer {
+                if let self, self.client === client {
+                    self.observedReconciliations.removeValue(forKey: sessionID)
+                }
+            }
+            guard let opened = try? await client.fastResumeHistory(
+                sessionID: sessionID,
+                cwd: cwd,
+                cachedHistory: cached
+            ), !Task.isCancelled else { return }
+            guard let self, self.client === client, !Task.isCancelled else { return }
+            self.applyObservedTurnReconciliation(opened, previousCachedCheckpoint: cached?.checkpoint)
+        }
+    }
+
+    private func applyObservedTurnReconciliation(
+        _ opened: OpenedSession,
+        previousCachedCheckpoint: ChatHistoryCheckpoint?
+    ) {
+        let sessionID = opened.id
+        if let snapshot = opened.historySnapshot {
+            cachedHistorySnapshots[sessionID] = snapshot
+            if snapshot.checkpoint != previousCachedCheckpoint {
+                historyCache?.write(snapshot, chat: sessionID)
+            }
+        }
+        guard !opened.reusedCachedHistoryUnchanged,
+              var chat = chats[sessionID],
+              chat.loaded, !chat.loading, !chat.working, !chat.submittingPrompt, !chat.preparingPrompt,
+              prompts[sessionID] == nil else { return }
+        let previous = chat.transcript
+        var reconciledChat = chat
+        reconciledChat.transcript = Transcript()
+        for event in opened.events {
+            reconciledChat.receive(event, replaying: true, localSender: localSender)
+        }
+        reconciledChat.transcript.restorePhotos(from: photoStore, in: sessionID)
+        let reconciledMessages = reconciledChat.transcript.entries.count { $0.isConversationMessage }
+        let existingMessages = previous.entries.count { $0.isConversationMessage }
+        guard reconciledMessages >= existingMessages else { return }
+        reconciledChat.transcript.preserveEntryIDs(from: previous)
+        chat.transcript = reconciledChat.transcript
+        if let options = opened.configOptions { chat.configOptions = options }
+        chat.reportedModelName = opened.reportedModelName
+        chats[sessionID] = chat
+        if let reply = chat.transcript.latestAssistantReply {
+            let replyDate = reply.timestamp ?? .now
+            if completedReplies[sessionID]?.preview != reply.preview || completedReplies[sessionID]?.date != replyDate {
+                completedReplies[sessionID] = CompletedReply(date: replyDate, preview: reply.preview)
+            }
+        }
+        lastSyncedAt = .now
+        persistTranscriptSnapshot(for: sessionID)
+        persistShellSnapshot()
     }
 
     private func recordWorkingState(_ sessionID: String) {
@@ -2253,13 +2329,23 @@ public final class AgentChatModel {
         chats[opened.id] = chat
         recordWorkingState(opened.id)
         recordApprovalState(opened.id)
-        for event in liveEventsDuringLoad.removeValue(forKey: opened.id) ?? [] { receiveLive(event) }
+        var observedTurnFinishedDuringLoad = false
+        for event in liveEventsDuringLoad.removeValue(forKey: opened.id) ?? [] {
+            let wasWorking = chats[opened.id]?.working == true
+            receiveLive(event)
+            if wasWorking, case .turnActivity(_, false, _, _) = event {
+                observedTurnFinishedDuringLoad = true
+            }
+        }
         if chats[opened.id]?.working != true {
             chats[opened.id]?.preservedTurnStartedAt = nil
             chats[opened.id]?.preservedSteerAdmissionID = nil
             chats[opened.id]?.turnStartIsAuthoritative = false
         }
         chats[opened.id]?.loading = false
+        if observedTurnFinishedDuringLoad && chats[opened.id]?.working != true && prompts[opened.id] == nil {
+            scheduleObservedTurnReconciliation(for: opened.id)
+        }
         if let newReply = chats[opened.id]?.transcript.latestAssistantReply {
             let changedFromTranscript = previousHadHistory
                 && previousReply?.key != newReply.key

@@ -688,6 +688,51 @@ struct ChatTests {
         #expect(reopened.selected.context?.capacity == 64_000)
     }
 
+    @Test func observedTurnCompletionReconcilesMissedPrefixAndPersistsCheckpoint() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChatHistoryCache(workspace: target.id, root: directory)
+        let sessionID = target.mainSessionID
+        let initialCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 1, digit: "a")))
+        let finalCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 3, digit: "b")))
+        cache.write(ChatHistorySnapshot(checkpoint: initialCheckpoint, updates: [
+            FastHistoryTransport.update("user_message_chunk", text: "Capture visual question")
+        ]), chat: sessionID)
+
+        let transport = ObservedFastResumeTransport(
+            sessionID: sessionID,
+            initialCheckpoint: initialCheckpoint,
+            finalCheckpoint: finalCheckpoint,
+            fullReply: "Full start of the reply with `t3_read_thread` on any `capturing_visual` draft."
+        )
+        let model = AgentChatModel(
+            target: target,
+            historyCache: cache
+        ) {
+            ACPClient(transport: transport)
+        }
+
+        await model.open(sessionID)
+        try await waitUntil { model.selected.working }
+
+        // Simulate a backend that only streamed the tail before finishing.
+        try await transport.streamPartialTailAndFinish("` on any `capturing_visual` draft.")
+
+        try await waitUntil {
+            guard !model.selected.working,
+                  case .message(.assistant, let text)? = model.selected.transcript.entries.last?.content else {
+                return false
+            }
+            return text == "Full start of the reply with `t3_read_thread` on any `capturing_visual` draft."
+        }
+        #expect(model.selected.transcript.entries.contains {
+            if case .tool(let tool) = $0.content { return tool.id == "tool-1" && tool.status == "completed" }
+            return false
+        })
+        #expect(cache.read(sessionID)?.checkpoint == finalCheckpoint)
+        #expect(await transport.resumeCount == 2)
+    }
+
     private func makeModel(file: URL? = nil) throws -> AgentChatModel {
         let transport = try FixtureTransport(target: target, file: file, pace: .milliseconds(12))
         return AgentChatModel(target: target, client: ACPClient(transport: transport))
@@ -939,6 +984,103 @@ private actor TurnActivityTransport: ACPTransport {
 
     private func update(_ update: JSON) throws {
         try emit(.notification("session/update", params: ["sessionId": .string(sessionID), "update": update]))
+    }
+
+    private func emit(_ packet: JSON) throws {
+        output.yield(try JSONEncoder().encode(packet))
+    }
+}
+
+private actor ObservedFastResumeTransport: ACPTransport {
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private let sessionID: String
+    private let initialCheckpoint: ChatHistoryCheckpoint
+    private let finalCheckpoint: ChatHistoryCheckpoint
+    private let fullReply: String
+    private var completed = false
+    private(set) var resumeCount = 0
+
+    init(
+        sessionID: String,
+        initialCheckpoint: ChatHistoryCheckpoint,
+        finalCheckpoint: ChatHistoryCheckpoint,
+        fullReply: String
+    ) {
+        self.sessionID = sessionID
+        self.initialCheckpoint = initialCheckpoint
+        self.finalCheckpoint = finalCheckpoint
+        self.fullReply = fullReply
+        (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    func send(_ data: Data) throws {
+        let request = try JSONDecoder().decode(JSON.self, from: data)
+        let id = try #require(request["id"])
+        switch request["method"]?.string {
+        case "initialize":
+            try emit(.reply(id, result: [
+                "protocolVersion": .integer(1),
+                "agentCapabilities": [
+                    "loadSession": .boolean(true),
+                    "_meta": ["app.riptide.fastResume": .integer(1)]
+                ]
+            ]))
+        case "_riptide/session/resume":
+            resumeCount += 1
+            if !completed {
+                try emit(.notification("session/update", params: [
+                    "sessionId": .string(sessionID),
+                    "update": [
+                        "sessionUpdate": "session_info_update",
+                        "_meta": ["app.riptide.turnWorking": .boolean(true)]
+                    ]
+                ]))
+                try emit(.reply(id, result: [
+                    "checkpoint": initialCheckpoint.wire,
+                    "reuseHistory": .boolean(true)
+                ]))
+            } else {
+                let updates: [JSON] = [
+                    ["sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Read skill", "status": "completed"],
+                    ["sessionUpdate": "agent_message_chunk", "messageId": "row-3",
+                     "content": ["type": "text", "text": .string(fullReply)]]
+                ]
+                for update in updates {
+                    try emit(.notification("_riptide/session/history", params: [
+                        "sessionId": .string(sessionID),
+                        "update": update
+                    ]))
+                }
+                try emit(.reply(id, result: [
+                    "checkpoint": finalCheckpoint.wire,
+                    "reuseHistory": .boolean(true)
+                ]))
+            }
+        case "_riptide/session/recent":
+            try emit(.reply(id, result: ["updates": .array([])]))
+        default:
+            break
+        }
+    }
+
+    func streamPartialTailAndFinish(_ tail: String) throws {
+        completed = true
+        try emit(.notification("session/update", params: [
+            "sessionId": .string(sessionID),
+            "update": [
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "live-tail",
+                "content": ["type": "text", "text": .string(tail)]
+            ]
+        ]))
+        try emit(.notification("session/update", params: [
+            "sessionId": .string(sessionID),
+            "update": [
+                "sessionUpdate": "session_info_update",
+                "_meta": ["app.riptide.turnWorking": .boolean(false)]
+            ]
+        ]))
     }
 
     private func emit(_ packet: JSON) throws {
