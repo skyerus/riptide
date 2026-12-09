@@ -61,7 +61,7 @@ final class HermesSSHUITests: XCTestCase {
     }
 
     @MainActor
-    func testNativeBrowserRequestResumesTheSameTurn() throws {
+    func testNativeBrowserOpensFromMessageAndNotifiesOnDone() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let label = environment["RIPTIDE_HERMES_SCREEN_AGENT"],
               let fixtureURL = environment["RIPTIDE_HERMES_BROWSER_FIXTURE_URL"] else {
@@ -81,31 +81,25 @@ final class HermesSSHUITests: XCTestCase {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"), object: composer)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 25), .completed)
         composer.tap()
-        composer.typeText("Riptide browser handoff verification. Use computer_use to capture and chrome_input to navigate Chrome to \(fixtureURL). "
-            + "Capture the fixture, focus its test input, and call chrome_handoff so I can type the test value. "
-            + "After I hand back, capture the same Chrome window and reply with 'The browser received ' plus the visible input value. "
-            + "Use only the paired Chrome tools.")
+        composer.typeText("Navigate Chrome to \(fixtureURL) using cua_browser, then pass me the browser in your reply so I can type a test value.")
         app.buttons["send-message"].tap()
-        let request = app.buttons["hermes-browser-request"]
-        XCTAssertTrue(request.waitForExistence(timeout: 135))
-        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label == %@", "Allow Chrome input")).firstMatch.exists)
-        request.tap()
-        let takeover = app.buttons["hermes-take-over"]
-        let streaming = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND enabled == true"), object: takeover)
-        XCTAssertEqual(XCTWaiter.wait(for: [streaming], timeout: 55), .completed)
-        takeover.tap()
-        let keyboard = app.buttons["Show keyboard"]
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 90))
+        let openButton = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'action-card-open-browser-' OR identifier == 'message-open-vps-browser'")).firstMatch
+        XCTAssertTrue(openButton.waitForExistence(timeout: 15))
+        openButton.tap()
+        let keyboard = app.buttons["remote-browser-keyboard"]
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 30))
         keyboard.tap()
-        app.typeText("riptide831")
-        app.buttons["hermes-hand-back"].tap()
-        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 65))
-        let reply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "The browser received riptide831")).firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        let textField = app.textFields["remote-browser-text-field"]
+        XCTAssertTrue(textField.waitForExistence(timeout: 10))
+        textField.typeText("riptide831")
+        app.buttons["remote-browser-send-input"].tap()
+        app.buttons["remote-browser-done"].tap()
+        XCTAssertTrue(app.buttons["remote-browser-done"].waitForNonExistence(timeout: 12))
     }
 
     @MainActor
-    func testNativeBrowserTakeoverAndHandback() throws {
+    func testNativeBrowserToolbarNavigationAndClose() throws {
         guard let label = ProcessInfo.processInfo.environment["RIPTIDE_HERMES_SCREEN_AGENT"] else {
             throw XCTSkip("Provide an SSH-paired Hermes agent with Bot Screen enabled.")
         }
@@ -122,16 +116,11 @@ final class HermesSSHUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed)
         actions.tap()
         app.buttons["open-hermes-browser"].tap()
-        let takeover = app.buttons["hermes-take-over"]
-        XCTAssertTrue(takeover.waitForExistence(timeout: 15))
-        let streaming = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: takeover)
-        XCTAssertEqual(XCTWaiter.wait(for: [streaming], timeout: 55), .completed,
-                       "The viewer did not complete the native RFB handshake.")
-        takeover.tap()
-        XCTAssertTrue(app.staticTexts["You’re in control"].waitForExistence(timeout: 12))
-        XCTAssertTrue(app.buttons["Show keyboard"].waitForExistence(timeout: 8))
-        app.buttons["hermes-hand-back"].tap()
-        XCTAssertTrue(app.navigationBars["Hermes browser"].waitForNonExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["remote-browser-omnibox"].waitForExistence(timeout: 25))
+        XCTAssertTrue(app.buttons["remote-browser-tabs"].exists)
+        XCTAssertTrue(app.buttons["remote-browser-done"].exists)
+        app.buttons["remote-browser-close"].tap()
+        XCTAssertTrue(app.buttons["remote-browser-omnibox"].waitForNonExistence(timeout: 12))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
         let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
         app.typeText("Back in chat")

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from hermes_browser_mcp import CuaDriverClient, HANDOFF, Chrome, SignetBrowserClient, connector, tool_definitions, tool_result
+from hermes_browser_mcp import CuaDriverClient, Chrome, SignetBrowserClient, connector, tool_definitions, tool_result
 from hermes_chrome_profile import SHARED_BROWSER, browser_route
 
 
@@ -184,46 +184,9 @@ class ChromeComputerUseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "owner-controlled file"):
             browser_route(root)
 
-    def test_handoff_requires_a_new_lease_epoch(self):
-        reply = {"action": "accept", "content": {"browser": HANDOFF}}
-        args = {"reason": " Sign in to the site. "}
-        self.assertIn("error", self.chrome.call("chrome_handoff", args, lambda form: reply))
-
-        def hand_back(form):
-            self.assertEqual(form["message"], "Sign in to the site.")
-            self.state.epoch += 2
-            return reply
-
-        self.assertEqual(self.chrome.call("chrome_handoff", args, hand_back), {"status": "handed_back"})
-
-    def test_handoff_retains_desktop_activity_and_checks_the_returned_browser(self):
-        self.chrome.desktop = Mock()
-        self.chrome.desktop.is_running.return_value = True
-        args = {"reason": "Authorize the integration."}
-
-        def hand_back(_form):
-            self.chrome.desktop.touch_activity.assert_called()
-            self.state.epoch += 2
-            self.chrome.window.return_value = (":20", 34, 123)
-            return {"action": "accept", "content": {"browser": HANDOFF}}
-
-        self.assertEqual(self.chrome.call("chrome_handoff", args, hand_back), {"status": "handed_back"})
-        self.chrome.window.assert_called_with(3, open_or_activate=False, start_if_needed=False)
-        self.assertGreaterEqual(self.chrome.desktop.touch_activity.call_count, 2)
-
-    def test_handoff_does_not_claim_clipboard_survived_replaced_browser(self):
-        self.chrome.desktop = Mock()
-        self.chrome.desktop.is_running.return_value = True
-        args = {"reason": "Authorize the integration."}
-
-        def hand_back(_form):
-            self.state.epoch += 2
-            self.chrome.window.return_value = (":20", 34, 456)
-            return {"action": "accept", "content": {"browser": HANDOFF}}
-
-        result = self.chrome.call("chrome_handoff", args, hand_back)
-        self.assertEqual(result["code"], "browser_restarted")
-        self.assertNotIn("status", result)
+    def test_chrome_handoff_tool_is_removed(self):
+        result = self.chrome.call("chrome_handoff", {"reason": "Sign in to the site."}, None)
+        self.assertIn("error", result)
 
     def test_screenshots_use_mcp_image_content(self):
         response = tool_result({"_multimodal": True, "content": [
@@ -379,47 +342,6 @@ class ChromeComputerUseTests(unittest.TestCase):
             )
             with_cred = connector("/usr/bin/python3", "/src/hermes", profile)
             self.assertIn("--signet-reviewed-input", with_cred["args"])
-
-    def test_handoff_uses_socket_bridge_when_elicit_is_unavailable(self):
-        import os
-        import socket
-        from threading import Thread
-
-        with tempfile.TemporaryDirectory(dir="/tmp" if Path("/tmp").is_dir() else None) as tmp:
-            sock_path = str(Path(tmp) / "h.sock")
-            seen = []
-            accept_next = [True]
-
-            def serve_once():
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
-                    srv.bind(sock_path)
-                    srv.listen(2)
-                    for _ in range(2):
-                        conn, _ = srv.accept()
-                        with conn:
-                            raw = conn.recv(4096).decode("utf-8").strip()
-                            req = json.loads(raw)
-                            seen.append(req)
-                            ok = accept_next[0] and req.get("token") == "tok-123"
-                            if ok:
-                                self.state.epoch += 2
-                            conn.sendall((json.dumps({"accepted": ok}) + "\n").encode("utf-8"))
-
-            t = Thread(target=serve_once, daemon=True)
-            t.start()
-            import time
-            deadline = time.monotonic() + 2.0
-            while not Path(sock_path).exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-
-            with patch.dict(os.environ, {"RIPTIDE_HANDOFF_SOCKET": sock_path, "RIPTIDE_HANDOFF_TOKEN": "tok-123"}):
-                res = self.chrome.call("chrome_handoff", {"reason": "Sign in to Google."}, None)
-                self.assertEqual(res, {"status": "handed_back"})
-                accept_next[0] = False
-                res2 = self.chrome.call("chrome_handoff", {"reason": "Sign in to Google."}, None)
-                self.assertEqual(res2, {"status": "cancelled"})
-            t.join(timeout=2.0)
-            self.assertEqual(seen[0], {"token": "tok-123", "reason": "Sign in to Google."})
 
     def test_cua_observe_and_actions_fence_lease_signet_and_disallow_scripts(self):
         cua = Mock()
@@ -585,7 +507,6 @@ class ChromeComputerUseTests(unittest.TestCase):
                 "cua_observe",
                 "cua_browser",
                 "cua_desktop",
-                "chrome_handoff",
                 "request_purchase_approval",
                 "execute_approved_purchase",
             },

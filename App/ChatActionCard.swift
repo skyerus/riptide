@@ -9,6 +9,7 @@ struct ChatActionCardView: View {
     var resolution: ActionCardResolution? = nil
     var openLink: ((URL) -> Void)? = nil
     var onSubmit: ((ActionCardSubmission) -> Void)? = nil
+    var onOpenBrowser: ((ActionCard) -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var activeInputAction: ActionCardAction?
@@ -27,8 +28,118 @@ struct ChatActionCardView: View {
     }
 
     var body: some View {
+        if card.kind == .browser {
+            browserCardBody
+        } else {
+            standardCardBody
+        }
+    }
+
+    private var browserCardBody: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        VStack(alignment: .leading, spacing: 12) {
+        let host = card.browserDisplayHost ?? card.badge ?? "VPS Chrome"
+        let isSecure = card.browserURL?.scheme?.lowercased() == "https"
+        return VStack(alignment: .leading, spacing: 12) {
+            // Mini mobile-Chrome address pill
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.green.opacity(0.9))
+                    .frame(width: 6, height: 6)
+                Image(systemName: isSecure ? "lock.fill" : "globe")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ChatTheme.muted)
+                Text(host)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ChatTheme.ink.opacity(0.9))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("VPS Chrome")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ChatTheme.muted)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(ChatTheme.inset, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(ChatTheme.border.opacity(0.75), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(card.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ChatTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle = card.subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(ChatTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let body = card.body {
+                bodyTextView(body)
+            }
+
+            if let effectiveResolution {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                    Text(effectiveResolution.actionLabel)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ChatTheme.ink)
+                    Spacer(minLength: 8)
+                    if let onOpenBrowser {
+                        Button("Open again") {
+                            onOpenBrowser(card)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                        .accessibilityIdentifier("action-card-reopen-browser-\(card.id)")
+                    }
+                }
+            } else {
+                Button {
+                    if let onOpenBrowser {
+                        onOpenBrowser(card)
+                    } else if let url = card.browserURL {
+                        openMediaURL(url)
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "safari.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text(card.actions.first?.label ?? "Open Browser")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(ChatTheme.background)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(ChatTheme.sidebarAccent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(onOpenBrowser == nil && card.browserURL == nil)
+                .accessibilityIdentifier("action-card-open-browser-\(card.id)")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ChatTheme.surface, in: shape)
+        .overlay {
+            shape
+                .strokeBorder(borderColor, lineWidth: isResolved ? 0.75 : 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("action-card-\(card.id)")
+    }
+
+    private var standardCardBody: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(alignment: .leading, spacing: 12) {
             headerRow
 
             if let body = card.body {
@@ -492,12 +603,13 @@ struct ChatActionCardView: View {
         case .choice: "list.bullet.circle"
         case .input: "square.and.pencil"
         case .info: "info.circle"
+        case .browser: "globe"
         }
     }
 
     private var kindAccent: Color {
         switch card.kind {
-        case .approval, .choice, .input: ChatTheme.sidebarAccent
+        case .approval, .choice, .input, .browser: ChatTheme.sidebarAccent
         case .review: ChatTheme.attention
         case .info: ChatTheme.muted
         }

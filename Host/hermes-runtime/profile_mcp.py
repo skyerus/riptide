@@ -179,7 +179,6 @@ def _existing_codex_mcp_names(existing_args: tuple[str, ...] | list[str]) -> set
 RIPTIDE_BROWSER_ENABLED_TOOLS = [
     "computer_use",
     "chrome_input",
-    "chrome_handoff",
     "cua_observe",
     "cua_browser",
     "cua_desktop",

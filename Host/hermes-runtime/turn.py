@@ -111,7 +111,6 @@ def _context(agent, messages):
 BROWSER_SERVER_NAME = "riptide_hermes_browser"
 PAIRING_SERVER_NAME = "riptide_pairing"
 BRIDGED_HANDOFF_SERVERS = (BROWSER_SERVER_NAME, PAIRING_SERVER_NAME)
-BROWSER_HANDOFF_CHOICE = "Browser handoff complete"
 PURCHASE_APPROVAL_PREFIX = "Approve purchase: "
 PAIRING_CHOICE_PREFIX = "Pair Hermes profile: "
 PAIRING_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -223,7 +222,6 @@ class _PersistentBrowserHandoffBridge:
             req = json.loads(raw) if raw else {}
             req_tok = req.get("token") if isinstance(req, dict) else None
             kind = req.get("kind") if isinstance(req, dict) else None
-            reason = req.get("reason") if isinstance(req, dict) else None
             with self._lock:
                 clarify = self._clarify
                 touch = self._touch
@@ -278,23 +276,6 @@ class _PersistentBrowserHandoffBridge:
                             and reply.get("outcome") == "submitted"
                             and (reply.get("answers") or {}).get("q0") == choice
                         )
-                elif isinstance(reason, str) and 0 < len(reason.strip()) <= 120:
-                    touch("antigravity acp: waiting for browser handoff")
-                    try:
-                        reply = clarify([{
-                            "qid": "q0",
-                            "question": reason.strip(),
-                            "choices": [BROWSER_HANDOFF_CHOICE],
-                            "choices_offered": [BROWSER_HANDOFF_CHOICE],
-                            "multi_select": False,
-                        }])
-                    finally:
-                        touch("antigravity acp: browser handoff resolved")
-                    accepted = (
-                        isinstance(reply, dict)
-                        and reply.get("outcome") == "submitted"
-                        and (reply.get("answers") or {}).get("q0") == BROWSER_HANDOFF_CHOICE
-                    )
         except Exception:
             accepted = False
         finally:
@@ -331,7 +312,7 @@ class _PersistentBrowserHandoffBridge:
 
 @contextmanager
 def _browser_handoff_bridge(agent, mcp_servers, touch):
-    """Bridge chrome_handoff, purchase_approval, and agent_pairing MCP prompts to Hermes's turn-bound clarify UI."""
+    """Bridge purchase_approval and agent_pairing MCP prompts to Hermes's turn-bound clarify UI."""
     clarify = getattr(agent, "clarify_callback", None)
     has_bridged = any(
         isinstance(s, dict) and s.get("name") in BRIDGED_HANDOFF_SERVERS

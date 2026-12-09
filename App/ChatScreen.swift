@@ -18,7 +18,7 @@ struct ChatScreen: View {
     @State private var showVoiceSettings = false
     @State private var pairAfterVoiceSettings = false
     @State private var voiceError: String?
-    @State private var browserHandoff: BrowserHandoff?
+    @State private var activeBrowserSession: RemoteBrowserSessionRequest?
     @State private var focusAfterHandback: String?
     @State private var connectingHermes: UUID?
     @State private var hermesPairingAttempt: HermesPairingAttempt?
@@ -374,8 +374,13 @@ struct ChatScreen: View {
                     FollowUpButton(chat: chatKey, title: title)
                     if chatActionsAvailable, let remote = voiceRemote, remote.canOpenHermesScreen,
                        let credential = remoteStore?.bearer(for: remote) {
-                        Button("Open Hermes browser", systemImage: "macwindow") {
+                        Button("Open VPS browser", systemImage: "globe") {
                             openBrowser(remote, credential: credential)
+                        }
+                        .accessibilityIdentifier("open-hermes-browser")
+                    } else if canOpenFixtureBrowser {
+                        Button("Open VPS browser", systemImage: "globe") {
+                            openFixtureBrowser()
                         }
                         .accessibilityIdentifier("open-hermes-browser")
                     }
@@ -405,18 +410,62 @@ struct ChatScreen: View {
             SubscriptionUsageSheet(route: usageRoute, context: displayedContext,
                                    contextIsLastReported: chatState.context == nil)
         }
-        .fullScreenCover(item: $browserHandoff, onDismiss: {
+        .fullScreenCover(item: $activeBrowserSession, onDismiss: {
             if focusAfterHandback == model.selectedID { composerFocused = true }
             focusAfterHandback = nil
-        }) { handoff in
-            HermesScreen(remote: handoff.remote, credential: handoff.credential) {
-                guard model.selectedID == handoff.chatID else { return }
-                focusAfterHandback = handoff.chatID
-                if let request = handoff.request, model.selected.permissions.contains(request),
-                   let option = browserCompletion(in: request) {
-                    Task { await model.answer(request, optionID: option.id) }
+        }) { session in
+            let onDismissToChat: () -> Void = {
+                guard model.selectedID == session.chatID else { return }
+                focusAfterHandback = session.chatID
+            }
+            let onDoneNotifyAgent: () -> Void = {
+                guard model.selectedID == session.chatID else { return }
+                if let card = session.sourceCard {
+                    let submission = ActionCardSubmission(
+                        cardID: card.id,
+                        actionID: "browser_done",
+                        actionLabel: "Finished in browser",
+                        submittedText: nil
+                    )
+                    let prompt = submission.formattedPrompt()
+                    if !model.submit(prompt) {
+                        _ = model.enqueue(prompt, in: model.selectedID)
+                    }
+                } else {
+                    let prompt = "Finished in the browser — you can continue."
+                    if !model.submit(prompt) {
+                        _ = model.enqueue(prompt, in: model.selectedID)
+                    }
                 }
             }
+            #if DEBUG
+            if session.isFixture {
+                HermesScreen(
+                    transport: RemoteBrowserFixtureTransport(initialURL: session.initialURL),
+                    initialURL: session.initialURL,
+                    onDismissToChat: onDismissToChat,
+                    onDoneNotifyAgent: onDoneNotifyAgent
+                )
+            } else if let remote = session.remote {
+                HermesScreen(
+                    remote: remote,
+                    credential: session.credential,
+                    initialURL: session.initialURL,
+                    onDismissToChat: onDismissToChat,
+                    onDoneNotifyAgent: onDoneNotifyAgent
+                )
+            }
+            #else
+            if let remote = session.remote {
+                HermesScreen(
+                    remote: remote,
+                    credential: session.credential,
+                    initialURL: session.initialURL,
+                    onDismissToChat: onDismissToChat,
+                    onDoneNotifyAgent: onDoneNotifyAgent
+                )
+            }
+            #endif
         }
         .sheet(isPresented: $showVoiceSettings, onDismiss: {
             if pairAfterVoiceSettings { pairAfterVoiceSettings = false; pairingVoice = true }
@@ -637,23 +686,74 @@ struct ChatScreen: View {
         }
     }
 
-    private struct BrowserHandoff: Identifiable {
+    private struct RemoteBrowserSessionRequest: Identifiable {
         let id = UUID()
-        let remote: RemoteProfile
+        let remote: RemoteProfile?
         let credential: String
         let chatID: String
-        let request: PermissionRequest?
+        let initialURL: URL?
+        let sourceCard: ActionCard?
+        let isFixture: Bool
     }
 
-    private func openBrowser(_ remote: RemoteProfile, credential: String, request: PermissionRequest? = nil) {
+    private var canOpenFixtureBrowser: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_BROWSER_DEMO"] == "1"
+        #else
+        return false
+        #endif
+    }
+
+    private var canOpenVPSBrowser: Bool {
+        if let remote = voiceRemote, remote.canOpenHermesScreen, remoteStore?.bearer(for: remote) != nil {
+            return true
+        }
+        return canOpenFixtureBrowser
+    }
+
+    private func openBrowser(
+        _ remote: RemoteProfile,
+        credential: String,
+        initialURL: URL? = nil,
+        sourceCard: ActionCard? = nil
+    ) {
         composerFocused = false
-        browserHandoff = BrowserHandoff(remote: remote, credential: credential, chatID: model.selectedID, request: request)
+        activeBrowserSession = RemoteBrowserSessionRequest(
+            remote: remote,
+            credential: credential,
+            chatID: model.selectedID,
+            initialURL: initialURL,
+            sourceCard: sourceCard,
+            isFixture: false
+        )
     }
 
-    private func browserCompletion(in request: PermissionRequest) -> PermissionRequest.Option? {
-        guard request.toolCallID?.hasPrefix("clarify-") == true, request.options.count == 2,
-              request.options.contains(where: { $0.id == "skip" && $0.kind == "reject_once" }) else { return nil }
-        return request.options.first { $0.id == "choice-0" && $0.kind == "allow_once" && $0.name == "Browser handoff complete" }
+    private func openFixtureBrowser(initialURL: URL? = nil, sourceCard: ActionCard? = nil) {
+        composerFocused = false
+        activeBrowserSession = RemoteBrowserSessionRequest(
+            remote: nil,
+            credential: "",
+            chatID: model.selectedID,
+            initialURL: initialURL,
+            sourceCard: sourceCard,
+            isFixture: true
+        )
+    }
+
+    private func openBrowserFromCard(_ card: ActionCard) {
+        if let remote = voiceRemote, remote.canOpenHermesScreen, let credential = remoteStore?.bearer(for: remote) {
+            openBrowser(remote, credential: credential, initialURL: card.browserURL, sourceCard: card)
+        } else if canOpenFixtureBrowser {
+            openFixtureBrowser(initialURL: card.browserURL, sourceCard: card)
+        }
+    }
+
+    private func openCurrentVPSBrowser() {
+        if let remote = voiceRemote, remote.canOpenHermesScreen, let credential = remoteStore?.bearer(for: remote) {
+            openBrowser(remote, credential: credential)
+        } else if canOpenFixtureBrowser {
+            openFixtureBrowser()
+        }
     }
 
     private func startCall(in chat: WorkspaceChatID) {
@@ -762,7 +862,7 @@ struct ChatScreen: View {
                         .accessibilityIdentifier("empty-chat")
                 }
                 ForEach(calls.filter { $0.anchor == .acpMessages(0) }) { ChatCallReceipt(record: $0) }
-                ForEach(blocks) { block in
+                ForEach(Array(blocks.enumerated()), id: \.element.id) { blockIndex, block in
                     switch block {
                     case .toolGroup(let groupID, let tools):
                         CollapsibleWorkLogGroup(
@@ -789,32 +889,68 @@ struct ChatScreen: View {
                                                       timestamp: entry.timestamp)
                             }
                         case .message(.assistant, let text):
-                            TranscriptAssistantMessage(
-                                text: text, photos: entry.photos,
-                                streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
-                                    chat.transcript.latestAssistantEntryID == entry.id,
-                                imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
-                                openLink: { openURL($0) },
-                                requestBuy: chat.loaded && !chat.working ? { item in
-                                    _ = model.submit(item.checkoutPrompt)
-                                } : nil,
-                                purchaseApprovalModel: model,
-                                onPurchaseApproved: { mandate in
-                                    let prompt = mandate.completionPrompt
-                                    if !model.submit(prompt) {
-                                        _ = model.enqueue(prompt, in: model.selectedID)
+                            let precedingBrowserTools: Bool = {
+                                guard blockIndex > 0, case .toolGroup(_, let tools) = blocks[blockIndex - 1] else { return false }
+                                return RemoteBrowserToolDetector.hasBrowserActivity(in: tools)
+                            }()
+                            let hasExplicitBrowserCard = text.contains("```action-card") && text.contains("\"browser\"")
+                            VStack(alignment: .leading, spacing: 8) {
+                                TranscriptAssistantMessage(
+                                    text: text, photos: entry.photos,
+                                    streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
+                                        chat.transcript.latestAssistantEntryID == entry.id,
+                                    imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
+                                    openLink: { openURL($0) },
+                                    requestBuy: chat.loaded && !chat.working ? { item in
+                                        _ = model.submit(item.checkoutPrompt)
+                                    } : nil,
+                                    purchaseApprovalModel: model,
+                                    onPurchaseApproved: { mandate in
+                                        let prompt = mandate.completionPrompt
+                                        if !model.submit(prompt) {
+                                            _ = model.enqueue(prompt, in: model.selectedID)
+                                        }
+                                    },
+                                    actionCardResolutions: actionCardResolutions,
+                                    onActionCardSubmit: chat.loaded ? { submission in
+                                        let prompt = submission.formattedPrompt()
+                                        if !model.submit(prompt) {
+                                            _ = model.enqueue(prompt, in: model.selectedID)
+                                        }
+                                    } : nil,
+                                    onOpenBrowser: canOpenVPSBrowser ? { card in
+                                        openBrowserFromCard(card)
+                                    } : nil,
+                                    demoMediaLoader: chat.loaded ? { @MainActor id in try await model.readDemoMedia(id) } : nil,
+                                    timestamp: entry.timestamp
+                                )
+                                if precedingBrowserTools && !hasExplicitBrowserCard && canOpenVPSBrowser {
+                                    Button {
+                                        openCurrentVPSBrowser()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Circle()
+                                                .fill(Color.green.opacity(0.9))
+                                                .frame(width: 6, height: 6)
+                                            Image(systemName: "globe")
+                                                .font(.caption.weight(.semibold))
+                                            Text("Open VPS Browser")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .foregroundStyle(ChatTheme.ink)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(ChatTheme.surface, in: Capsule())
+                                        .overlay {
+                                            Capsule()
+                                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                                                .allowsHitTesting(false)
+                                        }
                                     }
-                                },
-                                actionCardResolutions: actionCardResolutions,
-                                onActionCardSubmit: chat.loaded ? { submission in
-                                    let prompt = submission.formattedPrompt()
-                                    if !model.submit(prompt) {
-                                        _ = model.enqueue(prompt, in: model.selectedID)
-                                    }
-                                } : nil,
-                                demoMediaLoader: chat.loaded ? { @MainActor id in try await model.readDemoMedia(id) } : nil,
-                                timestamp: entry.timestamp
-                            )
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("message-open-vps-browser")
+                                }
+                            }
                         case .tool(let activity):
                             CollapsibleWorkLogGroup(
                                 tools: [activity],
@@ -942,9 +1078,6 @@ struct ChatScreen: View {
                 if hermesPairingAttempt?.requestID == request.id { hermesPairingAttempt = nil }
                 Task { await model.answerPairing(request, connectedName: nil) }
             }
-        } else if let remote = voiceRemote, remote.canOpenHermesScreen,
-                  let credential = remoteStore?.bearer(for: remote), browserCompletion(in: request) != nil {
-            browserRequestCard(request, remote: remote, credential: credential)
         } else {
             approvalCard(request)
         }
@@ -1023,32 +1156,6 @@ struct ChatScreen: View {
                     Button("Cancel request") { Task { await model.answer(request, optionID: nil) } }
                         .foregroundStyle(ChatTheme.muted)
                 }
-            }
-            .font(.subheadline.weight(.medium))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(ChatTheme.surface, in: shape)
-        .overlay { shape.strokeBorder(ChatTheme.attention.opacity(0.35), lineWidth: 0.75) }
-        .disabled(model.selected.stopping)
-    }
-
-    private func browserRequestCard(_ request: PermissionRequest, remote: RemoteProfile, credential: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14)
-        return VStack(alignment: .leading, spacing: 10) {
-            Label("Browser handoff", systemImage: "macwindow")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ChatTheme.attention)
-            Text(request.title).font(.subheadline).foregroundStyle(ChatTheme.ink)
-            HStack(spacing: 8) {
-                Button("Open Hermes browser") { openBrowser(remote, credential: credential, request: request) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ChatTheme.sidebarAccent)
-                    .foregroundStyle(ChatTheme.background)
-                    .accessibilityIdentifier("hermes-browser-request")
-                Button("Skip", role: .cancel) { Task { await model.answer(request, optionID: "skip") } }
-                    .buttonStyle(.bordered)
-                    .tint(ChatTheme.ink)
             }
             .font(.subheadline.weight(.medium))
         }

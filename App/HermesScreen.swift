@@ -1,403 +1,1233 @@
 import RiptideCore
 import SwiftUI
-import WebKit
+import UIKit
+@preconcurrency import WebRTC
 
 struct HermesScreen: View {
-    let remote: RemoteProfile
+    let remote: RemoteProfile?
     let credential: String
-    let onHandBack: () -> Void
-    @State private var screen = ScreenConnection()
-    @State private var showsPasswords = false
+    let initialURL: URL?
+    let customTransport: (any JSONMessageTransport)?
+    let onDismissToChat: () -> Void
+    let onDoneNotifyAgent: () -> Void
+
+    @State private var browser = RemoteBrowserConnection()
+    @State private var isEditingAddress = false
+    @State private var addressDraft = ""
+    @State private var showKeyboardBar = false
+    @State private var keyboardText = ""
+    @State private var isPasswordEntry = false
+    @State private var showTabSwitcher = false
+    @State private var shareURL: IdentifiableBrowserURL?
+    @State private var tapIndicator: CGPoint?
+    @State private var viewportSize: CGSize = .zero
+    @FocusState private var addressFocused: Bool
+    @FocusState private var textInputFocused: Bool
+    @FocusState private var passwordInputFocused: Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.displayScale) private var displayScale
+
+    init(
+        remote: RemoteProfile,
+        credential: String,
+        initialURL: URL? = nil,
+        onDismissToChat: @escaping () -> Void = {},
+        onDoneNotifyAgent: @escaping () -> Void = {}
+    ) {
+        self.remote = remote
+        self.credential = credential
+        self.initialURL = initialURL
+        self.customTransport = nil
+        self.onDismissToChat = onDismissToChat
+        self.onDoneNotifyAgent = onDoneNotifyAgent
+    }
+
+    init(
+        transport: any JSONMessageTransport,
+        initialURL: URL? = nil,
+        onDismissToChat: @escaping () -> Void = {},
+        onDoneNotifyAgent: @escaping () -> Void = {}
+    ) {
+        self.remote = nil
+        self.credential = ""
+        self.initialURL = initialURL
+        self.customTransport = transport
+        self.onDismissToChat = onDismissToChat
+        self.onDoneNotifyAgent = onDoneNotifyAgent
+    }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let error = screen.error {
-                    ContentUnavailableView {
-                        Label("Browser unavailable", systemImage: "exclamationmark.circle")
-                    } description: {
-                        Text(error)
-                    } actions: {
-                        Button("Reconnect") { screen = ScreenConnection() }
-                    }
-                } else {
-                    VStack(spacing: 0) {
-                        Text(screen.controlStatus)
-                            .font(.footnote.weight(.medium))
-                            .padding(.vertical, 8)
-                        HermesViewer(screen: screen)
-                            .id(screen.id)
-                            .accessibilityHidden(!screen.showsBrowser)
-                            .allowsHitTesting(screen.showsBrowser)
-                            .overlay {
-                                if !screen.showsBrowser {
-                                    ZStack {
-                                        Color(uiColor: .systemBackground)
-                                        if !screen.isReady {
-                                            ProgressView("Opening browser…")
-                                        } else if screen.isChangingControl {
-                                            ProgressView()
-                                        } else {
-                                            ContentUnavailableView(
-                                                "Browser is closed", systemImage: "globe",
-                                                description: Text("Tap Take over to open Hermes’s browser.")
-                                            )
-                                        }
-                                    }
+        ZStack {
+            Color(uiColor: .systemBackground)
+                .ignoresSafeArea()
+
+            if let error = browser.error {
+                errorState(error)
+            } else {
+                VStack(spacing: 0) {
+                    topProgressStrip
+
+                    // Full-bleed mobile viewport surface
+                    GeometryReader { proxy in
+                        ZStack {
+                            RemoteBrowserSurfaceView(
+                                videoTrack: browser.videoTrack,
+                                fallbackImage: browser.fallbackImage,
+                                isInteractive: browser.isInteractive,
+                                onTap: { point in
+                                    showTapPulse(at: point, in: proxy.size)
+                                    browser.tap(x: point.x, y: point.y)
+                                },
+                                onLongPress: { point in
+                                    browser.longPress(x: point.x, y: point.y)
+                                },
+                                onScroll: { point, delta in
+                                    browser.scroll(x: point.x, y: point.y, dx: delta.x, dy: delta.y)
+                                },
+                                onPullToRefresh: {
+                                    browser.reload()
                                 }
+                            )
+                            .accessibilityIdentifier("remote-browser-surface")
+
+                            if let tapIndicator {
+                                Circle()
+                                    .fill(Color.accentColor.opacity(0.24))
+                                    .overlay {
+                                        Circle().strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1.5)
+                                    }
+                                    .frame(width: 34, height: 34)
+                                    .position(tapIndicator)
+                                    .allowsHitTesting(false)
+                                    .transition(.scale.combined(with: .opacity))
                             }
-                    }
-                }
-            }
-            .navigationTitle("Hermes browser")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    if screen.isControlling {
-                        Button("Passwords", systemImage: "key") { showsPasswords = true }
-                            .labelStyle(.iconOnly)
-                            .accessibilityIdentifier("hermes-passwords")
-                            .disabled(screen.isChangingControl)
-                    } else {
-                        Button("Close") { dismiss() }
-                            .disabled(screen.isChangingControl)
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    if screen.isControlling {
-                        Button("Hand back") {
-                            screen.release {
-                                onHandBack()
-                                dismiss()
+
+                            if !browser.hasVideoFrame {
+                                connectingOverlay
                             }
                         }
-                        .accessibilityIdentifier("hermes-hand-back")
-                        .disabled(screen.isChangingControl)
+                        .onAppear {
+                            viewportSize = proxy.size
+                        }
+                        .onChange(of: proxy.size) { _, newSize in
+                            viewportSize = newSize
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if showKeyboardBar {
+                        nativeKeyboardInputBar
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else {
-                        Button("Take over") { screen.acquire() }
-                            .accessibilityIdentifier("hermes-take-over")
-                            .disabled(!screen.isReady || screen.isChangingControl)
+                        mobileChromeBottomBar
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
             }
         }
-        .sheet(isPresented: $showsPasswords) {
-            RemotePasswordEntry { await screen.typePassword($0) }
-                .presentationDetents([.height(220), .medium])
-                .presentationDragIndicator(.visible)
-                .presentationBackground(.regularMaterial)
+        .sheet(isPresented: $showTabSwitcher) {
+            RemoteBrowserTabSwitcherSheet(
+                tabs: browser.page.tabs,
+                onSelect: { tab in
+                    browser.switchTab(tab)
+                    showTabSwitcher = false
+                },
+                onCloseTab: { tab in
+                    browser.closeTab(tab)
+                },
+                onNewTab: {
+                    browser.newTab()
+                    showTabSwitcher = false
+                    beginAddressEditing()
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
-        .onChange(of: screen.isControlling) {
-            if !screen.isControlling { showsPasswords = false }
+        .sheet(item: $shareURL) { item in
+            BrowserActivitySheet(url: item.url)
         }
-        .interactiveDismissDisabled(screen.isControlling || screen.isChangingControl)
-        .task(id: screen.id) {
-            guard let transport = remote.makeHermesScreenTransport(credential: credential) else {
-                screen.fail("This Hermes workspace needs a paired SSH device key.")
+        .onChange(of: browser.page.focusedInput) { _, focused in
+            guard let focused else { return }
+            isPasswordEntry = focused.isPassword
+            if !showKeyboardBar {
+                withAnimation(.snappy(duration: 0.2)) {
+                    showKeyboardBar = true
+                }
+            }
+            focusKeyboardField()
+        }
+        .task(id: browser.id) {
+            let transport: any JSONMessageTransport
+            if let customTransport {
+                transport = customTransport
+            } else if let remote, let ssh = remote.makeHermesScreenTransport(credential: credential) {
+                transport = ssh
+            } else {
+                browser.fail("This workspace needs a paired SSH device key to open the VPS browser.")
                 return
             }
-            await screen.run(transport)
+            // Wait a brief tick for GeometryReader to report the real viewport size.
+            if viewportSize.width < 100 {
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            let size = viewportSize.width >= 100 ? viewportSize : UIScreen.main.bounds.size
+            let viewport = RemoteBrowserViewport(
+                width: max(320, Int(round(size.width))),
+                height: max(480, Int(round(size.height))),
+                scale: displayScale
+            )
+            await browser.run(transport, viewport: viewport, initialURL: initialURL)
         }
     }
-}
 
-private struct RemotePasswordEntry: View {
-    let send: (String) async -> Bool
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var focused: Bool
-    @State private var password = ""
-    @State private var sending = false
-    @State private var failed = false
+    // MARK: - Top Progress Strip
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    SecureField("Password", text: $password)
-                        .textContentType(.password)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($focused)
-                        .accessibilityIdentifier("hermes-remote-password")
-                } footer: {
-                    Text(failed ? "The browser couldn’t receive the password. Check that you still have control."
-                         : "This enters the password in the focused field in the remote browser.")
+    private var topProgressStrip: some View {
+        ZStack(alignment: .leading) {
+            Color(uiColor: .systemBackground)
+                .frame(height: 2)
+            if browser.isLoading {
+                GeometryReader { geo in
+                    Capsule()
+                        .fill(ChatTheme.sidebarAccent)
+                        .frame(width: geo.size.width * 0.65, height: 2)
+                        .transition(.opacity)
                 }
+                .frame(height: 2)
             }
-            .navigationTitle("Passwords")
-            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    // MARK: - Connecting Overlay
+
+    private var connectingOverlay: some View {
+        ZStack {
+            Color(uiColor: .systemBackground)
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text(browser.statusMessage)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("remote-browser-status")
+            }
+            .padding(24)
+        }
+    }
+
+    // MARK: - Error State
+
+    private func errorState(_ message: String) -> some View {
+        NavigationStack {
+            ContentUnavailableView {
+                Label("VPS Browser Unavailable", systemImage: "globe.badge.chevron.backward")
+            } description: {
+                Text(message)
+            } actions: {
+                Button("Reconnect") {
+                    browser = RemoteBrowserConnection()
+                }
+                .buttonStyle(.borderedProminent)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Send") {
-                        sending = true
-                        Task {
-                            let accepted = await send(password)
-                            password = ""
-                            sending = false
-                            if accepted { dismiss() } else { failed = true }
-                        }
-                    }
-                    .disabled(sending || password.isEmpty || password.utf8.count > 1024)
-                    .accessibilityIdentifier("hermes-send-password")
+                    Button("Close") { closeQuietly() }
                 }
             }
         }
-        .task { focused = true }
-        .onDisappear { password = "" }
+    }
+
+    // MARK: - Native Inline Keyboard & AutoFill Bar
+
+    private var nativeKeyboardInputBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                Button {
+                    isPasswordEntry.toggle()
+                    focusKeyboardField()
+                } label: {
+                    Image(systemName: isPasswordEntry ? "key.fill" : "key")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isPasswordEntry ? ChatTheme.sidebarAccent : .secondary)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            isPasswordEntry ? ChatTheme.sidebarAccent.opacity(0.16) : Color(uiColor: .secondarySystemFill),
+                            in: Circle()
+                        )
+                }
+                .accessibilityIdentifier("remote-browser-password-toggle")
+                .accessibilityLabel(isPasswordEntry ? "Switch to text input" : "Switch to password AutoFill")
+
+                Group {
+                    if isPasswordEntry {
+                        SecureField(keyboardPlaceholder, text: $keyboardText)
+                            .textContentType(.password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($passwordInputFocused)
+                            .submitLabel(.send)
+                            .onSubmit { submitKeyboardInput(pressEnter: true) }
+                            .accessibilityIdentifier("remote-browser-password-field")
+                    } else {
+                        TextField(keyboardPlaceholder, text: $keyboardText)
+                            .keyboardType(keyboardTypeForFocusedInput)
+                            .textContentType(contentTypeForFocusedInput)
+                            .textInputAutocapitalization(browser.page.focusedInput?.isEmail == true || browser.page.focusedInput?.isURL == true ? .never : .sentences)
+                            .autocorrectionDisabled(browser.page.focusedInput?.isEmail == true || browser.page.focusedInput?.isURL == true)
+                            .focused($textInputFocused)
+                            .submitLabel(.send)
+                            .onSubmit { submitKeyboardInput(pressEnter: true) }
+                            .accessibilityIdentifier("remote-browser-text-field")
+                    }
+                }
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .tertiarySystemBackground), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5)
+                }
+
+                Button {
+                    browser.pressKey("BackSpace")
+                } label: {
+                    Image(systemName: "delete.left")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                }
+                .accessibilityLabel("Backspace")
+
+                Button {
+                    if keyboardText.isEmpty {
+                        browser.pressKey("Return")
+                    } else {
+                        submitKeyboardInput(pressEnter: true)
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                }
+                .accessibilityIdentifier("remote-browser-send-input")
+                .accessibilityLabel("Send input")
+
+                Button {
+                    dismissKeyboardBar()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 32)
+                }
+                .accessibilityLabel("Hide keyboard")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial)
+        }
+    }
+
+    private var keyboardPlaceholder: String {
+        if let label = browser.page.focusedInput?.label, !label.isEmpty {
+            return label
+        }
+        return isPasswordEntry ? "Password or AutoFill" : "Type into page…"
+    }
+
+    private var keyboardTypeForFocusedInput: UIKeyboardType {
+        guard let focused = browser.page.focusedInput else { return .default }
+        if focused.isEmail { return .emailAddress }
+        if focused.isURL { return .URL }
+        if focused.isNumeric { return .numbersAndPunctuation }
+        return .default
+    }
+
+    private var contentTypeForFocusedInput: UITextContentType? {
+        guard let focused = browser.page.focusedInput else { return nil }
+        if focused.isEmail { return .emailAddress }
+        if focused.isURL { return .URL }
+        return nil
+    }
+
+    // MARK: - Mobile Chrome Bottom Bar
+
+    private var mobileChromeBottomBar: some View {
+        VStack(spacing: 8) {
+            if isEditingAddress {
+                omniboxEditorRow
+            } else {
+                omniboxDisplayRow
+                chromeNavigationRow
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 9)
+        .padding(.bottom, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Divider().opacity(0.6)
+        }
+    }
+
+    private var omniboxDisplayRow: some View {
+        HStack(spacing: 8) {
+            // Tappable Chrome-style omnibox pill
+            HStack(spacing: 7) {
+                Menu {
+                    Label(browser.transportBadgeLabel, systemImage: browser.usesWebRTC ? "bolt.horizontal.fill" : "network")
+                    Divider()
+                    Button("Zoom In", systemImage: "plus.magnifyingglass") { browser.zoom("in") }
+                    Button("Zoom Out", systemImage: "minus.magnifyingglass") { browser.zoom("out") }
+                    Button("Reset Zoom", systemImage: "1.magnifyingglass") { browser.zoom("reset") }
+                    if let currentURL = URL(string: browser.page.url), !browser.page.url.isEmpty {
+                        Divider()
+                        Button("Copy URL", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = currentURL.absoluteString
+                        }
+                        Button("Share…", systemImage: "square.and.arrow.up") {
+                            shareURL = IdentifiableBrowserURL(url: currentURL)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(browser.isInteractive ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
+                        Image(systemName: browser.page.isSecure ? "lock.fill" : "globe")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .accessibilityIdentifier("remote-browser-tunnel-menu")
+
+                Button {
+                    beginAddressEditing()
+                } label: {
+                    Text(browser.page.displayHost)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("remote-browser-omnibox")
+
+                Button {
+                    browser.reload()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .accessibilityIdentifier("remote-browser-reload")
+                .accessibilityLabel("Reload")
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .frame(height: 40)
+            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var omniboxEditorRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                TextField("Search or enter website", text: $addressDraft)
+                    .font(.subheadline)
+                    .keyboardType(.webSearch)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .focused($addressFocused)
+                    .onSubmit { commitAddressNavigation() }
+                    .accessibilityIdentifier("remote-browser-address-input")
+
+                if !addressDraft.isEmpty {
+                    Button {
+                        addressDraft = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+
+            Button("Cancel") {
+                isEditingAddress = false
+                addressFocused = false
+            }
+            .font(.subheadline.weight(.medium))
+            .accessibilityIdentifier("remote-browser-address-cancel")
+        }
+    }
+
+    private var chromeNavigationRow: some View {
+        HStack(spacing: 0) {
+            chromeToolbarButton(systemImage: "chevron.left", label: "Back", id: "remote-browser-back", enabled: browser.page.canGoBack) {
+                browser.goBack()
+            }
+
+            chromeToolbarButton(systemImage: "chevron.right", label: "Forward", id: "remote-browser-forward", enabled: browser.page.canGoForward) {
+                browser.goForward()
+            }
+
+            chromeToolbarButton(
+                systemImage: showKeyboardBar ? "keyboard.fill" : "keyboard",
+                label: "Keyboard",
+                id: "remote-browser-keyboard",
+                enabled: browser.isInteractive,
+                active: showKeyboardBar
+            ) {
+                toggleKeyboardBar()
+            }
+
+            // Chrome mobile tab counter button
+            Button {
+                showTabSwitcher = true
+            } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.85), lineWidth: 1.6)
+                        .frame(width: 22, height: 22)
+                    Text("\(max(1, browser.page.tabs.count))")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("remote-browser-tabs")
+            .accessibilityLabel("Tabs (\(max(1, browser.page.tabs.count)))")
+
+            // Quiet close button (returns to chat without auto-sending)
+            chromeToolbarButton(systemImage: "xmark", label: "Close", id: "remote-browser-close", enabled: true) {
+                closeQuietly()
+            }
+
+            // One-tap Done pill (returns to chat and tells the agent to continue)
+            Button {
+                finishAndNotifyAgent()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                    Text("Done")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(ChatTheme.background)
+                .padding(.horizontal, 13)
+                .frame(height: 32)
+                .background(ChatTheme.sidebarAccent, in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .padding(.leading, 4)
+            .accessibilityIdentifier("remote-browser-done")
+        }
+    }
+
+    private func chromeToolbarButton(
+        systemImage: String,
+        label: String,
+        id: String,
+        enabled: Bool,
+        active: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(active ? ChatTheme.sidebarAccent : (enabled ? .primary : .secondary.opacity(0.35)))
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityIdentifier(id)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: - Actions
+
+    private func beginAddressEditing() {
+        dismissKeyboardBar()
+        addressDraft = browser.page.url
+        isEditingAddress = true
+        Task { @MainActor in
+            addressFocused = true
+        }
+    }
+
+    private func commitAddressNavigation() {
+        let draft = addressDraft
+        isEditingAddress = false
+        addressFocused = false
+        guard let normalized = RemoteBrowserAddressFormatter.normalizedInput(draft) else { return }
+        browser.navigate(to: normalized)
+    }
+
+    private func toggleKeyboardBar() {
+        if showKeyboardBar {
+            dismissKeyboardBar()
+        } else {
+            isEditingAddress = false
+            addressFocused = false
+            withAnimation(.snappy(duration: 0.2)) {
+                showKeyboardBar = true
+            }
+            focusKeyboardField()
+        }
+    }
+
+    private func focusKeyboardField() {
+        Task { @MainActor in
+            if isPasswordEntry {
+                textInputFocused = false
+                passwordInputFocused = true
+            } else {
+                passwordInputFocused = false
+                textInputFocused = true
+            }
+        }
+    }
+
+    private func dismissKeyboardBar() {
+        textInputFocused = false
+        passwordInputFocused = false
+        withAnimation(.snappy(duration: 0.18)) {
+            showKeyboardBar = false
+        }
+    }
+
+    private func submitKeyboardInput(pressEnter: Bool) {
+        let value = keyboardText
+        let sensitive = isPasswordEntry
+        keyboardText = ""
+        if !value.isEmpty {
+            browser.typeText(value, sensitive: sensitive)
+        }
+        if pressEnter {
+            browser.pressKey("Return")
+        }
+        if sensitive {
+            dismissKeyboardBar()
+        }
+    }
+
+    private func showTapPulse(at normalized: CGPoint, in size: CGSize) {
+        let point = CGPoint(x: normalized.x * size.width, y: normalized.y * size.height)
+        withAnimation(.easeOut(duration: 0.12)) {
+            tapIndicator = point
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(220))
+            withAnimation(.easeOut(duration: 0.18)) {
+                if tapIndicator == point { tapIndicator = nil }
+            }
+        }
+    }
+
+    private func closeQuietly() {
+        dismissKeyboardBar()
+        browser.closeSession()
+        onDismissToChat()
+        dismiss()
+    }
+
+    private func finishAndNotifyAgent() {
+        dismissKeyboardBar()
+        browser.closeSession()
+        onDoneNotifyAgent()
+        dismiss()
     }
 }
+
+// MARK: - Connection State & WebRTC/SSH Orchestrator
 
 @MainActor
 @Observable
-private final class ScreenConnection {
+final class RemoteBrowserConnection {
     let id = UUID()
     private(set) var isReady = false
-    private(set) var isControlling = false
-    private(set) var isChangingControl = false
-    private(set) var inUse = false
+    private(set) var isInteractive = false
+    private(set) var isLoading = true
     private(set) var error: String?
-    var controlStatus: String {
-        if isControlling {
-            return "You’re in control"
-        }
-        return inUse ? "Someone else has control" : "Hermes is in control"
-    }
-    var showsBrowser: Bool { isReady && !isChangingControl && browserVisible }
-    private var browserVisible = true
-    @ObservationIgnored private var waitsForFit = false
-    @ObservationIgnored private var fitTimeout: Task<Void, Never>?
-    @ObservationIgnored weak var view: WKWebView?
-    @ObservationIgnored private var canFitWindow = false
-    @ObservationIgnored private var viewerLoaded = false
-    @ObservationIgnored private var continuation: (() -> Void)?
-    @ObservationIgnored private var sender: AsyncStream<Command>.Continuation?
+    private(set) var statusMessage = "Connecting to VPS browser…"
+    private(set) var page = RemoteBrowserPageState()
+    private(set) var videoTrack: RTCVideoTrack?
+    private(set) var fallbackImage: UIImage?
+    private(set) var usesWebRTC = false
 
-    struct Command: Encodable, Sendable {
-        let command: String
-        var data: String?
+    var hasVideoFrame: Bool {
+        videoTrack != nil || fallbackImage != nil
     }
 
-    private struct Message: Decodable {
-        let event: String
-        let data: String?
-        let held: Bool?
-        let in_use: Bool?
-        let browser_visible: Bool?
-        let minimum_browser_width: Int?
-        let message: String?
+    var transportBadgeLabel: String {
+        if usesWebRTC { return "VPS Chrome · WebRTC" }
+        return "VPS Chrome · Tunnel"
     }
 
-    func run(_ transport: any JSONMessageTransport) async {
-        let (commands, sender) = AsyncStream.makeStream(of: Command.self, bufferingPolicy: .bufferingOldest(256))
+    @ObservationIgnored private var sender: AsyncStream<RemoteBrowserCommand>.Continuation?
+    @ObservationIgnored private var webrtcMedia: BrowserWebRTCMedia?
+    @ObservationIgnored private var webrtcFallbackTask: Task<Void, Never>?
+    @ObservationIgnored private var loadingResetTask: Task<Void, Never>?
+    @ObservationIgnored private var closed = false
+
+    func run(_ transport: any JSONMessageTransport, viewport: RemoteBrowserViewport, initialURL: URL?) async {
+        let (commands, sender) = AsyncStream.makeStream(of: RemoteBrowserCommand.self, bufferingPolicy: .bufferingOldest(256))
         self.sender = sender
-        if viewerLoaded { send("open") }
+        send(RemoteBrowserCommand(
+            command: "open",
+            mode: "native",
+            viewport: viewport,
+            url: initialURL?.absoluteString
+        ))
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.read(transport) }
             group.addTask { await self.write(commands, to: transport) }
             group.addTask {
-                do { try await Task.sleep(for: .seconds(50)) } catch { return }
+                do { try await Task.sleep(for: .seconds(35)) } catch { return }
                 await self.checkReadiness()
             }
             while await group.next() != nil {
-                if error != nil || Task.isCancelled { group.cancelAll(); break }
+                if error != nil || closed || Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
             }
         }
-        fitTimeout?.cancel()
-        sender.finish()
-        self.sender = nil
+        teardown()
     }
 
     private func read(_ transport: any JSONMessageTransport) async {
         do {
-            for try await message in transport.incoming {
-                try await receive(JSONDecoder().decode(Message.self, from: message))
+            for try await raw in transport.incoming {
+                if closed { break }
+                let event = try JSONDecoder().decode(RemoteBrowserEvent.self, from: raw)
+                await handle(event)
             }
-            if !Task.isCancelled { fail("The Hermes screen disconnected.") }
+            if !Task.isCancelled && !closed {
+                fail("The VPS browser connection closed.")
+            }
         } catch {
-            if !Task.isCancelled { fail(error.localizedDescription) }
+            if !Task.isCancelled && !closed {
+                fail(error.localizedDescription)
+            }
         }
     }
 
-    private func write(_ commands: AsyncStream<Command>, to transport: any JSONMessageTransport) async {
+    private func write(_ commands: AsyncStream<RemoteBrowserCommand>, to transport: any JSONMessageTransport) async {
         do {
             for await command in commands {
+                if closed { break }
                 try await transport.send(JSONEncoder().encode(command))
             }
         } catch {
-            if !Task.isCancelled { fail(error.localizedDescription) }
+            if !Task.isCancelled && !closed {
+                fail(error.localizedDescription)
+            }
         }
     }
 
     private func checkReadiness() {
-        if !isReady { fail("Hermes did not open Bot Screen. Check the host setup and reconnect.") }
+        if !isReady && !closed {
+            fail("The VPS browser did not respond. Check the host connection and try again.")
+        }
     }
 
-    private func receive(_ message: Message) async throws {
-        guard error == nil, let view else { return }
-        switch message.event {
+    private func handle(_ event: RemoteBrowserEvent) async {
+        guard error == nil, !closed else { return }
+        switch event.event {
         case "opened":
-            waitsForFit = message.browser_visible != nil
-            browserVisible = message.browser_visible ?? true
-            inUse = message.in_use == true
-            _ = try await view.callAsyncJavaScript("hermesScreen.open()", contentWorld: .page)
-        case "frame":
-            guard let data = message.data else { return }
-            _ = try await view.callAsyncJavaScript("hermesScreen.frame(data)", arguments: ["data": data], contentWorld: .page)
-        case "control":
-            isControlling = message.held == true
-            inUse = message.in_use ?? isControlling
-            let minimum = message.minimum_browser_width ?? 0
-            canFitWindow = isControlling && (280...2_048).contains(minimum)
-            if isControlling { browserVisible = true }
-            if waitsForFit && isControlling {
-                guard canFitWindow else {
-                    fail("Hermes could not fit the browser to this screen.")
-                    return
-                }
-                fitTimeout = Task {
-                    do { try await Task.sleep(for: .seconds(8)) } catch { return }
-                    fail("Hermes could not fit the browser to this screen.")
-                }
-            } else {
-                isChangingControl = false
+            isReady = true
+            isInteractive = event.held ?? true
+            if let state = event.page {
+                page = state
             }
-            _ = try await view.callAsyncJavaScript(
-                "hermesScreen.control(held, minimumWidth)",
-                arguments: ["held": isControlling, "minimumWidth": canFitWindow ? minimum : 0], contentWorld: .page
-            )
-        case "fitted":
-            fitTimeout?.cancel()
-            fitTimeout = nil
-            isChangingControl = false
+            if event.webrtcSupported == true {
+                statusMessage = "Starting WebRTC stream…"
+                await startWebRTC()
+            } else {
+                statusMessage = "Opening live viewport…"
+                send(RemoteBrowserCommand(command: "start_fallback_stream"))
+            }
+        case "webrtc_answer":
+            guard let sdp = event.sdp else { return }
+            do {
+                try await webrtcMedia?.acceptAnswer(sdp)
+            } catch {
+                fallbackFromWebRTC()
+            }
+        case "webrtc_state":
+            if event.state == "connected" {
+                webrtcFallbackTask?.cancel()
+                usesWebRTC = true
+                isLoading = false
+            } else if event.state == "failed" {
+                fallbackFromWebRTC()
+            }
+        case "webrtc_error":
+            fallbackFromWebRTC()
+        case "stream_mode":
+            if event.mode == "mjpeg" {
+                usesWebRTC = false
+            }
+        case "viewport_frame":
+            guard let b64 = event.data, let data = Data(base64Encoded: b64),
+                  let image = UIImage(data: data) else { return }
+            fallbackImage = image
+            isLoading = false
+        case "page_state":
+            if let state = event.page {
+                page = state
+            }
+            isLoading = false
+        case "navigating":
+            if let url = event.url, !url.isEmpty {
+                page.url = url
+            }
+            pulseLoading()
         case "released":
-            if let visible = message.browser_visible { browserVisible = visible }
-            isControlling = false
-            inUse = message.in_use == true
-            _ = try await view.callAsyncJavaScript("hermesScreen.control(false)", contentWorld: .page)
-            isChangingControl = false
-            let action = continuation
-            continuation = nil
-            if !inUse { action?() }
+            isInteractive = false
         case "error":
-            fail(message.message ?? "Could not connect to Bot Screen.")
+            fail(event.message ?? "Could not connect to the VPS browser.")
         default:
             break
         }
     }
 
-    func acquire() {
-        guard isReady, !isChangingControl else { return }
-        isChangingControl = true
-        send("acquire")
-    }
-
-    func release(then: @escaping () -> Void) {
-        guard isControlling, !isChangingControl else { return }
-        continuation = then
-        canFitWindow = false
-        isChangingControl = true
-        Task {
-            if let view {
-                _ = try? await view.callAsyncJavaScript("return await hermesScreen.prepareHandback()", contentWorld: .page)
+    private func startWebRTC() async {
+        let media = BrowserWebRTCMedia(
+            onState: { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .connected:
+                    self.webrtcFallbackTask?.cancel()
+                    self.usesWebRTC = true
+                    self.isLoading = false
+                case .failed:
+                    self.fallbackFromWebRTC()
+                default:
+                    break
+                }
+            },
+            onVideoTrack: { [weak self] track in
+                guard let self else { return }
+                self.videoTrack = track
+                if track != nil {
+                    self.isLoading = false
+                }
             }
-            guard error == nil, isControlling else { return }
-            send("release")
+        )
+        self.webrtcMedia = media
+        // Automatic fallback to SSH MJPEG stream if UDP/ICE cannot connect within 5 seconds.
+        webrtcFallbackTask?.cancel()
+        webrtcFallbackTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, !self.usesWebRTC, !self.closed else { return }
+            self.fallbackFromWebRTC()
+        }
+        do {
+            let offer = try await media.createOffer()
+            send(RemoteBrowserCommand(command: "webrtc_offer", sdp: offer))
+        } catch {
+            fallbackFromWebRTC()
         }
     }
 
-    func typePassword(_ password: String) async -> Bool {
-        guard isControlling, !isChangingControl, error == nil, let view,
-              !password.isEmpty, password.utf8.count <= 1024,
-              !password.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
-        let result = try? await view.callAsyncJavaScript("return hermesScreen.typeText(password)",
-                                                        arguments: ["password": password], contentWorld: .page)
-        return result as? Bool == true
+    private func fallbackFromWebRTC() {
+        webrtcFallbackTask?.cancel()
+        webrtcFallbackTask = nil
+        webrtcMedia?.close()
+        webrtcMedia = nil
+        usesWebRTC = false
+        send(RemoteBrowserCommand(command: "start_fallback_stream"))
+    }
+
+    // MARK: - Browser Input & Navigation
+
+    func tap(x: CGFloat, y: CGFloat) {
+        sendInput(RemoteBrowserCommand(command: "tap", x: Double(x), y: Double(y)))
+    }
+
+    func longPress(x: CGFloat, y: CGFloat) {
+        sendInput(RemoteBrowserCommand(command: "long_press", x: Double(x), y: Double(y)))
+    }
+
+    func scroll(x: CGFloat, y: CGFloat, dx: CGFloat, dy: CGFloat) {
+        sendInput(RemoteBrowserCommand(command: "scroll", x: Double(x), y: Double(y), dx: Double(dx), dy: Double(dy)))
+    }
+
+    func typeText(_ text: String, sensitive: Bool = false) {
+        guard !text.isEmpty else { return }
+        sendInput(RemoteBrowserCommand(command: "type_text", text: text, sensitive: sensitive))
+    }
+
+    func pressKey(_ key: String, modifiers: [String]? = nil) {
+        sendInput(RemoteBrowserCommand(command: "press_key", key: key, modifiers: modifiers))
+    }
+
+    func navigate(to url: String) {
+        page.url = url
+        pulseLoading()
+        send(RemoteBrowserCommand(command: "navigate", url: url))
+    }
+
+    func goBack() {
+        pulseLoading()
+        send(RemoteBrowserCommand(command: "back"))
+    }
+
+    func goForward() {
+        pulseLoading()
+        send(RemoteBrowserCommand(command: "forward"))
+    }
+
+    func reload() {
+        pulseLoading()
+        send(RemoteBrowserCommand(command: "reload"))
+    }
+
+    func newTab() {
+        pulseLoading()
+        send(RemoteBrowserCommand(command: "new_tab"))
+    }
+
+    func switchTab(_ tab: RemoteBrowserTab) {
+        pulseLoading()
+        send(RemoteBrowserCommand(command: "switch_tab", tabID: tab.id, index: tab.index))
+    }
+
+    func closeTab(_ tab: RemoteBrowserTab) {
+        send(RemoteBrowserCommand(command: "close_tab", tabID: tab.id, index: tab.index))
+    }
+
+    func zoom(_ direction: String) {
+        send(RemoteBrowserCommand(command: "zoom", direction: direction))
+    }
+
+    func closeSession() {
+        guard !closed else { return }
+        closed = true
+        send(RemoteBrowserCommand(command: "close"))
+        teardown()
     }
 
     func fail(_ message: String) {
         guard error == nil else { return }
         error = message
-        fitTimeout?.cancel()
-        fitTimeout = nil
-        isReady = false
-        isControlling = false
-        isChangingControl = false
-        continuation = nil
-        sender?.finish()
+        isLoading = false
+        teardown()
     }
 
-    func viewerMessage(_ body: Any) {
-        guard error == nil else { return }
-        switch body as? String {
-        case "ready" where !viewerLoaded:
-            viewerLoaded = true
-            send("open")
-        case "connected": isReady = true
-        case "disconnected": fail("The Hermes screen disconnected.")
-        case "fit" where canFitWindow && isControlling: send("fit")
-        default:
-            if let frame = (body as? [String: String])?["frame"], frame.utf8.count <= 16_384 {
-                send("frame", data: frame)
-            }
+    private func pulseLoading() {
+        isLoading = true
+        loadingResetTask?.cancel()
+        loadingResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard let self, !Task.isCancelled else { return }
+            self.isLoading = false
         }
     }
 
-    private func send(_ name: String, data: String? = nil) {
-        if case .dropped = sender?.yield(Command(command: name, data: data)) {
-            fail("The connection is too slow to keep the browser in sync.")
+    private func sendInput(_ command: RemoteBrowserCommand) {
+        guard isInteractive, !closed else { return }
+        // Prefer low-latency WebRTC DataChannel when connected; fall back seamlessly to SSH JSON.
+        if usesWebRTC, let encoded = try? JSONEncoder().encode(command),
+           webrtcMedia?.sendInput(encoded) == true {
+            return
+        }
+        send(command)
+    }
+
+    private func send(_ command: RemoteBrowserCommand) {
+        _ = sender?.yield(command)
+    }
+
+    private func teardown() {
+        webrtcFallbackTask?.cancel()
+        webrtcFallbackTask = nil
+        loadingResetTask?.cancel()
+        loadingResetTask = nil
+        webrtcMedia?.close()
+        webrtcMedia = nil
+        sender?.finish()
+        sender = nil
+    }
+}
+
+// MARK: - Native Viewport Surface (Metal WebRTC + Fallback Frame + Touch Gestures)
+
+private struct RemoteBrowserSurfaceView: UIViewRepresentable {
+    let videoTrack: RTCVideoTrack?
+    let fallbackImage: UIImage?
+    let isInteractive: Bool
+    let onTap: (CGPoint) -> Void
+    let onLongPress: (CGPoint) -> Void
+    let onScroll: (CGPoint, CGPoint) -> Void
+    let onPullToRefresh: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> BrowserSurfaceContainerView {
+        let view = BrowserSurfaceContainerView()
+        let coordinator = context.coordinator
+
+        let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleTap(_:)))
+        let longPress = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.45
+        let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        tap.require(toFail: pan)
+
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(pan)
+        return view
+    }
+
+    func updateUIView(_ uiView: BrowserSurfaceContainerView, context: Context) {
+        context.coordinator.parent = self
+        uiView.update(videoTrack: videoTrack, fallbackImage: fallbackImage)
+    }
+
+    static func dismantleUIView(_ uiView: BrowserSurfaceContainerView, coordinator: Coordinator) {
+        uiView.detachTrack()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: RemoteBrowserSurfaceView
+        private var lastPanLocation: CGPoint?
+        private var pullStartAtTop = false
+        private var accumulatedPullY: CGFloat = 0
+
+        init(parent: RemoteBrowserSurfaceView) {
+            self.parent = parent
+        }
+
+        private func normalized(_ location: CGPoint, in view: UIView) -> CGPoint {
+            let bounds = view.bounds
+            guard bounds.width > 1, bounds.height > 1 else { return CGPoint(x: 0.5, y: 0.5) }
+            return CGPoint(
+                x: min(max(location.x / bounds.width, 0), 1),
+                y: min(max(location.y / bounds.height, 0), 1)
+            )
+        }
+
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard parent.isInteractive, recognizer.state == .ended, let view = recognizer.view else { return }
+            let loc = recognizer.location(in: view)
+            parent.onTap(normalized(loc, in: view))
+        }
+
+        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            guard parent.isInteractive, recognizer.state == .began, let view = recognizer.view else { return }
+            let loc = recognizer.location(in: view)
+            parent.onLongPress(normalized(loc, in: view))
+        }
+
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard parent.isInteractive, let view = recognizer.view else { return }
+            let loc = recognizer.location(in: view)
+            switch recognizer.state {
+            case .began:
+                lastPanLocation = loc
+                pullStartAtTop = loc.y < 120
+                accumulatedPullY = 0
+            case .changed:
+                guard let prev = lastPanLocation else {
+                    lastPanLocation = loc
+                    return
+                }
+                let dx = prev.x - loc.x
+                let dy = prev.y - loc.y
+                lastPanLocation = loc
+                if pullStartAtTop && dy < 0 {
+                    accumulatedPullY += -dy
+                }
+                if abs(dx) >= 3 || abs(dy) >= 3 {
+                    parent.onScroll(normalized(loc, in: view), CGPoint(x: dx, y: dy))
+                }
+            case .ended:
+                if pullStartAtTop && accumulatedPullY > 140 {
+                    parent.onPullToRefresh()
+                }
+                lastPanLocation = nil
+                pullStartAtTop = false
+                accumulatedPullY = 0
+            default:
+                lastPanLocation = nil
+                pullStartAtTop = false
+                accumulatedPullY = 0
+            }
         }
     }
 }
 
-private struct HermesViewer: UIViewRepresentable {
-    let screen: ScreenConnection
-
-    func makeCoordinator() -> Coordinator { Coordinator(screen) }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.userContentController.add(context.coordinator, name: "hermesScreen")
-        let view = WKWebView(frame: .zero, configuration: config)
-        view.navigationDelegate = context.coordinator
-        view.scrollView.isScrollEnabled = false
-        view.accessibilityIdentifier = "hermes-screen-viewer"
-        screen.view = view
-        if let html = Bundle.main.url(forResource: "hermes-screen", withExtension: "html", subdirectory: "RichContent") {
-            view.loadFileURL(html, allowingReadAccessTo: html.deletingLastPathComponent())
-        } else {
-            screen.fail("The bundled browser viewer is missing.")
-        }
+private final class BrowserSurfaceContainerView: UIView {
+    private let videoView: RTCMTLVideoView = {
+        let view = RTCMTLVideoView(frame: .zero)
+        view.videoContentMode = .scaleAspectFit
+        view.backgroundColor = .clear
+        view.translatesAutoresizingMaskIntoConstraints = false
         return view
+    }()
+
+    private let imageView: UIImageView = {
+        let view = UIImageView(frame: .zero)
+        view.contentMode = .scaleAspectFill
+        view.clipsToBounds = true
+        view.backgroundColor = .clear
+        view.translatesAutoresizingMaskIntoConstraints = false
+        return view
+    }()
+
+    private weak var attachedTrack: RTCVideoTrack?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .systemBackground
+        clipsToBounds = true
+        addSubview(imageView)
+        addSubview(videoView)
+        NSLayoutConstraint.activate([
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            imageView.topAnchor.constraint(equalTo: topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            videoView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            videoView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            videoView.topAnchor.constraint(equalTo: topAnchor),
+            videoView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {}
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
-        view.configuration.userContentController.removeScriptMessageHandler(forName: "hermesScreen")
-        view.stopLoading()
-    }
-
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
-        weak var screen: ScreenConnection?
-
-        init(_ screen: ScreenConnection) { self.screen = screen }
-
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.frameInfo.isMainFrame else { return }
-            screen?.viewerMessage(message.body)
+    func update(videoTrack: RTCVideoTrack?, fallbackImage: UIImage?) {
+        if attachedTrack !== videoTrack {
+            attachedTrack?.remove(videoView)
+            attachedTrack = videoTrack
+            videoTrack?.add(videoView)
         }
-
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            action.targetFrame?.isMainFrame == true && action.request.url?.isFileURL == true ? .allow : .cancel
-        }
-
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            screen?.fail("The browser viewer closed. Reconnect to regain control.")
+        videoView.isHidden = videoTrack == nil
+        imageView.isHidden = videoTrack != nil
+        if videoTrack == nil {
+            imageView.image = fallbackImage
         }
     }
+
+    func detachTrack() {
+        attachedTrack?.remove(videoView)
+        attachedTrack = nil
+    }
+}
+
+// MARK: - Native Chrome-Style Tab Switcher Sheet
+
+private struct RemoteBrowserTabSwitcherSheet: View {
+    let tabs: [RemoteBrowserTab]
+    let onSelect: (RemoteBrowserTab) -> Void
+    let onCloseTab: (RemoteBrowserTab) -> Void
+    let onNewTab: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(tabs) { tab in
+                    Button {
+                        onSelect(tab)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: tab.active ? "globe.americas.fill" : "globe")
+                                .font(.title3)
+                                .foregroundStyle(tab.active ? Color.accentColor : .secondary)
+                                .frame(width: 28)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tab.title)
+                                    .font(.subheadline.weight(tab.active ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(tab.displayHost)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if tab.active {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            onCloseTab(tab)
+                        } label: {
+                            Label("Close", systemImage: "xmark")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("VPS Tabs")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("New Tab", systemImage: "plus") { onNewTab() }
+                        .accessibilityIdentifier("remote-browser-new-tab")
+                }
+            }
+        }
+    }
+}
+
+private struct IdentifiableBrowserURL: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct BrowserActivitySheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

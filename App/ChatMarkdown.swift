@@ -11,6 +11,7 @@ struct ChatMarkdown: View {
     var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
+    var onOpenBrowser: ((ActionCard) -> Void)? = nil
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
 
     var body: some View {
@@ -32,6 +33,8 @@ struct ChatMarkdown: View {
                     actionCardResolutions: actionCardResolutions,
                     canSubmitActionCard: onActionCardSubmit != nil,
                     onActionCardSubmit: onActionCardSubmit,
+                    canOpenBrowser: onOpenBrowser != nil,
+                    onOpenBrowser: onOpenBrowser,
                     canLoadDemoMedia: demoMediaLoader != nil,
                     demoMediaLoader: demoMediaLoader
                 ).equatable()
@@ -72,6 +75,8 @@ private struct FormattedMarkdown: View, Equatable {
     let actionCardResolutions: [String: ActionCardResolution]
     let canSubmitActionCard: Bool
     let onActionCardSubmit: ((ActionCardSubmission) -> Void)?
+    let canOpenBrowser: Bool
+    let onOpenBrowser: ((ActionCard) -> Void)?
     let canLoadDemoMedia: Bool
     let demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
     @Environment(\.openURL) private var openURL
@@ -85,6 +90,7 @@ private struct FormattedMarkdown: View, Equatable {
             && lhs.canApprovePurchase == rhs.canApprovePurchase
             && lhs.actionCardResolutions == rhs.actionCardResolutions
             && lhs.canSubmitActionCard == rhs.canSubmitActionCard
+            && lhs.canOpenBrowser == rhs.canOpenBrowser
             && lhs.canLoadDemoMedia == rhs.canLoadDemoMedia
     }
 
@@ -103,6 +109,7 @@ private struct FormattedMarkdown: View, Equatable {
                 openLink: openLink,
                 actionCardResolutions: actionCardResolutions,
                 onActionCardSubmit: onActionCardSubmit,
+                onOpenBrowser: onOpenBrowser,
                 demoMediaLoader: demoMediaLoader
             )
             .environment(\.openURL, OpenURLAction { url in
@@ -155,6 +162,7 @@ private struct MarkdownBlocks: View {
     var openLink: ((URL) -> Void)? = nil
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
+    var onOpenBrowser: ((ActionCard) -> Void)? = nil
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
     @ScaledMetric(relativeTo: .subheadline) private var minimumColumnWidth: CGFloat = 104
 
@@ -183,7 +191,8 @@ private struct MarkdownBlocks: View {
                             card: actionCard,
                             resolution: actionCardResolutions[actionCard.id],
                             openLink: openLink,
-                            onSubmit: onActionCardSubmit
+                            onSubmit: onActionCardSubmit,
+                            onOpenBrowser: onOpenBrowser
                         )
                         .id(actionCard.id)
                     } else if language == "demo", isClosed(code),
@@ -238,6 +247,7 @@ private struct MarkdownBlocks: View {
             openLink: openLink,
             actionCardResolutions: actionCardResolutions,
             onActionCardSubmit: onActionCardSubmit,
+            onOpenBrowser: onOpenBrowser,
             demoMediaLoader: demoMediaLoader
         )
     }

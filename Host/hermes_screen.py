@@ -17,6 +17,17 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import websockets
 
+from hermes_browser_webrtc import (
+    StealthChromeController,
+    X11MJPEGStream,
+    X11WebRTCSession,
+    fallback_stream_available,
+    mobile_framebuffer_size,
+    root_geometry,
+    webrtc_available,
+    xrandr_resize,
+)
+
 
 MAX_LINE = 128 * 1024
 
@@ -231,10 +242,25 @@ class BrowserWindow:
         elif self.set_state(window, states, enable=True):
             self.window, self.states = window, states
 
+    def enter_mobile_fullscreen(self):
+        """Hide desktop Chrome tabs/omnibox by setting EWMH fullscreen on the active browser window."""
+        active = self.active_browser(activate=True)
+        if active is None:
+            return False
+        window, details = active
+        if "_NET_WM_STATE_FULLSCREEN" in details:
+            return True
+        if self.set_state(window, ("_NET_WM_STATE_FULLSCREEN",), enable=True):
+            self.window = window
+            self.states = ("_NET_WM_STATE_FULLSCREEN",)
+            return True
+        return False
+
     def restore(self):
         if self.window is not None:
             self.set_state(self.window, self.states, enable=False)
             self.window = None
+            self.states = ()
 
     def set_state(self, window, states, *, enable):
         return self.send_window_message(window, "_NET_WM_STATE", int(enable),
@@ -313,6 +339,15 @@ class Display:
         self.stream = None
         self.home = home
         self.browser = None
+        self.native_mode = False
+        self.controller = None
+        self.webrtc = None
+        self.mjpeg = None
+        self._poll_task = None
+        self._original_size = None
+        self._viewport_size = (520, 960)
+        self._last_page_state = None
+        self._zoomed = False
 
     async def call(self, method, **params):
         self.request_id += 1
@@ -332,19 +367,216 @@ class Display:
             }[method])
         return reply["result"]
 
-    async def open(self):
+    async def open(self, *, native_mode=False, viewport=None, initial_url=None):
+        self.native_mode = bool(native_mode)
         status = await self.call("display.status")
         if not status.get("running"):
             await self.call("display.start")
         view = await self.call("display.observe")
         self.viewer = view["viewer_id"]
         self.browser = BrowserWindow(view, self.home)
-        url = urlunsplit(self.endpoint._replace(path="/api/display/ws",
-                          query=urlencode({"display_ticket": view["ticket"]})))
-        self.stream = await websockets.connect(url, open_timeout=8, close_timeout=2, max_size=MAX_LINE)
-        report("opened", in_use=view["lease"]["holder"] == "human", browser_visible=await self.browser_visible())
+        if not self.native_mode:
+            url = urlunsplit(self.endpoint._replace(path="/api/display/ws",
+                              query=urlencode({"display_ticket": view["ticket"]})))
+            self.stream = await websockets.connect(url, open_timeout=8, close_timeout=2, max_size=MAX_LINE)
+            report("opened", in_use=view["lease"]["holder"] == "human", browser_visible=await self.browser_visible())
+            return
+
+        # Native mobile browser mode: auto-acquire control lease, fit mobile portrait display, fullscreen Chrome.
+        lease_result = await self.call("display.lease.acquire", viewer_id=self.viewer)
+        owns_lease = self.owns(lease_result)
+        in_use = lease_result["lease"]["holder"] == "human"
+        browser_visible = False
+        if owns_lease and self.browser.env is not None:
+            self._original_size = await asyncio.to_thread(root_geometry, self.browser.env)
+            min_width = await self.prepare_browser()
+            browser_visible = True
+            target_w, target_h = mobile_framebuffer_size(
+                (viewport or {}).get("width", 393),
+                (viewport or {}).get("height", 740),
+                minimum_width=min_width or 512,
+            )
+            if await asyncio.to_thread(xrandr_resize, self.browser.env, target_w, target_h):
+                await asyncio.sleep(0.12)
+            self._viewport_size = await asyncio.to_thread(root_geometry, self.browser.env)
+            await self.frame_browser(self.browser.enter_mobile_fullscreen)
+            await asyncio.sleep(0.1)
+            self.controller = StealthChromeController(self.browser.env, self.browser, home=self.home)
+            # Nudge page zoom slightly when framebuffer width exceeds mobile CSS breakpoint (~480px)
+            # so responsive websites render their mobile layout without CDP flags.
+            if self._viewport_size[0] >= 500:
+                await asyncio.to_thread(self.controller.x11.browser_zoom_in)
+                self._zoomed = True
+            if isinstance(initial_url, str) and initial_url.strip():
+                await asyncio.to_thread(self.controller.navigate, initial_url.strip())
+        elif self.browser.env is not None:
+            self._viewport_size = await asyncio.to_thread(root_geometry, self.browser.env)
+            self.controller = StealthChromeController(self.browser.env, self.browser, home=self.home)
+            browser_visible = await self.browser_visible() or False
+
+        page = (await asyncio.to_thread(self.controller.query_page_state)) if self.controller else None
+        self._last_page_state = page
+        report(
+            "opened",
+            mode="native",
+            held=owns_lease,
+            in_use=in_use,
+            browser_visible=browser_visible,
+            webrtc_supported=bool(self.browser.env is not None and webrtc_available()),
+            fallback_supported=bool(self.browser.env is not None and fallback_stream_available()),
+            viewport={"width": self._viewport_size[0], "height": self._viewport_size[1]},
+            page=page,
+        )
+        if self.controller is not None:
+            self._poll_task = asyncio.create_task(self._poll_page_state())
+
+    async def _poll_page_state(self):
+        while True:
+            try:
+                await asyncio.sleep(1.2)
+                await self._emit_page_state()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
+    async def _emit_page_state(self, *, force=False):
+        if self.controller is None:
+            return
+        state = await asyncio.to_thread(self.controller.query_page_state)
+        if force or state != self._last_page_state:
+            self._last_page_state = state
+            report("page_state", page=state)
+
+    async def _handle_browser_input(self, command):
+        if self.controller is None:
+            return
+        name = command.get("command")
+        x11 = self.controller.x11
+        refresh_state = False
+        if name == "tap":
+            await asyncio.to_thread(x11.tap, command.get("x", 0.5), command.get("y", 0.5))
+            refresh_state = True
+        elif name == "long_press":
+            await asyncio.to_thread(x11.long_press, command.get("x", 0.5), command.get("y", 0.5))
+        elif name == "scroll":
+            await asyncio.to_thread(
+                x11.scroll,
+                command.get("x", 0.5),
+                command.get("y", 0.5),
+                command.get("dx", 0.0),
+                command.get("dy", 0.0),
+            )
+        elif name == "drag":
+            await asyncio.to_thread(
+                x11.drag,
+                command.get("from_x", 0.5),
+                command.get("from_y", 0.5),
+                command.get("to_x", 0.5),
+                command.get("to_y", 0.5),
+            )
+        elif name == "type_text":
+            await asyncio.to_thread(
+                x11.type_text,
+                command.get("text", ""),
+                sensitive=bool(command.get("sensitive", False)),
+            )
+        elif name == "press_key":
+            mods = tuple(command.get("modifiers") or ())
+            await asyncio.to_thread(x11.press_key, command.get("key", ""), mods)
+            if command.get("key") in ("Return", "Enter"):
+                refresh_state = True
+        elif name == "navigate":
+            ok, navigated_url = await asyncio.to_thread(self.controller.navigate, command.get("url", ""))
+            if ok and navigated_url:
+                report("navigating", url=navigated_url)
+                refresh_state = True
+        elif name == "back":
+            await asyncio.to_thread(x11.browser_back)
+            refresh_state = True
+        elif name == "forward":
+            await asyncio.to_thread(x11.browser_forward)
+            refresh_state = True
+        elif name == "reload":
+            await asyncio.to_thread(x11.browser_reload)
+            refresh_state = True
+        elif name == "new_tab":
+            await asyncio.to_thread(x11.browser_new_tab)
+            if isinstance(command.get("url"), str) and command["url"].strip():
+                await asyncio.sleep(0.15)
+                await asyncio.to_thread(self.controller.navigate, command["url"])
+            refresh_state = True
+        elif name == "close_tab":
+            await asyncio.to_thread(x11.browser_close_tab)
+            refresh_state = True
+        elif name == "switch_tab":
+            await asyncio.to_thread(self.controller.switch_tab, command.get("tab_id"), command.get("index"))
+            refresh_state = True
+        elif name == "zoom":
+            direction = command.get("direction")
+            if direction == "in":
+                await asyncio.to_thread(x11.browser_zoom_in)
+            elif direction == "out":
+                await asyncio.to_thread(x11.browser_zoom_out)
+            elif direction == "reset":
+                await asyncio.to_thread(x11.browser_zoom_reset)
+
+        if refresh_state:
+            await asyncio.sleep(0.25)
+            await self._emit_page_state(force=True)
+
+    async def _start_webrtc(self, offer_sdp):
+        if self.browser is None or self.browser.env is None:
+            report("webrtc_error", message="No display available for WebRTC.")
+            return
+        if not webrtc_available():
+            report("webrtc_error", message="WebRTC dependencies are unavailable on this host.")
+            return
+        await self._stop_streams()
+        width, height = self._viewport_size
+        session = X11WebRTCSession(
+            self.browser.env,
+            width,
+            height,
+            on_input=self._handle_browser_input,
+            on_state_change=lambda state: report("webrtc_state", state=state),
+        )
+        try:
+            answer_sdp = await session.start(offer_sdp)
+            self.webrtc = session
+            report("webrtc_answer", sdp=answer_sdp, width=width, height=height)
+        except Exception as exc:
+            await session.close()
+            report("webrtc_error", message=str(exc) or "Could not negotiate WebRTC stream.")
+
+    async def _start_fallback_stream(self):
+        if self.browser is None or self.browser.env is None or not fallback_stream_available():
+            return
+        await self._stop_streams()
+        width, height = self._viewport_size
+        stream = X11MJPEGStream(
+            self.browser.env,
+            width,
+            height,
+            on_frame=lambda data, w, h: report("viewport_frame", data=data, width=w, height=h),
+        )
+        await stream.start()
+        self.mjpeg = stream
+        report("stream_mode", mode="mjpeg", width=width, height=height)
+
+    async def _stop_streams(self):
+        if self.webrtc is not None:
+            session, self.webrtc = self.webrtc, None
+            await session.close()
+        if self.mjpeg is not None:
+            stream, self.mjpeg = self.mjpeg, None
+            await stream.close()
 
     async def output(self):
+        if self.stream is None:
+            # Native mode streams via WebRTC or X11MJPEGStream; wait until cancelled or input closes.
+            await asyncio.Future()
+            return
         async for frame in self.stream:
             if not isinstance(frame, bytes):
                 raise ScreenError("Hermes returned an unexpected screen frame.")
@@ -355,27 +587,60 @@ class Display:
             command = json.loads(line)
             if not isinstance(command, dict):
                 raise ScreenError("Riptide sent an invalid screen command.")
-            if command.get("command") == "frame" and set(command) == {"command", "data"}:
+            name = command.get("command")
+            if name == "frame" and set(command) == {"command", "data"} and self.stream is not None:
                 await self.stream.send(base64.b64decode(command["data"], validate=True))
-            elif command == {"command": "acquire"}:
+            elif name == "webrtc_offer" and isinstance(command.get("sdp"), str):
+                await self._start_webrtc(command["sdp"])
+            elif name == "start_fallback_stream":
+                await self._start_fallback_stream()
+            elif name in (
+                "tap", "long_press", "scroll", "drag", "type_text", "press_key",
+                "navigate", "back", "forward", "reload", "new_tab", "close_tab", "switch_tab", "zoom",
+            ):
+                await self._handle_browser_input(command)
+            elif name == "acquire":
                 result = await self.call("display.lease.acquire", viewer_id=self.viewer)
                 owns_lease = self.owns(result)
                 width = await self.prepare_browser() if owns_lease and self.browser.env is not None else None
                 report("control", held=owns_lease, in_use=result["lease"]["holder"] == "human",
                        minimum_browser_width=width)
-            elif command == {"command": "fit"}:
+            elif name == "fit":
                 if self.browser.env is not None and self.owns(await self.call("display.status")):
                     await self.frame_browser(self.browser.maximize)
                     if not await self.wait_for_browser(self.browser.is_maximized, 2):
                         raise ScreenError("Hermes could not fit the browser to this screen.")
                     report("fitted")
-            elif command == {"command": "release"}:
-                await self.restore_browser()
+            elif name in ("release", "close"):
+                await self.cleanup_native()
                 result = await self.call("display.lease.release", viewer_id=self.viewer)
                 report("released", in_use=result["lease"]["holder"] == "human",
                        browser_visible=await self.browser_visible())
+                if name == "close":
+                    return
             else:
                 raise ScreenError("Riptide sent an unsupported screen command.")
+
+    async def cleanup_native(self):
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+            self._poll_task = None
+        await self._stop_streams()
+        if self._zoomed and self.controller is not None:
+            await asyncio.to_thread(self.controller.x11.browser_zoom_reset)
+            self._zoomed = False
+        await self.restore_browser()
+        if self._original_size is not None and self.browser is not None and self.browser.env is not None:
+            orig_w, orig_h = self._original_size
+            self._original_size = None
+            await asyncio.to_thread(xrandr_resize, self.browser.env, orig_w, orig_h)
+        if self.controller is not None:
+            self.controller.close()
+            self.controller = None
 
     async def browser_visible(self):
         # A terminal-hosted display does not expose its local window manager to the SSH adapter.
@@ -422,15 +687,21 @@ async def serve(hermes, home):
     reader = asyncio.StreamReader(limit=MAX_LINE)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
     try:
-        if json.loads(await reader.readline() or b"null") != {"command": "open"}:
+        opening = json.loads(await reader.readline() or b"null")
+        if not isinstance(opening, dict) or opening.get("command") != "open":
             return
+        native_mode = opening.get("mode") == "native"
         endpoint, protocols = await attach(hermes, home)
         async with websockets.connect(urlunsplit(endpoint), subprotocols=protocols,
                                       open_timeout=8, close_timeout=2) as gateway:
             if gateway.subprotocol != protocols[0]:
                 raise ScreenError("Hermes did not accept the native gateway connection.")
             display = Display(gateway, endpoint, home)
-            await display.open()
+            await display.open(
+                native_mode=native_mode,
+                viewport=opening.get("viewport") if isinstance(opening.get("viewport"), dict) else None,
+                initial_url=opening.get("url") if isinstance(opening.get("url"), str) else None,
+            )
             try:
                 pumps = [asyncio.create_task(display.input(reader)), asyncio.create_task(display.output())]
                 done, pending = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
@@ -440,13 +711,15 @@ async def serve(hermes, home):
                 for task in done:
                     task.result()
             finally:
-                if display.browser.window is not None:
-                    try:
-                        async with asyncio.timeout(2):
-                            await display.restore_browser()
-                    except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed):
-                        pass
-                await display.stream.close()
+                try:
+                    async with asyncio.timeout(3):
+                        await display.cleanup_native()
+                        if display.native_mode and display.viewer:
+                            await display.call("display.lease.release", viewer_id=display.viewer)
+                except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
+                    pass
+                if display.stream is not None:
+                    await display.stream.close()
     finally:
         stdin.close()
 

@@ -49,9 +49,9 @@ When `cua_driver: "available"`, legacy pixel-only `computer_use(action="capture"
 - Use `cua_desktop` (`click`, `double_click`, `right_click`, `type_text`, `set_value`, `press_key`, `hotkey`, `scroll`, `drag`, `invoke_menu`, `launch_app`, `bring_to_front`) for native desktop windows, file dialogs, or non-browser apps on the paired desktop.
 - Only fall back to `computer_use(action="capture")` and `chrome_input` on older hosts where `cua-driver` is unavailable. Every mutating browser or desktop input is reviewed by Agent Signet or the Codex approval reviewer.
 
-When a task reaches a password, two-factor code, or other manual step, use `chrome_handoff` in Riptide. Use `reason` for the site and the action the user needs to complete inside Chrome. Riptide provides **Open Hermes browser**, **Take over**, and **Hand back** controls. Wait for the result, then capture the same window and continue. If the handoff is cancelled, report where you stopped.
+When a task reaches a password, two-factor code, CAPTCHA, or other manual step, leave Chrome on that page and pass the browser to the user naturally in your reply—there is no blocking handoff tool. If `present_ui_card` is available, include a non-blocking `kind: "browser"` card (`title`, `subtitle`, and current `url`) verbatim in your message and end your turn; otherwise simply tell the user what to complete in the browser (Riptide attaches a direct Open Browser control to browser turns automatically). Once the user replies or taps Done in the browser, observe Chrome again and continue.
 
-The user enters credentials directly in Chrome. Keep credentials out of chat, tool inputs, and stored notes.
+The user enters credentials directly in the native in-app browser (with iOS Keychain AutoFill). Keep credentials out of chat, tool inputs, and stored notes.
 
 For a one-time API token, prepare the approved private VM destination and
 provider-specific verifier before generating it. Use the portal's Copy control

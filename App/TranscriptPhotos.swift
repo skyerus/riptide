@@ -150,6 +150,7 @@ struct TranscriptAssistantMessage: View {
     var onPurchaseApproved: ((PurchaseMandate) -> Void)?
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)?
+    var onOpenBrowser: ((ActionCard) -> Void)?
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
     var timestamp: Date?
 
@@ -165,6 +166,7 @@ struct TranscriptAssistantMessage: View {
                     onPurchaseApproved: onPurchaseApproved,
                     actionCardResolutions: actionCardResolutions,
                     onActionCardSubmit: onActionCardSubmit,
+                    onOpenBrowser: onOpenBrowser,
                     demoMediaLoader: demoMediaLoader
                 )
             }
