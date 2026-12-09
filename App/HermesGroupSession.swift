@@ -151,7 +151,7 @@ final class HermesGroupSession {
         } else {
             let text: String
             let files = attachments
-            let rawText = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = AssistantCitation.expandForProvider(draft.trimmingCharacters(in: .whitespacesAndNewlines))
             do {
                 if !files.isEmpty, !supportsAttachments {
                     actionError = "This group’s host bridge needs an update to send attachments."

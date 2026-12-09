@@ -1,6 +1,13 @@
 import Markdown
 import RiptideCore
 import SwiftUI
+import UIKit
+
+struct AssistantCitationSource: Equatable, Hashable, Sendable {
+    let environmentId: String
+    let threadId: String
+    let messageId: String
+}
 
 struct ChatMarkdown: View {
     let source: String
@@ -13,12 +20,20 @@ struct ChatMarkdown: View {
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
     var onOpenBrowser: ((ActionCard) -> Void)? = nil
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
+    var citationSource: AssistantCitationSource? = nil
+    var onCite: ((AssistantCitation) -> Void)? = nil
+    var highlightedCitation: AssistantCitation? = nil
 
     var body: some View {
         let split = MarkdownStreamSource(source, streaming: streaming)
         let stream = hasCompleteLink(in: split.pending)
             ? MarkdownStreamSource(source, streaming: false)
             : split
+        let activeHighlight: AssistantCitation? = {
+            guard let highlightedCitation, let citationSource,
+                  highlightedCitation.messageId == citationSource.messageId else { return nil }
+            return highlightedCitation
+        }()
         VStack(alignment: .leading, spacing: 4) {
             if !stream.committed.isEmpty {
                 FormattedMarkdown(
@@ -36,7 +51,11 @@ struct ChatMarkdown: View {
                     canOpenBrowser: onOpenBrowser != nil,
                     onOpenBrowser: onOpenBrowser,
                     canLoadDemoMedia: demoMediaLoader != nil,
-                    demoMediaLoader: demoMediaLoader
+                    demoMediaLoader: demoMediaLoader,
+                    citationSource: citationSource,
+                    canCite: citationSource != nil && onCite != nil,
+                    onCite: onCite,
+                    highlightedCitation: activeHighlight
                 ).equatable()
             }
             if !stream.pending.isEmpty {
@@ -79,9 +98,14 @@ private struct FormattedMarkdown: View, Equatable {
     let onOpenBrowser: ((ActionCard) -> Void)?
     let canLoadDemoMedia: Bool
     let demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
+    let citationSource: AssistantCitationSource?
+    let canCite: Bool
+    let onCite: ((AssistantCitation) -> Void)?
+    let highlightedCitation: AssistantCitation?
     @Environment(\.openURL) private var openURL
     @State private var selection: ChatSourceSelection?
     @State private var pendingURL: URL?
+    @State private var citationAlert: (title: String, message: String)?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.source == rhs.source
@@ -92,11 +116,57 @@ private struct FormattedMarkdown: View, Equatable {
             && lhs.canSubmitActionCard == rhs.canSubmitActionCard
             && lhs.canOpenBrowser == rhs.canOpenBrowser
             && lhs.canLoadDemoMedia == rhs.canLoadDemoMedia
+            && lhs.citationSource == rhs.citationSource
+            && lhs.canCite == rhs.canCite
+            && lhs.highlightedCitation == rhs.highlightedCitation
     }
 
     var body: some View {
         let blocks = Array(Document(parsing: source).children)
         let footer = streaming ? nil : ChatSourceFooter(blocks: blocks)
+        let handleURL: (URL) -> Void = { url in
+            if url.scheme == "riptide-citation" {
+                let numbers = url.lastPathComponent.split(separator: ",").compactMap { Int($0) }
+                if let sources = footer?.sources(numbered: numbers), !sources.isEmpty {
+                    selection = ChatSourceSelection(sources: sources)
+                }
+            } else {
+                openURL(url)
+            }
+        }
+        let citeHandler: ((String, NSRange, String) -> Void)? = {
+            guard let citationSource, let onCite else { return nil }
+            return { selectedText, range, fullText in
+                let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                if selectedText.utf16.count > AssistantCitation.maxTextLength {
+                    citationAlert = (
+                        "Quote is too long",
+                        "Select up to \(AssistantCitation.maxTextLength.formatted()) characters to cite."
+                    )
+                    return
+                }
+                guard let selector = AssistantCitation.createSelector(
+                    in: fullText,
+                    rawUTF16Start: range.location,
+                    rawUTF16End: range.location + range.length
+                ),
+                let citation = AssistantCitation(
+                    environmentId: citationSource.environmentId,
+                    threadId: citationSource.threadId,
+                    messageId: citationSource.messageId,
+                    selector: selector
+                ) else {
+                    citationAlert = (
+                        "Unable to locate quote",
+                        "Select more surrounding text to cite its source accurately."
+                    )
+                    return
+                }
+                onCite(citation)
+            }
+        }()
+
         VStack(alignment: .leading, spacing: ChatSourceSpacing.footer) {
             MarkdownBlocks(
                 blocks: Array(blocks.dropLast(footer?.blockCount ?? 0)),
@@ -110,7 +180,10 @@ private struct FormattedMarkdown: View, Equatable {
                 actionCardResolutions: actionCardResolutions,
                 onActionCardSubmit: onActionCardSubmit,
                 onOpenBrowser: onOpenBrowser,
-                demoMediaLoader: demoMediaLoader
+                demoMediaLoader: demoMediaLoader,
+                onCiteSelection: citeHandler,
+                highlightedCitation: highlightedCitation,
+                onOpenResolvedURL: handleURL
             )
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "riptide-citation" else {
@@ -148,6 +221,17 @@ private struct FormattedMarkdown: View, Equatable {
                 self.selection = nil
             }
         }
+        .alert(
+            citationAlert?.title ?? "Quote",
+            isPresented: Binding(
+                get: { citationAlert != nil },
+                set: { if !$0 { citationAlert = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { citationAlert = nil }
+        } message: {
+            SwiftUI.Text(citationAlert?.message ?? "")
+        }
     }
 }
 
@@ -165,8 +249,13 @@ private struct MarkdownBlocks: View {
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
     var onOpenBrowser: ((ActionCard) -> Void)? = nil
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
+    var onCiteSelection: ((String, NSRange, String) -> Void)? = nil
+    var highlightedCitation: AssistantCitation? = nil
+    var onOpenResolvedURL: ((URL) -> Void)? = nil
     @ScaledMetric(relativeTo: .subheadline) private var minimumColumnWidth: CGFloat = 104
     @ScaledMetric(relativeTo: .body) private var paragraphGapFontSize: CGFloat = 4
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private enum RenderedBlock {
         case textRun([any Markup])
@@ -230,8 +319,8 @@ private struct MarkdownBlocks: View {
                 CodePreview(source: code.code, language: language, streaming: streaming && !isClosed(code))
             }
         } else if let heading = block as? Heading {
-            inline(content(of: heading))
-                .font(heading.level == 1 ? .title3.weight(.semibold) : .headline)
+            let role: TextStyleRole = heading.level == 1 ? .heading1 : .heading2
+            renderInlineText(content(of: heading), role: role, alignment: .natural)
                 .accessibilityAddTraits(.isHeader)
         } else if let ordered = block as? OrderedList {
             list(ordered, start: Int(ordered.startIndex))
@@ -247,7 +336,7 @@ private struct MarkdownBlocks: View {
         } else if block is ThematicBreak {
             Divider()
         } else {
-            inline(block.format().trimmingCharacters(in: .newlines))
+            renderInlineText(block.format().trimmingCharacters(in: .newlines), role: .body, alignment: .natural)
         }
     }
 
@@ -301,14 +390,115 @@ private struct MarkdownBlocks: View {
         return true
     }
 
+    private enum TextStyleRole {
+        case body
+        case heading1
+        case heading2
+        case tableHeader
+        case tableCell
+
+        var uiFont: UIFont {
+            switch self {
+            case .body:
+                return .preferredFont(forTextStyle: .body)
+            case .heading1:
+                let base = UIFont.preferredFont(forTextStyle: .title3)
+                return .systemFont(ofSize: base.pointSize, weight: .semibold)
+            case .heading2:
+                return .preferredFont(forTextStyle: .headline)
+            case .tableHeader:
+                let base = UIFont.preferredFont(forTextStyle: .subheadline)
+                return .systemFont(ofSize: base.pointSize, weight: .semibold)
+            case .tableCell:
+                return .preferredFont(forTextStyle: .subheadline)
+            }
+        }
+
+        var swiftUIFont: Font? {
+            switch self {
+            case .body: nil
+            case .heading1: .title3.weight(.semibold)
+            case .heading2: .headline
+            case .tableHeader: .subheadline.weight(.semibold)
+            case .tableCell: .subheadline
+            }
+        }
+    }
+
     @ViewBuilder
     private func renderTextRun(_ run: [any Markup]) -> some View {
         let styled = attributedRun(run)
-        if let footer {
+        if onCiteSelection != nil || highlightedCitation != nil {
+            let nsAttributed = nsAttributedRun(run)
+            let sig = "\(String(styled.characters))|\(inBlockQuote)|\(dynamicTypeSize)|\(footer != nil)"
+            SelectableMarkdownTextView(
+                attributedText: nsAttributed,
+                signature: sig,
+                highlightCitation: highlightedCitation,
+                textAlignment: .natural,
+                onCite: onCiteSelection,
+                onOpenURL: { url in
+                    if let onOpenResolvedURL { onOpenResolvedURL(url) }
+                    else { openURL(url) }
+                }
+            )
+            .accessibilityRepresentation {
+                if let footer {
+                    footer.citing(styled).textRenderer(ChatCitationRenderer())
+                } else {
+                    SwiftUI.Text(styled)
+                }
+            }
+        } else if let footer {
             footer.citing(styled).textRenderer(ChatCitationRenderer())
         } else {
             SwiftUI.Text(styled)
         }
+    }
+
+    @ViewBuilder
+    private func renderInlineText(_ value: String, role: TextStyleRole, alignment: NSTextAlignment) -> some View {
+        let styled = inlineAttributed(value)
+        if onCiteSelection != nil || highlightedCitation != nil {
+            let nsAttributed = nsInlineAttributed(styled, baseFont: role.uiFont, textColor: baseUITextColor)
+            let sig = "\(value)|\(role)|\(inBlockQuote)|\(dynamicTypeSize)|\(footer != nil)"
+            SelectableMarkdownTextView(
+                attributedText: nsAttributed,
+                signature: sig,
+                highlightCitation: highlightedCitation,
+                textAlignment: alignment,
+                onCite: onCiteSelection,
+                onOpenURL: { url in
+                    if let onOpenResolvedURL { onOpenResolvedURL(url) }
+                    else { openURL(url) }
+                }
+            )
+            .accessibilityRepresentation {
+                let textView: SwiftUI.Text = footer.map { $0.citing(styled) } ?? SwiftUI.Text(styled)
+                if let font = role.swiftUIFont {
+                    textView.font(font)
+                } else {
+                    textView
+                }
+            }
+        } else {
+            let textView: some View = Group {
+                if let footer {
+                    footer.citing(styled).textRenderer(ChatCitationRenderer())
+                } else {
+                    SwiftUI.Text(styled)
+                }
+            }
+            if let font = role.swiftUIFont {
+                textView.font(font)
+            } else {
+                textView
+            }
+        }
+    }
+
+    private var baseUITextColor: UIColor {
+        inBlockQuote ? .secondaryLabel : UIColor(ChatTheme.ink)
     }
 
     private var paragraphBreakAttributed: AttributedString {
@@ -319,12 +509,39 @@ private struct MarkdownBlocks: View {
         return result
     }
 
+    private var nsParagraphBreak: NSAttributedString {
+        let result = NSMutableAttributedString(string: "\n", attributes: [
+            .font: UIFont.preferredFont(forTextStyle: .body),
+            .foregroundColor: baseUITextColor,
+        ])
+        result.append(NSAttributedString(string: "\n", attributes: [
+            .font: UIFont.systemFont(ofSize: paragraphGapFontSize),
+            .foregroundColor: baseUITextColor,
+        ]))
+        return result
+    }
+
     private func attributedRun(_ run: [any Markup]) -> AttributedString {
         joinAttributed(run.map(attributedPiece(for:)), separator: paragraphBreakAttributed)
     }
 
+    private func nsAttributedRun(_ run: [any Markup]) -> NSAttributedString {
+        let pieces = run.map(nsAttributedPiece(for:))
+        return joinNSAttributed(pieces, separator: nsParagraphBreak)
+    }
+
     private func joinAttributed(_ pieces: [AttributedString], separator: AttributedString) -> AttributedString {
         guard var combined = pieces.first else { return AttributedString() }
+        for piece in pieces.dropFirst() {
+            combined.append(separator)
+            combined.append(piece)
+        }
+        return combined
+    }
+
+    private func joinNSAttributed(_ pieces: [NSAttributedString], separator: NSAttributedString) -> NSAttributedString {
+        guard let first = pieces.first else { return NSAttributedString() }
+        let combined = NSMutableAttributedString(attributedString: first)
         for piece in pieces.dropFirst() {
             combined.append(separator)
             combined.append(piece)
@@ -350,6 +567,27 @@ private struct MarkdownBlocks: View {
         return inlineAttributed(block.format().trimmingCharacters(in: .newlines))
     }
 
+    private func nsAttributedPiece(for block: any Markup) -> NSAttributedString {
+        if let paragraph = block as? Paragraph {
+            return nsInlineAttributed(inlineAttributed(content(of: paragraph)), baseFont: TextStyleRole.body.uiFont, textColor: baseUITextColor)
+        }
+        if let heading = block as? Heading {
+            let role: TextStyleRole = heading.level == 1 ? .heading1 : .heading2
+            return nsInlineAttributed(inlineAttributed(content(of: heading)), baseFont: role.uiFont, textColor: baseUITextColor)
+        }
+        if let ordered = block as? OrderedList {
+            return nsInlineListAttributed(ordered, start: Int(ordered.startIndex))
+        }
+        if let unordered = block as? UnorderedList {
+            return nsInlineListAttributed(unordered, start: nil)
+        }
+        return nsInlineAttributed(
+            inlineAttributed(block.format().trimmingCharacters(in: .newlines)),
+            baseFont: TextStyleRole.body.uiFont,
+            textColor: baseUITextColor
+        )
+    }
+
     private func inlineListAttributed(_ list: any Markup, start: Int?) -> AttributedString {
         let items = Array(list.children.enumerated()).map { index, item -> AttributedString in
             var marker = AttributedString(start.map { "\($0 + index). " } ?? "• ")
@@ -361,6 +599,118 @@ private struct MarkdownBlocks: View {
             return marker
         }
         return joinAttributed(items, separator: AttributedString("\n"))
+    }
+
+    private func nsInlineListAttributed(_ list: any Markup, start: Int?) -> NSAttributedString {
+        let baseFont = TextStyleRole.body.uiFont
+        let markerFont = start != nil
+            ? UIFont.monospacedDigitSystemFont(ofSize: baseFont.pointSize, weight: .regular)
+            : baseFont
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 3
+        let items = Array(list.children.enumerated()).map { index, item -> NSAttributedString in
+            let line = NSMutableAttributedString(
+                string: start.map { "\($0 + index). " } ?? "• ",
+                attributes: [
+                    .font: markerFont,
+                    .foregroundColor: baseUITextColor,
+                    .paragraphStyle: paragraphStyle,
+                ]
+            )
+            let paragraphs = item.children.compactMap { $0 as? Paragraph }.map {
+                nsInlineAttributed(inlineAttributed(content(of: $0)), baseFont: baseFont, textColor: baseUITextColor)
+            }
+            line.append(joinNSAttributed(paragraphs, separator: nsParagraphBreak))
+            return line
+        }
+        return joinNSAttributed(items, separator: NSAttributedString(string: "\n", attributes: [.font: baseFont, .foregroundColor: baseUITextColor]))
+    }
+
+    private func nsInlineAttributed(_ styled: AttributedString, baseFont: UIFont, textColor: UIColor) -> NSAttributedString {
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 3
+        let result = NSMutableAttributedString()
+        let plain = String(styled.characters)
+
+        let citationGroups = footer?.citationGroups(in: styled) ?? []
+        if citationGroups.isEmpty {
+            appendRuns(of: styled, into: result, baseFont: baseFont, textColor: textColor, paragraphStyle: paragraphStyle)
+            return result
+        }
+
+        var cursor = plain.startIndex
+        for group in citationGroups {
+            if cursor < group.range.lowerBound,
+               let startIdx = AttributedString.Index(cursor, within: styled),
+               let endIdx = AttributedString.Index(group.range.lowerBound, within: styled) {
+                appendRuns(of: AttributedString(styled[startIdx..<endIdx]), into: result, baseFont: baseFont, textColor: textColor, paragraphStyle: paragraphStyle)
+            }
+            if group.range.lowerBound > plain.startIndex, !plain[plain.index(before: group.range.lowerBound)].isWhitespace {
+                result.append(NSAttributedString(string: "\u{00A0}", attributes: [
+                    .font: baseFont,
+                    .foregroundColor: textColor,
+                    .paragraphStyle: paragraphStyle,
+                ]))
+            }
+            let badge = WebSourceBadgeAttachment(label: group.label, url: group.url, font: baseFont)
+            let badgeText = NSMutableAttributedString(attachment: badge)
+            badgeText.addAttributes([
+                .paragraphStyle: paragraphStyle,
+            ], range: NSRange(location: 0, length: badgeText.length))
+            result.append(badgeText)
+            cursor = group.range.upperBound
+        }
+        if cursor < plain.endIndex,
+           let startIdx = AttributedString.Index(cursor, within: styled) {
+            appendRuns(of: AttributedString(styled[startIdx...]), into: result, baseFont: baseFont, textColor: textColor, paragraphStyle: paragraphStyle)
+        }
+        return result
+    }
+
+    private func appendRuns(
+        of attributed: AttributedString,
+        into target: NSMutableAttributedString,
+        baseFont: UIFont,
+        textColor: UIColor,
+        paragraphStyle: NSParagraphStyle
+    ) {
+        for run in attributed.runs {
+            let chunk = String(attributed[run.range].characters)
+            guard !chunk.isEmpty else { continue }
+            let intent = run.inlinePresentationIntent ?? []
+            var font = resolvedFont(base: baseFont, intent: intent)
+            var attributes: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: textColor,
+                .paragraphStyle: paragraphStyle,
+            ]
+            if intent.contains(.strikethrough) {
+                attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            }
+            if intent.contains(.code) {
+                font = UIFont.monospacedSystemFont(ofSize: baseFont.pointSize * 0.92, weight: .regular)
+                attributes[.font] = font
+            }
+            if let url = run.link {
+                attributes[.link] = url
+                if ChatLinks.isWebLink(url) {
+                    attributes[.foregroundColor] = UIColor(ChatTheme.sidebarAccent)
+                    attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                }
+            }
+            target.append(NSAttributedString(string: chunk, attributes: attributes))
+        }
+    }
+
+    private func resolvedFont(base: UIFont, intent: InlinePresentationIntent) -> UIFont {
+        var traits: UIFontDescriptor.SymbolicTraits = base.fontDescriptor.symbolicTraits
+        if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
+        if intent.contains(.emphasized) { traits.insert(.traitItalic) }
+        guard traits != base.fontDescriptor.symbolicTraits,
+              let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else {
+            return base
+        }
+        return UIFont(descriptor: descriptor, size: base.pointSize)
     }
 
     private func nested(_ block: any Markup, inBlockQuote: Bool = false) -> MarkdownBlocks {
@@ -377,7 +727,10 @@ private struct MarkdownBlocks: View {
             actionCardResolutions: actionCardResolutions,
             onActionCardSubmit: onActionCardSubmit,
             onOpenBrowser: onOpenBrowser,
-            demoMediaLoader: demoMediaLoader
+            demoMediaLoader: demoMediaLoader,
+            onCiteSelection: onCiteSelection,
+            highlightedCitation: highlightedCitation,
+            onOpenResolvedURL: onOpenResolvedURL
         )
     }
 
@@ -422,8 +775,7 @@ private struct MarkdownBlocks: View {
             Grid(alignment: .leading, horizontalSpacing: spacing, verticalSpacing: 1) {
                 GridRow {
                     ForEach(Array(table.head.children.enumerated()), id: \.offset) { column, cell in
-                        tableCell(cell, alignment: alignment(of: table, column: column))
-                            .fontWeight(.semibold)
+                        tableCell(cell, alignment: alignment(of: table, column: column), isHeader: true)
                             .background(ChatTheme.surface)
                             .accessibilityAddTraits(.isHeader)
                     }
@@ -431,7 +783,7 @@ private struct MarkdownBlocks: View {
                 ForEach(Array(table.body.children.enumerated()), id: \.offset) { _, row in
                     GridRow {
                         ForEach(Array(row.children.enumerated()), id: \.offset) { column, cell in
-                            tableCell(cell, alignment: alignment(of: table, column: column))
+                            tableCell(cell, alignment: alignment(of: table, column: column), isHeader: false)
                                 .background(ChatTheme.background)
                         }
                     }
@@ -449,9 +801,8 @@ private struct MarkdownBlocks: View {
         .accessibilityIdentifier("markdown-table")
     }
 
-    private func tableCell(_ cell: any Markup, alignment: (frame: Alignment, text: TextAlignment)) -> some View {
-        inline(content(of: cell))
-            .font(.subheadline)
+    private func tableCell(_ cell: any Markup, alignment: (frame: Alignment, text: TextAlignment, ns: NSTextAlignment), isHeader: Bool) -> some View {
+        renderInlineText(content(of: cell), role: isHeader ? .tableHeader : .tableCell, alignment: alignment.ns)
             .multilineTextAlignment(alignment.text)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
@@ -459,28 +810,18 @@ private struct MarkdownBlocks: View {
             .frame(minWidth: minimumColumnWidth, maxWidth: .infinity, maxHeight: .infinity, alignment: alignment.frame)
     }
 
-    private func alignment(of table: Markdown.Table, column: Int) -> (Alignment, TextAlignment) {
-        guard table.columnAlignments.indices.contains(column) else { return (.leading, .leading) }
+    private func alignment(of table: Markdown.Table, column: Int) -> (Alignment, TextAlignment, NSTextAlignment) {
+        guard table.columnAlignments.indices.contains(column) else { return (.leading, .leading, .natural) }
         switch table.columnAlignments[column] {
-        case .center: return (.center, .center)
-        case .right: return (.trailing, .trailing)
-        default: return (.leading, .leading)
+        case .center: return (.center, .center, .center)
+        case .right: return (.trailing, .trailing, .right)
+        default: return (.leading, .leading, .natural)
         }
     }
 
     private func content(of markup: any Markup) -> String {
         Paragraph(markup.children.compactMap { $0 as? any InlineMarkup })
             .format().trimmingCharacters(in: .newlines)
-    }
-
-    @ViewBuilder
-    private func inline(_ value: String) -> some View {
-        let styled = inlineAttributed(value)
-        if let footer {
-            footer.citing(styled).textRenderer(ChatCitationRenderer())
-        } else {
-            SwiftUI.Text(styled)
-        }
     }
 
     private func inlineAttributed(_ value: String) -> AttributedString {

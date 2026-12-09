@@ -255,7 +255,11 @@ final class CodexWorkspaceSession {
               let latest = turns.last else { return nil }
         let prompts = latest.messages.filter { $0.role == .user }
         guard prompts.count == 1, let prompt = prompts.first, prompt.isPlainTextPrompt else { return nil }
-        return CodexPromptEditTarget(turnID: latest.id, messageID: prompt.id, text: prompt.text)
+        return CodexPromptEditTarget(
+            turnID: latest.id,
+            messageID: prompt.id,
+            text: AssistantCitation.contractToDraftLinks(prompt.text)
+        )
     }
 
     func addPromptRevision(_ prompt: CodexPromptEditTarget, text: String) throws {

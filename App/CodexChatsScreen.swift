@@ -234,6 +234,9 @@ struct CodexSavedChatScreen: View {
     @State private var linkedReply: LinkedReplySource?
     @State private var linkedReplyDestination: WorkspaceChatID?
     @State private var promptEdit: CodexPromptEditTarget?
+    @State private var highlightedCitation: AssistantCitation?
+    @State private var highlightClearTask: Task<Void, Never>?
+    @State private var citeErrorAlert: String?
     @Environment(WorkspaceState.self) private var workspace
 
     private var chat: CodexChatSummary? { session?.chat }
@@ -467,7 +470,18 @@ struct CodexSavedChatScreen: View {
         .onChange(of: ready) { visitIfReady() }
         .onChange(of: chat?.id) { visitIfReady() }
         .onChange(of: activeTurnID) { showsCompletedToolCalls = false }
+        .onChange(of: workspace.pendingCitationJump) { consumePendingCitationJumpIfNeeded() }
+        .alert("Could not add quote", isPresented: Binding(
+            get: { citeErrorAlert != nil },
+            set: { if !$0 { citeErrorAlert = nil } }
+        )) {
+            Button("OK", role: .cancel) { citeErrorAlert = nil }
+        } message: {
+            Text(citeErrorAlert ?? "")
+        }
         .onDisappear {
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
             session?.hideSavedHistory()
             if let chatKey { workspace.leave(chatKey) }
         }
@@ -476,6 +490,50 @@ struct CodexSavedChatScreen: View {
     private func visitIfReady() {
         guard ready, let chatKey else { return }
         workspace.visit(chatKey, title: title)
+        consumePendingCitationJumpIfNeeded()
+    }
+
+    private func citeAssistantText(_ citation: AssistantCitation) {
+        let updated = AssistantCitation.appending(citation, to: editor.wrappedValue)
+        guard AssistantCitation.draftWithinLimit(updated) else {
+            citeErrorAlert = "This quote would make the message too long to send. Shorten the draft or select less text."
+            return
+        }
+        editor.wrappedValue = updated
+        composerFocused = true
+    }
+
+    private func openCitationSource(_ citation: AssistantCitation) {
+        if let chatKey, citation.environmentId == chatKey.workspace && citation.threadId == chatKey.chat {
+            jumpAndHighlightCitation(citation)
+        } else {
+            workspace.pendingCitationJump = citation
+            workspace.open(citation.environmentId, chat: citation.threadId)
+        }
+    }
+
+    private func consumePendingCitationJumpIfNeeded() {
+        guard ready, let chatKey,
+              let pending = workspace.pendingCitationJump,
+              pending.environmentId == chatKey.workspace,
+              pending.threadId == chatKey.chat else { return }
+        workspace.pendingCitationJump = nil
+        jumpAndHighlightCitation(pending)
+    }
+
+    private func jumpAndHighlightCitation(_ citation: AssistantCitation) {
+        composerFocused = false
+        showModelPicker = false
+        viewport.jumpToMessage("citation-msg-\(citation.messageId)")
+        highlightedCitation = citation
+        highlightClearTask?.cancel()
+        highlightClearTask = Task {
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            if highlightedCitation == citation {
+                highlightedCitation = nil
+            }
+        }
     }
 
     private func showWorkflow(_ sheet: CodexWorkflowSheet) {
@@ -637,10 +695,20 @@ struct CodexSavedChatScreen: View {
                     case .message(let message):
                         let showsReceipt = turn.id == latestUserMessage?.turnID &&
                             message.id == latestUserMessage?.messageID
-                        CodexTranscriptMessage(message: message, receipt: showsReceipt ? message.receipt : nil,
-                                               photoClient: session?.client,
-                                               actionCardResolutions: actionCardResolutions,
-                                               onActionCardSubmit: onActionCardSubmit)
+                        CodexTranscriptMessage(
+                            message: message,
+                            receipt: showsReceipt ? message.receipt : nil,
+                            photoClient: session?.client,
+                            actionCardResolutions: actionCardResolutions,
+                            onActionCardSubmit: onActionCardSubmit,
+                            citationSource: chatKey.map {
+                                AssistantCitationSource(environmentId: $0.workspace, threadId: $0.chat, messageId: message.id)
+                            },
+                            onCite: canSubmit ? { citeAssistantText($0) } : nil,
+                            highlightedCitation: highlightedCitation,
+                            onOpenCitationSource: { openCitationSource($0) }
+                        )
+                        .id("citation-msg-\(message.id)")
                         if ready, let chatKey, chat?.canHaveAttachedChats == true,
                            message.role != .user, !message.streaming, !message.text.isEmpty {
                             Button {
@@ -764,6 +832,7 @@ struct CodexSavedChatScreen: View {
                 .init(submission: alternate.submission, action: { submitDraft(alternate) })
             },
             identifiesDictationSubmission: true, codexTools: composerTools,
+            onOpenCitationSource: { openCitationSource($0) },
             submit: { submitDraft(delivery.primary) }
         )
     }
@@ -801,16 +870,33 @@ private struct CodexTranscriptMessage: View {
     var photoClient: CodexLiveClient?
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)?
+    var citationSource: AssistantCitationSource? = nil
+    var onCite: ((AssistantCitation) -> Void)? = nil
+    var highlightedCitation: AssistantCitation? = nil
+    var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
 
     var body: some View {
         if message.role == .user {
-            TranscriptUserMessage(text: message.text, photos: message.photos, receipt: receipt, photoClient: photoClient)
+            TranscriptUserMessage(
+                text: message.text,
+                photos: message.photos,
+                receipt: receipt,
+                photoClient: photoClient,
+                onOpenCitationSource: onOpenCitationSource
+            )
         } else if !message.text.isEmpty || !message.photos.isEmpty {
-            TranscriptAssistantMessage(text: message.text, photos: message.photos,
-                                       streaming: message.streaming, photoClient: photoClient,
-                                       actionCardResolutions: actionCardResolutions,
-                                       onActionCardSubmit: onActionCardSubmit,
-                                       demoMediaLoader: photoClient.map { client in { id in try await client.readDemoMedia(id) } })
+            TranscriptAssistantMessage(
+                text: message.text,
+                photos: message.photos,
+                streaming: message.streaming,
+                photoClient: photoClient,
+                actionCardResolutions: actionCardResolutions,
+                onActionCardSubmit: onActionCardSubmit,
+                demoMediaLoader: photoClient.map { client in { id in try await client.readDemoMedia(id) } },
+                citationSource: citationSource,
+                onCite: onCite,
+                highlightedCitation: highlightedCitation
+            )
         }
     }
 }

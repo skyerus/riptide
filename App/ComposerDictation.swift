@@ -29,6 +29,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
     let alternative: ComposerAction.Alternative?
     let showsAlternativeMenu: Bool
     let compact: Bool
+    var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
     @ViewBuilder let options: () -> Options
     @ViewBuilder let actions: (_ canSend: Bool) -> Actions
 
@@ -36,6 +37,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
     @State private var dictation = ComposerDictation()
     @State private var importingAttachments = false
     @State private var clipboard: [NSItemProvider] = []
+    @State private var selectedCitation: ComposerSelectedCitation?
 
     var body: some View {
         let hasDraft = ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
@@ -54,7 +56,11 @@ struct MessageComposer<Options: View, Actions: View>: View {
                     }
                     HStack(spacing: 0) {
                         ComposerEditor(text: $draft, focused: $focused, prompt: prompt,
-                                       identifier: editorIdentifier, enabled: editorEnabled) { providers in
+                                       identifier: editorIdentifier, enabled: editorEnabled,
+                                       onTapCitation: { selected in
+                                           dismissKeyboard()
+                                           selectedCitation = selected
+                                       }) { providers in
                             if canAttach { clipboard.append(contentsOf: providers) }
                         }
                         .overlay(alignment: .topLeading) {
@@ -123,6 +129,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
         }
         .onChange(of: chatID) {
             clipboard = []
+            selectedCitation = nil
             reset()
         }
         .onChange(of: canDictate) { if !canDictate { reset() } }
@@ -150,6 +157,56 @@ struct MessageComposer<Options: View, Actions: View>: View {
         } message: {
             Text(dictation.error ?? "")
         }
+        .sheet(item: $selectedCitation) { selected in
+            AssistantCitationSheet(
+                citation: selected.citation,
+                onCommentChange: editorEnabled ? { newComment in
+                    updateSelectedCitation(selected, comment: newComment)
+                } : nil,
+                canChangeComment: editorEnabled ? { newComment in
+                    canUpdateSelectedCitation(selected, comment: newComment)
+                } : nil,
+                onOpenSource: onOpenCitationSource,
+                onRemove: editorEnabled ? {
+                    removeSelectedCitation(selected)
+                } : nil
+            )
+        }
+    }
+
+    private func canUpdateSelectedCitation(_ selected: ComposerSelectedCitation, comment: String) -> Bool {
+        guard let updated = replacingSelectedCitation(selected, with: selected.citation.withComment(comment).serializedMarkdown) else {
+            return true
+        }
+        return AssistantCitation.draftWithinLimit(updated)
+    }
+
+    private func updateSelectedCitation(_ selected: ComposerSelectedCitation, comment: String) {
+        let replacement = selected.citation.withComment(comment).serializedMarkdown
+        guard let updated = replacingSelectedCitation(selected, with: replacement),
+              AssistantCitation.draftWithinLimit(updated) else { return }
+        draft = updated
+    }
+
+    private func removeSelectedCitation(_ selected: ComposerSelectedCitation) {
+        let nsDraft = draft as NSString
+        guard selected.rawUTF16Range.location >= 0,
+              selected.rawUTF16Range.location + selected.rawUTF16Range.length <= nsDraft.length,
+              nsDraft.substring(with: selected.rawUTF16Range) == selected.source else { return }
+        var deleteRange = selected.rawUTF16Range
+        let afterIndex = deleteRange.location + deleteRange.length
+        if afterIndex < nsDraft.length, nsDraft.substring(with: NSRange(location: afterIndex, length: 1)) == " " {
+            deleteRange.length += 1
+        }
+        draft = nsDraft.replacingCharacters(in: deleteRange, with: "")
+    }
+
+    private func replacingSelectedCitation(_ selected: ComposerSelectedCitation, with replacement: String) -> String? {
+        let nsDraft = draft as NSString
+        guard selected.rawUTF16Range.location >= 0,
+              selected.rawUTF16Range.location + selected.rawUTF16Range.length <= nsDraft.length,
+              nsDraft.substring(with: selected.rawUTF16Range) == selected.source else { return nil }
+        return nsDraft.replacingCharacters(in: selected.rawUTF16Range, with: replacement)
     }
 
     private var recordingDisplay: some View {

@@ -55,7 +55,8 @@ public struct WorkspaceAttention: Identifiable, Equatable, Codable, Sendable {
         if reason == .reply { replyPreview = replyText.flatMap(Self.preview) }
     }
 
-    static func preview(_ text: String) -> String? {
+    static func preview(_ rawText: String) -> String? {
+        let text = AssistantCitation.plainTextPreview(for: rawText)
         for line in text.split(whereSeparator: \.isNewline) {
             let content = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !content.isEmpty else { continue }

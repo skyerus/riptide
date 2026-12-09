@@ -24,6 +24,9 @@ struct CodexLiveScreen: View {
     @State private var editorFocused = false
     @State private var showFollowUpSettings = false
     @State private var showUsage = false
+    @State private var highlightedCitation: AssistantCitation?
+    @State private var highlightClearTask: Task<Void, Never>?
+    @State private var citeErrorAlert: String?
     @AppStorage(CodexFollowUpPreference.key) private var followUpPreference = CodexFollowUpPreference.steer
 
     private var workingSince: Date? {
@@ -99,8 +102,18 @@ struct CodexLiveScreen: View {
                                 photoClient: session?.client,
                                 actionCardResolutions: actionCardResolutions,
                                 onActionCardSubmit: onActionCardSubmit,
-                                demoMediaLoader: demoLoader
+                                demoMediaLoader: demoLoader,
+                                citationSource: turn.map {
+                                    AssistantCitationSource(
+                                        environmentId: session?.locator?.workspace ?? WorkspaceState.localID,
+                                        threadId: $0.threadID,
+                                        messageId: reply.id
+                                    )
+                                },
+                                onCite: session?.canManageWorkflow == true ? { citeAssistantText($0) } : nil,
+                                highlightedCitation: highlightedCitation
                             )
+                                .id("citation-msg-\(reply.id)")
                                 .accessibilityIdentifier("codex-assistant-reply")
                         case .contextCompaction(let compaction):
                             ContextCompactionLine(compaction: compaction)
@@ -121,7 +134,9 @@ struct CodexLiveScreen: View {
                                             let showsReceipt = followUp.id == latestUserMessage?.turnID &&
                                                 message.id == latestUserMessage?.messageID
                                             TranscriptUserMessage(text: message.text, photos: message.photos,
-                                                                  receipt: showsReceipt ? message.receipt : nil, photoClient: session.client)
+                                                                  receipt: showsReceipt ? message.receipt : nil,
+                                                                  photoClient: session.client,
+                                                                  onOpenCitationSource: { openCitationSource($0) })
                                         }
                                     } else if followUp.id != turn.turnID {
                                         TranscriptAssistantMessage(
@@ -131,8 +146,16 @@ struct CodexLiveScreen: View {
                                             photoClient: session.client,
                                             actionCardResolutions: actionCardResolutions,
                                             onActionCardSubmit: onActionCardSubmit,
-                                            demoMediaLoader: demoLoader
+                                            demoMediaLoader: demoLoader,
+                                            citationSource: AssistantCitationSource(
+                                                environmentId: session.locator?.workspace ?? WorkspaceState.localID,
+                                                threadId: turn.threadID,
+                                                messageId: message.id
+                                            ),
+                                            onCite: session.canManageWorkflow ? { citeAssistantText($0) } : nil,
+                                            highlightedCitation: highlightedCitation
                                         )
+                                        .id("citation-msg-\(message.id)")
                                     }
                                 case .contextCompaction(let compaction):
                                     if followUp.id != turn.turnID {
@@ -229,6 +252,47 @@ struct CodexLiveScreen: View {
             }
         }
         .task(id: attempt) { await watch() }
+        .alert("Could not add quote", isPresented: Binding(
+            get: { citeErrorAlert != nil },
+            set: { if !$0 { citeErrorAlert = nil } }
+        )) {
+            Button("OK", role: .cancel) { citeErrorAlert = nil }
+        } message: {
+            Text(citeErrorAlert ?? "")
+        }
+        .onDisappear {
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
+        }
+    }
+
+    private func citeAssistantText(_ citation: AssistantCitation) {
+        let updated = AssistantCitation.appending(citation, to: draft)
+        guard AssistantCitation.draftWithinLimit(updated) else {
+            citeErrorAlert = "This quote would make the message too long to send. Shorten the draft or select less text."
+            return
+        }
+        draft = updated
+        editorFocused = true
+    }
+
+    private func openCitationSource(_ citation: AssistantCitation) {
+        if citation.threadId == turn?.threadID {
+            editorFocused = false
+            viewport.jumpToMessage("citation-msg-\(citation.messageId)")
+            highlightedCitation = citation
+            highlightClearTask?.cancel()
+            highlightClearTask = Task {
+                try? await Task.sleep(for: .seconds(2.8))
+                guard !Task.isCancelled else { return }
+                if highlightedCitation == citation {
+                    highlightedCitation = nil
+                }
+            }
+        } else {
+            workspace.pendingCitationJump = citation
+            workspace.open(citation.environmentId, chat: citation.threadId)
+        }
     }
 
     private func demoMediaLoader(for client: CodexLiveClient?) -> (@Sendable (UUID) async throws -> DemoAssetPayload)? {
@@ -270,6 +334,7 @@ struct CodexLiveScreen: View {
                 .init(submission: alternate.submission, action: { submitDraft(alternate) })
             },
             identifiesDictationSubmission: true, codexTools: composerTools(session),
+            onOpenCitationSource: { openCitationSource($0) },
             submit: { submitDraft(delivery.primary) }
         )
     }

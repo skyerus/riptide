@@ -326,6 +326,9 @@ struct HermesGroupScreen: View {
     @State private var renaming = false
     @State private var disbanding = false
     @State private var name = ""
+    @State private var highlightedCitation: AssistantCitation?
+    @State private var highlightClearTask: Task<Void, Never>?
+    @State private var citeErrorAlert: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -409,6 +412,18 @@ struct HermesGroupScreen: View {
                 try? await Task.sleep(for: .seconds(session.readError == nil ? 2 : 5))
             }
         }
+        .alert("Could not add quote", isPresented: Binding(
+            get: { citeErrorAlert != nil },
+            set: { if !$0 { citeErrorAlert = nil } }
+        )) {
+            Button("OK", role: .cancel) { citeErrorAlert = nil }
+        } message: {
+            Text(citeErrorAlert ?? "")
+        }
+        .onDisappear {
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
+        }
     }
 
     private var roomByline: String {
@@ -453,13 +468,38 @@ struct HermesGroupScreen: View {
             Text(author).font(.subheadline.weight(.semibold)).foregroundStyle(ChatTheme.ink)
             if let sent { TranscriptPhotoStrip(photos: sent.photos) }
             if !displayText.isEmpty {
-                Text(verbatim: displayText)
-                    .font(.body)
-                    .foregroundStyle(ChatTheme.ink)
-                    .textSelection(.enabled)
-                    .padding(event.isOwnMessage ? 12 : 0)
-                    .background(event.isOwnMessage ? ChatTheme.raised : .clear, in: RoundedRectangle(cornerRadius: 17))
-                    .accessibilityIdentifier("hermes-group-message-\(event.seq)")
+                Group {
+                    if AssistantCitation.containsCitation(displayText) {
+                        let parsed = AssistantCitation.parseMessage(displayText)
+                        if parsed.hasCitations {
+                            CitationMessageBodyView(parsed: parsed, onOpenCitationSource: { openCitationSource($0) })
+                        } else {
+                            Text(verbatim: displayText)
+                                .font(.body)
+                                .foregroundStyle(ChatTheme.ink)
+                                .textSelection(.enabled)
+                        }
+                    } else if !event.isOwnMessage {
+                        ChatMarkdown(
+                            source: displayText,
+                            citationSource: AssistantCitationSource(
+                                environmentId: workspaceName,
+                                threadId: session.roomID,
+                                messageId: event.eventId
+                            ),
+                            onCite: session.pending == nil ? { citeGroupText($0) } : nil,
+                            highlightedCitation: highlightedCitation
+                        )
+                    } else {
+                        Text(verbatim: displayText)
+                            .font(.body)
+                            .foregroundStyle(ChatTheme.ink)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(event.isOwnMessage ? 12 : 0)
+                .background(event.isOwnMessage ? ChatTheme.raised : .clear, in: RoundedRectangle(cornerRadius: 17))
+                .accessibilityIdentifier("hermes-group-message-\(event.seq)")
             }
         }
         return Group {
@@ -474,6 +514,7 @@ struct HermesGroupScreen: View {
                 .transcriptTimestamp(date)
             }
         }
+        .id("citation-msg-\(event.eventId)")
         .contextMenu {
             if session.pending == nil, event.payload.threadId != nil {
                 Button("Reply in thread", systemImage: "arrowshape.turn.up.left") { session.reply = event; composing = true }
@@ -616,7 +657,8 @@ struct HermesGroupScreen: View {
                          retrying: session.pending != nil,
                          stopping: session.acting || session.sending,
                          stop: canStop ? { Task { await session.stop() } } : nil,
-                         mentions: mentions, onMention: mention) {
+                         mentions: mentions, onMention: mention,
+                         onOpenCitationSource: { openCitationSource($0) }) {
                 viewport.jumpToLatest()
                 Task { await session.send() }
             }
@@ -628,6 +670,32 @@ struct HermesGroupScreen: View {
         if let last = session.draft.last, !last.isWhitespace { session.draft += " " }
         session.draft += "@\(handle) "
         composing = true
+    }
+
+    private func citeGroupText(_ citation: AssistantCitation) {
+        guard session.pending == nil else { return }
+        let updated = AssistantCitation.appending(citation, to: session.draft)
+        guard AssistantCitation.draftWithinLimit(updated) else {
+            citeErrorAlert = "This quote would make the message too long to send. Shorten the draft or select less text."
+            return
+        }
+        session.draft = updated
+        composing = true
+    }
+
+    private func openCitationSource(_ citation: AssistantCitation) {
+        guard citation.threadId == session.roomID else { return }
+        composing = false
+        viewport.jumpToMessage("citation-msg-\(citation.messageId)")
+        highlightedCitation = citation
+        highlightClearTask?.cancel()
+        highlightClearTask = Task {
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            if highlightedCitation == citation {
+                highlightedCitation = nil
+            }
+        }
     }
 
     private var memberList: some View {

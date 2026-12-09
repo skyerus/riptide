@@ -378,6 +378,84 @@ final class AgentChatsUITests: XCTestCase {
     }
 
     @MainActor
+    func testAssistantCitationSelectionCommentSendAndJumpToSource() {
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        continueAfterFailure = false
+        app.launch()
+        openMainChat(app)
+        send("blockquote demo", in: app)
+
+        let quote = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "I rent a spare room", "I am also listed as a director")
+        ).firstMatch
+        XCTAssertTrue(quote.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
+
+        // Long-press on paragraph 1 to select a word, extend across the phrase, and tap native "Cite".
+        let startWord = quote.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.06))
+        startWord.press(forDuration: 0.8)
+
+        let citeItem = app.menuItems["Cite"]
+        XCTAssertTrue(citeItem.waitForExistence(timeout: 4), "Expected native Cite action in text selection edit menu")
+
+        if app.menuItems["Look Up"].exists {
+            let trailingHandle = quote.coordinate(withNormalizedOffset: CGVector(dx: 0.34, dy: 0.08))
+            let endPhrase = quote.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.08))
+            trailingHandle.press(forDuration: 0.15, thenDragTo: endPhrase, withVelocity: .slow, thenHoldForDuration: 0.2)
+            XCTAssertTrue(citeItem.waitForExistence(timeout: 3))
+        }
+        capture(app, as: "cite-01-selection-menu")
+        citeItem.tap()
+
+        // Composer should receive the inline citation chip and become focused.
+        let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        let sendButton = app.buttons["send-message"]
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(sendButton.isEnabled, "Expected composer with citation chip to be submittable")
+        capture(app, as: "cite-02-composer-chip")
+
+        // Tap the inline citation chip inside the composer to open the Quote sheet.
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+        let quoteText = app.staticTexts["citation-quote-text"]
+        XCTAssertTrue(quoteText.waitForExistence(timeout: 5), "Expected Quote sheet after tapping composer citation chip")
+        let commentInput = app.textFields["citation-comment-input"].exists
+            ? app.textFields["citation-comment-input"]
+            : app.textViews["citation-comment-input"]
+        XCTAssertTrue(commentInput.waitForExistence(timeout: 4), "Expected comment input inside Quote sheet")
+        commentInput.tap()
+        commentInput.typeText("Clarify the tax threshold here")
+        capture(app, as: "cite-03-quote-sheet-edit")
+
+        app.buttons["citation-sheet-done"].tap()
+        XCTAssertTrue(quoteText.waitForNonExistence(timeout: 4))
+
+        // Tap trailing empty space after the citation chip to focus composer, add follow-up prose, and send.
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        composer.typeText("Can you check this?")
+        capture(app, as: "cite-04-composer-with-comment")
+        sendButton.tap()
+
+        // Verify the sent user message renders an interactive citation chip.
+        let sentChip = app.buttons["assistant-citation-chip"].firstMatch
+        XCTAssertTrue(sentChip.waitForExistence(timeout: 8), "Expected citation chip in sent user message")
+        XCTAssertTrue(sentChip.label.contains("Clarify the tax threshold here"), "Chip label should show comment: \(sentChip.label)")
+        capture(app, as: "cite-05-sent-message-chip")
+
+        // Open the sent citation chip in read-only mode and jump back to the source message.
+        sentChip.tap()
+        XCTAssertTrue(app.staticTexts["citation-comment-display"].waitForExistence(timeout: 5))
+        let goToMessage = app.buttons["citation-go-to-message"]
+        XCTAssertTrue(goToMessage.waitForExistence(timeout: 4))
+        capture(app, as: "cite-06-sent-quote-sheet")
+        goToMessage.tap()
+        XCTAssertTrue(goToMessage.waitForNonExistence(timeout: 4))
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "cite-07-jumped-highlight")
+    }
+
+    @MainActor
     func testAgentOpensMainAndCanReopenSavedChatAfterRelaunch() {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
@@ -811,7 +889,13 @@ final class AgentChatsUITests: XCTestCase {
 
     @MainActor
     private func capture(_ app: XCUIApplication, as name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+        let screenshot = app.screenshot()
+        if let dir = ProcessInfo.processInfo.environment["RIPTIDE_SCREENSHOT_DIR"], !dir.isEmpty {
+            let folder = URL(fileURLWithPath: dir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? screenshot.pngRepresentation.write(to: folder.appendingPathComponent("\(name).png"))
+        }
+        let attachment = XCTAttachment(screenshot: screenshot)
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
