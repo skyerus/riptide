@@ -129,6 +129,8 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_ACTION_CARD_DEMO"] == "1"
             let nativeDemoShowcase = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_NATIVE_DEMO"] == "1"
+            let browserDemo = target.id == "hermes"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_BROWSER_DEMO"] == "1"
             let fixtureLocalSender = (multiUserDemo || actionCardDemo)
                 ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
                 : nil
@@ -144,6 +146,7 @@ struct RiptideApp: App {
                                                 multiUserDemo: multiUserDemo,
                                                 actionCardDemo: actionCardDemo,
                                                 nativeDemoShowcase: nativeDemoShowcase,
+                                                browserDemo: browserDemo,
                                                 localSender: fixtureLocalSender,
                                                 purchaseScreenshotData: (shoppingDemo || inlinePurchaseDemo) ? Self.fixtureCheckoutScreenshotPNG() : nil,
                                                 timeoutOnSteer: target.id == "hermes"

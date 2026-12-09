@@ -1,0 +1,271 @@
+import Foundation
+
+public struct RemoteBrowserViewport: Codable, Equatable, Hashable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let scale: Double?
+
+    public init(width: Int, height: Int, scale: Double? = nil) {
+        self.width = width
+        self.height = height
+        self.scale = scale
+    }
+}
+
+public struct RemoteBrowserTab: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let index: Int
+    public let title: String
+    public let url: String
+    public let active: Bool
+
+    public init(id: String, index: Int, title: String, url: String, active: Bool) {
+        self.id = id
+        self.index = index
+        self.title = title
+        self.url = url
+        self.active = active
+    }
+
+    public var displayHost: String {
+        RemoteBrowserAddressFormatter.displayHost(for: url) ?? title
+    }
+}
+
+public struct RemoteBrowserFocusedInput: Codable, Equatable, Hashable, Sendable {
+    public let kind: String
+    public let label: String
+
+    public init(kind: String, label: String = "") {
+        self.kind = kind
+        self.label = label
+    }
+
+    public var isPassword: Bool {
+        kind.lowercased() == "password"
+    }
+
+    public var isEmail: Bool {
+        kind.lowercased() == "email"
+    }
+
+    public var isURL: Bool {
+        kind.lowercased() == "url"
+    }
+
+    public var isNumeric: Bool {
+        let lower = kind.lowercased()
+        return lower == "number" || lower == "tel"
+    }
+}
+
+public struct RemoteBrowserPageState: Codable, Equatable, Hashable, Sendable {
+    public var url: String
+    public var title: String
+    public var canGoBack: Bool
+    public var canGoForward: Bool
+    public var tabs: [RemoteBrowserTab]
+    public var focusedInput: RemoteBrowserFocusedInput?
+
+    private enum CodingKeys: String, CodingKey {
+        case url
+        case title
+        case canGoBack = "can_go_back"
+        case canGoForward = "can_go_forward"
+        case tabs
+        case focusedInput = "focused_input"
+    }
+
+    public init(
+        url: String = "",
+        title: String = "VPS Browser",
+        canGoBack: Bool = false,
+        canGoForward: Bool = false,
+        tabs: [RemoteBrowserTab] = [],
+        focusedInput: RemoteBrowserFocusedInput? = nil
+    ) {
+        self.url = url
+        self.title = title
+        self.canGoBack = canGoBack
+        self.canGoForward = canGoForward
+        self.tabs = tabs
+        self.focusedInput = focusedInput
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
+        self.title = try container.decodeIfPresent(String.self, forKey: .title) ?? "VPS Browser"
+        self.canGoBack = try container.decodeIfPresent(Bool.self, forKey: .canGoBack) ?? false
+        self.canGoForward = try container.decodeIfPresent(Bool.self, forKey: .canGoForward) ?? false
+        self.tabs = try container.decodeIfPresent([RemoteBrowserTab].self, forKey: .tabs) ?? []
+        self.focusedInput = try container.decodeIfPresent(RemoteBrowserFocusedInput.self, forKey: .focusedInput)
+    }
+
+    public var displayHost: String {
+        RemoteBrowserAddressFormatter.displayHost(for: url) ?? (title.isEmpty ? "VPS Browser" : title)
+    }
+
+    public var isSecure: Bool {
+        url.lowercased().hasPrefix("https://")
+    }
+}
+
+public struct RemoteBrowserCommand: Encodable, Sendable {
+    public let command: String
+    public var mode: String?
+    public var viewport: RemoteBrowserViewport?
+    public var url: String?
+    public var sdp: String?
+    public var x: Double?
+    public var y: Double?
+    public var dx: Double?
+    public var dy: Double?
+    public var fromX: Double?
+    public var fromY: Double?
+    public var toX: Double?
+    public var toY: Double?
+    public var text: String?
+    public var sensitive: Bool?
+    public var key: String?
+    public var modifiers: [String]?
+    public var tabID: String?
+    public var index: Int?
+    public var direction: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case command, mode, viewport, url, sdp, x, y, dx, dy
+        case fromX = "from_x"
+        case fromY = "from_y"
+        case toX = "to_x"
+        case toY = "to_y"
+        case text, sensitive, key, modifiers
+        case tabID = "tab_id"
+        case index, direction
+    }
+
+    public init(
+        command: String,
+        mode: String? = nil,
+        viewport: RemoteBrowserViewport? = nil,
+        url: String? = nil,
+        sdp: String? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        dx: Double? = nil,
+        dy: Double? = nil,
+        fromX: Double? = nil,
+        fromY: Double? = nil,
+        toX: Double? = nil,
+        toY: Double? = nil,
+        text: String? = nil,
+        sensitive: Bool? = nil,
+        key: String? = nil,
+        modifiers: [String]? = nil,
+        tabID: String? = nil,
+        index: Int? = nil,
+        direction: String? = nil
+    ) {
+        self.command = command
+        self.mode = mode
+        self.viewport = viewport
+        self.url = url
+        self.sdp = sdp
+        self.x = x
+        self.y = y
+        self.dx = dx
+        self.dy = dy
+        self.fromX = fromX
+        self.fromY = fromY
+        self.toX = toX
+        self.toY = toY
+        self.text = text
+        self.sensitive = sensitive
+        self.key = key
+        self.modifiers = modifiers
+        self.tabID = tabID
+        self.index = index
+        self.direction = direction
+    }
+}
+
+public struct RemoteBrowserEvent: Decodable, Sendable {
+    public let event: String
+    public let mode: String?
+    public let data: String?
+    public let sdp: String?
+    public let state: String?
+    public let held: Bool?
+    public let inUse: Bool?
+    public let browserVisible: Bool?
+    public let webrtcSupported: Bool?
+    public let fallbackSupported: Bool?
+    public let viewport: RemoteBrowserViewport?
+    public let width: Int?
+    public let height: Int?
+    public let page: RemoteBrowserPageState?
+    public let url: String?
+    public let message: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case event, mode, data, sdp, state, held
+        case inUse = "in_use"
+        case browserVisible = "browser_visible"
+        case webrtcSupported = "webrtc_supported"
+        case fallbackSupported = "fallback_supported"
+        case viewport, width, height, page, url, message
+    }
+}
+
+public enum RemoteBrowserAddressFormatter {
+    public static func displayHost(for rawURL: String) -> String? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let components = URLComponents(string: trimmed), let host = components.host, !host.isEmpty else {
+            return nil
+        }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    public static func normalizedInput(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2048 else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return trimmed
+        }
+        if !trimmed.contains(" ") && (lower.hasPrefix("localhost") || lower.hasPrefix("127.0.0.1")) {
+            return "http://\(trimmed)"
+        }
+        if !trimmed.contains(" ") && trimmed.contains(".") {
+            return "https://\(trimmed)"
+        }
+        var components = URLComponents(string: "https://www.google.com/search")
+        components?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+        return components?.url?.absoluteString
+    }
+}
+
+public enum RemoteBrowserToolDetector {
+    private static let browserToolMarkers = [
+        "cua_browser",
+        "cua_observe",
+        "browser_navigate",
+        "browser_click",
+        "browser_type",
+        "browser_prepare",
+        "get_browser_state",
+        "computer_use",
+        "chrome_input",
+    ]
+
+    /// Inspects structured tool activity only (never message prose) to determine if a turn used the VPS browser.
+    public static func hasBrowserActivity(in tools: [ToolActivity]) -> Bool {
+        tools.contains { (tool: ToolActivity) in
+            let title = tool.title?.lowercased() ?? ""
+            return browserToolMarkers.contains { marker in
+                title.contains(marker)
+            }
+        }
+    }
+}

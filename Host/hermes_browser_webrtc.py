@@ -1,0 +1,888 @@
+#!/usr/bin/env python3
+"""Native VPS browser streaming (WebRTC + JPEG fallback), X11 input, and stealth Chrome control."""
+
+import asyncio
+import base64
+from contextlib import suppress
+from ctypes import CDLL, c_char_p, c_int, c_uint, c_ulong, c_void_p
+from fractions import Fraction
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from urllib.parse import urlparse
+
+
+DEFAULT_FPS = 30
+FALLBACK_FPS = 15
+MAX_URL_LENGTH = 2048
+MAX_TEXT_LENGTH = 4096
+
+# Common X11 KeySyms for special keys and modifiers.
+KEYSYMS = {
+    "Return": 0xFF0D,
+    "Enter": 0xFF0D,
+    "BackSpace": 0xFF08,
+    "Backspace": 0xFF08,
+    "Tab": 0xFF09,
+    "Escape": 0xFF1B,
+    "Delete": 0xFFFF,
+    "Home": 0xFF50,
+    "Left": 0xFF51,
+    "Up": 0xFF52,
+    "Right": 0xFF53,
+    "Down": 0xFF54,
+    "Page_Up": 0xFF55,
+    "Page_Down": 0xFF56,
+    "End": 0xFF57,
+    "Control_L": 0xFFE3,
+    "Shift_L": 0xFFE1,
+    "Alt_L": 0xFFE9,
+    "Super_L": 0xFFEB,
+    "space": 0x0020,
+    "plus": 0x002B,
+    "minus": 0x002D,
+}
+
+SHIFTED_ASCII = set('~!@#$%^&*()_+{}|:"<>?ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+
+
+def webrtc_available():
+    """Return True when aiortc, PyAV, and ffmpeg are available for WebRTC video streaming."""
+    return (
+        importlib.util.find_spec("aiortc") is not None
+        and importlib.util.find_spec("av") is not None
+        and shutil.which("ffmpeg") is not None
+    )
+
+
+def fallback_stream_available():
+    """Return True when ffmpeg can stream MJPEG viewport frames over SSH."""
+    return shutil.which("ffmpeg") is not None
+
+
+def sanitize_navigation_url(raw):
+    """Normalize user omnibox input into a safe URL or Google search URL."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or len(text) > MAX_URL_LENGTH:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return None
+    parsed = urlparse(text)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return text
+    if " " not in text and (text.startswith("localhost") or text.startswith("127.0.0.1")):
+        candidate = f"http://{text}"
+        if urlparse(candidate).netloc:
+            return candidate
+    if not parsed.scheme and " " not in text and "." in text:
+        candidate = f"https://{text}"
+        check = urlparse(candidate)
+        if check.netloc:
+            return candidate
+    # Treat anything else as a search query, just like mobile Chrome's omnibox.
+    from urllib.parse import quote_plus
+
+    return f"https://www.google.com/search?q={quote_plus(text)}"
+
+
+def root_geometry(env):
+    """Read the X11 root display width and height."""
+    if not env:
+        return 520, 960
+    try:
+        result = subprocess.run(
+            ["xwininfo", "-root"],
+            env={**env, "LC_ALL": "C"},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=1.5,
+        )
+        width_match = re.search(r"^\s*Width:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
+        height_match = re.search(r"^\s*Height:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
+        if width_match and height_match:
+            return max(320, int(width_match[1])), max(320, int(height_match[1]))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return 520, 960
+
+
+def mobile_framebuffer_size(viewport_width, viewport_height, minimum_width=512):
+    """Compute an even-dimension portrait framebuffer matching the iPhone viewport aspect ratio."""
+    try:
+        vw = float(viewport_width)
+        vh = float(viewport_height)
+    except (TypeError, ValueError):
+        return 520, 960
+    if vw < 200 or vh < 200:
+        return 520, 960
+    aspect = max(0.35, min(2.5, vh / vw))
+    width = max(int(minimum_width or 512), int(round(vw)))
+    width = min(width, 1280)
+    height = int(round(width * aspect))
+    height = max(360, min(height, 1920))
+    # Video encoders (H.264 / VP8 / yuv420p) require even dimensions.
+    width = width - (width % 2)
+    height = height - (height % 2)
+    return width, height
+
+
+def xrandr_resize(env, width, height):
+    """Attempt to resize the virtual X11 display via xrandr; returns True on success."""
+    if not env or not shutil.which("xrandr"):
+        return False
+    width = max(320, int(width))
+    height = max(320, int(height))
+    width -= width % 2
+    height -= height % 2
+    mode_name = f"riptide_{width}x{height}"
+    try:
+        query = subprocess.run(
+            ["xrandr", "--query"],
+            env={**env, "LC_ALL": "C"},
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if query.returncode != 0:
+            return False
+        output_match = re.search(r"^(\S+)\s+connected\b", query.stdout, re.MULTILINE)
+        if not output_match:
+            return False
+        output = output_match[1]
+        # Try direct mode if already listed (e.g., TigerVNC/Xvnc dynamic modes).
+        if re.search(rf"^\s+{width}x{height}\b", query.stdout, re.MULTILINE):
+            res = subprocess.run(
+                ["xrandr", "--output", output, "--mode", f"{width}x{height}"],
+                env=env,
+                capture_output=True,
+                timeout=2.0,
+            )
+            if res.returncode == 0:
+                return True
+        # Otherwise create a synthetic CVT/simple modeline on Xvnc/Xvfb.
+        clock = round((width * height * 60) / 1_000_000.0, 2)
+        h_sync_start = width + 16
+        h_sync_end = width + 48
+        h_total = width + 96
+        v_sync_start = height + 3
+        v_sync_end = height + 9
+        v_total = height + 24
+        subprocess.run(
+            [
+                "xrandr",
+                "--newmode",
+                mode_name,
+                str(clock),
+                str(width),
+                str(h_sync_start),
+                str(h_sync_end),
+                str(h_total),
+                str(height),
+                str(v_sync_start),
+                str(v_sync_end),
+                str(v_total),
+            ],
+            env=env,
+            capture_output=True,
+            timeout=2.0,
+        )
+        subprocess.run(
+            ["xrandr", "--addmode", output, mode_name],
+            env=env,
+            capture_output=True,
+            timeout=2.0,
+        )
+        res = subprocess.run(
+            ["xrandr", "--output", output, "--mode", mode_name],
+            env=env,
+            capture_output=True,
+            timeout=2.0,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class X11InputController:
+    """Direct libX11 + libXtst input injection scoped to bot-desktop's DISPLAY/XAUTHORITY."""
+
+    def __init__(self, env):
+        self.env = dict(env) if env else None
+        self._x11 = None
+        self._xtst = None
+        self._loaded = False
+
+    def _load(self):
+        if self._loaded:
+            return self._x11 is not None and self._xtst is not None
+        self._loaded = True
+        try:
+            x11 = CDLL("libX11.so.6")
+            xtst = CDLL("libXtst.so.6")
+            x11.XOpenDisplay.argtypes = [c_char_p]
+            x11.XOpenDisplay.restype = c_void_p
+            x11.XCloseDisplay.argtypes = [c_void_p]
+            x11.XFlush.argtypes = [c_void_p]
+            x11.XSync.argtypes = [c_void_p, c_int]
+            x11.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
+            x11.XKeysymToKeycode.restype = c_int
+            xtst.XTestFakeMotionEvent.argtypes = [c_void_p, c_int, c_int, c_int, c_ulong]
+            xtst.XTestFakeButtonEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
+            xtst.XTestFakeKeyEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
+            self._x11 = x11
+            self._xtst = xtst
+            return True
+        except OSError:
+            return False
+
+    def _with_display(self, fn):
+        if not self.env or not self._load():
+            return False
+        old_auth = os.environ.get("XAUTHORITY")
+        os.environ["XAUTHORITY"] = self.env["XAUTHORITY"]
+        try:
+            display = self._x11.XOpenDisplay(self.env["DISPLAY"].encode())
+        finally:
+            if old_auth is None:
+                os.environ.pop("XAUTHORITY", None)
+            else:
+                os.environ["XAUTHORITY"] = old_auth
+        if not display:
+            return False
+        try:
+            fn(display)
+            self._x11.XFlush(display)
+            self._x11.XSync(display, 0)
+            return True
+        finally:
+            self._x11.XCloseDisplay(display)
+
+    def _pixel_coords(self, nx, ny):
+        width, height = root_geometry(self.env)
+        x = max(0, min(width - 1, int(round(float(nx) * width))))
+        y = max(0, min(height - 1, int(round(float(ny) * height))))
+        return x, y
+
+    def tap(self, nx, ny, button=1):
+        x, y = self._pixel_coords(nx, ny)
+
+        def run(display):
+            self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
+            self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
+            self._xtst.XTestFakeButtonEvent(display, button, 0, 12)
+
+        return self._with_display(run)
+
+    def long_press(self, nx, ny):
+        return self.tap(nx, ny, button=3)
+
+    def scroll(self, nx, ny, delta_x=0.0, delta_y=0.0):
+        x, y = self._pixel_coords(nx, ny)
+        # Convert normalized/point scroll deltas into crisp X11 wheel ticks.
+        v_steps = max(-12, min(12, int(round(float(delta_y) / 36.0))))
+        if v_steps == 0 and abs(float(delta_y)) >= 8.0:
+            v_steps = 1 if float(delta_y) > 0 else -1
+        h_steps = max(-8, min(8, int(round(float(delta_x) / 48.0))))
+        if v_steps == 0 and h_steps == 0:
+            return True
+
+        def run(display):
+            self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
+            if v_steps != 0:
+                button = 5 if v_steps > 0 else 4
+                for _ in range(abs(v_steps)):
+                    self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
+                    self._xtst.XTestFakeButtonEvent(display, button, 0, 0)
+            if h_steps != 0:
+                button = 7 if h_steps > 0 else 6
+                for _ in range(abs(h_steps)):
+                    self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
+                    self._xtst.XTestFakeButtonEvent(display, button, 0, 0)
+
+        return self._with_display(run)
+
+    def drag(self, from_nx, from_ny, to_nx, to_ny, steps=8):
+        x0, y0 = self._pixel_coords(from_nx, from_ny)
+        x1, y1 = self._pixel_coords(to_nx, to_ny)
+        steps = max(2, min(20, int(steps)))
+
+        def run(display):
+            self._xtst.XTestFakeMotionEvent(display, -1, x0, y0, 0)
+            self._xtst.XTestFakeButtonEvent(display, 1, 1, 0)
+            for idx in range(1, steps + 1):
+                px = int(round(x0 + (x1 - x0) * idx / steps))
+                py = int(round(y0 + (y1 - y0) * idx / steps))
+                self._xtst.XTestFakeMotionEvent(display, -1, px, py, 8)
+            self._xtst.XTestFakeButtonEvent(display, 1, 0, 8)
+
+        return self._with_display(run)
+
+    def press_key(self, key, modifiers=()):
+        keysym = KEYSYMS.get(key)
+        if keysym is None and isinstance(key, str) and len(key) == 1:
+            code = ord(key)
+            keysym = code if code <= 0xFF else (0x01000000 | code)
+        if keysym is None:
+            return False
+
+        mod_syms = [KEYSYMS[m] for m in modifiers if m in KEYSYMS]
+
+        def run(display):
+            mod_codes = [self._x11.XKeysymToKeycode(display, sym) for sym in mod_syms]
+            key_code = self._x11.XKeysymToKeycode(display, keysym)
+            if not key_code:
+                return
+            for mc in mod_codes:
+                if mc:
+                    self._xtst.XTestFakeKeyEvent(display, mc, 1, 0)
+            self._xtst.XTestFakeKeyEvent(display, key_code, 1, 0)
+            self._xtst.XTestFakeKeyEvent(display, key_code, 0, 0)
+            for mc in reversed(mod_codes):
+                if mc:
+                    self._xtst.XTestFakeKeyEvent(display, mc, 0, 0)
+
+        return self._with_display(run)
+
+    def _set_clipboard(self, text):
+        if not self.env or not shutil.which("xclip"):
+            return False
+        try:
+            proc = subprocess.Popen(
+                ["xclip", "-selection", "clipboard", "-in"],
+                env=self.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            proc.communicate(text.encode("utf-8"), timeout=2.0)
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def type_text(self, text, *, sensitive=False):
+        if not isinstance(text, str) or not text or len(text) > MAX_TEXT_LENGTH:
+            return False
+        # Use clipboard paste for multi-char strings, non-ASCII, or passwords so typing is instant and layout-safe.
+        if (len(text) > 1 or ord(text[0]) > 126 or sensitive) and self._set_clipboard(text):
+            ok = self.press_key("v", modifiers=("Control_L",))
+            if sensitive:
+                time.sleep(0.08)
+                self._set_clipboard("")
+            return ok
+
+        def run(display):
+            shift_code = self._x11.XKeysymToKeycode(display, KEYSYMS["Shift_L"])
+            for ch in text:
+                if ch == "\n":
+                    code = self._x11.XKeysymToKeycode(display, KEYSYMS["Return"])
+                    if code:
+                        self._xtst.XTestFakeKeyEvent(display, code, 1, 0)
+                        self._xtst.XTestFakeKeyEvent(display, code, 0, 0)
+                    continue
+                sym = ord(ch) if ord(ch) <= 0xFF else (0x01000000 | ord(ch))
+                code = self._x11.XKeysymToKeycode(display, sym)
+                if not code:
+                    continue
+                needs_shift = ch in SHIFTED_ASCII and shift_code
+                if needs_shift:
+                    self._xtst.XTestFakeKeyEvent(display, shift_code, 1, 0)
+                self._xtst.XTestFakeKeyEvent(display, code, 1, 0)
+                self._xtst.XTestFakeKeyEvent(display, code, 0, 0)
+                if needs_shift:
+                    self._xtst.XTestFakeKeyEvent(display, shift_code, 0, 0)
+
+        return self._with_display(run)
+
+    def browser_back(self):
+        return self.press_key("Left", modifiers=("Alt_L",))
+
+    def browser_forward(self):
+        return self.press_key("Right", modifiers=("Alt_L",))
+
+    def browser_reload(self):
+        return self.press_key("r", modifiers=("Control_L",))
+
+    def browser_new_tab(self):
+        return self.press_key("t", modifiers=("Control_L",))
+
+    def browser_close_tab(self):
+        return self.press_key("w", modifiers=("Control_L",))
+
+    def browser_switch_tab(self, index):
+        if not isinstance(index, int) or index < 0:
+            return False
+        if index < 8:
+            return self.press_key(str(index + 1), modifiers=("Control_L",))
+        return self.press_key("9", modifiers=("Control_L",))
+
+    def browser_zoom_in(self):
+        return self.press_key("plus", modifiers=("Control_L",))
+
+    def browser_zoom_out(self):
+        return self.press_key("minus", modifiers=("Control_L",))
+
+    def browser_zoom_reset(self):
+        return self.press_key("0", modifiers=("Control_L",))
+
+    def active_window_title(self, window_id):
+        if not self.env or not window_id:
+            return ""
+        try:
+            out = subprocess.run(
+                ["xprop", "-id", hex(window_id), "_NET_WM_NAME", "WM_NAME"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            ).stdout
+            for pattern in (r'_NET_WM_NAME\(UTF8_STRING\) = "(.*)"', r'WM_NAME\(STRING\) = "(.*)"'):
+                match = re.search(pattern, out)
+                if match:
+                    title = match[1]
+                    for suffix in (" - Google Chrome", " - Chromium"):
+                        if title.endswith(suffix):
+                            title = title[: -len(suffix)]
+                    return title.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ""
+
+
+class StealthChromeController:
+    """Controls Chrome tabs, URL, and page metadata via cua-driver (when available) + X11 fallback."""
+
+    def __init__(self, env, browser_window, home=None):
+        self.env = dict(env) if env else None
+        self.browser = browser_window
+        self.home = Path(home) if home else None
+        self.x11 = X11InputController(env)
+        self._cua = None
+        self._cua_checked = False
+        self._last_url = ""
+        self._last_title = ""
+        self._tabs = []
+
+    def _ensure_cua(self):
+        if self._cua_checked:
+            return self._cua
+        self._cua_checked = True
+        try:
+            from hermes_browser_mcp import CuaDriverClient, find_cua_driver
+
+            binary = find_cua_driver(home=self.home)
+            if binary is not None:
+                self._cua = CuaDriverClient(binary, timeout=8.0)
+        except Exception:
+            self._cua = None
+        return self._cua
+
+    def _cua_env(self):
+        if not self.env:
+            return None
+        env = dict(self.env)
+        if self.browser is not None:
+            env_file = self.browser.state / "env"
+            if env_file.is_file():
+                try:
+                    for line in env_file.read_text("utf-8", errors="replace").splitlines():
+                        key, _, value = line.partition("=")
+                        if key in {"DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"}:
+                            env[key] = value
+                except OSError:
+                    pass
+            env.pop("WAYLAND_DISPLAY", None)
+            env.update(GDK_BACKEND="x11", XDG_SESSION_TYPE="x11")
+        return env
+
+    def _parse_cua_json(self, result):
+        if not isinstance(result, dict):
+            return None
+        for block in result.get("content") or ():
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text") or ""
+                with suppress(ValueError):
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        return parsed
+        return None
+
+    def query_page_state(self):
+        """Read current URL, title, open tabs, and focused input metadata."""
+        url = self._last_url
+        title = self._last_title
+        tabs = list(self._tabs)
+        focused_input = None
+        can_go_back = True
+        can_go_forward = False
+
+        cua = self._ensure_cua()
+        if cua is not None and self.env:
+            try:
+                raw = cua.call_tool(
+                    "get_browser_state",
+                    {"include_screenshot": False, "max_elements": 12},
+                    env=self._cua_env(),
+                )
+                data = self._parse_cua_json(raw)
+                if isinstance(data, dict):
+                    if isinstance(data.get("url"), str) and data["url"]:
+                        url = data["url"]
+                    if isinstance(data.get("title"), str) and data["title"]:
+                        title = data["title"]
+                    if isinstance(data.get("can_go_back"), bool):
+                        can_go_back = data["can_go_back"]
+                    if isinstance(data.get("can_go_forward"), bool):
+                        can_go_forward = data["can_go_forward"]
+                    raw_tabs = data.get("tabs")
+                    if isinstance(raw_tabs, list):
+                        parsed_tabs = []
+                        for idx, item in enumerate(raw_tabs[:20]):
+                            if not isinstance(item, dict):
+                                continue
+                            tid = str(item.get("tab_id") or item.get("target_id") or item.get("id") or idx)
+                            t_title = str(item.get("title") or item.get("url") or f"Tab {idx + 1}")[:120]
+                            t_url = str(item.get("url") or "")[:MAX_URL_LENGTH]
+                            active = bool(item.get("active") or item.get("is_active") or (t_url and t_url == url))
+                            parsed_tabs.append({
+                                "id": tid,
+                                "index": idx,
+                                "title": t_title,
+                                "url": t_url,
+                                "active": active,
+                            })
+                        if parsed_tabs:
+                            tabs = parsed_tabs
+                    focused = data.get("focused_element") or data.get("active_element")
+                    if isinstance(focused, dict):
+                        tag = str(focused.get("tag") or focused.get("role") or "").lower()
+                        input_type = str(focused.get("type") or focused.get("input_type") or "").lower()
+                        if tag in ("input", "textarea", "textbox", "searchbox", "combobox") or focused.get("editable"):
+                            focused_input = {
+                                "kind": input_type or ("search" if tag == "searchbox" else "text"),
+                                "label": str(focused.get("label") or focused.get("placeholder") or "")[:80],
+                            }
+            except Exception:
+                pass
+
+        if not title and self.browser is not None:
+            active = self.browser.active_browser()
+            if active is not None:
+                title = self.x11.active_window_title(active[0])
+
+        self._last_url = url
+        self._last_title = title
+        if not tabs and (url or title):
+            tabs = [{
+                "id": "active",
+                "index": 0,
+                "title": title or url or "Browser",
+                "url": url,
+                "active": True,
+            }]
+        self._tabs = tabs
+        state = {
+            "url": url,
+            "title": title or "VPS Browser",
+            "can_go_back": can_go_back,
+            "can_go_forward": can_go_forward,
+            "tabs": tabs,
+        }
+        if focused_input is not None:
+            state["focused_input"] = focused_input
+        return state
+
+    def navigate(self, raw_url):
+        url = sanitize_navigation_url(raw_url)
+        if not url:
+            return False, None
+        self._last_url = url
+        cua = self._ensure_cua()
+        if cua is not None and self.env:
+            try:
+                cua.call_tool("browser_navigate", {"url": url}, env=self._cua_env())
+                return True, url
+            except Exception:
+                pass
+        # Fallback: open URL in the existing Chrome window via launcher executable or Ctrl+L.
+        chrome_bin = shutil.which("google-chrome-stable") or shutil.which("google-chrome") or shutil.which("chromium")
+        profile_dir = (self.browser.state / "browser-profile") if self.browser is not None else None
+        if chrome_bin and self.env and profile_dir and profile_dir.is_dir():
+            try:
+                subprocess.Popen(
+                    [chrome_bin, f"--user-data-dir={profile_dir}", url],
+                    env=self.env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True, url
+            except OSError:
+                pass
+        # Final fallback: Ctrl+L, paste URL, Enter.
+        self.x11.press_key("l", modifiers=("Control_L",))
+        time.sleep(0.05)
+        self.x11.type_text(url)
+        time.sleep(0.03)
+        self.x11.press_key("Return")
+        return True, url
+
+    def switch_tab(self, tab_id=None, index=None):
+        if isinstance(index, int):
+            return self.x11.browser_switch_tab(index)
+        if tab_id:
+            for item in self._tabs:
+                if item.get("id") == tab_id:
+                    return self.x11.browser_switch_tab(int(item.get("index", 0)))
+        return False
+
+    def close(self):
+        if self._cua is not None:
+            with suppress(Exception):
+                self._cua.close()
+            self._cua = None
+
+
+class X11WebRTCSession:
+    """Streams the VPS X11 viewport to iOS over WebRTC (aiortc) + receives input on RTCDataChannel."""
+
+    def __init__(self, env, width, height, *, fps=DEFAULT_FPS, on_input=None, on_state_change=None):
+        self.env = dict(env)
+        self.width = max(320, int(width) - (int(width) % 2))
+        self.height = max(320, int(height) - (int(height) % 2))
+        self.fps = max(10, min(60, int(fps)))
+        self.on_input = on_input
+        self.on_state_change = on_state_change
+        self.peer = None
+        self._ffmpeg = None
+        self._closed = False
+        self._tasks = set()
+
+    async def start(self, offer_sdp):
+        from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+        from aiortc.mediastreams import MediaStreamError
+        from av import VideoFrame
+
+        width, height, fps = self.width, self.height, self.fps
+        frame_bytes = width * height * 3 // 2
+        display = self.env["DISPLAY"]
+
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-loglevel", "error",
+            "-f", "x11grab",
+            "-draw_mouse", "0",
+            "-framerate", str(fps),
+            "-video_size", f"{width}x{height}",
+            "-i", f"{display}+0,0",
+            "-pix_fmt", "yuv420p",
+            "-f", "rawvideo",
+            "-",
+            env=self.env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self._ffmpeg = proc
+        latest = {"frame": None}
+        eof = asyncio.Event()
+
+        async def pump_x11():
+            try:
+                while not self._closed:
+                    raw = await proc.stdout.readexactly(frame_bytes)
+                    latest["frame"] = raw
+            except (asyncio.IncompleteReadError, OSError, ValueError):
+                pass
+            finally:
+                eof.set()
+
+        pump_task = asyncio.create_task(pump_x11())
+        self._tasks.add(pump_task)
+        pump_task.add_done_callback(self._tasks.discard)
+
+        session = self
+
+        class X11Track(VideoStreamTrack):
+            kind = "video"
+
+            def __init__(self):
+                super().__init__()
+                self._pts = 0
+                self._step = int(90000 / fps)
+                self._start = None
+                self._blank = bytes([16] * (width * height) + [128] * (width * height // 2))
+
+            async def recv(self):
+                if session._closed or eof.is_set():
+                    raise MediaStreamError
+                loop = asyncio.get_running_loop()
+                if self._start is None:
+                    self._start = loop.time()
+                else:
+                    self._pts += self._step
+                    target = self._start + (self._pts / 90000.0)
+                    delay = target - loop.time()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                raw = latest["frame"] or self._blank
+                frame = VideoFrame(width=width, height=height, format="yuv420p")
+                y_len = width * height
+                uv_len = y_len // 4
+                frame.planes[0].update(raw[:y_len])
+                frame.planes[1].update(raw[y_len : y_len + uv_len])
+                frame.planes[2].update(raw[y_len + uv_len : frame_bytes])
+                frame.pts = self._pts
+                frame.time_base = Fraction(1, 90000)
+                return frame
+
+        peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.peer = peer
+
+        @peer.on("datachannel")
+        def on_datachannel(channel):
+            @channel.on("message")
+            def on_message(message):
+                if session._closed or session.on_input is None:
+                    return
+                if isinstance(message, (bytes, bytearray)):
+                    message = message.decode("utf-8", errors="replace")
+                if not isinstance(message, str):
+                    return
+                with suppress(ValueError):
+                    payload = json.loads(message)
+                    if isinstance(payload, dict):
+                        task = asyncio.create_task(session.on_input(payload))
+                        session._tasks.add(task)
+                        task.add_done_callback(session._tasks.discard)
+
+        @peer.on("connectionstatechange")
+        def on_connection_state():
+            if session.on_state_change is not None:
+                session.on_state_change(peer.connectionState)
+
+        await peer.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type="offer"))
+        peer.addTrack(X11Track())
+        answer = await peer.createAnswer()
+        await peer.setLocalDescription(answer)
+        return peer.localDescription.sdp
+
+    async def close(self):
+        self._closed = True
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        if self.peer is not None:
+            with suppress(Exception):
+                await self.peer.close()
+            self.peer = None
+        if self._ffmpeg is not None:
+            proc = self._ffmpeg
+            self._ffmpeg = None
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(Exception):
+                    await proc.wait()
+
+
+class X11MJPEGStream:
+    """Fallback viewport streamer emitting crisp JPEG frames over SSH when WebRTC is unavailable."""
+
+    SOI = b"\xff\xd8"
+    EOI = b"\xff\xd9"
+
+    def __init__(self, env, width, height, *, fps=FALLBACK_FPS, on_frame=None):
+        self.env = dict(env)
+        self.width = max(320, int(width) - (int(width) % 2))
+        self.height = max(320, int(height) - (int(height) % 2))
+        self.fps = max(5, min(24, int(fps)))
+        self.on_frame = on_frame
+        self._proc = None
+        self._task = None
+        self._closed = False
+
+    async def start(self):
+        display = self.env["DISPLAY"]
+        self._proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-loglevel", "error",
+            "-f", "x11grab",
+            "-draw_mouse", "0",
+            "-framerate", str(self.fps),
+            "-video_size", f"{self.width}x{self.height}",
+            "-i", f"{display}+0,0",
+            "-c:v", "mjpeg",
+            "-q:v", "7",
+            "-f", "image2pipe",
+            "-",
+            env=self.env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self._task = asyncio.create_task(self._pump())
+
+    async def _pump(self):
+        buf = bytearray()
+        try:
+            while not self._closed and self._proc and self._proc.stdout:
+                chunk = await self._proc.stdout.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                # Extract the latest complete JPEG frame, dropping older queued frames to avoid lag.
+                last_frame = None
+                while True:
+                    start = buf.find(self.SOI)
+                    if start < 0:
+                        buf.clear()
+                        break
+                    if start > 0:
+                        del buf[:start]
+                    end = buf.find(self.EOI, 2)
+                    if end < 0:
+                        break
+                    last_frame = bytes(buf[: end + 2])
+                    del buf[: end + 2]
+                if last_frame and self.on_frame is not None:
+                    self.on_frame(base64.b64encode(last_frame).decode("ascii"), self.width, self.height)
+        except (asyncio.CancelledError, OSError):
+            pass
+
+    async def close(self):
+        self._closed = True
+        if self._task is not None:
+            self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(Exception):
+                    await proc.wait()

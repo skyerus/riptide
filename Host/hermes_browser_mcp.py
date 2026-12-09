@@ -22,7 +22,6 @@ from hermes_screen import BrowserWindow, ScreenError
 from mcp_stdio import MCPServer, ToolContent
 
 SERVER = "riptide_hermes_browser"
-HANDOFF = "Browser handoff complete"
 PURCHASE_CHOICE_PREFIX = "Approve purchase: "
 PURCHASE_APPROVAL_FIELDS = {
     "merchant", "items", "total_minor", "currency", "total_display",
@@ -331,7 +330,7 @@ def tool_definitions(schema, *, cua_available=False):
          "description": mcp_first
          + "Legacy pixel-capture fallback (only when cua-driver is unavailable). "
          "Use action=status before sign-in to check the Chrome route, action=capture before chrome_input, "
-         "and chrome_handoff for manual steps.",
+         "and pass the browser naturally in your reply (with present_ui_card kind='browser' when available) for manual steps.",
          "inputSchema": {"type": "object", "properties": {
              "action": {**properties["action"], "enum": ["status", "capture"]}, "mode": properties["mode"],
          }, "required": ["action"], "additionalProperties": False}},
@@ -339,7 +338,7 @@ def tool_definitions(schema, *, cua_available=False):
          "description": mcp_first
          + "Legacy pixel-input fallback (only when cua-driver is unavailable). "
          "Click, scroll, type or send a foreground key to the paired Chrome window after a fresh capture. "
-         "Use chrome_handoff for credentials, payment, verification or steps that require the user.",
+         "For credentials, payment, verification, or manual steps, leave Chrome on that page and tell the user in your reply.",
          "inputSchema": {"type": "object", "properties": input_properties, "required": ["action"],
                          "additionalProperties": False}},
     ]
@@ -368,7 +367,8 @@ def tool_definitions(schema, *, cua_available=False):
          "description": mcp_first
          + "Typed Chromium CDP browser actions via cua-driver (prepare, navigate, click, type, select, pointer, dialog). "
          "Always prefer semantic refs from cua_observe(target='browser') over pixel coordinates. "
-         "Use chrome_handoff for credentials, 2FA, payment, or manual steps.",
+         "For credentials, 2FA, CAPTCHA, or manual steps, leave Chrome on that page and pass the browser to the user in your reply "
+         "(using present_ui_card with kind='browser' when available) rather than waiting.",
          "inputSchema": {"type": "object", "properties": {
              "action": {"type": "string", "enum": sorted(CUA_BROWSER_ACTIONS)},
              "pid": {"type": "integer"},
@@ -431,14 +431,6 @@ def tool_definitions(schema, *, cua_available=False):
              "app_name": {"type": "string"},
              "session": {"type": "string"},
          }, "required": ["action"], "additionalProperties": False}},
-        {"name": "chrome_handoff",
-         "description": "Pause while the user completes a manual step in the same Chrome window. "
-         "Riptide shows the browser controls and resumes after handback.",
-         "inputSchema": {"type": "object", "properties": {"reason": {
-             "type": "string", "maxLength": 120,
-             "description": "Name the site and describe only what the user needs to do inside Chrome.",
-         }},
-                         "required": ["reason"], "additionalProperties": False}},
         {"name": "request_purchase_approval",
          "description": (
              "Register an exact-order AP2 Cart Mandate in Agent Signet for the latest observed checkout "
@@ -500,53 +492,6 @@ def tool_definitions(schema, *, cua_available=False):
          }, "required": ["mandate_id"], "additionalProperties": False}},
     ]
     return cua_tools if cua_available else [*legacy_tools, *cua_tools]
-
-
-def ask_handoff_via_socket(socket_path, token, message, *, timeout=HANDOFF_BRIDGE_TIMEOUT):
-    payload = json.dumps({"token": token, "reason": message}, ensure_ascii=True).encode("utf-8") + b"\n"
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(timeout)
-            conn.connect(socket_path)
-            conn.sendall(payload)
-            try:
-                conn.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-            chunks = []
-            received = 0
-            while received < 4096:
-                chunk = conn.recv(4096 - received)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                received += len(chunk)
-                if b"\n" in chunk:
-                    break
-        line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-        if not line:
-            return False
-        reply = json.loads(line)
-        return isinstance(reply, dict) and reply.get("accepted") is True
-    except (OSError, ValueError):
-        return False
-
-
-def ask_handoff(elicit, message):
-    # Prefer the explicit Riptide handoff socket when injected (e.g. Antigravity ACP 1.5.26+,
-    # which advertises MCP elicitation capabilities during initialize but rejects elicitation/create
-    # in headless ACP mode).
-    sock_path = os.environ.get(HANDOFF_SOCKET_ENV, "").strip()
-    token = os.environ.get(HANDOFF_TOKEN_ENV, "").strip()
-    if sock_path and token:
-        return ask_handoff_via_socket(sock_path, token, message)
-    if elicit is not None:
-        reply = elicit({"mode": "form", "message": message,
-                       "requestedSchema": {"type": "object", "properties": {
-                           "browser": {"type": "string", "enum": [HANDOFF]},
-                       }}}) or {}
-        return reply.get("action") == "accept" and reply.get("content") == {"browser": HANDOFF}
-    return False
 
 
 def ask_purchase_approval_via_socket(socket_path, token, mandate_id, summary, *, timeout=PURCHASE_APPROVAL_BRIDGE_TIMEOUT):
@@ -1067,34 +1012,6 @@ class Chrome:
         if not isinstance(args, dict):
             return {"error": "Invalid Chrome tool arguments."}
         epoch = self.epoch()
-        if name == "chrome_handoff":
-            reason = args.get("reason")
-            if set(args) != {"reason"} or not isinstance(reason, str) or len(reason) > 120 or not reason.strip():
-                return {"error": "Provide a short description of the manual step."}
-            self.captured = None
-            display, _, pid = self.window(epoch, open_or_activate=True)
-            with keep_desktop_active(self.desktop):
-                accepted = ask_handoff(elicit, reason.strip())
-            if not accepted:
-                return {"status": "cancelled"}
-            returned_epoch = self.epoch()
-            if returned_epoch <= epoch:
-                return {"error": "Chrome was not handed back. Ask the user to take over and tap Hand back."}
-            try:
-                returned_display, _, returned_pid = self.window(
-                    returned_epoch, open_or_activate=False, start_if_needed=False)
-            except HumanControl:
-                raise
-            except ScreenError:
-                return {"error": "Control was returned, but the original Chrome window is unavailable. "
-                        "Do not assume one-time content or copied credentials survived.",
-                        "code": "browser_unavailable"}
-            if (returned_display, returned_pid) != (display, pid):
-                return {"error": "Chrome restarted during handoff. One-time content and clipboard data may be lost.",
-                        "code": "browser_restarted"}
-            self.desktop.touch_activity()
-            return {"status": "handed_back"}
-
         if name == "request_purchase_approval":
             return self._perform_purchase_approval(args, epoch, elicit, turn=turn)
 

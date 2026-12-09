@@ -31,7 +31,7 @@ SERVER = "riptide_ui"
 PRESENT_UI_CARD = "present_ui_card"
 PRESENT_DEMO = "present_demo"
 
-KINDS = ("approval", "review", "choice", "input", "info")
+KINDS = ("approval", "review", "choice", "input", "info", "browser")
 DEMO_ITEM_KINDS = ("html", "video", "svg")
 ACTION_STYLES = ("primary", "secondary", "destructive")
 ALLOWED_ARG_KEYS = frozenset({
@@ -40,6 +40,7 @@ ALLOWED_ARG_KEYS = frozenset({
     "subtitle",
     "badge",
     "body",
+    "url",
     "metadata",
     "media",
     "editable_text",
@@ -126,6 +127,9 @@ DEFAULT_ACTIONS = {
     ),
     "choice": (),
     "info": (),
+    "browser": (
+        {"id": "open_browser", "label": "Open Browser", "style": "primary"},
+    ),
 }
 
 TOOLS = [
@@ -133,9 +137,9 @@ TOOLS = [
         "name": PRESENT_UI_CARD,
         "description": (
             "Build a validated, non-blocking interactive Riptide UI card block for the current chat. "
-            "Use this whenever the user should approve, review, edit, choose, or submit structured input "
-            "with native iOS buttons instead of replying with raw text. Include the returned `card_block` "
-            "verbatim in your reply."
+            "Use this whenever the user should approve, review, edit, choose, submit structured input, "
+            "or take over the live VPS browser (`kind: 'browser'`) with native iOS controls instead of "
+            "blocking the turn. Include the returned `card_block` verbatim in your reply."
         ),
         "inputSchema": {
             "type": "object",
@@ -168,6 +172,11 @@ TOOLS = [
                     "type": "string",
                     "maxLength": MAX_BODY_LEN,
                     "description": "Optional markdown or plain preview text.",
+                },
+                "url": {
+                    "type": "string",
+                    "maxLength": MAX_URL_LEN,
+                    "description": "Optional http:// or https:// URL currently open in the VPS browser (for kind='browser').",
                 },
                 "metadata": {
                     "type": "array",
@@ -508,6 +517,8 @@ def build_card_payload(arguments):
         raise ValueError("`badge` must be a string.")
     if "body" in arguments and arguments["body"] is not None and not isinstance(arguments["body"], str):
         raise ValueError("`body` must be a string.")
+    if "url" in arguments and arguments["url"] is not None and not isinstance(arguments["url"], str):
+        raise ValueError("`url` must be a string.")
 
     card = {
         "card_id": card_id,
@@ -523,6 +534,12 @@ def build_card_payload(arguments):
     body = _clean_multiline(arguments.get("body"), MAX_BODY_LEN)
     if body:
         card["body"] = body
+    raw_url = arguments.get("url")
+    if isinstance(raw_url, str) and raw_url.strip():
+        clean_url = sanitize_web_url(raw_url)
+        if clean_url is None:
+            raise ValueError("`url` must be a valid http:// or https:// URL.")
+        card["url"] = clean_url
 
     metadata = _parse_metadata(arguments.get("metadata"))
     if metadata:

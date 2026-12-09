@@ -1024,8 +1024,32 @@ if __name__ == "__main__":
         except (OSError, ValueError):
             print(json.dumps({"event": "error", "message": "The shared Chrome policy is invalid."}))
             sys.exit(1)
-        adapter = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hermes_screen.py")
-        os.execv(sys.executable, [sys.executable, adapter, hermes, str(shared.home if shared else paired_home)])
+        root = Path(__file__).resolve().parent
+        adapter = str(root / "hermes_screen.py")
+        target_home = str(shared.home if shared else paired_home)
+        screen_python = sys.executable
+        screen_env = os.environ.copy()
+        if args.hermes_browser_mcp:
+            import subprocess
+            candidate_python = Path(args.hermes_browser_mcp[0])
+            if candidate_python.is_absolute() and os.access(candidate_python, os.X_OK):
+                try:
+                    probe = subprocess.run(
+                        [str(candidate_python), "-IB", "-c",
+                         "from importlib.util import find_spec; raise SystemExit(not (find_spec('websockets') and find_spec('aiortc') and find_spec('av')))"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    )
+                    if probe.returncode == 0:
+                        screen_python = str(candidate_python)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        openssl_cnf = root / "antigravity-call-openssl.cnf"
+        if openssl_cnf.is_file():
+            screen_env["OPENSSL_CONF"] = str(openssl_cnf)
+        os.execve(screen_python, [screen_python, "-B", adapter, hermes, target_home], screen_env)
     if requested == "riptide-terminal":
         if not os.path.isabs(args.workspace) or not os.path.isdir(args.workspace):
             parser.error("An existing absolute workspace is required.")

@@ -19,7 +19,7 @@ from ssh_pairing_files import Edit, key_command, lock_keys, read_owned, require
 
 
 HOST = Path(__file__).resolve().parent
-PAYLOAD = ("ssh_acp.py", "ssh_acp_mux.py", "riptide_acp_daemon.py", "riptide_terminal.py", "hermes_screen.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
+PAYLOAD = ("ssh_acp.py", "ssh_acp_mux.py", "riptide_acp_daemon.py", "riptide_terminal.py", "hermes_screen.py", "hermes_browser_webrtc.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
            "antigravity_call.py", "antigravity_call_media.py", "antigravity_handoff.py", "agent_usage.py", "purchase_approval.py",
            "attention_relay.py", "hermes_attention.py", "hermes_reply_feed.py", "hermes_pairing.py", "hermes_ssh_talk.py",
            "agent_pairing_mcp.py", "agent_profile.py", "riptide_demo_media.py", "riptide_ui_mcp.py", "mcp_stdio.py", "mcp_http_bridge.py", "riptide_bridge_server.py",
@@ -113,7 +113,7 @@ def verify(argv, verify_talk=False):
         require(result.returncode == 0, "The staged Chrome connector could not start.")
         tools = json.loads(result.stdout).get("result", {}).get("tools", [])
         tool_names = {tool.get("name") for tool in tools}
-        require({"chrome_handoff", "cua_observe", "cua_browser", "cua_desktop"} <= tool_names,
+        require({"cua_observe", "cua_browser", "cua_desktop"} <= tool_names,
                 "The staged Chrome connector is missing required tools.")
     if "--pairing-config" in argv:
         prefix = argv[:argv.index("--")]

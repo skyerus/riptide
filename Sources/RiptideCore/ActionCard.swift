@@ -7,6 +7,7 @@ public enum ActionCardKind: String, Codable, Equatable, Hashable, Sendable {
     case choice
     case input
     case info
+    case browser
 
     public var defaultActions: [ActionCardAction] {
         switch self {
@@ -26,6 +27,10 @@ public enum ActionCardKind: String, Codable, Equatable, Hashable, Sendable {
             [
                 ActionCardAction(id: "submit", label: "Submit", style: .primary, collectsInput: true),
                 ActionCardAction(id: "cancel", label: "Cancel", style: .secondary),
+            ]
+        case .browser:
+            [
+                ActionCardAction(id: "open_browser", label: "Open Browser", style: .primary),
             ]
         case .choice, .info:
             []
@@ -109,8 +114,18 @@ public struct ActionCard: Equatable, Hashable, Identifiable, Sendable {
     public let body: String?
     public let metadata: [ActionCardMetadataItem]
     public let media: [ActionCardMediaItem]
+    public let url: URL?
     public let editableText: ActionCardEditableText?
     public let actions: [ActionCardAction]
+
+    public var browserURL: URL? {
+        url ?? media.compactMap(\.url).first
+    }
+
+    public var browserDisplayHost: String? {
+        guard let host = browserURL?.host, !host.isEmpty else { return nil }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
 
     public static let maxMetadataItems = 6
     public static let maxMediaItems = 4
@@ -125,6 +140,7 @@ public struct ActionCard: Equatable, Hashable, Identifiable, Sendable {
         body: String? = nil,
         metadata: [ActionCardMetadataItem] = [],
         media: [ActionCardMediaItem] = [],
+        url: URL? = nil,
         editableText: ActionCardEditableText? = nil,
         actions: [ActionCardAction]? = nil
     ) {
@@ -136,6 +152,7 @@ public struct ActionCard: Equatable, Hashable, Identifiable, Sendable {
         self.body = body
         self.metadata = metadata
         self.media = media
+        self.url = url
         self.editableText = editableText
         self.actions = actions ?? kind.defaultActions
     }
@@ -220,6 +237,19 @@ public struct ActionCard: Equatable, Hashable, Identifiable, Sendable {
             }
         }
 
+        // Optional top-level URL (used for kind: "browser" cards)
+        let rawTopURL = root["url"] ?? root["browser_url"] ?? root["browserUrl"]
+        let parsedURL: URL?
+        if let rawTopURL, !(rawTopURL is NSNull) {
+            guard let urlString = rawTopURL as? String,
+                  let valid = Self.validWebURL(urlString) else {
+                return nil
+            }
+            parsedURL = valid
+        } else {
+            parsedURL = nil
+        }
+
         // Editable text (optional)
         var parsedEditable: ActionCardEditableText?
         let rawEditableAny = root["editable_text"] ?? root["editableText"]
@@ -291,6 +321,7 @@ public struct ActionCard: Equatable, Hashable, Identifiable, Sendable {
         self.body = body
         self.metadata = parsedMetadata
         self.media = parsedMedia
+        self.url = parsedURL
         self.editableText = parsedEditable
         self.actions = parsedActions
     }

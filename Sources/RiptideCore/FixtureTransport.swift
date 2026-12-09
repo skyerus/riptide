@@ -35,6 +35,7 @@ public actor FixtureTransport: ACPTransport {
     private let multiUserDemo: Bool
     private let actionCardDemo: Bool
     private let nativeDemoShowcase: Bool
+    private let browserDemo: Bool
     private let localSender: String?
     private let purchaseScreenshotBase64: String?
     private let reportsContextOnLoad: Bool
@@ -75,6 +76,7 @@ public actor FixtureTransport: ACPTransport {
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
                 multiUserDemo: Bool = false, actionCardDemo: Bool = false, nativeDemoShowcase: Bool = false,
+                browserDemo: Bool = false,
                 localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
@@ -92,6 +94,7 @@ public actor FixtureTransport: ACPTransport {
         self.multiUserDemo = multiUserDemo
         self.actionCardDemo = actionCardDemo
         self.nativeDemoShowcase = nativeDemoShowcase
+        self.browserDemo = browserDemo
         self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.timeoutOnSteer = timeoutOnSteer
@@ -103,7 +106,9 @@ public actor FixtureTransport: ACPTransport {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             let initialUpdates: [JSON]
-            if nativeDemoShowcase {
+            if browserDemo {
+                initialUpdates = Self.browserDemoWelcomeUpdates
+            } else if nativeDemoShowcase {
                 initialUpdates = Self.nativeDemoWelcomeUpdates
             } else if actionCardDemo {
                 initialUpdates = Self.actionCardWelcomeUpdates
@@ -1044,6 +1049,41 @@ public actor FixtureTransport: ACPTransport {
             "size": .integer(session.model == "atlas-mini" ? 64_000 : 128_000)
         ], in: session.id)
     }
+
+    private static let browserDemoWelcomeUpdates: [JSON] = [
+        chunk("user_message_chunk", id: "browser-demo-u1", text: "Check the failed deploy webhook on GitHub and re-enable it."),
+        [
+            "sessionUpdate": "tool_call",
+            "toolCallId": "browser-demo-tc-1",
+            "title": "cua_browser · navigate https://github.com/login",
+            "kind": "cua_browser",
+            "status": "completed",
+        ],
+        chunk(
+            "agent_message_chunk",
+            id: "browser-demo-a1",
+            text: """
+            GitHub is asking for a fresh sign-in on the VPS browser before I can open the repository webhooks. Sign in below, then tap **Done** or reply here and I’ll continue.
+
+            ```action-card
+            {
+              "card_id": "browser_github_login",
+              "kind": "browser",
+              "title": "Sign in to GitHub",
+              "subtitle": "Complete sign-in and 2FA so Hermes can check your webhooks",
+              "url": "https://github.com/login",
+              "actions": [
+                {
+                  "id": "open_browser",
+                  "label": "Open Browser",
+                  "style": "primary"
+                }
+              ]
+            }
+            ```
+            """
+        ),
+    ]
 
     private static func chunk(_ kind: String, id: String, text: String, progress: Bool = false) -> JSON {
         var update: [String: JSON] = ["sessionUpdate": .string(kind), "messageId": .string(id),

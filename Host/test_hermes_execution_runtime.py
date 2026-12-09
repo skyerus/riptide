@@ -681,7 +681,7 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
     def test_execution_scope_forwards_paired_browser_mcp_and_handoff_bridge(self):
         import os
         import stat
-        from hermes_browser_mcp import ask_handoff_via_socket
+        from hermes_browser_mcp import ask_purchase_approval_via_socket
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -731,13 +731,13 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(env_map["SIGNET_BROWSER_SCOPE"], str(profile))
             self.assertEqual(env_map["SIGNET_TOKEN_FILE"], str(profile / "signet.token"))
 
-            # Verify handoff socket bridge calls agent.clarify_callback with exact Riptide form
+            # Verify purchase approval socket bridge calls agent.clarify_callback with exact Riptide form
             clarify_calls = []
             touched = []
 
             def fake_clarify(questions):
                 clarify_calls.append(questions)
-                return {"outcome": "submitted", "answers": {"q0": "Browser handoff complete"}}
+                return {"outcome": "submitted", "answers": {"q0": "Approve purchase: pm_test123456"}}
 
             agent = SimpleNamespace(clarify_callback=fake_clarify)
             with runtime_turn._browser_handoff_bridge(agent, servers, touched.append) as active:
@@ -746,16 +746,16 @@ class RuntimeSelectionTests(unittest.IsolatedAsyncioTestCase):
                 tok = b_env["RIPTIDE_HANDOFF_TOKEN"]
                 self.assertEqual(stat.S_IMODE(os.stat(sock_path).st_mode), 0o600)
                 # Wrong token is rejected without calling clarify
-                self.assertFalse(ask_handoff_via_socket(sock_path, "wrong-token", "Sign in to Google."))
+                self.assertFalse(ask_purchase_approval_via_socket(sock_path, "wrong-token", "pm_test123456", "Approve $10"))
                 self.assertEqual(clarify_calls, [])
                 # Valid token bridges to clarify and returns True
-                self.assertTrue(ask_handoff_via_socket(sock_path, tok, "Sign in to Google."))
+                self.assertTrue(ask_purchase_approval_via_socket(sock_path, tok, "pm_test123456", "Approve $10"))
                 self.assertEqual(len(clarify_calls), 1)
-                self.assertEqual(clarify_calls[0][0]["question"], "Sign in to Google.")
-                self.assertEqual(clarify_calls[0][0]["choices"], ["Browser handoff complete"])
+                self.assertEqual(clarify_calls[0][0]["question"], "Approve $10")
+                self.assertEqual(clarify_calls[0][0]["choices"], ["Approve purchase: pm_test123456"])
                 self.assertEqual(touched, [
-                    "antigravity acp: waiting for browser handoff",
-                    "antigravity acp: browser handoff resolved",
+                    "antigravity acp: waiting for purchase approval",
+                    "antigravity acp: purchase approval resolved",
                 ])
             # Socket directory is cleaned up after context exit
             self.assertFalse(Path(sock_path).exists())
@@ -829,7 +829,7 @@ def send(**fields):
 def ask_handoff(sock_path, token, reason):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(sock_path)
-    s.sendall((json.dumps({"token": token, "reason": reason}) + "\\n").encode())
+    s.sendall((json.dumps({"token": token, "kind": "purchase_approval", "mandate_id": "pm_test123456", "summary": reason}) + "\\n").encode())
     data = s.recv(4096).decode().strip()
     s.close()
     return json.loads(data).get("accepted", False)
@@ -933,7 +933,7 @@ while True:
 
                 def clarify(questions):
                     handoff_reasons.append(questions[0]["question"])
-                    return {"outcome": "submitted", "answers": {"q0": "Browser handoff complete"}}
+                    return {"outcome": "submitted", "answers": {"q0": "Approve purchase: pm_test123456"}}
 
                 agent = SimpleNamespace(
                     _fire_stream_delta=deltas.append,

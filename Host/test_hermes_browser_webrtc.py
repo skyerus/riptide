@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Unit tests for Host/hermes_browser_webrtc.py and native browser screen helpers."""
+
+import unittest
+from unittest.mock import patch
+
+from hermes_browser_webrtc import (
+    StealthChromeController,
+    mobile_framebuffer_size,
+    sanitize_navigation_url,
+)
+from hermes_screen import BrowserWindow
+from riptide_ui_mcp import build_card_payload
+
+
+class BrowserWebRTCHelperTests(unittest.TestCase):
+    def test_sanitize_navigation_url_handles_urls_domains_and_queries(self):
+        self.assertEqual(sanitize_navigation_url("https://github.com/settings"), "https://github.com/settings")
+        self.assertEqual(sanitize_navigation_url("github.com/pulls"), "https://github.com/pulls")
+        self.assertEqual(sanitize_navigation_url("localhost:3000"), "http://localhost:3000")
+        self.assertEqual(
+            sanitize_navigation_url("weather in london"),
+            "https://www.google.com/search?q=weather+in+london",
+        )
+        self.assertIsNone(sanitize_navigation_url("   "))
+        self.assertIsNone(sanitize_navigation_url("https://evil.com/\nfoo"))
+
+    def test_mobile_framebuffer_size_produces_even_portrait_dimensions(self):
+        w, h = mobile_framebuffer_size(393, 740, minimum_width=512)
+        self.assertEqual(w % 2, 0)
+        self.assertEqual(h % 2, 0)
+        self.assertGreaterEqual(w, 512)
+        self.assertGreater(h, w)
+        self.assertAlmostEqual(h / w, 740 / 393, delta=0.05)
+
+    def test_browser_window_enter_and_restore_mobile_fullscreen(self):
+        window = BrowserWindow({}, "/tmp/none")
+        window.env = {"DISPLAY": ":20", "XAUTHORITY": "/tmp/xauth"}
+        with patch.object(window, "active_browser", return_value=(0x2A, 'WM_CLASS = "google-chrome"')), \
+             patch.object(window, "set_state", return_value=True) as set_state:
+            self.assertTrue(window.enter_mobile_fullscreen())
+            set_state.assert_called_once_with(0x2A, ("_NET_WM_STATE_FULLSCREEN",), enable=True)
+            self.assertEqual(window.window, 0x2A)
+            window.restore()
+            self.assertEqual(set_state.call_count, 2)
+            self.assertEqual(set_state.call_args.args, (0x2A, ("_NET_WM_STATE_FULLSCREEN",)))
+            self.assertEqual(set_state.call_args.kwargs, {"enable": False})
+            self.assertIsNone(window.window)
+
+    def test_stealth_controller_parses_cua_browser_state_and_focused_input(self):
+        controller = StealthChromeController({"DISPLAY": ":20", "XAUTHORITY": "/tmp/xauth"}, None)
+
+        class FakeCua:
+            def call_tool(self, name, args, env=None):
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": (
+                            '{"url": "https://accounts.google.com/signin", "title": "Sign in - Google Accounts", '
+                            '"can_go_back": true, "can_go_forward": false, '
+                            '"tabs": [{"tab_id": "t1", "title": "Sign in", "url": "https://accounts.google.com/signin", "active": true}, '
+                            '{"tab_id": "t2", "title": "GitHub", "url": "https://github.com", "active": false}], '
+                            '"focused_element": {"tag": "input", "type": "password", "placeholder": "Enter your password"}}'
+                        ),
+                    }]
+                }
+
+        controller._cua = FakeCua()
+        controller._cua_checked = True
+        state = controller.query_page_state()
+        self.assertEqual(state["url"], "https://accounts.google.com/signin")
+        self.assertEqual(state["title"], "Sign in - Google Accounts")
+        self.assertEqual(len(state["tabs"]), 2)
+        self.assertEqual(state["focused_input"]["kind"], "password")
+        self.assertEqual(state["focused_input"]["label"], "Enter your password")
+
+    def test_riptide_ui_mcp_builds_browser_action_card(self):
+        result = build_card_payload({
+            "kind": "browser",
+            "title": "Sign in to GitHub",
+            "subtitle": "Complete 2FA so Hermes can continue",
+            "url": "https://github.com/login",
+        })
+        self.assertIn("```action-card", result["card_block"])
+        self.assertIn('"kind": "browser"', result["card_block"])
+        self.assertIn('"url": "https://github.com/login"', result["card_block"])
+        self.assertIn('"id": "open_browser"', result["card_block"])
+
+
+if __name__ == "__main__":
+    unittest.main()
