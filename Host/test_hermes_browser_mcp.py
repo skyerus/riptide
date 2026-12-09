@@ -581,3 +581,21 @@ class ChromeComputerUseTests(unittest.TestCase):
         # Discovery-mode target='browser' (no target_id/tab_id) strips include_screenshot
         chrome.call("cua_observe", {"target": "browser", "include_screenshot": True}, None)
         self.assertEqual(cua.call_tool.call_args_list[3].args, ("get_browser_state", {"pid": 123, "window_id": 33}))
+
+    def test_cua_observe_desktop_targets_succeed_even_when_chrome_is_not_frontmost(self):
+        from hermes_screen import ScreenError
+
+        cua = Mock()
+        cua.call_tool.return_value = {"windows": [{"window_id": 12582923, "title": "Open Files"}]}
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-windows-1"
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(side_effect=ScreenError("Chrome is no longer in front. Capture it again before sending input."))
+        chrome._last_desktop_env = {"DISPLAY": ":22"}
+
+        res = chrome.call("cua_observe", {"target": "windows"}, None)
+        self.assertEqual(res["windows"][0]["title"], "Open Files")
+        cua.call_tool.assert_called_once_with("list_windows", {}, env={"DISPLAY": ":22"})
