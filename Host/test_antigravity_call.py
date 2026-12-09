@@ -15,7 +15,10 @@ import unittest
 from unittest.mock import patch
 
 from antigravity_call import ACCOUNT, AGENT, PREVIEW_AGENT, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall, write_agent, write_preview_agent
-from antigravity_call_media import SILENCE_FRAME, SPEAKER_FRAME_BYTES, SPEAKER_MAX_BUFFERED_FRAMES, SpeakerFrameBuffer, pump_speaker
+from antigravity_call_media import (
+    SILENCE_FRAME, SPEAKER_FRAME_BYTES, SPEAKER_MAX_BUFFERED_FRAMES,
+    SpeakerFrameBuffer, append_media_diag, pcm_peak, pump_speaker, summarize_sdp,
+)
 from antigravity_dictation import DictationTerminal
 from antigravity_handoff import (
     SESSION_CONFIG_ID, SessionBinding, fingerprint, parse_session_binding, plan_handoff, stage_call_home,
@@ -314,6 +317,37 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
             drained.append(frame)
         self.assertLessEqual(len(drained), SPEAKER_MAX_BUFFERED_FRAMES)
         self.assertEqual(drained[-2:], [speech_a, speech_b])
+        self.assertEqual(buffer.dropped, 252 - SPEAKER_MAX_BUFFERED_FRAMES)
+
+    def test_summarize_sdp_and_media_diag_avoid_ips_and_bound_log_size(self):
+        sample_sdp = (
+            "v=0\r\n"
+            "m=audio 40000 UDP/TLS/RTP/SAVPF 111 0\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n"
+            "a=fmtp:111 minptime=10;useinbandfec=1\r\n"
+            "a=candidate:1 1 udp 2130706431 192.168.1.42 40000 typ host\r\n"
+            "a=candidate:2 1 udp 1694498815 203.0.113.5 40001 typ srflx\r\n"
+            "m=application 40000 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+            "a=rtpmap:99 ignored/90000\r\n"
+        )
+        summary = summarize_sdp(sample_sdp)
+        self.assertEqual(summary["audio_codecs"], ["rtpmap:111 opus/48000/2", "fmtp:111 minptime=10;useinbandfec=1"])
+        self.assertEqual(summary["candidates"], {"host": 1, "srflx": 1})
+        self.assertNotIn("192.168.1.42", json.dumps(summary))
+        self.assertEqual(pcm_peak(struct.pack("<4h", 0, -1200, 450, 300)), 1200)
+
+        with tempfile.TemporaryDirectory() as temp:
+            log_dir = Path(temp) / "diag"
+            log_dir.mkdir(mode=0o700)
+            log_path = log_dir / "call-media.log"
+            append_media_diag("test_event", log_path=log_path, mic_frames=12)
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            entry = json.loads(lines[0])
+            self.assertEqual(entry["event"], "test_event")
+            self.assertEqual(entry["mic_frames"], 12)
+            # Missing directory is skipped silently.
+            append_media_diag("ignored", log_path=Path(temp) / "missing" / "call.log")
 
     async def test_wait_for_voice_input_retries_start_key_until_microphone_attaches(self):
         media = CallMedia(Path("/tmp"), os.getuid(), os.getgid())
