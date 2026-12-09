@@ -85,7 +85,11 @@ struct CodexLiveScreen: View {
                         return { submission in
                             let prompt = submission.formattedPrompt()
                             if active || activeSession.working {
-                                activeSession.enqueue(prompt)
+                                if workspace.alwaysSteer, let activeTurnID = activeSession.activeTurnID, !activeSession.queuesDuringTurn {
+                                    Task { _ = await activeSession.send(prompt, expectedSteeringTurnID: activeTurnID) }
+                                } else {
+                                    activeSession.enqueue(prompt)
+                                }
                             } else {
                                 Task { _ = await activeSession.send(prompt) }
                             }
@@ -310,7 +314,9 @@ struct CodexLiveScreen: View {
 
     private func composer(_ session: CodexWorkspaceSession) -> some View {
         let canSubmit = session.canManageWorkflow
-        let delivery = followUpPreference.delivery(activeTurnID: session.activeTurnID, queueOnly: session.queuesDuringTurn)
+        let delivery = followUpPreference.delivery(activeTurnID: session.activeTurnID,
+                                                   queueOnly: session.queuesDuringTurn,
+                                                   alwaysSteer: workspace.alwaysSteer)
         let submission = delivery.primary.submission
         return ChatComposer(
             prompt: submission == .queue ? "Queue a follow-up" : session.working ? "Follow up" : "Message Codex",
@@ -409,6 +415,8 @@ struct CodexLiveScreen: View {
         if case .queue = delivery {
             session.enqueue(message.text, attachments: message.attachments, tools: message.tools)
             message.clear()
+        } else if case .steerUnavailable = delivery {
+            session.reportSteeringUnavailable("This turn can’t be steered right now.")
         } else {
             Task {
                 guard let delivery = await session.send(message.text, attachments: message.attachments, tools: message.tools,

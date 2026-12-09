@@ -659,6 +659,107 @@ final class WorkspaceUXUITests: XCTestCase {
     }
 
     @MainActor
+    func testAlwaysSteerSettingDisablesQueueAndSteersFollowUps() throws {
+        let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_ALWAYS_STEER_CAPTURE_DIR"]
+        if let captureDir {
+            try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        }
+        func saveCapture(_ name: String, app: XCUIApplication) {
+            capture(app, as: name)
+            if let captureDir {
+                let path = (captureDir as NSString).appendingPathComponent(name)
+                try? app.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: path))
+            }
+        }
+
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_DICTATION_FIXTURE"] = "1"
+        continueAfterFailure = false
+        app.terminate()
+        app.launch()
+        if !app.buttons["sidebar-settings"].waitForExistence(timeout: 4) {
+            app.terminate()
+            app.launch()
+        }
+
+        // 1. Open Settings tab and enable "Always steer".
+        let settingsTab = app.buttons["sidebar-settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 8), app.debugDescription)
+        settingsTab.tap()
+
+        let toggle = app.switches["settings-always-steer"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(toggle.value as? String, "0")
+        let switchControl = toggle.switches.firstMatch.exists ? toggle.switches.firstMatch : toggle
+        switchControl.tap()
+        let turnedOn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: toggle)
+        XCTAssertEqual(XCTWaiter.wait(for: [turnedOn], timeout: 5), .completed, app.debugDescription)
+        saveCapture("01-settings-always-steer-on.png", app: app)
+
+        // 2. Open Hermes main chat and start an active reply.
+        openMainChat(in: app, agent: "hermes")
+        let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+        editor.tap()
+        editor.typeText("Show an approval")
+        let send = app.buttons["send-message"]
+        send.tap()
+        let deny = app.buttons["approval-reject_once"]
+        XCTAssertTrue(deny.waitForExistence(timeout: 8), app.debugDescription)
+
+        // 3. Type a follow-up: Send button is Steer, and long-pressing Send steers directly without offering Queue.
+        editor.tap()
+        editor.typeText("Steer directly without queuing")
+        XCTAssertTrue(send.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(send.label, "Steer")
+        saveCapture("02-chat-composer-always-steer.png", app: app)
+        send.press(forDuration: 1.0)
+        XCTAssertFalse(app.buttons["queue-follow-up"].waitForExistence(timeout: 1.5))
+        let transcript = app.scrollViews["chat-transcript"]
+        let steeredMessage = transcript.staticTexts["Steer directly without queuing"]
+        XCTAssertTrue(steeredMessage.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(app.buttons["queued-messages"].exists)
+        XCTAssertFalse(app.buttons["floating-queued-badge"].exists)
+        saveCapture("03-chat-steered-no-queue.png", app: app)
+
+        // 4. Dictation send also steers directly and never offers Queue when Always steer is on.
+        app.buttons["dictation-start"].tap()
+        let dictationSend = app.buttons["dictation-send"]
+        XCTAssertTrue(dictationSend.waitForExistence(timeout: 5), app.debugDescription)
+        dictationSend.press(forDuration: 1.0)
+        XCTAssertFalse(app.buttons["queue-follow-up"].waitForExistence(timeout: 1.5))
+        let dictatedSteer = transcript.staticTexts["Add a quick summary of the open items."]
+        XCTAssertTrue(dictatedSteer.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.buttons["queued-messages"].exists)
+        XCTAssertFalse(app.buttons["floating-queued-badge"].exists)
+
+        // 5. Turn Always steer back OFF and verify Queue option returns.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 8), app.debugDescription)
+        settingsTab.tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 8), app.debugDescription)
+        let toggleOffControl = toggle.switches.firstMatch.exists ? toggle.switches.firstMatch : toggle
+        toggleOffControl.tap()
+        let turnedOff = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "0"), object: toggle)
+        XCTAssertEqual(XCTWaiter.wait(for: [turnedOff], timeout: 5), .completed, app.debugDescription)
+
+        openMainChat(in: app, agent: "hermes")
+        XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+        editor.tap()
+        editor.typeText("Queued after turning off Always steer")
+        send.press(forDuration: 1.0)
+        let queueOption = app.buttons["queue-follow-up"]
+        XCTAssertTrue(queueOption.waitForExistence(timeout: 5), app.debugDescription)
+        queueOption.tap()
+        let queuedBadge = app.buttons["Open queue, 1 message"]
+        XCTAssertTrue(queuedBadge.waitForExistence(timeout: 5), app.debugDescription)
+        deny.tap()
+        XCTAssertTrue(transcript.staticTexts["Queued after turning off Always steer"].waitForExistence(timeout: 8), app.debugDescription)
+    }
+
+    @MainActor
     func testHermesReplaysLegacyCompactionAndShowsLiveStatus() {
         continueAfterFailure = false
         let app = XCUIApplication()

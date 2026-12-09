@@ -682,7 +682,8 @@ public actor ACPClient {
         try await steerOutcome(text, sessionID: sessionID, observedAdmissionID: observedAdmissionID) == .accepted
     }
 
-    func steerOutcome(_ text: String, sessionID: String, observedAdmissionID: String?) async throws -> SteerOutcome {
+    func steerOutcome(_ text: String, sessionID: String, observedAdmissionID: String?,
+                      allowQueueHint: Bool = true) async throws -> SteerOutcome {
         guard loadedSessions.contains(sessionID), observedAdmissionID != nil || activePrompts.contains(sessionID) else { return .idle }
         var params: [String: JSON] = ["sessionId": .string(sessionID), "text": .string(text)]
         params["admissionId"] = observedAdmissionID.map(JSON.string)
@@ -690,7 +691,10 @@ public actor ACPClient {
         do {
             result = try await call("_riptide/session/steer", .object(params))
         } catch ACPError.methodUnavailable {
-            throw ACPError.rejected("This host can’t steer an active reply. Hold Send to queue the message instead.")
+            let message = allowQueueHint
+                ? "This host can’t steer an active reply. Hold Send to queue the message instead."
+                : "This host can’t steer an active reply."
+            throw ACPError.rejected(message)
         }
         switch result["status"]?.string {
         case "steered": return .accepted
