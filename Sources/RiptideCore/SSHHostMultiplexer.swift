@@ -614,18 +614,86 @@ public actor SSHHostMultiplexer {
         let hostKey = self.hostKey
 
         // Fast path: if this pinned SSH host previously advertised a `wss://` mux URL,
-        // connect over TLS 1.3 + WebSocket first (~60–120 ms vs ~1.3 s SSH) and fall back
-        // to SSH automatically on any error or timeout.
+        // dial WSS first (~60–120 ms vs ~1.3 s SSH). If WSS hasn't completed its `hello`
+        // within 1.0 s (e.g. half-open cellular/Wi-Fi transition), speculatively race SSH
+        // in parallel instead of burning a full 3.5 s serial timeout before starting SSH.
         if let wsURL = wsMuxStore?.url(for: hostKey),
            let wsTransport = factory.makeWebSocketMuxTransport(for: wsURL) {
-            if let wsHandshake = try? await performHelloHandshake(
-                transport: wsTransport,
-                timeout: .milliseconds(3500),
-                viaWebSocket: true
-            ) {
-                return wsHandshake
+            let sshDelay: Duration = .milliseconds(1000)
+            enum DialAttempt {
+                case ws(Result<EstablishedHandshake, any Error>)
+                case ssh(Result<EstablishedHandshake, any Error>)
             }
-            await wsTransport.close()
+            return try await withThrowingTaskGroup(of: DialAttempt.self) { group in
+                group.addTask { [self] in
+                    do {
+                        let hs = try await self.performHelloHandshake(
+                            transport: wsTransport,
+                            timeout: .milliseconds(3500),
+                            viaWebSocket: true
+                        )
+                        return .ws(.success(hs))
+                    } catch {
+                        await wsTransport.close()
+                        return .ws(.failure(error))
+                    }
+                }
+                group.addTask { [self] in
+                    do {
+                        try await Task.sleep(for: sshDelay)
+                    } catch {
+                        return .ssh(.failure(error))
+                    }
+                    let sshTransport = factory.makeMuxTransport(for: hostKey, identity: identity)
+                    do {
+                        let hs = try await self.performHelloHandshake(
+                            transport: sshTransport,
+                            timeout: .seconds(8),
+                            viaWebSocket: false
+                        )
+                        return .ssh(.success(hs))
+                    } catch {
+                        await sshTransport.close()
+                        return .ssh(.failure(error))
+                    }
+                }
+
+                var wsFailed = false
+                var sshStarted = false
+                var lastError: (any Error)?
+                while let outcome = try await group.next() {
+                    switch outcome {
+                    case .ws(.success(let hs)):
+                        group.cancelAll()
+                        return hs
+                    case .ssh(.success(let hs)):
+                        group.cancelAll()
+                        return hs
+                    case .ws(.failure(let error)):
+                        wsFailed = true
+                        lastError = error
+                        // WSS failed before the 1 s hedge fired — launch SSH immediately instead of waiting.
+                        if !sshStarted {
+                            sshStarted = true
+                            group.cancelAll()
+                            let sshTransport = factory.makeMuxTransport(for: hostKey, identity: identity)
+                            return try await performHelloHandshake(
+                                transport: sshTransport,
+                                timeout: .seconds(8),
+                                viaWebSocket: false
+                            )
+                        }
+                    case .ssh(.failure(let error)):
+                        sshStarted = true
+                        lastError = error
+                        if wsFailed {
+                            group.cancelAll()
+                            throw error
+                        }
+                    }
+                }
+                throw lastError ?? SSHHostMuxError.disconnected
+            }
         }
 
         let sshTransport = factory.makeMuxTransport(for: hostKey, identity: identity)

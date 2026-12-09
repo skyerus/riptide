@@ -656,6 +656,91 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await daemon.stop()
 
+    async def test_same_owner_key_supersedes_stale_connection_and_reuses_warm_worker(self):
+        db_file = self.root / "state.db"
+        db_file.write_bytes(b"v1")
+        key = (str(self.root), tuple(self.command))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=10.0,  # Keep standby pool empty while client 1 is attached
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                if key in daemon.pool:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIn(key, daemon.pool)
+
+            async def attach_with_owner(owner):
+                r, w = await asyncio.open_unix_connection(str(self.sock))
+                w.write(json.dumps({
+                    "operation": "attach",
+                    "workspace": str(self.root),
+                    "command": self.command,
+                    "ownerKey": owner,
+                }).encode() + b"\n")
+                await w.drain()
+                hs = json.loads(await r.readline())
+                return r, w, hs
+
+            r1, w1, hs1 = await attach_with_owner("device-key-A")
+            self.assertTrue(hs1["warm"])
+            # First client caches resume + list; keep w1 open to simulate a half-open socket or open-before-close race!
+            cp = {"rows": 2, "digest": "a" * 64}
+            res1, _ = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+            })
+            self.assertEqual(res1["result"]["resumeCalls"], 1)
+
+            # Same device reconnects before w1 closes: daemon supersedes w1 and hands over the exact warm worker!
+            r2, w2, hs2 = await attach_with_owner("device-key-A")
+            try:
+                self.assertTrue(hs2["warm"])
+                self.assertTrue(hs2["warmGateway"])
+                res2, _ = await self._rpc(r2, w2, 2, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                # Still 1 upstream resume call — served straight from the superseded warm worker's cache!
+                self.assertEqual(res2["result"]["resumeCalls"], 1)
+                self.assertTrue(res2["result"]["reuseHistory"])
+
+                # session/list on unchanged state.db is served from memory cache as well
+                list_res, _ = await self._rpc(r2, w2, 3, "session/list", {"cwd": str(self.root)})
+                self.assertEqual(list_res["result"]["sessions"][0]["sessionId"], "main")
+            finally:
+                w2.close()
+                await w2.wait_closed()
+                w1.close()
+                try:
+                    await w1.wait_closed()
+                except Exception:
+                    pass
+        finally:
+            await daemon.stop()
+
+    def test_non_invalidating_updates_preserve_cache_while_turn_working_invalidates(self):
+        from riptide_acp_daemon import _is_non_invalidating_update
+        self.assertTrue(_is_non_invalidating_update({"sessionUpdate": "config_option_update"}))
+        self.assertTrue(_is_non_invalidating_update({"sessionUpdate": "current_mode_update"}))
+        self.assertTrue(_is_non_invalidating_update({"sessionUpdate": "usage_update"}))
+        self.assertTrue(_is_non_invalidating_update({
+            "sessionUpdate": "session_info_update",
+            "_meta": {"app.riptide.turnWorking": False},
+        }))
+        self.assertFalse(_is_non_invalidating_update({
+            "sessionUpdate": "session_info_update",
+            "_meta": {"app.riptide.turnWorking": True},
+        }))
+        self.assertFalse(_is_non_invalidating_update({
+            "sessionUpdate": "session_info_update",
+            "_meta": {"app.riptide.contextCompaction": {"running": True}},
+        }))
+        self.assertFalse(_is_non_invalidating_update({"sessionUpdate": "agent_message_chunk"}))
+
 
 if __name__ == "__main__":
     unittest.main()

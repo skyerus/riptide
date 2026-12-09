@@ -9,6 +9,7 @@ import asyncio
 import base64
 from contextlib import suppress
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -268,6 +269,7 @@ async def serve_mux(
                 parsed = parser.parse_args(list(entry.cli_args))
                 command = parsed.command[1:] if parsed.command[:1] == ["--"] else parsed.command
                 kwargs = ssh_acp.resolve_channel_kwargs(parsed, command)
+                kwargs["owner_key"] = hashlib.sha256(pub_key.encode("utf-8")).hexdigest()[:32]
                 if daemon_socket is not None and not parsed.no_daemon:
                     kwargs["daemon_socket"] = daemon_socket
             except (SystemExit, ValueError, OSError):

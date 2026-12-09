@@ -963,7 +963,7 @@ public final class AgentChatModel {
                 return
             }
             if makeClient != nil {
-                recycleConnection()
+                await recycleConnectionAndClose()
                 await warmUp()
             } else {
                 clearConnection(expired: false)
@@ -1024,7 +1024,7 @@ public final class AgentChatModel {
         reconnectTask = nil
         autoReconnectActive = true
         if makeClient != nil {
-            recycleConnection()
+            await recycleConnectionAndClose()
         }
         await warmUp()
     }
@@ -1307,7 +1307,7 @@ public final class AgentChatModel {
         snapshotCache.saveShell(snapshot)
     }
 
-    private func recycleConnection() {
+    private func detachForRecycle() -> ACPClient? {
         for task in openings.values { task.cancel() }
         openings.removeAll()
         catalogRefresh?.task.cancel()
@@ -1316,7 +1316,19 @@ public final class AgentChatModel {
         observer?.cancel()
         let stale = client
         clearConnection(expired: false, suppressError: true)
-        if let stale { Task { await stale.close() } }
+        return stale
+    }
+
+    private func recycleConnection() {
+        if let stale = detachForRecycle() {
+            Task { await stale.close() }
+        }
+    }
+
+    private func recycleConnectionAndClose() async {
+        if let stale = detachForRecycle() {
+            await stale.close()
+        }
     }
 
     private func scheduleAutoReconnect() {

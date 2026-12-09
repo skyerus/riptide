@@ -507,6 +507,53 @@ final class WorkspaceState {
         }
     }
 
+    private func warmPrimaryWithSiblingHeadStart(
+        primary: AgentChatModel,
+        siblings: [AgentChatModel],
+        skipIfConnected: Bool,
+        headStart: Duration = .milliseconds(150)
+    ) async {
+        @MainActor
+        func shouldWarm(_ model: AgentChatModel) -> Bool {
+            guard skipIfConnected else { return true }
+            switch model.connectionPhase {
+            case .connected, .connecting: return false
+            case .idle, .reconnecting, .offline: return true
+            }
+        }
+        let primaryTask: Task<Void, Never>? = shouldWarm(primary)
+            ? Task { @MainActor in
+                guard !Task.isCancelled else { return }
+                await primary.warmUp()
+            }
+            : nil
+        await withTaskCancellationHandler {
+            if let primaryTask, !siblings.isEmpty {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { await primaryTask.value }
+                    group.addTask { try? await Task.sleep(for: headStart) }
+                    _ = await group.next()
+                    group.cancelAll()
+                }
+            }
+            guard !Task.isCancelled else {
+                primaryTask?.cancel()
+                return
+            }
+            if !siblings.isEmpty {
+                await runConcurrently(siblings) { sibling in
+                    guard shouldWarm(sibling) else { return }
+                    await sibling.warmUp()
+                }
+            }
+            if let primaryTask {
+                await primaryTask.value
+            }
+        } onCancel: {
+            primaryTask?.cancel()
+        }
+    }
+
     func warmAllWorkspaces() {
         startReachabilityMonitorIfNeeded()
         if let warmTask, !warmTask.isCancelled {
@@ -551,23 +598,15 @@ final class WorkspaceState {
                 let muxReady = await primary.profile.prepareSSHHost(credential: primary.bearer)
                 guard !Task.isCancelled else { return }
                 if muxReady {
-                    // Shared host mux connection is ready (WSS or SSH). Warm the active/primary
-                    // profile FIRST so the visible chat resumes in the first RTT with zero
-                    // contention, then warm sibling profiles concurrently.
-                    switch primary.model.connectionPhase {
-                    case .connected, .connecting: break
-                    case .idle, .reconnecting, .offline: await primary.model.warmUp()
-                    }
-                    guard !Task.isCancelled else { return }
-                    let siblings = Array(items.dropFirst().map(\.model))
-                    if !siblings.isEmpty {
-                        await runConcurrently(siblings) { sibling in
-                            switch sibling.connectionPhase {
-                            case .connected, .connecting: return
-                            case .idle, .reconnecting, .offline: await sibling.warmUp()
-                            }
-                        }
-                    }
+                    // Shared host mux connection is ready (WSS or SSH). Give the visible primary
+                    // profile a brief 150 ms head start so a warm cache hit completes with zero
+                    // contention, then warm sibling profiles concurrently without waiting for a
+                    // slow cache miss on primary.
+                    await warmPrimaryWithSiblingHeadStart(
+                        primary: primary.model,
+                        siblings: Array(items.dropFirst().map(\.model)),
+                        skipIfConnected: true
+                    )
                     continue
                 }
                 if case .connected = primary.model.connectionPhase {
@@ -691,31 +730,25 @@ final class WorkspaceState {
                     case .replaced:
                         // The replacement mux connection (typically WSS) is ALREADY open and
                         // handshaken. Place models into clean reconnect state so view-driven
-                        // `open()` cannot race, resume the visible primary chat first in one
-                        // pipelined RTT, then warm sibling profiles concurrently.
+                        // `open()` cannot race, give primary a 150 ms head start, then warm
+                        // sibling profiles concurrently.
                         for model in models {
                             model.prepareForHostReconnect()
                         }
-                        await primary.model.warmUp()
-                        guard !Task.isCancelled else { return }
-                        let siblings = Array(models.dropFirst())
-                        if !siblings.isEmpty {
-                            await runConcurrently(siblings) { sibling in
-                                await sibling.warmUp()
-                            }
-                        }
+                        await warmPrimaryWithSiblingHeadStart(
+                            primary: primary.model,
+                            siblings: Array(models.dropFirst()),
+                            skipIfConnected: false
+                        )
                     case .failed:
                         for model in models {
                             model.prepareForHostReconnect()
                         }
-                        await primary.model.warmUp()
-                        guard !Task.isCancelled else { return }
-                        let siblings = Array(models.dropFirst())
-                        if !siblings.isEmpty {
-                            await runConcurrently(siblings) { sibling in
-                                await sibling.warmUp()
-                            }
-                        }
+                        await warmPrimaryWithSiblingHeadStart(
+                            primary: primary.model,
+                            siblings: Array(models.dropFirst()),
+                            skipIfConnected: false
+                        )
                     }
                 } else {
                     for (index, model) in models.enumerated() {
