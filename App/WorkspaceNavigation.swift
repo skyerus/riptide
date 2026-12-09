@@ -101,6 +101,15 @@ struct WorkspaceNavigation: View {
         .onChange(of: workspace.acpActivitySignal, initial: true) {
             workspace.syncACPActivity()
         }
+        .onChange(of: workspace.liveActivitySnapshotInputs, initial: true) {
+            workspace.syncLiveActivity()
+        }
+        .onChange(of: workspace.alerts.policy.liveActivities) {
+            workspace.syncLiveActivity()
+        }
+        .onOpenURL { url in
+            workspace.openDeepLink(url)
+        }
         .onChange(of: workspace.path.isEmpty) {
             if workspace.path.isEmpty, let chat = workspace.visibleChat { workspace.leave(chat) }
         }
@@ -122,6 +131,7 @@ struct WorkspaceNavigation: View {
                     }
                 }
                 alerts.activate()
+                workspace.handleLiveActivityForeground()
             }
         }
         .onChange(of: workspace.remotes.profiles.map(\.id)) {

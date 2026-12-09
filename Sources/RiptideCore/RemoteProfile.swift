@@ -268,7 +268,8 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func registerHermesNotifications(credential: String, token: String?, environment: String,
-                                            policy: AttentionPolicy, replyPreloadKey: String? = nil) async throws {
+                                            policy: AttentionPolicy, replyPreloadKey: String? = nil,
+                                            liveActivityToken: String? = nil) async throws {
         struct Registration: Encodable {
             let id: UUID
             let workspace: String
@@ -277,13 +278,15 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             let policy: AttentionPolicy
             let supportsReplyPreload = true
             let replyPreloadKey: String?
+            let liveActivityToken: String?
         }
         struct Request: Encodable {
             let operation = "register"
             let body: Registration
         }
         let body = Registration(id: id, workspace: id.uuidString, token: token, environment: environment,
-                                policy: policy, replyPreloadKey: replyPreloadKey)
+                                policy: policy, replyPreloadKey: replyPreloadKey,
+                                liveActivityToken: liveActivityToken)
         try await updateHermesAttention(credential: credential, request: Request(body: body))
     }
 

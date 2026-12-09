@@ -10,9 +10,10 @@ import stat
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 
 MAX_DEVICES = 8
@@ -25,11 +26,174 @@ HOLD_SECONDS = 600
 PRESENCE_SECONDS = 45
 FOCUS_GRACE_SECONDS = 12
 INBOX_SECONDS = 3600
+LIVE_ACTIVITY_NAME = "AgentActivity"
+LIVE_ACTIVITY_STALE_SECONDS = 10 * 60
+LIVE_ACTIVITY_DISMISS_SECONDS = 5 * 60
+LIVE_ACTIVITY_MAX_BYTES = 4096
+LIVE_ACTIVITY_MAX_ROWS = 5
+LIVE_ACTIVITY_TERMINAL_TTL_SECONDS = 15 * 60
+LIVE_ACTIVITY_PHASE_PRIORITY = {
+    "waiting_for_approval": 0,
+    "waiting_for_input": 0,
+    "failed": 1,
+    "starting": 2,
+    "running": 2,
+    "completed": 3,
+    "stale": 3,
+}
+LIVE_ACTIVITY_PHASE_STATUS = {
+    "waiting_for_approval": "Approval",
+    "waiting_for_input": "Input",
+    "failed": "Failed",
+    "starting": "Connecting",
+    "running": "Working",
+    "completed": "Done",
+    "stale": "Out of date",
+}
 REASONS = {
     "approval": "Approval needed",
     "input": "Waiting for your input",
     "reply": "Reply ready",
 }
+
+
+def truncate_live_text(value, max_length):
+    text = (value or "").strip()
+    if len(text) <= max_length:
+        return text
+    if max_length <= 3:
+        return text[:max_length]
+    return text[: max_length - 3].rstrip() + "..."
+
+
+def live_activity_deep_link(workspace, chat):
+    if not workspace or not chat:
+        return "/"
+    return f"/thread?workspace={quote(workspace, safe='')}&chat={quote(chat, safe='')}"
+
+
+def build_live_activity_aggregate(workspace, rows, now):
+    now_iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    active = []
+    recent_terminal = []
+    for row in rows:
+        phase = row.get("phase")
+        if phase not in LIVE_ACTIVITY_PHASE_STATUS:
+            continue
+        updated = float(row.get("updatedAt", now))
+        if phase in ("completed", "failed"):
+            if 0 <= now - updated <= LIVE_ACTIVITY_TERMINAL_TTL_SECONDS:
+                recent_terminal.append(row)
+        else:
+            active.append(row)
+
+    def format_row(row):
+        phase = row["phase"]
+        updated = float(row.get("updatedAt", now))
+        updated_iso = datetime.fromtimestamp(updated, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        return {
+            "environmentId": workspace,
+            "threadId": row["chat"],
+            "projectTitle": truncate_live_text(row.get("projectTitle") or "Agent", 120),
+            "threadTitle": truncate_live_text(row.get("threadTitle") or "Main Chat", 120),
+            "modelTitle": truncate_live_text(row.get("modelTitle") or "", 120),
+            "phase": phase,
+            "status": LIVE_ACTIVITY_PHASE_STATUS[phase],
+            "updatedAt": updated_iso,
+            "deepLink": live_activity_deep_link(workspace, row["chat"]),
+        }
+
+    recent_terminal.sort(key=lambda r: float(r.get("updatedAt", 0)), reverse=True)
+    if not active:
+        if not recent_terminal:
+            return None
+        newest = recent_terminal[0]
+        return {
+            "title": "Riptide",
+            "subtitle": "Agent work failed" if newest["phase"] == "failed" else "Agent work completed",
+            "activeCount": 0,
+            "updatedAt": now_iso,
+            "activities": [format_row(r) for r in recent_terminal[:LIVE_ACTIVITY_MAX_ROWS]],
+        }
+
+    active.sort(key=lambda r: (LIVE_ACTIVITY_PHASE_PRIORITY.get(r["phase"], 3), -float(r.get("updatedAt", 0))))
+    displayed = active[:LIVE_ACTIVITY_MAX_ROWS]
+    if len(displayed) < LIVE_ACTIVITY_MAX_ROWS:
+        active_chats = {r["chat"] for r in displayed}
+        for row in recent_terminal:
+            if row["chat"] not in active_chats:
+                displayed.append(row)
+                if len(displayed) == LIVE_ACTIVITY_MAX_ROWS:
+                    break
+    return {
+        "title": "Riptide",
+        "subtitle": "Agent work in progress",
+        "activeCount": len(active),
+        "updatedAt": now_iso,
+        "activities": [format_row(r) for r in displayed],
+    }
+
+
+def fit_live_activity_payload(event_kind, state_payload, now, alert=None):
+    timestamp = int(now)
+
+    def make_payload(state, current_alert):
+        aps = {"timestamp": timestamp, "event": event_kind}
+        if state is not None:
+            aps["content-state"] = {
+                "name": LIVE_ACTIVITY_NAME,
+                "props": json.dumps(state, separators=(",", ":"), ensure_ascii=False),
+            }
+        if current_alert:
+            aps["alert"] = {
+                "title": current_alert["title"],
+                "body": current_alert["body"],
+                "sound": "default",
+            }
+        if event_kind == "end":
+            aps["dismissal-date"] = timestamp + (LIVE_ACTIVITY_DISMISS_SECONDS if state is not None else 15)
+        else:
+            aps["stale-date"] = timestamp + LIVE_ACTIVITY_STALE_SECONDS
+        return {"aps": aps}
+
+    payload = make_payload(state_payload, alert)
+    if state_payload is None:
+        return payload
+
+    def fits(candidate):
+        return len(json.dumps(candidate, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) <= LIVE_ACTIVITY_MAX_BYTES
+
+    activities = state_payload.get("activities") or []
+    row_count = len(activities)
+    max_text = 120
+    while not fits(payload) and (row_count > 0 or max_text > 8):
+        if max_text > 8:
+            max_text = max(8, int(max_text * 0.8))
+        else:
+            row_count -= 1
+            max_text = 120
+        trimmed_state = {
+            **state_payload,
+            "activities": [
+                {
+                    **row,
+                    "projectTitle": truncate_live_text(row.get("projectTitle", ""), max_text),
+                    "threadTitle": truncate_live_text(row.get("threadTitle", ""), max_text),
+                    "modelTitle": truncate_live_text(row.get("modelTitle", ""), max_text),
+                }
+                for row in activities[:row_count]
+            ],
+        }
+        trimmed_alert = (
+            {
+                "title": truncate_live_text(alert["title"], max_text),
+                "body": truncate_live_text(alert["body"], max_text),
+            }
+            if alert
+            else None
+        )
+        payload = make_payload(trimmed_state, trimmed_alert)
+    return payload
 
 
 def reply_preview(text):
@@ -105,8 +269,9 @@ class AttentionEvent:
 
 
 class AttentionState:
-    def __init__(self, *, send=None, device_file=None, clock=time.time):
+    def __init__(self, *, send=None, send_live_activity=None, device_file=None, clock=time.time):
         self.send = send
+        self.send_live_activity = send_live_activity
         self.device_file = device_file
         self.clock = clock
         self.presence = {}
@@ -163,23 +328,42 @@ class AttentionState:
             raise ValueError("Invalid alert settings.")
         if not all(type(policy.get(key)) is bool for key in ("approvals", "replies")):
             raise ValueError("Invalid alert settings.")
+        live_activities_enabled = policy.get("liveActivities", True)
+        if type(live_activities_enabled) is not bool:
+            raise ValueError("Invalid alert settings.")
         if token is None or policy["delivery"] == "off":
             self.remove(device, save=save)
             return
         if not valid(token, r"[0-9a-f]{32,256}") or len(token) % 2 != 0:
             raise ValueError("Invalid device token.")
+        has_live_token = "liveActivityToken" in body
+        live_activity_token = body.get("liveActivityToken")
+        if live_activity_token is not None:
+            if not valid(live_activity_token, r"[0-9a-f]{32,256}") or len(live_activity_token) % 2 != 0:
+                raise ValueError("Invalid live activity token.")
         if self.send is None:
             raise RuntimeError("APNs is not configured.")
         if device not in self.devices and len(self.devices) >= MAX_DEVICES:
             raise RuntimeError("Device capacity reached.")
         previous = self.devices.get(device, {})
+        resolved_live_token = (
+            (live_activity_token if has_live_token else previous.get("liveActivityToken"))
+            if live_activities_enabled
+            else None
+        )
         self.devices[device] = {
             "id": device,
             "token": token,
             "environment": environment,
-            "policy": {field: policy[field] for field in ("delivery", "approvals", "replies")},
+            "policy": {
+                "delivery": policy["delivery"],
+                "approvals": policy["approvals"],
+                "replies": policy["replies"],
+                "liveActivities": live_activities_enabled,
+            },
             "workspace": workspace,
             "replyPreload": body.get("replyPreload") is True,
+            "liveActivityToken": resolved_live_token,
         }
         mute = previous.get("callReplyMute")
         if mute and previous["workspace"] == workspace and mute["expires"] > self.clock():
@@ -312,6 +496,29 @@ class AttentionState:
             if attempted >= 2:
                 break
 
+    def push_live_activity(self, workspace, rows):
+        if self.send_live_activity is None:
+            return
+        now = self.clock()
+        aggregate = build_live_activity_aggregate(workspace, rows, now)
+        if aggregate is None:
+            return
+        event_kind = "update" if aggregate["activeCount"] > 0 else "end"
+        changed = False
+        for device in list(self.devices.values()):
+            if device["workspace"] not in (None, workspace):
+                continue
+            if not device["policy"].get("liveActivities", True):
+                continue
+            if not device.get("liveActivityToken"):
+                continue
+            outcome = self.send_live_activity(device, event_kind, aggregate)
+            if outcome == "invalid" or event_kind == "end":
+                device["liveActivityToken"] = None
+                changed = True
+        if changed:
+            self.persist()
+
 
 class APNs:
     def __init__(self, *, team, key_id, topic, key_file):
@@ -373,6 +580,38 @@ class APNs:
             logging.getLogger(__name__).warning("APNs connection failed; delivery will be retried")
             return "retry"
         logging.getLogger(__name__).info("APNs delivery response: HTTP %d", response.status_code)
+        if response.status_code == 200:
+            return "sent"
+        if response.status_code in (429, 500, 503):
+            return "retry"
+        try:
+            reason = response.json().get("reason")
+        except ValueError:
+            reason = None
+        if response.status_code == 410 or reason in ("BadDeviceToken", "DeviceTokenNotForTopic"):
+            return "invalid"
+        return "refused"
+
+    def send_live_activity(self, device, event_kind, state_payload, *, alert=None):
+        token = device.get("liveActivityToken")
+        if not token or event_kind not in ("update", "end"):
+            return "invalid"
+        host = "api.sandbox.push.apple.com" if device["environment"] == "development" else "api.push.apple.com"
+        now = int(time.time())
+        headers = {
+            "authorization": self.bearer(),
+            "apns-topic": f"{self.topic}.push-type.liveactivity",
+            "apns-push-type": "liveactivity",
+            "apns-priority": "10" if (event_kind == "end" or alert) else "5",
+            "apns-expiration": str(now + 300),
+        }
+        payload = fit_live_activity_payload(event_kind, state_payload, now, alert=alert)
+        try:
+            response = self.client.post(f"https://{host}/3/device/{token}", headers=headers, json=payload)
+        except self.network_error:
+            logging.getLogger(__name__).warning("APNs Live Activity connection failed")
+            return "retry"
+        logging.getLogger(__name__).info("APNs Live Activity response: HTTP %d", response.status_code)
         if response.status_code == 200:
             return "sent"
         if response.status_code in (429, 500, 503):
@@ -486,13 +725,16 @@ def main():
     if hmac.compare_digest(client, publisher):
         parser.error("Use different client and publisher credentials.")
     send = None
+    send_live_activity = None
     if args.apns_key_file:
         if not all((args.apns_team, args.apns_key_id, args.device_file)):
             parser.error("APNs requires a team ID, key ID, and a device state file in a private directory.")
-        send = APNs(team=args.apns_team, key_id=args.apns_key_id, topic=args.apns_topic, key_file=args.apns_key_file).send
+        apns = APNs(team=args.apns_team, key_id=args.apns_key_id, topic=args.apns_topic, key_file=args.apns_key_file)
+        send = apns.send
+        send_live_activity = apns.send_live_activity
     if args.device_file and args.device_file.parent.stat().st_mode & 0o077:
         parser.error("The device state directory must be private (mode 0700).")
-    state = AttentionState(device_file=args.device_file, send=send)
+    state = AttentionState(device_file=args.device_file, send=send, send_live_activity=send_live_activity)
     with Relay(args.port, state, client, publisher) as relay:
         print(f"Attention relay on 127.0.0.1:{relay.server_port}", flush=True)
         relay.serve_forever(poll_interval=1)

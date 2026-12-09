@@ -271,3 +271,51 @@ class AttentionRelayTests(unittest.TestCase):
             event = AttentionEvent.parse(self.event("reply", preview=expected) | {"replyRow": 23})
             preloading = True
             self.assertEqual(sender.send(device, event), "sent")
+
+    def test_live_activity_registration_and_payload_fitting(self):
+        from attention_relay import build_live_activity_aggregate, fit_live_activity_payload
+
+        live_token = "ab" * 32
+        self.state.register({
+            "id": DEVICE,
+            "token": "ab" * 32,
+            "environment": "development",
+            "policy": {"delivery": "always", "approvals": True, "replies": True, "liveActivities": True},
+            "liveActivityToken": live_token,
+        })
+        self.assertEqual(self.state.devices[DEVICE]["liveActivityToken"], live_token)
+
+        delivered = []
+        self.state.send_live_activity = lambda device, event_kind, aggregate: (
+            delivered.append((device["liveActivityToken"], event_kind, aggregate)) or "sent"
+        )
+        self.state.push_live_activity("agent", [
+            {"chat": "c1", "projectTitle": "Hermes", "threadTitle": "Run build", "phase": "running", "updatedAt": self.now},
+            {"chat": "c2", "projectTitle": "Hermes", "threadTitle": "Approve deploy", "phase": "waiting_for_approval", "updatedAt": self.now},
+        ])
+        self.assertEqual(len(delivered), 1)
+        token, kind, aggregate = delivered[0]
+        self.assertEqual(token, live_token)
+        self.assertEqual(kind, "update")
+        self.assertEqual(aggregate["activeCount"], 2)
+        self.assertEqual(aggregate["activities"][0]["phase"], "waiting_for_approval")
+        self.assertEqual(aggregate["activities"][0]["status"], "Approval")
+
+        # Terminal transition sends end and clears the consumed activity push token.
+        self.state.push_live_activity("agent", [
+            {"chat": "c1", "projectTitle": "Hermes", "threadTitle": "Run build", "phase": "completed", "updatedAt": self.now},
+        ])
+        self.assertEqual(delivered[-1][1], "end")
+        self.assertEqual(delivered[-1][2]["activeCount"], 0)
+        self.assertIsNone(self.state.devices[DEVICE]["liveActivityToken"])
+
+        # Oversized payloads fit within APNs' 4 KB Live Activity limit.
+        huge = build_live_activity_aggregate("agent", [
+            {"chat": f"chat-{i}", "projectTitle": "P" * 200, "threadTitle": "🚀" * 200, "phase": "running", "updatedAt": self.now}
+            for i in range(5)
+        ], self.now)
+        fitted = fit_live_activity_payload("update", huge, self.now)
+        encoded = json.dumps(fitted, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(encoded), 4096)
+        self.assertEqual(fitted["aps"]["event"], "update")
+        self.assertEqual(fitted["aps"]["content-state"]["name"], "AgentActivity")

@@ -142,6 +142,7 @@ class HermesAttention:
         self.reply_feed = reply_feed
         self.state_lock = asyncio.Lock()
         self.watches = {}
+        self.live_rows = {}
 
     async def request(self, request):
         if request == {"operation": "health"}:
@@ -193,6 +194,8 @@ class HermesAttention:
                     snapshot = await gateway.rpc("session.resume", session_id=session, omit_messages=True)
                     session = snapshot.get("session_id") or session
                     ready.set_result(True)
+                    title = info.get("title") or "Main Chat"
+                    await self.record_live_phase(chat, "running", thread_title=title)
                     epoch = snapshot.get("replay_epoch")
                     sequence = snapshot.get("last_sequence", 0)
                     while True:
@@ -209,6 +212,7 @@ class HermesAttention:
                             if event_epoch == epoch and event_sequence <= sequence:
                                 continue
                             epoch, sequence = event_epoch, event_sequence
+                        await self.update_live_from_event(chat, event, thread_title=title)
                         await self.publish(chat, event, gateway, reply_chat=logical if self.reply_feed else chat)
         except TimeoutError:
             pass
@@ -235,6 +239,45 @@ class HermesAttention:
         async with self.state_lock:
             target = (reply_chat or chat) if reason == "reply" else chat
             self.publish_to_devices(target, event_id, reason, disposition, preview, row)
+
+    async def update_live_from_event(self, chat, event, *, thread_title="Main Chat"):
+        kind, payload = event.get("type"), event.get("payload", {})
+        if kind == "approval.request":
+            phase = "waiting_for_approval"
+        elif kind == "clarify.request":
+            phase = "waiting_for_input"
+        elif kind in ("approval.settled", "clarify.settled"):
+            phase = "running"
+        elif kind == "message.complete":
+            phase = "completed" if payload.get("status") == "complete" else "failed"
+        else:
+            return
+        await self.record_live_phase(chat, phase, thread_title=thread_title)
+
+    async def record_live_phase(self, chat, phase, *, thread_title="Main Chat"):
+        async with self.state_lock:
+            previous = self.live_rows.get(chat)
+            if previous and previous.get("phase") == phase:
+                return
+            self.live_rows[chat] = {
+                "chat": chat,
+                "projectTitle": "Hermes",
+                "threadTitle": thread_title or "Main Chat",
+                "phase": phase,
+                "updatedAt": self.state.clock(),
+            }
+            if self.state.send_live_activity is None:
+                return
+            workspaces = {
+                device["workspace"]
+                for device in self.state.devices.values()
+                if device.get("workspace") and device.get("liveActivityToken")
+            }
+            if not workspaces:
+                return
+            rows = list(self.live_rows.values())
+            for workspace in workspaces:
+                await asyncio.to_thread(self.state.push_live_activity, workspace, rows)
 
     def publish_to_devices(self, chat, event_id, reason, disposition, preview, row):
         workspaces = {device["workspace"] for device in self.state.devices.values()}
@@ -336,18 +379,24 @@ def paired_scopes(keys, socket):
 
 
 class HermesAttentionRouter:
-    def __init__(self, state_dir, default_home, default_workspace, connect, logical_id, send, *, reply_feed=None):
+    def __init__(self, state_dir, default_home, default_workspace, connect, logical_id, send, *,
+                 send_live_activity=None, reply_feed=None):
         self.state_dir = state_dir
         self.default_home = default_home
         self.connect = connect
         self.logical_id = logical_id
         self.send = send
+        self.send_live_activity = send_live_activity
         self.reply_feed = reply_feed
         self.default_scope = ("default", default_workspace)
         self.relays = {self.default_scope: self.make_relay(default_home, default_workspace, state_dir)}
 
     def make_relay(self, home, workspace, state_dir):
-        state = AttentionState(send=self.send, device_file=state_dir / "devices.json")
+        state = AttentionState(
+            send=self.send,
+            send_live_activity=self.send_live_activity,
+            device_file=state_dir / "devices.json",
+        )
 
         def logical_id(chat):
             return self.logical_id(home, chat)
@@ -461,7 +510,7 @@ async def run(args):
 
     sender = APNs(team=args.team, key_id=args.key_id, topic="app.riptide.client", key_file=args.key)
     relay = HermesAttentionRouter(args.state, args.profile, args.workspace, connect, logical_session_id, sender.send,
-                                  reply_feed=HermesReplyFeed)
+                                  send_live_activity=sender.send_live_activity, reply_feed=HermesReplyFeed)
     socket = args.state / "attention.sock"
     socket.unlink(missing_ok=True)
     server = await asyncio.start_unix_server(relay.handle, path=socket, limit=MAX_FRAME)

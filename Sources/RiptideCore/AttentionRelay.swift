@@ -62,19 +62,27 @@ public struct AttentionRelay: Sendable {
         }
     }
 
-    public func updateDevice(id: UUID, token: String?, environment: String, policy: AttentionPolicy) async throws {
+    public func updateDevice(id: UUID, token: String?, environment: String, policy: AttentionPolicy,
+                             liveActivityToken: String? = nil) async throws {
         guard ["development", "production"].contains(environment) else { throw NativeVoiceError.invalidEndpoint }
         if let token {
             guard (32...256).contains(token.utf8.count), token.count.isMultiple(of: 2),
                   token.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw NativeVoiceError.invalidReply }
+        }
+        if let liveActivityToken {
+            guard (32...256).contains(liveActivityToken.utf8.count), liveActivityToken.count.isMultiple(of: 2),
+                  liveActivityToken.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw NativeVoiceError.invalidReply }
         }
         struct Registration: Encodable {
             let id: UUID
             let token: String?
             let environment: String
             let policy: AttentionPolicy
+            let liveActivityToken: String?
         }
-        let body = try JSONEncoder().encode(Registration(id: id, token: token, environment: environment, policy: policy))
+        let body = try JSONEncoder().encode(Registration(
+            id: id, token: token, environment: environment, policy: policy, liveActivityToken: liveActivityToken
+        ))
         _ = try await send("/v1/devices", body: body)
     }
 
