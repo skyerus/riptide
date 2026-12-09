@@ -49,8 +49,10 @@ class XEvent(Union):
 
 class BrowserWindow:
     STATES = ("_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT")
-    CHROMIUM = {"chrome", "chrome-for-testing", "google-chrome", "google-chrome-beta",
-                "chromium", "chromium-browser"}
+    CHROMIUM = {
+        "chrome", "chrome-for-testing", "google-chrome", "google-chrome-beta",
+        "google-chrome-stable", "google-chrome-unstable", "chromium", "chromium-browser",
+    }
 
     def __init__(self, view, home):
         self.window = None
@@ -66,10 +68,31 @@ class BrowserWindow:
         return subprocess.run(["xprop", *args], env=self.env, capture_output=True, text=True,
                               check=True, timeout=1).stdout
 
-    def browser_details(self, window):
-        details = self.properties("-id", hex(window), "WM_CLASS", "_NET_WM_STATE", "WM_NORMAL_HINTS")
+    @staticmethod
+    def is_dialog(details):
+        return bool(details and "_NET_WM_WINDOW_TYPE_DIALOG" in details)
+
+    def browser_details(self, window, *, _depth=0):
+        details = self.properties(
+            "-id", hex(window),
+            "WM_CLASS", "_NET_WM_STATE", "WM_NORMAL_HINTS", "WM_TRANSIENT_FOR", "_NET_WM_WINDOW_TYPE",
+        )
         classes = set(re.findall(r'"([^"]+)"', details.lower()))
-        return details if classes & self.CHROMIUM else None
+        if classes & self.CHROMIUM:
+            return details
+        if _depth == 0:
+            transient = re.search(
+                r"WM_TRANSIENT_FOR\(WINDOW\):\s+window id #\s+(0x[0-9a-fA-F]+)", details
+            )
+            if transient:
+                parent = int(transient[1], 16)
+                if parent and parent != window:
+                    try:
+                        if self.browser_details(parent, _depth=1) is not None:
+                            return details
+                    except subprocess.CalledProcessError:
+                        return None
+        return None
 
     def active_browser(self, *, activate=False):
         if self.env is None:
@@ -231,7 +254,7 @@ class BrowserWindow:
         if active is None:
             return
         window, details = active
-        if "_NET_WM_STATE_FULLSCREEN" in details:
+        if "_NET_WM_STATE_FULLSCREEN" in details or self.is_dialog(details):
             return
         states = tuple(state for state in self.STATES if state not in details)
         if not states:
@@ -248,6 +271,8 @@ class BrowserWindow:
         if active is None:
             return False
         window, details = active
+        if self.is_dialog(details):
+            return False
         if "_NET_WM_STATE_FULLSCREEN" in details:
             return True
         if self.set_state(window, ("_NET_WM_STATE_FULLSCREEN",), enable=True):

@@ -876,9 +876,10 @@ class Chrome:
         fitting = set()
         while self.epoch() == epoch:
             if active := window.active_browser(activate=open_or_activate):
-                window_id = active[0]
+                window_id, details = active[0], active[1]
+                is_dialog = isinstance(details, str) and "_NET_WM_WINDOW_TYPE_DIALOG" in details
                 if pid := window.process_id(window_id):
-                    if not fit_capture or window.capture_fits(window_id):
+                    if not fit_capture or is_dialog or window.capture_fits(window_id):
                         return (view.display, window_id, pid)
                     if window_id not in fitting:
                         if self.epoch() != epoch:
@@ -906,7 +907,16 @@ class Chrome:
                 return {"error": f"Unsupported cua_observe target: {obs_target}"}
             driver_tool = CUA_OBSERVE_TARGETS[obs_target]
             need_chrome = obs_target in ("window", "browser") and not args.get("target_id") and not args.get("window_id")
-            target = self.window(epoch, open_or_activate=need_chrome, fit_capture=(obs_target == "window" and not args.get("window_id")))
+            if obs_target in ("windows", "apps", "desktop"):
+                try:
+                    target = self.window(epoch, open_or_activate=False, fit_capture=False)
+                except ScreenError:
+                    if self.epoch() != epoch:
+                        raise ScreenError("Chrome control changed. Observe again after handback.")
+                    env = self._desktop_env(start_if_needed=True)
+                    target = (env.get("DISPLAY", ""), None, None)
+            else:
+                target = self.window(epoch, open_or_activate=need_chrome, fit_capture=(obs_target == "window" and not args.get("window_id")))
             _, window_id, pid = target
             env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
             cua_args = {k: v for k, v in args.items() if k != "target"}

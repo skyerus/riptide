@@ -63,6 +63,40 @@ class BrowserWindowTests(unittest.TestCase):
         self.browser.send_window_message.assert_called_once_with(2, "_NET_ACTIVE_WINDOW", 2)
         self.assertEqual(self.browser.minimum_width(activate=True), 512)
 
+    def test_active_browser_recognizes_google_chrome_stable_file_dialog(self):
+        self.browser.properties = Mock(side_effect=[
+            "_NET_ACTIVE_WINDOW(WINDOW): window id # 0xc0000b",
+            'WM_CLASS(STRING) = "google-chrome-stable", "Google-chrome-stable"\n'
+            'WM_TRANSIENT_FOR(WINDOW): window id # 0xe0000b\n'
+            '_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DIALOG',
+        ])
+        active = self.browser.active_browser()
+        self.assertIsNotNone(active)
+        self.assertEqual(active[0], 0xC0000B)
+        self.assertTrue(BrowserWindow.is_dialog(active[1]))
+
+    def test_active_browser_recognizes_transient_portal_dialog_owned_by_chrome(self):
+        self.browser.properties = Mock(side_effect=[
+            "_NET_ACTIVE_WINDOW(WINDOW): window id # 0xc00099",
+            'WM_CLASS(STRING) = "xdg-desktop-portal-gtk", "Xdg-desktop-portal-gtk"\n'
+            'WM_TRANSIENT_FOR(WINDOW): window id # 0xe0000b\n'
+            '_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DIALOG',
+            'WM_CLASS(STRING) = "google-chrome", "Google-chrome"',
+        ])
+        active = self.browser.active_browser()
+        self.assertIsNotNone(active)
+        self.assertEqual(active[0], 0xC00099)
+
+    def test_maximize_skips_chrome_dialog_windows(self):
+        self.browser.properties = Mock(side_effect=[
+            "_NET_ACTIVE_WINDOW(WINDOW): window id # 0xc0000b",
+            'WM_CLASS(STRING) = "google-chrome-stable", "Google-chrome-stable"\n'
+            '_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_DIALOG',
+        ])
+        self.browser.set_state = Mock()
+        self.browser.maximize()
+        self.browser.set_state.assert_not_called()
+
 
 class DisplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_takeover_prepares_a_browser_only_with_the_owning_lease(self):
