@@ -467,6 +467,7 @@ public actor FixtureTransport: ACPTransport {
         if text.localizedCaseInsensitiveContains("tables demo") { return tableChunks }
         if text.localizedCaseInsensitiveContains("formatting demo") { return richContentChunks }
         if text.localizedCaseInsensitiveContains("sources demo") { return sourceChunks }
+        if text.localizedCaseInsensitiveContains("blockquote demo") { return blockQuoteChunks }
         return [
             "Here’s a quick rundown of the demo workspace.\n\n",
             "| Area | Sta",
@@ -752,6 +753,14 @@ public actor FixtureTransport: ACPTransport {
         "Enable the Gmail API for your Google Cloud project before requesting access.[7]\n\n",
         "**Sources:** [2] [Consent screen setup](https://accounts.example.com/consent) · ",
         "[3] [Test user settings](https://docs.example.org/test-users) · [7] [Gmail API overview](https://developers.example.net/gmail)"
+    ]
+
+    private static let blockQuoteChunks = [
+        "**Ready-to-paste wording for the explanation box**\n\n",
+        "*(Adjust the first line if your form asks for annual figures instead of monthly totals.)*\n\n",
+        "> I rent a spare room in my home for £550 per month (£6,600 per year), which sits below the standard annual Rent a Room allowance.\n>\n",
+        "> My latest monthly net pay is temporarily lower than usual because I started my current role recently and payroll is waiting for an updated tax code. Once updated, my ongoing net pay will return to the standard monthly amount.\n>\n",
+        "> I am also listed as a director of two small dormant companies from which I currently draw £0 salary or dividends.\n"
     ]
 
     private static let longStreamChunks = (1...27).map { index in

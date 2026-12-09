@@ -299,8 +299,9 @@ final class AgentChatsUITests: XCTestCase {
         app.launch()
         openMainChat(app)
         send("formatting demo", in: app)
-        XCTAssertTrue(app.staticTexts["Formatting demo complete."].waitForExistence(timeout: 12))
-        XCTAssertTrue(app.staticTexts["Read the example guide or visit https://example.org."].exists)
+        let trailing = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Formatting demo complete.")).firstMatch
+        XCTAssertTrue(trailing.waitForExistence(timeout: 12))
+        XCTAssertTrue(trailing.label.contains("Read the example guide or visit https://example.org."))
         let diff = app.descendants(matching: .any).matching(identifier: "markdown-diff").firstMatch
         XCTAssertTrue(diff.exists)
         XCTAssertTrue(app.staticTexts["+ watch(turn)"].exists)
@@ -320,6 +321,60 @@ final class AgentChatsUITests: XCTestCase {
         XCTAssertTrue(copy.waitForExistence(timeout: 5))
         copy.tap()
         XCTAssertEqual(copy.label, "Copied")
+    }
+
+    @MainActor
+    func testMultiParagraphBlockQuoteCanBeSelectedAsOneBlock() {
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        continueAfterFailure = false
+        app.launch()
+        openMainChat(app)
+        send("blockquote demo", in: app)
+
+        let quote = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "I rent a spare room", "I am also listed as a director")
+        ).firstMatch
+        XCTAssertTrue(quote.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(quote.label.contains("My latest monthly net pay"))
+        capture(app, as: "Multi-paragraph blockquote")
+
+        // Start native iOS text selection at the start of paragraph 1 and drag the trailing handle across all 3 paragraphs.
+        let startWord = quote.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.04))
+        startWord.press(forDuration: 0.8)
+
+        let copyItem = app.menuItems["Copy"]
+        XCTAssertTrue(copyItem.waitForExistence(timeout: 3), "Expected native text selection menu")
+
+        if app.menuItems["Look Up"].exists {
+            // iOS 27+ range selection: drag the trailing selection handle from paragraph 1 down to the end of paragraph 3.
+            let trailingHandle = quote.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.095))
+            let endOfQuote = quote.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 1.04))
+            trailingHandle.press(forDuration: 0.15, thenDragTo: endOfQuote, withVelocity: .slow, thenHoldForDuration: 0.2)
+            XCTAssertTrue(copyItem.waitForExistence(timeout: 3))
+        }
+        capture(app, as: "Full multi-paragraph blockquote selected")
+
+        copyItem.tap()
+
+        // Paste into the composer to verify all three paragraphs and paragraph breaks copied cleanly.
+        let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).press(forDuration: 0.6)
+        let pasteItem = app.menuItems["Paste"]
+        let pasteButton = app.buttons["Paste"]
+        if pasteItem.waitForExistence(timeout: 3) {
+            pasteItem.tap()
+        } else if pasteButton.waitForExistence(timeout: 3) {
+            pasteButton.tap()
+        }
+        let copied = (composer.value as? String) ?? UIPasteboard.general.string ?? ""
+        XCTAssertTrue(copied.contains("I rent a spare room"), "Copied text missing paragraph 1: \(copied)")
+        XCTAssertTrue(copied.contains("My latest monthly net pay"), "Copied text missing paragraph 2: \(copied)")
+        XCTAssertTrue(copied.contains("I am also listed as a director"), "Copied text missing paragraph 3: \(copied)")
+        XCTAssertTrue(copied.contains("\n\n"), "Copied text should preserve paragraph breaks: \(copied)")
     }
 
     @MainActor
@@ -606,7 +661,7 @@ final class AgentChatsUITests: XCTestCase {
         openMainChat(app, agent: "hermes")
         send("streaming demo", in: app)
 
-        let latest = app.staticTexts["Long stream complete."]
+        let latest = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch
         let sendButton = app.buttons["send-message"]
         let controls = app.buttons["model-options"]
         let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
@@ -666,7 +721,7 @@ final class AgentChatsUITests: XCTestCase {
         app.launch()
         openMainChat(app, agent: "hermes")
         send("streaming demo", in: app)
-        XCTAssertTrue(app.staticTexts["Long stream complete."].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch.waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
 
         let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
@@ -695,7 +750,7 @@ final class AgentChatsUITests: XCTestCase {
         app.launch()
         openMainChat(app, agent: "hermes")
         send("streaming demo", in: app)
-        XCTAssertTrue(app.staticTexts["Long stream complete."].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch.waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
         let context = app.buttons["context-usage"]
         context.tap()
@@ -710,7 +765,7 @@ final class AgentChatsUITests: XCTestCase {
         XCTAssertTrue(savedChat.waitForExistence(timeout: 8))
         savedChat.tap()
         let transcript = app.scrollViews["chat-transcript"]
-        XCTAssertTrue(transcript.staticTexts["Long stream complete."].waitForExistence(timeout: 8))
+        XCTAssertTrue(transcript.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch.waitForExistence(timeout: 8))
 
         context.tap()
         XCTAssertTrue(usage.waitForExistence(timeout: 5))
