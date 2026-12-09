@@ -50,6 +50,7 @@ struct ChatComposer: View {
     var mentions: [Mention] = []
     var onMention: ((String) -> Void)? = nil
     var codexTools: CodexComposerTools?
+    var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
     let submit: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -104,7 +105,8 @@ struct ChatComposer: View {
                 submitDraft: submitDraft,
                 dictationSubmission: identifiesDictationSubmission ? submission : .send,
                 alternative: alternative, showsAlternativeMenu: followUpAlternative != nil,
-                compact: compact
+                compact: compact,
+                onOpenCitationSource: onOpenCitationSource
             ) {
                 contextButton
                 if !compact {

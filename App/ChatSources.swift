@@ -60,6 +60,47 @@ struct ChatSourceFooter {
         Self.unique(numbers.compactMap { number in entries.first { $0.number == number }?.source })
     }
 
+    struct CitationGroup {
+        let range: Range<String.Index>
+        let label: String
+        let url: URL
+    }
+
+    func citationGroups(in text: AttributedString) -> [CitationGroup] {
+        let known = Set(entries.compactMap(\.number))
+        guard !known.isEmpty else { return [] }
+        let plain = String(text.characters)
+        var groups: [(range: Range<String.Index>, numbers: [Int])] = []
+        for match in plain.matches(of: /\[([0-9]+)\]/) {
+            guard let number = Int(match.1), known.contains(number),
+                  let lower = AttributedString.Index(match.range.lowerBound, within: text),
+                  let upper = AttributedString.Index(match.range.upperBound, within: text),
+                  text[lower..<upper].runs.allSatisfy({
+                      $0.link == nil && $0.inlinePresentationIntent?.contains(.code) != true
+                  }) else { continue }
+            if let previous = groups.last,
+               plain[previous.range.upperBound..<match.range.lowerBound].allSatisfy({ $0 == " " || $0 == "\t" }) {
+                groups[groups.count - 1] = (previous.range.lowerBound..<match.range.upperBound, previous.numbers + [number])
+            } else {
+                groups.append((match.range, [number]))
+            }
+        }
+        return groups.compactMap { group in
+            let ids = group.numbers.map(String.init).joined(separator: ",")
+            var start = group.range.lowerBound
+            while start > plain.startIndex {
+                let previous = plain.index(before: start)
+                guard plain[previous] == " " || plain[previous] == "\t" else { break }
+                start = previous
+            }
+            guard let url = URL(string: "riptide-citation://sources/\(ids)") else { return nil }
+            let visible = group.numbers.prefix(2).map(String.init).joined(separator: ",\u{202F}")
+            let remaining = group.numbers.count - min(group.numbers.count, 2)
+            let label = remaining == 0 ? visible : "\(visible)\u{202F}+\(remaining)"
+            return CitationGroup(range: start..<group.range.upperBound, label: label, url: url)
+        }
+    }
+
     func citing(_ text: AttributedString) -> SwiftUI.Text {
         let known = Set(entries.compactMap(\.number))
         guard !known.isEmpty else { return SwiftUI.Text(text) }

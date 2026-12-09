@@ -153,6 +153,9 @@ struct TranscriptAssistantMessage: View {
     var onOpenBrowser: ((ActionCard) -> Void)?
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
     var timestamp: Date?
+    var citationSource: AssistantCitationSource? = nil
+    var onCite: ((AssistantCitation) -> Void)? = nil
+    var highlightedCitation: AssistantCitation? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -167,7 +170,10 @@ struct TranscriptAssistantMessage: View {
                     actionCardResolutions: actionCardResolutions,
                     onActionCardSubmit: onActionCardSubmit,
                     onOpenBrowser: onOpenBrowser,
-                    demoMediaLoader: demoMediaLoader
+                    demoMediaLoader: demoMediaLoader,
+                    citationSource: citationSource,
+                    onCite: onCite,
+                    highlightedCitation: highlightedCitation
                 )
             }
             ForEach(photos.indices, id: \.self) { index in

@@ -21,7 +21,7 @@ public struct QueuedChatMessage: Identifiable, Sendable {
     }
 
     public var displayText: String {
-        let baseText = ActionCardSubmission.parse(text)?.displaySummary ?? text
+        let baseText = ActionCardSubmission.parse(text)?.displaySummary ?? AssistantCitation.plainTextPreview(for: text)
         let message = ChatAttachment.messageText(baseText, attachments: attachments)
         return ([message] + codexTools.map(\.label)).filter { !$0.isEmpty }.joined(separator: "\n")
     }
@@ -37,6 +37,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
 
     public fileprivate(set) var id = UUID()
     var messageID: String?
+    public var stableMessageID: String { messageID ?? id.uuidString }
     public fileprivate(set) var content: Content
     public fileprivate(set) var sender: String?
     public fileprivate(set) var photos: [TranscriptPhoto] = []
@@ -1644,11 +1645,12 @@ public final class AgentChatModel {
     }
 
     @discardableResult
-    private func startPrompt(_ text: String, attachments: [ChatAttachment] = [], in sessionID: String,
+    private func startPrompt(_ rawText: String, attachments: [ChatAttachment] = [], in sessionID: String,
                              onSent: (@MainActor () -> Void)? = nil,
                              onWritten: (@MainActor @Sendable () -> Void)? = nil,
                              onRejected: (@MainActor @Sendable () -> Void)? = nil,
                              beforePrompt: (@MainActor () async -> Void)? = nil) -> Bool {
+        let text = AssistantCitation.expandForProvider(rawText)
         let message = SentPhotoMessage(text: text, attachments: attachments)
         guard let client = preparePrompt(message.text, photos: message.photos, for: sessionID) else { return false }
         let entryID = chats[sessionID]?.transcript.activePromptID
@@ -1724,7 +1726,8 @@ public final class AgentChatModel {
     }
 
     public func steer(_ rawText: String, in sessionID: String) async -> Bool {
-        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = AssistantCitation.expandForProvider(trimmed)
         guard let client, let chat = chats[sessionID], sessionID == selectedID, !text.isEmpty,
               chat.loaded, !chat.loading, !chat.configuring, !chat.stopping, !chat.steering else { return false }
         if !chat.working { return startPrompt(text, in: sessionID) }

@@ -137,6 +137,7 @@ final class WorkspaceState {
     var showingNewThread = false
     var newThreadInitialWorkspaceID: String? = nil
     var terminalPresentation: TerminalPresentation? = nil
+    var pendingCitationJump: AssistantCitation? = nil
     var sidebarRequested: WorkspaceTab?
     var alertsRequested = false
     private(set) var visibleChat: WorkspaceChatID? {

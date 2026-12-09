@@ -1,6 +1,14 @@
+import RiptideCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+struct ComposerSelectedCitation: Identifiable, Equatable {
+    let id = UUID()
+    let citation: AssistantCitation
+    let source: String
+    let rawUTF16Range: NSRange
+}
 
 struct ComposerEditor: UIViewRepresentable {
     @Binding var text: String
@@ -8,6 +16,7 @@ struct ComposerEditor: UIViewRepresentable {
     let prompt: String
     let identifier: String
     let enabled: Bool
+    var onTapCitation: ((ComposerSelectedCitation) -> Void)? = nil
     let pasteAttachments: ([NSItemProvider]) -> Void
 
     func makeUIView(context: Context) -> PasteTextView {
@@ -23,6 +32,11 @@ struct ComposerEditor: UIViewRepresentable {
         view.accessibilityIdentifier = identifier
         view.accessibilityLabel = prompt
         view.delegate = context.coordinator
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
         return view
     }
 
@@ -31,7 +45,43 @@ struct ComposerEditor: UIViewRepresentable {
         coordinator.editor = self
         view.pasteAttachments = pasteAttachments
         view.accessibilityLabel = prompt
-        if view.text != text, view.markedTextRange == nil { view.text = text }
+        view.onActivateCitation = onTapCitation
+
+        let currentSerialized = CitationAttributedTextBuilder.serializeDraft(from: view.attributedText)
+        let font = UIFont.preferredFont(forTextStyle: .body)
+        let widthBucket = Int(max(160, view.bounds.width) / 24)
+        let needsChipRefresh = AssistantCitation.containsCitation(text) && (view.lastChipWidthBucket != widthBucket || view.lastFontSize != font.pointSize)
+
+        if (currentSerialized != text || needsChipRefresh), view.markedTextRange == nil {
+            let previousVisualOffset = view.selectedRange.location
+            let previousSerialized = currentSerialized
+            let maxChipWidth = max(140, (view.bounds.width > 0 ? view.bounds.width : 280) - 12)
+            let rendered = CitationAttributedTextBuilder.draftAttributedString(
+                from: text,
+                font: font,
+                textColor: UIColor(ChatTheme.ink),
+                maxChipWidth: maxChipWidth
+            )
+            coordinator.isSyncingFromBinding = true
+            view.attributedText = rendered
+            view.lastChipWidthBucket = widthBucket
+            view.lastFontSize = font.pointSize
+            view.restoreBaseTypingAttributes(font: font)
+
+            if text.count > previousSerialized.count, text.hasPrefix(previousSerialized) {
+                let end = view.attributedText.length
+                view.selectedRange = NSRange(location: end, length: 0)
+            } else {
+                let clamped = min(previousVisualOffset, view.attributedText.length)
+                view.selectedRange = NSRange(location: clamped, length: 0)
+            }
+            coordinator.isSyncingFromBinding = false
+            view.refreshCitationAccessibilityActions()
+            view.invalidateIntrinsicContentSize()
+        } else {
+            view.refreshCitationAccessibilityActions()
+        }
+
         view.isEditable = enabled
         guard view.isFirstResponder != (enabled && focused) else { return }
         Task { @MainActor [weak view, weak coordinator] in
@@ -52,19 +102,83 @@ struct ComposerEditor: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(editor: self) }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var editor: ComposerEditor
+        var isSyncingFromBinding = false
 
         init(editor: ComposerEditor) { self.editor = editor }
 
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended,
+                  let textView = recognizer.view as? PasteTextView,
+                  let onTapCitation = editor.onTapCitation else { return }
+            let point = recognizer.location(in: textView)
+            if let hit = textView.citationHit(at: point) {
+                onTapCitation(hit)
+            }
+        }
+
         func textViewDidChange(_ textView: UITextView) {
-            editor.text = textView.text
+            guard !isSyncingFromBinding else { return }
+            let pasteView = textView as? PasteTextView
+            let serialized = CitationAttributedTextBuilder.serializeDraft(from: textView.attributedText)
+            if serialized != editor.text {
+                editor.text = serialized
+            }
+            // If plain-text paste inserted raw `[Assistant quote](t3-citation://...)` text, immediately chip it.
+            if textView.markedTextRange == nil,
+               AssistantCitation.collect(in: textView.attributedText.string).isEmpty == false {
+                let rawCaret = CitationAttributedTextBuilder.serializeDraft(
+                    from: textView.attributedText,
+                    in: NSRange(location: 0, length: textView.selectedRange.location)
+                )
+                let font = UIFont.preferredFont(forTextStyle: .body)
+                let maxChipWidth = max(140, (textView.bounds.width > 0 ? textView.bounds.width : 280) - 12)
+                isSyncingFromBinding = true
+                textView.attributedText = CitationAttributedTextBuilder.draftAttributedString(
+                    from: serialized,
+                    font: font,
+                    textColor: UIColor(ChatTheme.ink),
+                    maxChipWidth: maxChipWidth
+                )
+                let visualCaret = CitationAttributedTextBuilder.visualOffset(
+                    forRawUTF16Offset: (rawCaret as NSString).length,
+                    in: serialized
+                )
+                textView.selectedRange = NSRange(location: min(visualCaret, textView.attributedText.length), length: 0)
+                pasteView?.restoreBaseTypingAttributes(font: font)
+                isSyncingFromBinding = false
+            } else {
+                pasteView?.restoreBaseTypingAttributes(font: UIFont.preferredFont(forTextStyle: .body))
+            }
+            pasteView?.refreshCitationAccessibilityActions()
             textView.invalidateIntrinsicContentSize()
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            (textView as? PasteTextView)?.restoreBaseTypingAttributes(font: UIFont.preferredFont(forTextStyle: .body))
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) { editor.focused = true }
 
         func textViewDidEndEditing(_ textView: UITextView) { editor.focused = false }
+
+        func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
+            if case .textAttachment(let attachment) = textItem.content,
+               attachment is CitationTextAttachment,
+               let pasteView = textView as? PasteTextView,
+               let onTapCitation = editor.onTapCitation,
+               let hit = pasteView.citationHit(atVisualIndex: textItem.range.location) {
+                return UIAction { _ in
+                    onTapCitation(hit)
+                }
+            }
+            return defaultAction
+        }
 
         func textView(_ textView: UITextView, editMenuForTextIn range: NSRange,
                       suggestedActions: [UIMenuElement]) -> UIMenu? {
@@ -85,10 +199,91 @@ struct ComposerEditor: UIViewRepresentable {
 
     final class PasteTextView: UITextView {
         var pasteAttachments: (([NSItemProvider]) -> Void)?
+        var onActivateCitation: ((ComposerSelectedCitation) -> Void)?
+        var lastChipWidthBucket: Int = 0
+        var lastFontSize: CGFloat = 0
+
+        func restoreBaseTypingAttributes(font: UIFont) {
+            typingAttributes = [
+                .font: font,
+                .foregroundColor: UIColor(ChatTheme.ink),
+            ]
+        }
+
+        func citationHit(at point: CGPoint) -> ComposerSelectedCitation? {
+            guard let position = closestPosition(to: point) else { return nil }
+            let offset = self.offset(from: beginningOfDocument, to: position)
+            for candidate in [offset, offset - 1] where candidate >= 0 && candidate < attributedText.length {
+                guard let hit = citationHit(atVisualIndex: candidate) else { continue }
+                let rect = rectForCharacterRange(NSRange(location: candidate, length: 1)).insetBy(dx: -2, dy: -2)
+                if rect.contains(point) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        func citationHit(atVisualIndex visualIndex: Int) -> ComposerSelectedCitation? {
+            guard let match = CitationAttributedTextBuilder.rawUTF16Range(
+                forAttachmentAt: visualIndex,
+                in: attributedText
+            ) else { return nil }
+            return ComposerSelectedCitation(
+                citation: match.citation,
+                source: match.source,
+                rawUTF16Range: match.rawUTF16Range
+            )
+        }
+
+        func refreshCitationAccessibilityActions() {
+            guard let attributed = attributedText, attributed.length > 0 else {
+                accessibilityCustomActions = nil
+                return
+            }
+            var actions: [UIAccessibilityCustomAction] = []
+            attributed.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributed.length), options: []) { value, range, _ in
+                guard let attachment = value as? CitationTextAttachment else { return }
+                let visualIndex = range.location
+                actions.append(UIAccessibilityCustomAction(name: "Open quote: \(attachment.citation.label)") { [weak self] _ in
+                    guard let self, let hit = self.citationHit(atVisualIndex: visualIndex) else { return false }
+                    self.onActivateCitation?(hit)
+                    return true
+                })
+            }
+            accessibilityCustomActions = actions.isEmpty ? nil : actions
+        }
+
+        private func rectForCharacterRange(_ range: NSRange) -> CGRect {
+            guard let start = position(from: beginningOfDocument, offset: range.location),
+                  let end = position(from: start, offset: range.length),
+                  let textRange = textRange(from: start, to: end) else {
+                return .zero
+            }
+            let rect = firstRect(for: textRange)
+            return rect.isNull ? .zero : rect
+        }
 
         override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
             if action == #selector(paste(_:)), isEditable, ClipboardAttachment.isOnPasteboard { return true }
             return super.canPerformAction(action, withSender: sender)
+        }
+
+        override func copy(_ sender: Any?) {
+            let range = selectedRange
+            guard range.length > 0 else { return super.copy(sender) }
+            UIPasteboard.general.string = CitationAttributedTextBuilder.serializeDraft(from: attributedText, in: range)
+        }
+
+        override func cut(_ sender: Any?) {
+            guard isEditable else { return }
+            let range = selectedRange
+            guard range.length > 0 else { return super.cut(sender) }
+            UIPasteboard.general.string = CitationAttributedTextBuilder.serializeDraft(from: attributedText, in: range)
+            let mutable = NSMutableAttributedString(attributedString: attributedText)
+            mutable.replaceCharacters(in: range, with: "")
+            attributedText = mutable
+            selectedRange = NSRange(location: range.location, length: 0)
+            delegate?.textViewDidChange?(self)
         }
 
         override func paste(_ sender: Any?) {

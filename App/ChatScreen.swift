@@ -27,6 +27,9 @@ struct ChatScreen: View {
     @State private var showQueueSheet = false
     @State private var delayedHeaderStatus: String?
     @State private var delayedHeaderStatusShownAt: ContinuousClock.Instant?
+    @State private var highlightedCitation: AssistantCitation?
+    @State private var highlightClearTask: Task<Void, Never>?
+    @State private var citeErrorAlert: String?
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -549,7 +552,23 @@ struct ChatScreen: View {
         .task(id: disconnectedChat) {
             if let disconnectedChat { await model.open(disconnectedChat.chat) }
         }
+        .alert("Could not add quote", isPresented: Binding(
+            get: { citeErrorAlert != nil },
+            set: { if !$0 { citeErrorAlert = nil } }
+        )) {
+            Button("OK", role: .cancel) { citeErrorAlert = nil }
+        } message: {
+            Text(citeErrorAlert ?? "")
+        }
+        .onChange(of: chatState.loaded) { _, loaded in
+            if loaded { consumePendingCitationJumpIfNeeded() }
+        }
+        .onChange(of: workspace.pendingCitationJump) {
+            consumePendingCitationJumpIfNeeded()
+        }
         .onDisappear {
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
             workspace.leave(chatKey)
         }
     }
@@ -669,7 +688,8 @@ struct ChatScreen: View {
                     transcribe: dictationTranscriber,
                     submission: submission, stopping: selected.stopping,
                     stop: isSelected && selected.canStop ? { Task { await model.stop() } } : nil,
-                    enqueue: canSteer ? { submitDraft(draft, attachments: attachments, in: chatKey, queue: true) } : nil
+                    enqueue: canSteer ? { submitDraft(draft, attachments: attachments, in: chatKey, queue: true) } : nil,
+                    onOpenCitationSource: { openCitationSource($0) }
                 ) {
                     submitDraft(draft, attachments: attachments, in: chatKey, queue: submission == .queue)
                 }
@@ -683,6 +703,50 @@ struct ChatScreen: View {
     private func visit() {
         if !landing && !couldNotOpen && isSelected && (chatState.loaded || chatState.hasDisplayHistory) {
             workspace.visit(chatKey, title: title)
+        }
+        consumePendingCitationJumpIfNeeded()
+    }
+
+    private func citeAssistantText(_ citation: AssistantCitation) {
+        let updated = AssistantCitation.appending(citation, to: workspace.drafts[chatKey])
+        guard AssistantCitation.draftWithinLimit(updated) else {
+            citeErrorAlert = "This quote would make the message too long to send. Shorten the draft or select less text."
+            return
+        }
+        workspace.drafts[chatKey] = updated
+        composerFocused = true
+    }
+
+    private func openCitationSource(_ citation: AssistantCitation) {
+        if citation.environmentId == chatKey.workspace && citation.threadId == chatKey.chat {
+            jumpAndHighlightCitation(citation)
+        } else {
+            workspace.pendingCitationJump = citation
+            workspace.open(citation.environmentId, chat: citation.threadId)
+        }
+    }
+
+    private func consumePendingCitationJumpIfNeeded() {
+        guard let pending = workspace.pendingCitationJump,
+              pending.environmentId == chatKey.workspace,
+              pending.threadId == chatKey.chat,
+              chatState.loaded || chatState.hasDisplayHistory else { return }
+        workspace.pendingCitationJump = nil
+        jumpAndHighlightCitation(pending)
+    }
+
+    private func jumpAndHighlightCitation(_ citation: AssistantCitation) {
+        composerFocused = false
+        showModelPicker = false
+        viewport.jumpToMessage("citation-msg-\(citation.messageId)")
+        highlightedCitation = citation
+        highlightClearTask?.cancel()
+        highlightClearTask = Task {
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            if highlightedCitation == citation {
+                highlightedCitation = nil
+            }
         }
     }
 
@@ -881,12 +945,14 @@ struct ChatScreen: View {
                                     text: text,
                                     photos: entry.photos,
                                     showsSenderHeader: showsSenderHeader,
-                                    timestamp: entry.timestamp
+                                    timestamp: entry.timestamp,
+                                    onOpenCitationSource: { openCitationSource($0) }
                                 )
                             } else {
                                 TranscriptUserMessage(text: text, photos: entry.photos,
                                                       receipt: entry.id == latestLocalUserMessageID ? entry.receipt : nil,
-                                                      timestamp: entry.timestamp)
+                                                      timestamp: entry.timestamp,
+                                                      onOpenCitationSource: { openCitationSource($0) })
                             }
                         case .message(.assistant, let text):
                             let precedingBrowserTools: Bool = {
@@ -922,8 +988,16 @@ struct ChatScreen: View {
                                         openBrowserFromCard(card)
                                     } : nil,
                                     demoMediaLoader: chat.loaded ? { @MainActor id in try await model.readDemoMedia(id) } : nil,
-                                    timestamp: entry.timestamp
+                                    timestamp: entry.timestamp,
+                                    citationSource: AssistantCitationSource(
+                                        environmentId: chatKey.workspace,
+                                        threadId: chatKey.chat,
+                                        messageId: entry.stableMessageID
+                                    ),
+                                    onCite: { citeAssistantText($0) },
+                                    highlightedCitation: highlightedCitation
                                 )
+                                .id("citation-msg-\(entry.stableMessageID)")
                                 if precedingBrowserTools && !hasExplicitBrowserCard && canOpenVPSBrowser {
                                     Button {
                                         openCurrentVPSBrowser()

@@ -835,8 +835,9 @@ public actor CodexLiveClient {
     }
 
     // Like Codex's TUI, stage files on the app-server host before referencing them in a turn.
-    private func savedChatInput(_ text: String, attachments: [ChatAttachment],
+    private func savedChatInput(_ rawText: String, attachments: [ChatAttachment],
                                 tools: [CodexComposerTool] = []) async throws -> (JSON, String?) {
+        let text = AssistantCitation.expandForProvider(rawText)
         var input: [JSON] = text.isEmpty && (!attachments.isEmpty || !tools.isEmpty)
             ? [] : [["type": "text", "text": .string(text)]]
         input.append(contentsOf: tools.map(\.input))

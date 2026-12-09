@@ -28,6 +28,7 @@ struct TranscriptUserMessage: View {
     var receipt: MessageReceipt? = nil
     var photoClient: CodexLiveClient? = nil
     var timestamp: Date?
+    var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
@@ -35,6 +36,22 @@ struct TranscriptUserMessage: View {
             if !text.isEmpty {
                 if let action = ActionCardSubmission.parse(text) {
                     TranscriptActionCardResponseBubble(submission: action, outgoing: true)
+                } else if AssistantCitation.containsCitation(text) {
+                    let parsed = AssistantCitation.parseMessage(text)
+                    if parsed.hasCitations {
+                        CitationMessageBodyView(parsed: parsed, onOpenCitationSource: onOpenCitationSource)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                    } else {
+                        Text(ChatLinks.styled(AttributedString(text)))
+                            .textSelection(.enabled)
+                            .environment(\.openURL, ChatLinks.openURL)
+                            .foregroundStyle(ChatTheme.ink)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                    }
                 } else {
                     Text(ChatLinks.styled(AttributedString(text)))
                         .textSelection(.enabled)
@@ -66,6 +83,7 @@ struct TranscriptPeerUserMessage: View {
     var photoClient: CodexLiveClient? = nil
     var showsSenderHeader: Bool = true
     var timestamp: Date?
+    var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
 
     private var initial: String {
         sender.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?"
@@ -101,19 +119,33 @@ struct TranscriptPeerUserMessage: View {
                         .accessibilityIdentifier("peer-user-message")
                 } else {
                     let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    Text(ChatLinks.styled(AttributedString(text)))
-                        .textSelection(.enabled)
-                        .environment(\.openURL, ChatLinks.openURL)
-                        .foregroundStyle(ChatTheme.ink)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(ChatTheme.surface, in: shape)
-                        .overlay {
-                            shape
-                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                                .allowsHitTesting(false)
+                    Group {
+                        if AssistantCitation.containsCitation(text) {
+                            let parsed = AssistantCitation.parseMessage(text)
+                            if parsed.hasCitations {
+                                CitationMessageBodyView(parsed: parsed, onOpenCitationSource: onOpenCitationSource)
+                            } else {
+                                Text(ChatLinks.styled(AttributedString(text)))
+                                    .textSelection(.enabled)
+                                    .environment(\.openURL, ChatLinks.openURL)
+                                    .foregroundStyle(ChatTheme.ink)
+                            }
+                        } else {
+                            Text(ChatLinks.styled(AttributedString(text)))
+                                .textSelection(.enabled)
+                                .environment(\.openURL, ChatLinks.openURL)
+                                .foregroundStyle(ChatTheme.ink)
                         }
-                        .accessibilityIdentifier("peer-user-message")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(ChatTheme.surface, in: shape)
+                    .overlay {
+                        shape
+                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityIdentifier("peer-user-message")
                 }
             }
         }
@@ -240,10 +272,19 @@ struct ToolCallsMenuButton: View {
 struct TranscriptViewport {
     var follow = TranscriptFollow()
     private(set) var jumpRequest = 0
+    private(set) var targetScrollID: String?
+    private(set) var targetScrollRequest = 0
 
     mutating func jumpToLatest() {
+        targetScrollID = nil
         follow.jumpToLatest()
         jumpRequest += 1
+    }
+
+    mutating func jumpToMessage(_ scrollID: String) {
+        follow = TranscriptFollow(following: false)
+        targetScrollID = scrollID
+        targetScrollRequest += 1
     }
 }
 
@@ -278,6 +319,13 @@ private struct TranscriptViewportModifier: ViewModifier {
                 if focused { viewport.jumpToLatest() }
             }
             .onChange(of: viewport.jumpRequest) { scrollToLatest() }
+            .onChange(of: viewport.targetScrollRequest) {
+                if let target = viewport.targetScrollID {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        position.scrollTo(id: target, anchor: .center)
+                    }
+                }
+            }
             .background {
                 TranscriptAppearanceObserver {
                     if viewport.follow.canScrollAutomatically { scrollToLatest() }
