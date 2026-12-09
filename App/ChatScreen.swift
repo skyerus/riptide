@@ -431,14 +431,10 @@ struct ChatScreen: View {
                         submittedText: nil
                     )
                     let prompt = submission.formattedPrompt()
-                    if !model.submit(prompt) {
-                        _ = model.enqueue(prompt, in: model.selectedID)
-                    }
+                    deliverFollowUpPrompt(prompt)
                 } else {
                     let prompt = "Finished in the browser — you can continue."
-                    if !model.submit(prompt) {
-                        _ = model.enqueue(prompt, in: model.selectedID)
-                    }
+                    deliverFollowUpPrompt(prompt)
                 }
             }
             #if DEBUG
@@ -573,23 +569,80 @@ struct ChatScreen: View {
         }
     }
 
+    private func deliverFollowUpPrompt(_ prompt: String) {
+        if model.submit(prompt) { return }
+        if workspace.alwaysSteer && model.selected.working && model.selected.canSteer {
+            let sessionID = model.selectedID
+            Task {
+                if !(await model.steer(prompt, in: sessionID, allowQueueFallback: false)) {
+                    _ = model.enqueue(prompt, in: sessionID)
+                }
+            }
+        } else {
+            _ = model.enqueue(prompt, in: model.selectedID)
+        }
+    }
+
     private func submitDraft(_ draft: Binding<String>, attachments: Binding<[ChatAttachment]>,
-                             in chat: WorkspaceChatID, queue: Bool) {
+                             in chat: WorkspaceChatID, action: FollowUpAction) {
         let message = ComposerDraft(text: draft, files: attachments)
         let selected = model.selected
         guard canSubmit(in: chat.chat), message.hasContent else { return }
         viewport.jumpToLatest()
-        if !selected.loaded || queue || (selected.working && !message.attachments.isEmpty) {
+        if !selected.loaded {
             if model.enqueue(message.text, attachments: message.attachments, in: chat.chat) { message.clear() }
-        } else if selected.working {
-            Task {
-                if await model.steer(message.text, in: chat.chat) { message.clear() }
+            return
+        }
+        switch action {
+        case .queue:
+            if model.enqueue(message.text, attachments: message.attachments, in: chat.chat) { message.clear() }
+        case .steer:
+            if selected.working {
+                Task {
+                    if await model.steer(message.text, in: chat.chat, allowQueueFallback: !workspace.alwaysSteer) {
+                        message.clear()
+                    }
+                }
+            } else if message.attachments.isEmpty {
+                if model.submit(message.text) { message.clear() }
+            } else {
+                _ = model.submit(message.text, attachments: message.attachments, onWritten: message.clear,
+                                 onRejected: message.restoreIfEmpty)
             }
-        } else if message.attachments.isEmpty {
-            if model.submit(message.text) { message.clear() }
-        } else {
-            _ = model.submit(message.text, attachments: message.attachments, onWritten: message.clear,
-                             onRejected: message.restoreIfEmpty)
+        case .steerUnavailable:
+            if !selected.working {
+                if message.attachments.isEmpty {
+                    if model.submit(message.text) { message.clear() }
+                } else {
+                    _ = model.submit(message.text, attachments: message.attachments, onWritten: message.clear,
+                                     onRejected: message.restoreIfEmpty)
+                }
+            } else if !message.attachments.isEmpty {
+                model.reportSteeringUnavailable("Attachments can’t be steered while a reply is running.", in: chat.chat)
+            } else {
+                Task {
+                    if await model.steer(message.text, in: chat.chat, allowQueueFallback: false) { message.clear() }
+                }
+            }
+        case .send:
+            if selected.working && !message.attachments.isEmpty {
+                if workspace.alwaysSteer {
+                    model.reportSteeringUnavailable("Attachments can’t be steered while a reply is running.", in: chat.chat)
+                } else if model.enqueue(message.text, attachments: message.attachments, in: chat.chat) {
+                    message.clear()
+                }
+            } else if selected.working {
+                Task {
+                    if await model.steer(message.text, in: chat.chat, allowQueueFallback: !workspace.alwaysSteer) {
+                        message.clear()
+                    }
+                }
+            } else if message.attachments.isEmpty {
+                if model.submit(message.text) { message.clear() }
+            } else {
+                _ = model.submit(message.text, attachments: message.attachments, onWritten: message.clear,
+                                 onRejected: message.restoreIfEmpty)
+            }
         }
     }
 
@@ -608,7 +661,12 @@ struct ChatScreen: View {
         let attachments = Binding(get: { workspace.drafts[attachments: chatKey] },
                                   set: { workspace.drafts[attachments: chatKey] = $0 })
         let canSteer = selected.canSteer && attachments.wrappedValue.isEmpty
-        let submission: ChatComposer.Submission = canSteer ? .steer : selected.working ? .queue : .send
+        let followUpPlan = FollowUpPolicy.resolve(
+            working: selected.working,
+            canSteer: canSteer,
+            alwaysSteer: workspace.alwaysSteer
+        )
+        let submission = ChatComposer.Submission(followUpPlan.primary.submission)
         let prompt = switch submission {
         case .send: "Message \(agentName)"
         case .steer: "Follow up"
@@ -688,10 +746,10 @@ struct ChatScreen: View {
                     transcribe: dictationTranscriber,
                     submission: submission, stopping: selected.stopping,
                     stop: isSelected && selected.canStop ? { Task { await model.stop() } } : nil,
-                    enqueue: canSteer ? { submitDraft(draft, attachments: attachments, in: chatKey, queue: true) } : nil,
+                    enqueue: followUpPlan.alternate == .queue ? { submitDraft(draft, attachments: attachments, in: chatKey, action: .queue) } : nil,
                     onOpenCitationSource: { openCitationSource($0) }
                 ) {
-                    submitDraft(draft, attachments: attachments, in: chatKey, queue: submission == .queue)
+                    submitDraft(draft, attachments: attachments, in: chatKey, action: followUpPlan.primary)
                 }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
@@ -972,17 +1030,11 @@ struct ChatScreen: View {
                                     } : nil,
                                     purchaseApprovalModel: model,
                                     onPurchaseApproved: { mandate in
-                                        let prompt = mandate.completionPrompt
-                                        if !model.submit(prompt) {
-                                            _ = model.enqueue(prompt, in: model.selectedID)
-                                        }
+                                        deliverFollowUpPrompt(mandate.completionPrompt)
                                     },
                                     actionCardResolutions: actionCardResolutions,
                                     onActionCardSubmit: chat.loaded ? { submission in
-                                        let prompt = submission.formattedPrompt()
-                                        if !model.submit(prompt) {
-                                            _ = model.enqueue(prompt, in: model.selectedID)
-                                        }
+                                        deliverFollowUpPrompt(submission.formattedPrompt())
                                     } : nil,
                                     onOpenBrowser: canOpenVPSBrowser ? { card in
                                         openBrowserFromCard(card)

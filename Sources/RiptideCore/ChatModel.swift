@@ -568,6 +568,7 @@ public final class AgentChatModel {
     private var newlyCreatedOpenClawKeys: [String: String] = [:]
     private var unlistedNewChats = Set<String>()
     @ObservationIgnored private var client: ACPClient?
+    @ObservationIgnored public var alwaysSteer = false
     @ObservationIgnored private var makeClient: (@Sendable () -> ACPClient)?
     @ObservationIgnored private var observer: Task<Void, Never>?
     @ObservationIgnored private var connectionInUse = false
@@ -1728,14 +1729,21 @@ public final class AgentChatModel {
         onWritten()
     }
 
-    public func steer(_ rawText: String, in sessionID: String) async -> Bool {
+    public func reportSteeringUnavailable(_ message: String, in sessionID: String) {
+        chats[sessionID]?.steeringError = message
+    }
+
+    public func steer(_ rawText: String, in sessionID: String, allowQueueFallback: Bool? = nil) async -> Bool {
+        let allowQueue = allowQueueFallback ?? !alwaysSteer
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = AssistantCitation.expandForProvider(trimmed)
         guard let client, let chat = chats[sessionID], sessionID == selectedID, !text.isEmpty,
               chat.loaded, !chat.loading, !chat.configuring, !chat.stopping, !chat.steering else { return false }
         if !chat.working { return startPrompt(text, in: sessionID) }
         guard chat.canSteer else {
-            chats[sessionID]?.steeringError = "This reply can’t be steered. Use Queue to send your follow-up."
+            chats[sessionID]?.steeringError = allowQueue
+                ? "This reply can’t be steered. Use Queue to send your follow-up."
+                : "This reply can’t be steered right now."
             return false
         }
         if chat.preparingPrompt {
@@ -1753,7 +1761,8 @@ public final class AgentChatModel {
             }
         }
         do {
-            let outcome = try await client.steerOutcome(text, sessionID: sessionID, observedAdmissionID: observedAdmissionID)
+            let outcome = try await client.steerOutcome(text, sessionID: sessionID, observedAdmissionID: observedAdmissionID,
+                                                        allowQueueHint: allowQueue)
             guard self.client === client else { return false }
             if outcome == .accepted {
                 chats[sessionID]?.transcript.addSteering(text, sender: localSender)
@@ -1761,10 +1770,17 @@ public final class AgentChatModel {
             }
             if outcome == .notDelivered {
                 if startPrompt(text, in: sessionID) { return true }
-                var followUp = QueuedChatMessage(text: text)
-                followUp.confirmedUndelivered = true
-                chats[sessionID]?.queuedMessages.append(followUp)
-                return true
+                if allowQueue {
+                    var followUp = QueuedChatMessage(text: text)
+                    followUp.confirmedUndelivered = true
+                    chats[sessionID]?.queuedMessages.append(followUp)
+                    return true
+                }
+                await prompt?.value
+                guard self.client === client, !Task.isCancelled else { return false }
+                if startPrompt(text, in: sessionID) { return true }
+                chats[sessionID]?.steeringError = "That reply ended before it could be steered. Your draft is still here."
+                return false
             }
             await prompt?.value
             guard self.client === client, !Task.isCancelled else { return false }
@@ -1826,9 +1842,29 @@ public final class AgentChatModel {
     }
 
     private func drainQueue(in sessionID: String) {
-        guard let chat = chats[sessionID], !chat.steering,
+        guard let chat = chats[sessionID], !chat.steering, chat.sendingQueuedID == nil,
               let index = chat.queuedMessages.firstIndex(where: { !chat.queuePaused || $0.confirmedUndelivered }) else { return }
         let message = chat.queuedMessages[index]
+        if alwaysSteer, message.waitingForConnection, message.attachments.isEmpty,
+           chat.loaded, chat.working, chat.canSteer, sessionID == selectedID {
+            let activeClient = client
+            chats[sessionID]?.queuedMessages[index].waitingForConnection = false
+            chats[sessionID]?.sendingQueuedID = message.id
+            Task {
+                let sent = await self.steer(message.text, in: sessionID, allowQueueFallback: false)
+                guard self.client === activeClient else { return }
+                if self.chats[sessionID]?.sendingQueuedID == message.id {
+                    self.chats[sessionID]?.sendingQueuedID = nil
+                }
+                if sent {
+                    self.removeQueuedMessage(message.id, in: sessionID)
+                    self.drainQueue(in: sessionID)
+                } else {
+                    self.chats[sessionID]?.queuePaused = true
+                }
+            }
+            return
+        }
         if message.attachments.isEmpty && !message.waitingForConnection {
             if startPrompt(message.text, in: sessionID) { removeQueuedMessage(message.id, in: sessionID) }
             return

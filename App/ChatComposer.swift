@@ -7,6 +7,14 @@ struct ChatComposer: View {
         case steer = "Steer"
         case queue = "Queue"
 
+        init(_ submission: FollowUpSubmission) {
+            switch submission {
+            case .send: self = .send
+            case .steer: self = .steer
+            case .queue: self = .queue
+            }
+        }
+
         var symbol: String { self == .queue ? "text.append" : "arrow.up" }
     }
 

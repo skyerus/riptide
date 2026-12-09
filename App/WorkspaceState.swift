@@ -159,6 +159,7 @@ final class WorkspaceState {
     private var lastSeenAt: [WorkspaceChatID: Date]
     private(set) var demoPins: [String]
     private(set) var showDemoAgents: Bool
+    private(set) var alwaysSteer: Bool
     private var savedAttention: [WorkspaceAttention]
     private var remoteModels: [String: AgentChatModel] = [:]
     private var codexChats: [String: [CodexChatSummary]] = [:]
@@ -235,6 +236,11 @@ final class WorkspaceState {
             ?? Array(roster.prefix(4).map(\.target.id))
         demoPins = storedPins.filter(availableDemos.contains)
         showDemoAgents = defaults.bool(forKey: "roster.show-demos")
+        let alwaysSteer = defaults.bool(forKey: FollowUpPreferences.alwaysSteerKey)
+        self.alwaysSteer = alwaysSteer
+        for model in roster {
+            model.alwaysSteer = alwaysSteer
+        }
     }
 
     deinit {
@@ -1510,6 +1516,7 @@ final class WorkspaceState {
             }) ?? ACPClient(transport: UnavailableWorkspaceTransport())
         })
         model.setSceneActive(sceneIsActive)
+        model.alwaysSteer = alwaysSteer
         remoteModels[id] = model
         return model
     }
@@ -1652,6 +1659,17 @@ final class WorkspaceState {
     func setShowDemoAgents(_ value: Bool) {
         showDemoAgents = value
         defaults.set(value, forKey: "roster.show-demos")
+    }
+
+    func setAlwaysSteer(_ value: Bool) {
+        alwaysSteer = value
+        defaults.set(value, forKey: FollowUpPreferences.alwaysSteerKey)
+        for model in roster {
+            model.alwaysSteer = value
+        }
+        for model in remoteModels.values {
+            model.alwaysSteer = value
+        }
     }
 
     func visit(_ chat: WorkspaceChatID, title: String) {

@@ -26,6 +26,7 @@ struct SettingsScreen: View {
         List {
             environmentsSection
             notificationsSection
+            messagingSection
             clientStorageSection
             #if DEBUG
             if !workspace.roster.isEmpty && !pairedProfiles.isEmpty {
@@ -148,6 +149,33 @@ struct SettingsScreen: View {
             }
             .accessibilityIdentifier("settings-notifications")
             .listRowBackground(ChatTheme.surface)
+        }
+    }
+
+    private var messagingSection: some View {
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { workspace.alwaysSteer },
+                    set: { workspace.setAlwaysSteer($0) }
+                )
+            ) {
+                Label {
+                    Text("Always steer")
+                        .foregroundStyle(ChatTheme.ink)
+                } icon: {
+                    Image(systemName: "arrow.up.circle")
+                        .foregroundStyle(ChatTheme.ink)
+                }
+            }
+            .tint(nil)
+            .accessibilityIdentifier("settings-always-steer")
+            .listRowBackground(ChatTheme.surface)
+        } header: {
+            Text("Messaging")
+        } footer: {
+            Text("Turn off message queuing and always steer active replies instead.")
+                .foregroundStyle(ChatTheme.muted)
         }
     }
 

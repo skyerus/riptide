@@ -606,7 +606,11 @@ struct CodexSavedChatScreen: View {
                     return { submission in
                         let prompt = submission.formattedPrompt()
                         if working {
-                            activeSession.enqueue(prompt)
+                            if workspace.alwaysSteer, let activeTurnID = activeSession.activeTurnID, !activeSession.queuesDuringTurn {
+                                Task { _ = await activeSession.send(prompt, expectedSteeringTurnID: activeTurnID) }
+                            } else {
+                                activeSession.enqueue(prompt)
+                            }
                         } else {
                             Task { _ = await activeSession.send(prompt) }
                         }
@@ -809,7 +813,9 @@ struct CodexSavedChatScreen: View {
     }
 
     private var composer: some View {
-        let delivery = followUpPreference.delivery(activeTurnID: activeTurnID, queueOnly: session?.queuesDuringTurn == true)
+        let delivery = followUpPreference.delivery(activeTurnID: activeTurnID,
+                                                   queueOnly: session?.queuesDuringTurn == true,
+                                                   alwaysSteer: workspace.alwaysSteer)
         let submission = delivery.primary.submission
         return ChatComposer(
             prompt: submission == .queue ? "Queue a follow-up" : working ? "Follow up" : "Message Codex",
@@ -854,6 +860,8 @@ struct CodexSavedChatScreen: View {
         if case .queue = delivery {
             session.enqueue(message.text, attachments: message.attachments, tools: message.tools)
             message.clear()
+        } else if case .steerUnavailable = delivery {
+            session.reportSteeringUnavailable("This turn can’t be steered right now.")
         } else {
             Task {
                 if await session.send(message.text, attachments: message.attachments, tools: message.tools,

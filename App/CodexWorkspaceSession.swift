@@ -186,6 +186,10 @@ final class CodexWorkspaceSession {
         return catalog
     }
 
+    func reportSteeringUnavailable(_ message: String) {
+        sendIssue = message
+    }
+
     func enqueue(_ text: String, attachments: [ChatAttachment] = [], tools: [CodexComposerTool] = []) {
         sendIssue = nil
         queuedMessages.append(QueuedChatMessage(text: text, attachments: attachments, codexTools: tools))
