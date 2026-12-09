@@ -490,6 +490,49 @@ public actor ACPClient {
         throw ACPError.malformedResponse
     }
 
+    public func readDemoMedia(_ assetID: UUID) async throws -> DemoAssetPayload {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/demo-media"] == .integer(1) else {
+            throw DemoAssetError.unavailable
+        }
+        let chunkSize = DemoArtifact.mediaChunkSize
+        var bytes = Data()
+        var resolvedMIME = "application/octet-stream"
+        var resolvedSHA: String?
+        repeat {
+            try Task.checkCancellation()
+            let result: JSON
+            do {
+                result = try await call("_riptide/media/read", [
+                    "assetId": .string(assetID.uuidString.lowercased()),
+                    "offset": .integer(bytes.count)
+                ])
+            } catch ACPError.methodUnavailable {
+                throw DemoAssetError.unavailable
+            }
+            guard let encoded = result["data"]?.string, encoded.utf8.count <= ((chunkSize + 2) / 3) * 4,
+                  let chunk = Data(base64Encoded: encoded), !chunk.isEmpty, chunk.count <= chunkSize,
+                  case .boolean(let done)? = result["done"], done || chunk.count == chunkSize,
+                  bytes.count <= DemoArtifact.maxAssetByteLimit - chunk.count else {
+                throw ACPError.malformedResponse
+            }
+            if let mime = result["mimeType"]?.string, !mime.isEmpty {
+                resolvedMIME = mime
+            }
+            if let sha = result["sha256"]?.string, !sha.isEmpty {
+                resolvedSHA = sha
+            }
+            bytes.append(chunk)
+            if done {
+                guard DemoArtifact.verifyDigest(bytes, expectedSHA256: resolvedSHA) else {
+                    throw DemoAssetError.corruptAsset
+                }
+                return DemoAssetPayload(data: bytes, mimeType: resolvedMIME, sha256: resolvedSHA)
+            }
+        } while bytes.count < DemoArtifact.maxAssetByteLimit
+        throw ACPError.malformedResponse
+    }
+
     public func setConfigOption(sessionID: String, configID: String, value: String,
                                 isBoolean: Bool = false) async throws -> [SessionConfigOption] {
         _ = try await initialize()

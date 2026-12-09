@@ -2134,6 +2134,11 @@ public final class AgentChatModel {
         return try await client.readGeneratedImage(imageID, sessionID: sessionID)
     }
 
+    public func readDemoMedia(_ assetID: UUID) async throws -> DemoAssetPayload {
+        guard let client else { throw ACPError.disconnected }
+        return try await client.readDemoMedia(assetID)
+    }
+
     private func receiveLive(_ event: ACPEvent) {
         let sessionID = event.sessionID
         if case .agentActivity = event, chats[sessionID]?.transcript.hasUnseenPrompt != true { return }

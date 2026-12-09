@@ -24,6 +24,7 @@ STAGE_ATTACHMENTS = "riptide/stageAttachments"
 FAST_RESUME = "_riptide/session/resume"
 RECENT_HISTORY = "_riptide/session/recent"
 READ_IMAGE = "_riptide/image/read"
+READ_MEDIA = "_riptide/media/read"
 SESSION_OPENINGS = ("session/new", "session/load", FAST_RESUME)
 REQUESTS = {
     "initialize": {"protocolVersion", "clientCapabilities", "clientInfo"},
@@ -111,7 +112,7 @@ def rpc_id(value):
 
 def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False,
                                 antigravity_call_enabled=False, usage_enabled=False, purchase_enabled=False,
-                                sender=None):
+                                demo_media_enabled=False, sender=None):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -125,7 +126,8 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
     for key, enabled in (("riptide.app/dictation", dictation_enabled),
                          ("riptide.app/antigravity-dictation", antigravity_dictation_enabled),
                          ("riptide.app/antigravity-call", antigravity_call_enabled),
-                         ("riptide.app/purchase-approval", purchase_enabled)):
+                         ("riptide.app/purchase-approval", purchase_enabled),
+                         ("riptide.app/demo-media", demo_media_enabled)):
         if enabled:
             metadata[key] = 1
         else:
@@ -531,8 +533,15 @@ def build_connectors(browser_mcp=None, pairing_config=None, profile_state=None, 
             }
         connectors.append(conn)
     if ui_cards:
+        from riptide_demo_media import default_media_dir
         from riptide_ui_mcp import connector as ui_connector
-        connectors.append(ui_connector(python_executable=py, host_dir=base))
+        media_dir = default_media_dir(workspace) if workspace is not None else None
+        connectors.append(ui_connector(
+            python_executable=py,
+            host_dir=base,
+            workspace=workspace,
+            media_dir=media_dir,
+        ))
     return connectors
 
 
@@ -583,6 +592,9 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
     initialize_id = None
     initialized = asyncio.Event()
 
+    from riptide_demo_media import default_media_dir, read_media_chunk
+    demo_media_dir = default_media_dir(workspace)
+
     def write(message):
         write_line(message)
 
@@ -597,6 +609,22 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
             if method == STAGE_ATTACHMENTS and initialized.is_set() and packet.get("jsonrpc") == "2.0":
                 reply = stage_attachments(packet)
                 write(json.dumps(reply).encode() + b"\n")
+            elif (method == READ_MEDIA and initialized.is_set()
+                  and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                try:
+                    if set(params) != {"assetId", "offset"}:
+                        raise ValueError("Invalid media read parameters.")
+                    result = await asyncio.to_thread(
+                        read_media_chunk, demo_media_dir, params["assetId"], params["offset"]
+                    )
+                    write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+                except (ValueError, OSError) as error:
+                    write(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": packet["id"],
+                        "error": {"code": -32602, "message": str(error)},
+                    }).encode() + b"\n")
             elif (method == USAGE_READ and usage_config is not None and usage_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
                 from agent_usage import read_usage
@@ -675,6 +703,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                                                antigravity_call_enabled=antigravity_call_enabled,
                                                usage_enabled=bool(usage_config and usage_config.enabled),
                                                purchase_enabled=bool(purchase_config and purchase_config.enabled),
+                                               demo_media_enabled=True,
                                                sender=sender):
                     initialized.set()
                 line = json.dumps(packet).encode() + b"\n"

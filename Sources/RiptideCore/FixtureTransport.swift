@@ -34,6 +34,7 @@ public actor FixtureTransport: ACPTransport {
     private let inlinePurchaseDemo: Bool
     private let multiUserDemo: Bool
     private let actionCardDemo: Bool
+    private let nativeDemoShowcase: Bool
     private let localSender: String?
     private let purchaseScreenshotBase64: String?
     private let reportsContextOnLoad: Bool
@@ -73,7 +74,8 @@ public actor FixtureTransport: ACPTransport {
                 catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
-                multiUserDemo: Bool = false, actionCardDemo: Bool = false, localSender: String? = nil,
+                multiUserDemo: Bool = false, actionCardDemo: Bool = false, nativeDemoShowcase: Bool = false,
+                localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
@@ -89,6 +91,7 @@ public actor FixtureTransport: ACPTransport {
         self.inlinePurchaseDemo = inlinePurchaseDemo
         self.multiUserDemo = multiUserDemo
         self.actionCardDemo = actionCardDemo
+        self.nativeDemoShowcase = nativeDemoShowcase
         self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.timeoutOnSteer = timeoutOnSteer
@@ -100,7 +103,9 @@ public actor FixtureTransport: ACPTransport {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             let initialUpdates: [JSON]
-            if actionCardDemo {
+            if nativeDemoShowcase {
+                initialUpdates = Self.nativeDemoWelcomeUpdates
+            } else if actionCardDemo {
                 initialUpdates = Self.actionCardWelcomeUpdates
             } else if multiUserDemo {
                 initialUpdates = Self.multiUserWelcomeUpdates
@@ -161,7 +166,8 @@ public actor FixtureTransport: ACPTransport {
             case "initialize":
                 var meta: [String: JSON] = [
                     "riptide.app/attachments": .integer(1),
-                    "riptide.app/usage": .integer(1)
+                    "riptide.app/usage": .integer(1),
+                    "riptide.app/demo-media": .integer(1)
                 ]
                 if shoppingDemo || inlinePurchaseDemo {
                     meta["riptide.app/purchase-approval"] = .integer(1)
@@ -203,6 +209,25 @@ public actor FixtureTransport: ACPTransport {
             case "_riptide/usage/read":
                 let runtime = params["runtime"]?.string
                 emit(.reply(id, result: subscriptionUsagePayload(runtime: runtime)))
+            case "_riptide/media/read":
+                guard let rawAssetID = params["assetId"]?.string,
+                      let assetID = UUID(uuidString: rawAssetID),
+                      let offset = params["offset"]?.integer,
+                      offset >= 0, offset % DemoArtifact.mediaChunkSize == 0,
+                      let asset = FixtureDemoMedia.asset(for: assetID),
+                      offset < asset.data.count else {
+                    emit(.failure(id, code: -32602, message: "Demo media asset not found."))
+                    return
+                }
+                let end = min(offset + DemoArtifact.mediaChunkSize, asset.data.count)
+                let slice = asset.data[offset..<end]
+                emit(.reply(id, result: [
+                    "data": .string(slice.base64EncodedString()),
+                    "mimeType": .string(asset.mimeType),
+                    "size": .integer(asset.data.count),
+                    "sha256": .string(asset.sha256 ?? ""),
+                    "done": .boolean(end >= asset.data.count)
+                ]))
             case "session/list":
                 if catalogDelay > .zero { try await Task.sleep(for: catalogDelay) }
                 emit(.reply(id, result: ["sessions": .array(sessions.map { session in
@@ -608,6 +633,53 @@ public actor FixtureTransport: ACPTransport {
               )),
         chunk("agent_message_chunk", id: "action-card-assistant-2",
               text: "Locked in **v2.4 release notes** from Eric’s approval. Waiting on your call for **Launch thread opener**.")
+    ]
+
+    private static let nativeDemoWelcomeUpdates: [JSON] = [
+        chunk("agent_message_chunk", id: "native-demo-assistant-1", text: """
+            Built the wave emblem particle demo (5-layer SVG, H.264 MP4 render, and interactive 60fps HTML5 canvas):
+
+            ```demo
+            {
+              "demo_id": "demo_wave_emblem",
+              "title": "Wave Emblem Particle Demo",
+              "subtitle": "5-layer SVG · 60fps Canvas · H.264",
+              "badge": "Live",
+              "items": [
+                {
+                  "id": "interactive",
+                  "kind": "html",
+                  "label": "Interactive",
+                  "asset_id": "\(FixtureDemoMedia.interactiveAssetID.uuidString.lowercased())",
+                  "mime_type": "text/html",
+                  "sha256": "\(FixtureDemoMedia.asset(for: FixtureDemoMedia.interactiveAssetID)?.sha256 ?? "")",
+                  "aspect_ratio": 1.0,
+                  "height": 340
+                },
+                {
+                  "id": "video",
+                  "kind": "video",
+                  "label": "Video",
+                  "asset_id": "\(FixtureDemoMedia.videoAssetID.uuidString.lowercased())",
+                  "mime_type": "video/mp4",
+                  "sha256": "\(FixtureDemoMedia.asset(for: FixtureDemoMedia.videoAssetID)?.sha256 ?? "")",
+                  "aspect_ratio": 1.0,
+                  "loop": true
+                },
+                {
+                  "id": "svg",
+                  "kind": "svg",
+                  "label": "SVG",
+                  "asset_id": "\(FixtureDemoMedia.svgAssetID.uuidString.lowercased())",
+                  "mime_type": "image/svg+xml",
+                  "sha256": "\(FixtureDemoMedia.asset(for: FixtureDemoMedia.svgAssetID)?.sha256 ?? "")",
+                  "aspect_ratio": 1.0,
+                  "height": 300
+                }
+              ]
+            }
+            ```
+            """)
     ]
 
     private static let shoppingApprovalCompletion = [

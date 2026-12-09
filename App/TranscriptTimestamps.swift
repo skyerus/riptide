@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 
 extension View {
     func transcriptTimestampReveal() -> some View {
@@ -113,9 +114,10 @@ private struct TranscriptTimestampPan: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            // Let wide Markdown tables and code blocks handle their own horizontal pans.
+            // Let native controls, interactive demo canvases, and wide scrollable content handle their own touches.
             var view = touch.view
             while let current = view {
+                if current is UIControl || current is WKWebView { return false }
                 if let scroll = current as? UIScrollView, scroll.isScrollEnabled,
                    scroll.contentSize.width > scroll.bounds.width + 1 { return false }
                 view = current.superview

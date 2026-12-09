@@ -11,6 +11,7 @@ struct ChatMarkdown: View {
     var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
+    var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
 
     var body: some View {
         let split = MarkdownStreamSource(source, streaming: streaming)
@@ -30,7 +31,9 @@ struct ChatMarkdown: View {
                     openLink: openLink,
                     actionCardResolutions: actionCardResolutions,
                     canSubmitActionCard: onActionCardSubmit != nil,
-                    onActionCardSubmit: onActionCardSubmit
+                    onActionCardSubmit: onActionCardSubmit,
+                    canLoadDemoMedia: demoMediaLoader != nil,
+                    demoMediaLoader: demoMediaLoader
                 ).equatable()
             }
             if !stream.pending.isEmpty {
@@ -69,6 +72,8 @@ private struct FormattedMarkdown: View, Equatable {
     let actionCardResolutions: [String: ActionCardResolution]
     let canSubmitActionCard: Bool
     let onActionCardSubmit: ((ActionCardSubmission) -> Void)?
+    let canLoadDemoMedia: Bool
+    let demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
     @Environment(\.openURL) private var openURL
     @State private var selection: ChatSourceSelection?
     @State private var pendingURL: URL?
@@ -80,6 +85,7 @@ private struct FormattedMarkdown: View, Equatable {
             && lhs.canApprovePurchase == rhs.canApprovePurchase
             && lhs.actionCardResolutions == rhs.actionCardResolutions
             && lhs.canSubmitActionCard == rhs.canSubmitActionCard
+            && lhs.canLoadDemoMedia == rhs.canLoadDemoMedia
     }
 
     var body: some View {
@@ -96,7 +102,8 @@ private struct FormattedMarkdown: View, Equatable {
                 onPurchaseApproved: onPurchaseApproved,
                 openLink: openLink,
                 actionCardResolutions: actionCardResolutions,
-                onActionCardSubmit: onActionCardSubmit
+                onActionCardSubmit: onActionCardSubmit,
+                demoMediaLoader: demoMediaLoader
             )
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "riptide-citation" else {
@@ -148,6 +155,7 @@ private struct MarkdownBlocks: View {
     var openLink: ((URL) -> Void)? = nil
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
+    var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
     @ScaledMetric(relativeTo: .subheadline) private var minimumColumnWidth: CGFloat = 104
 
     var body: some View {
@@ -178,6 +186,13 @@ private struct MarkdownBlocks: View {
                             onSubmit: onActionCardSubmit
                         )
                         .id(actionCard.id)
+                    } else if language == "demo", isClosed(code),
+                              let demo = DemoArtifact(jsonSource: code.code) {
+                        ChatDemoCardView(
+                            demo: demo,
+                            mediaLoader: demoMediaLoader
+                        )
+                        .id(demo.id)
                     } else if language == "mermaid", isClosed(code) {
                         DiagramPreview(source: code.code).id(code.code)
                     } else if language == "diff" || language == "patch" {
@@ -222,7 +237,8 @@ private struct MarkdownBlocks: View {
             onPurchaseApproved: onPurchaseApproved,
             openLink: openLink,
             actionCardResolutions: actionCardResolutions,
-            onActionCardSubmit: onActionCardSubmit
+            onActionCardSubmit: onActionCardSubmit,
+            demoMediaLoader: demoMediaLoader
         )
     }
 

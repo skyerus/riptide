@@ -22,7 +22,7 @@ HOST = Path(__file__).resolve().parent
 PAYLOAD = ("ssh_acp.py", "ssh_acp_mux.py", "riptide_acp_daemon.py", "riptide_terminal.py", "hermes_screen.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
            "antigravity_call.py", "antigravity_call_media.py", "antigravity_handoff.py", "agent_usage.py", "purchase_approval.py",
            "attention_relay.py", "hermes_attention.py", "hermes_reply_feed.py", "hermes_pairing.py", "hermes_ssh_talk.py",
-           "agent_pairing_mcp.py", "agent_profile.py", "riptide_ui_mcp.py", "mcp_stdio.py", "mcp_http_bridge.py", "riptide_bridge_server.py",
+           "agent_pairing_mcp.py", "agent_profile.py", "riptide_demo_media.py", "riptide_ui_mcp.py", "mcp_stdio.py", "mcp_http_bridge.py", "riptide_bridge_server.py",
            "ssh_pairing_files.py", "hermes_chrome_profile.py",
            "hermes_gateway_talk.py", "hermes_codex_voice.py")
 RESOURCES = ("hermes-browser-handoff/SKILL.md", "antigravity-call-openssl.cnf")
@@ -160,7 +160,7 @@ def verify(argv, verify_talk=False):
         require(result.returncode == 0, "The staged Riptide UI card tool could not start.")
         tools = json.loads(result.stdout).get("result", {}).get("tools", [])
         names = {tool.get("name") for tool in tools}
-        require("present_ui_card" in names, "The staged Riptide UI card tool is missing.")
+        require({"present_ui_card", "present_demo"} <= names, "The staged Riptide UI tools are missing.")
     if "--hermes-groups" in argv:
         probe = {"jsonrpc": "2.0", "id": "verify-groups", "method": "groups.capabilities", "params": {}}
         groups = json.loads(run("riptide-hermes-groups", json.dumps(probe) + "\n"))

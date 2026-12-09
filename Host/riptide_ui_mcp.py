@@ -18,11 +18,21 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from mcp_stdio import MCPServer
+from riptide_demo_media import (
+    MAX_HTML_BYTES,
+    MAX_SVG_BYTES,
+    default_media_dir,
+    detect_media_mime,
+    stage_media_bytes,
+    stage_media_file,
+)
 
 SERVER = "riptide_ui"
 PRESENT_UI_CARD = "present_ui_card"
+PRESENT_DEMO = "present_demo"
 
 KINDS = ("approval", "review", "choice", "input", "info")
+DEMO_ITEM_KINDS = ("html", "video", "svg")
 ACTION_STYLES = ("primary", "secondary", "destructive")
 ALLOWED_ARG_KEYS = frozenset({
     "kind",
@@ -35,6 +45,44 @@ ALLOWED_ARG_KEYS = frozenset({
     "editable_text",
     "actions",
     "card_id",
+})
+ALLOWED_DEMO_ARG_KEYS = frozenset({
+    "demo_id",
+    "title",
+    "subtitle",
+    "badge",
+    "caption",
+    "items",
+    # Single-item shorthand fields
+    "kind",
+    "label",
+    "path",
+    "poster_path",
+    "html",
+    "svg",
+    "url",
+    "poster_url",
+    "aspect_ratio",
+    "height",
+    "autoplay",
+    "loop",
+    "muted",
+})
+ALLOWED_DEMO_ITEM_KEYS = frozenset({
+    "id",
+    "label",
+    "kind",
+    "path",
+    "poster_path",
+    "html",
+    "svg",
+    "url",
+    "poster_url",
+    "aspect_ratio",
+    "height",
+    "autoplay",
+    "loop",
+    "muted",
 })
 
 CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -56,6 +104,10 @@ MAX_EDITABLE_PLACEHOLDER_LEN = 120
 MAX_ACTIONS = 6
 MAX_ACTION_LABEL_LEN = 48
 MAX_ACTION_PLACEHOLDER_LEN = 120
+MAX_DEMO_ITEMS = 4
+MAX_DEMO_LABEL_LEN = 40
+MAX_DEMO_CAPTION_LEN = 500
+INLINE_DEMO_BYTE_LIMIT = 48 * 1024
 
 DEFAULT_ACTIONS = {
     "approval": (
@@ -177,7 +229,100 @@ TOOLS = [
                 },
             },
         },
-    }
+    },
+    {
+        "name": PRESENT_DEMO,
+        "description": (
+            "Present a live native interactive HTML5/Canvas/SVG demo, playable MP4/MOV video, or crisp vector SVG "
+            "inline in the Riptide iOS chat transcript (with native fullscreen expansion and optional multi-view "
+            "segmented tabs). Use this whenever you built an interactive web/canvas prototype, rendered a local MP4/MOV "
+            "video, or created an SVG graphic so the user can view and interact with it natively inside Riptide "
+            "instead of opening an external viewer. Pass local host file paths (staged securely and streamed to iOS), "
+            "inline HTML/SVG strings, or `items` for multiple switchable views (e.g. Interactive + Video + SVG). "
+            "Include the returned `demo_block` verbatim in your reply."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["title"],
+            "additionalProperties": False,
+            "properties": {
+                "demo_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional stable demo ID (alphanumeric plus `_`, `-`, `.`). Auto-generated if omitted.",
+                },
+                "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_TITLE_LEN,
+                    "description": "Short headline for the demo card.",
+                },
+                "subtitle": {
+                    "type": "string",
+                    "maxLength": MAX_SUBTITLE_LEN,
+                    "description": "Optional secondary line (e.g. specs, frame rate, or layer count).",
+                },
+                "badge": {
+                    "type": "string",
+                    "maxLength": MAX_BADGE_LEN,
+                    "description": "Optional short pill label (e.g. '60fps', 'Interactive', 'H.264').",
+                },
+                "caption": {
+                    "type": "string",
+                    "maxLength": MAX_DEMO_CAPTION_LEN,
+                    "description": "Optional short footer note under the stage.",
+                },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_DEMO_ITEMS,
+                    "description": (
+                        "1 to 4 switchable demo views (renders a native segmented picker when 2+ items are supplied). "
+                        "Omit when supplying single-item shorthand fields directly at top level."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1, "maxLength": 48},
+                            "label": {"type": "string", "minLength": 1, "maxLength": MAX_DEMO_LABEL_LEN},
+                            "kind": {"type": "string", "enum": list(DEMO_ITEM_KINDS)},
+                            "path": {"type": "string", "description": "Local host file path (.html, .mp4/.mov/.m4v, or .svg)."},
+                            "poster_path": {"type": "string", "description": "Optional local poster PNG/JPG/WebP path for video items."},
+                            "html": {"type": "string", "description": "Self-contained HTML document string for kind='html'."},
+                            "svg": {"type": "string", "description": "Standalone <svg> markup string for kind='svg'."},
+                            "url": {"type": "string", "maxLength": MAX_URL_LEN, "description": "Optional https:// video URL for kind='video'."},
+                            "poster_url": {"type": "string", "maxLength": MAX_URL_LEN, "description": "Optional https:// poster image URL."},
+                            "aspect_ratio": {"type": "number", "minimum": 0.25, "maximum": 4.0},
+                            "height": {"type": "integer", "minimum": 160, "maximum": 480},
+                            "autoplay": {"type": "boolean"},
+                            "loop": {"type": "boolean"},
+                            "muted": {"type": "boolean"},
+                        },
+                    },
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": list(DEMO_ITEM_KINDS),
+                    "description": "Single-item shorthand kind ('html', 'video', or 'svg') when `items` is omitted.",
+                },
+                "label": {"type": "string", "minLength": 1, "maxLength": MAX_DEMO_LABEL_LEN},
+                "path": {"type": "string", "description": "Single-item shorthand local host file path."},
+                "poster_path": {"type": "string", "description": "Single-item shorthand local poster PNG/JPG/WebP path for video."},
+                "html": {"type": "string", "description": "Single-item shorthand self-contained HTML string."},
+                "svg": {"type": "string", "description": "Single-item shorthand standalone <svg> markup string."},
+                "url": {"type": "string", "maxLength": MAX_URL_LEN},
+                "poster_url": {"type": "string", "maxLength": MAX_URL_LEN},
+                "aspect_ratio": {"type": "number", "minimum": 0.25, "maximum": 4.0},
+                "height": {"type": "integer", "minimum": 160, "maximum": 480},
+                "autoplay": {"type": "boolean"},
+                "loop": {"type": "boolean"},
+                "muted": {"type": "boolean"},
+            },
+        },
+    },
 ]
 
 
@@ -404,30 +549,273 @@ def build_card_payload(arguments):
     }
 
 
-def connector(python_executable=None, host_dir=None):
+def _default_demo_label(kind):
+    return {"html": "Interactive", "video": "Video", "svg": "SVG"}[kind]
+
+
+def _parse_demo_item(raw, index, *, media_dir, workspace, seen_ids, staged_assets):
+    if not isinstance(raw, dict):
+        raise ValueError("Each demo item must be a JSON object.")
+    unknown = set(raw) - ALLOWED_DEMO_ITEM_KEYS
+    if unknown:
+        raise ValueError(f"Unexpected demo item field(s): {', '.join(sorted(unknown))}.")
+    kind = raw.get("kind")
+    if not isinstance(kind, str) or kind not in DEMO_ITEM_KINDS:
+        raise ValueError(f"Demo item `kind` must be one of {', '.join(DEMO_ITEM_KINDS)}.")
+
+    raw_id = raw.get("id")
+    if raw_id is None or (isinstance(raw_id, str) and not raw_id.strip()):
+        item_id = f"{kind}_{index + 1}"
+    elif isinstance(raw_id, str) and ACTION_ID_RE.fullmatch(raw_id.strip()):
+        item_id = raw_id.strip()
+    else:
+        raise ValueError("Demo item `id` must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$.")
+    if item_id in seen_ids:
+        raise ValueError(f"Duplicate demo item `id`: {item_id!r}.")
+    seen_ids.add(item_id)
+
+    label = _clean_line(raw.get("label"), MAX_DEMO_LABEL_LEN) or _default_demo_label(kind)
+    item = {
+        "id": item_id,
+        "kind": kind,
+        "label": label,
+    }
+
+    has_path = raw.get("path") is not None
+    has_html = raw.get("html") is not None
+    has_svg = raw.get("svg") is not None
+    has_url = raw.get("url") is not None
+    source_count = sum(1 for flag in (has_path, has_html, has_svg, has_url) if flag)
+    if source_count != 1:
+        raise ValueError(
+            f"Demo item {item_id!r} must specify exactly one source: `path`, `html`, `svg`, or `url`."
+        )
+
+    if has_path:
+        staged = stage_media_file(raw["path"], kind=kind, media_dir=media_dir, workspace=workspace)
+        item["asset_id"] = staged["asset_id"]
+        item["mime_type"] = staged["mime_type"]
+        item["byte_size"] = staged["byte_size"]
+        item["sha256"] = staged["sha256"]
+        staged_assets.append(staged)
+    elif has_html:
+        if kind != "html":
+            raise ValueError("`html` can only be used with `kind: 'html'`.")
+        html = raw["html"]
+        if not isinstance(html, str) or not html.strip():
+            raise ValueError("`html` must be a non-empty string.")
+        encoded = html.encode("utf-8")
+        if len(encoded) > MAX_HTML_BYTES:
+            raise ValueError(f"`html` exceeds the {MAX_HTML_BYTES // (1024 * 1024)} MiB limit.")
+        detect_media_mime("html", encoded)
+        if len(encoded) <= INLINE_DEMO_BYTE_LIMIT:
+            item["html"] = html
+            item["mime_type"] = "text/html"
+            item["byte_size"] = len(encoded)
+        else:
+            staged = stage_media_bytes(encoded, kind="html", media_dir=media_dir, filename="demo.html")
+            item["asset_id"] = staged["asset_id"]
+            item["mime_type"] = staged["mime_type"]
+            item["byte_size"] = staged["byte_size"]
+            item["sha256"] = staged["sha256"]
+            staged_assets.append(staged)
+    elif has_svg:
+        if kind != "svg":
+            raise ValueError("`svg` can only be used with `kind: 'svg'`.")
+        svg = raw["svg"]
+        if not isinstance(svg, str) or not svg.strip():
+            raise ValueError("`svg` must be a non-empty string.")
+        encoded = svg.encode("utf-8")
+        if len(encoded) > MAX_SVG_BYTES:
+            raise ValueError(f"`svg` exceeds the {MAX_SVG_BYTES // (1024 * 1024)} MiB limit.")
+        detect_media_mime("svg", encoded)
+        if len(encoded) <= INLINE_DEMO_BYTE_LIMIT:
+            item["svg"] = svg
+            item["mime_type"] = "image/svg+xml"
+            item["byte_size"] = len(encoded)
+        else:
+            staged = stage_media_bytes(encoded, kind="svg", media_dir=media_dir, filename="graphic.svg")
+            item["asset_id"] = staged["asset_id"]
+            item["mime_type"] = staged["mime_type"]
+            item["byte_size"] = staged["byte_size"]
+            item["sha256"] = staged["sha256"]
+            staged_assets.append(staged)
+    elif has_url:
+        if kind != "video":
+            raise ValueError("Remote `url` is only supported for `kind: 'video'` (use `path` or inline `html`/`svg` for local web/vector demos).")
+        url = sanitize_web_url(raw["url"])
+        if url is None:
+            raise ValueError("`url` must be a valid http:// or https:// URL.")
+        item["url"] = url
+        item["mime_type"] = "video/mp4"
+
+    if raw.get("poster_path") is not None:
+        if kind != "video":
+            raise ValueError("`poster_path` is only valid for `kind: 'video'`.")
+        poster = stage_media_file(raw["poster_path"], kind="image", media_dir=media_dir, workspace=workspace)
+        item["poster_asset_id"] = poster["asset_id"]
+        staged_assets.append(poster)
+    elif raw.get("poster_url") is not None:
+        if kind != "video":
+            raise ValueError("`poster_url` is only valid for `kind: 'video'`.")
+        poster_url = sanitize_web_url(raw["poster_url"])
+        if poster_url is None:
+            raise ValueError("`poster_url` must be a valid http:// or https:// URL.")
+        item["poster_url"] = poster_url
+
+    aspect_ratio = raw.get("aspect_ratio")
+    if aspect_ratio is not None:
+        if isinstance(aspect_ratio, bool) or not isinstance(aspect_ratio, (int, float)):
+            raise ValueError("`aspect_ratio` must be a number between 0.25 and 4.0.")
+        ratio = float(aspect_ratio)
+        if not (0.25 <= ratio <= 4.0):
+            raise ValueError("`aspect_ratio` must be between 0.25 and 4.0.")
+        item["aspect_ratio"] = round(ratio, 4)
+
+    height = raw.get("height")
+    if height is not None:
+        if type(height) is not int or not (160 <= height <= 480):
+            raise ValueError("`height` must be an integer between 160 and 480.")
+        item["height"] = height
+
+    for flag in ("autoplay", "loop", "muted"):
+        if raw.get(flag) is not None:
+            if not isinstance(raw[flag], bool):
+                raise ValueError(f"`{flag}` must be a boolean.")
+            if raw[flag]:
+                item[flag] = True
+
+    return item
+
+
+def build_demo_payload(arguments, *, workspace=None, media_dir=None):
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    unknown = set(arguments) - ALLOWED_DEMO_ARG_KEYS
+    if unknown:
+        raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unknown))}.")
+
+    title = _clean_line(arguments.get("title"), MAX_TITLE_LEN)
+    if not title:
+        raise ValueError("`title` is required and must be a non-empty string.")
+
+    raw_demo_id = arguments.get("demo_id")
+    if raw_demo_id is None or (isinstance(raw_demo_id, str) and not raw_demo_id.strip()):
+        demo_id = f"demo_{uuid4().hex[:12]}"
+    elif isinstance(raw_demo_id, str) and CARD_ID_RE.fullmatch(raw_demo_id.strip()):
+        demo_id = raw_demo_id.strip()
+    else:
+        raise ValueError("`demo_id` must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$.")
+
+    for field in ("subtitle", "badge", "caption"):
+        if field in arguments and arguments[field] is not None and not isinstance(arguments[field], str):
+            raise ValueError(f"`{field}` must be a string.")
+
+    target_media_dir = Path(media_dir) if media_dir is not None else default_media_dir(workspace)
+
+    raw_items = arguments.get("items")
+    shorthand_keys = {k for k in ALLOWED_DEMO_ITEM_KEYS if k in arguments and arguments[k] is not None}
+    if raw_items is not None:
+        if shorthand_keys:
+            raise ValueError("Pass either `items` or top-level single-item fields, not both.")
+        if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= MAX_DEMO_ITEMS):
+            raise ValueError(f"`items` must be a list of 1 to {MAX_DEMO_ITEMS} demo views.")
+        item_inputs = raw_items
+    else:
+        if not shorthand_keys:
+            raise ValueError("Supply either `items` or single-item fields (`kind` + `path`/`html`/`svg`/`url`).")
+        item_inputs = [{k: arguments[k] for k in shorthand_keys}]
+
+    seen_ids = set()
+    staged_assets = []
+    parsed_items = [
+        _parse_demo_item(
+            entry,
+            index,
+            media_dir=target_media_dir,
+            workspace=workspace,
+            seen_ids=seen_ids,
+            staged_assets=staged_assets,
+        )
+        for index, entry in enumerate(item_inputs)
+    ]
+
+    demo = {
+        "demo_id": demo_id,
+        "title": title,
+        "items": parsed_items,
+    }
+    subtitle = _clean_line(arguments.get("subtitle"), MAX_SUBTITLE_LEN)
+    if subtitle:
+        demo["subtitle"] = subtitle
+    badge = _clean_line(arguments.get("badge"), MAX_BADGE_LEN)
+    if badge:
+        demo["badge"] = badge
+    caption = _clean_multiline(arguments.get("caption"), MAX_DEMO_CAPTION_LEN)
+    if caption:
+        demo["caption"] = caption
+
+    serialized = json.dumps(demo, ensure_ascii=False, indent=2).replace("```", r"\u0060\u0060\u0060")
+    result = {
+        "demo_id": demo_id,
+        "demo_block": f"```demo\n{serialized}\n```",
+        "instruction": "Include demo_block verbatim in your reply.",
+    }
+    if staged_assets:
+        result["staged_assets"] = staged_assets
+    return result
+
+
+def connector(python_executable=None, host_dir=None, *, workspace=None, media_dir=None):
     base = Path(host_dir).resolve() if host_dir is not None else Path(__file__).resolve().parent
     py = str(python_executable or sys.executable)
+    args = [str(base / "riptide_ui_mcp.py")]
+    if workspace is not None:
+        args.extend(["--workspace", str(Path(workspace).resolve())])
+    if media_dir is not None:
+        args.extend(["--media-dir", str(Path(media_dir).resolve())])
     return {
         "name": SERVER,
         "command": py,
-        "args": [str(base / "riptide_ui_mcp.py")],
+        "args": args,
         "env": [],
     }
 
 
+def make_call_tool(*, workspace=None, media_dir=None):
+    def _dispatch(name, arguments, _elicit):
+        try:
+            if name == PRESENT_UI_CARD:
+                return build_card_payload(arguments)
+            if name == PRESENT_DEMO:
+                return build_demo_payload(arguments, workspace=workspace, media_dir=media_dir)
+            return {"error": f"Unknown tool: {name}"}
+        except ValueError as error:
+            return {"error": str(error)}
+
+    return _dispatch
+
+
 def call_tool(name, arguments, _elicit):
-    if name != PRESENT_UI_CARD:
-        return {"error": f"Unknown tool: {name}"}
-    try:
-        return build_card_payload(arguments)
-    except ValueError as error:
-        return {"error": str(error)}
+    return make_call_tool()(name, arguments, _elicit)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    MCPServer(SERVER, TOOLS, call_tool, sys.stdin.buffer, sys.stdout.buffer).serve()
+    parser.add_argument("--workspace", type=Path, default=None,
+                        help="Workspace directory used to resolve relative demo paths and confine local staging.")
+    parser.add_argument("--media-dir", type=Path, default=None,
+                        help="Private directory where staged demo media assets are stored.")
+    args = parser.parse_args()
+    workspace = str(args.workspace.resolve()) if args.workspace is not None else None
+    media_dir = str(args.media_dir.resolve()) if args.media_dir is not None else None
+    MCPServer(
+        SERVER,
+        TOOLS,
+        make_call_tool(workspace=workspace, media_dir=media_dir),
+        sys.stdin.buffer,
+        sys.stdout.buffer,
+    ).serve()
 
 
 if __name__ == "__main__":

@@ -266,10 +266,22 @@ def _paired_editor_mcps(authority, policy):
             forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
             seen.add(name)
         elif name == "riptide_ui":
-            script_args = args[1:] if len(args) == 2 and args[0] == "-B" else args
-            if (len(script_args) != 1
+            script_args = args[1:] if len(args) >= 2 and args[0] == "-B" else args
+            if (not script_args
                     or Path(script_args[0]).name != "riptide_ui_mcp.py"
                     or not Path(script_args[0]).is_absolute()):
+                continue
+            tail = script_args[1:]
+            valid_tail = len(tail) == 0 or (
+                len(tail) in (2, 4)
+                and len(tail) % 2 == 0
+                and all(
+                    tail[idx] in ("--workspace", "--media-dir")
+                    and Path(tail[idx + 1]).is_absolute()
+                    for idx in range(0, len(tail), 2)
+                )
+            )
+            if not valid_tail:
                 continue
             forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
             seen.add(name)

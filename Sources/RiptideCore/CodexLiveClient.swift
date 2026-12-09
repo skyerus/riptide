@@ -900,6 +900,34 @@ public actor CodexLiveClient {
         return data
     }
 
+    public func readDemoMedia(_ assetID: UUID) async throws -> DemoAssetPayload {
+        guard let codexHome, codexHome.hasPrefix("/") else { throw DemoAssetError.unavailable }
+        let root = URL(fileURLWithPath: codexHome).standardizedFileURL.appending(path: "riptide-demos")
+        let ref = assetID.uuidString.lowercased()
+        let binPath = root.appending(path: "\(ref).bin").path
+        let metaPath = root.appending(path: "\(ref).json").path
+
+        var mimeType = "application/octet-stream"
+        var sha256: String?
+        if let metaResult = try? await call("fs/readFile", ["path": .string(metaPath)]),
+           let encodedMeta = metaResult["dataBase64"]?.string,
+           let metaData = Data(base64Encoded: encodedMeta),
+           let metaObj = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any] {
+            if let mime = metaObj["mimeType"] as? String, !mime.isEmpty { mimeType = mime }
+            if let digest = metaObj["sha256"] as? String, !digest.isEmpty { sha256 = digest }
+        }
+
+        let result = try await call("fs/readFile", ["path": .string(binPath)])
+        guard let encoded = result["dataBase64"]?.string,
+              let data = Data(base64Encoded: encoded),
+              !data.isEmpty,
+              data.count <= DemoArtifact.maxAssetByteLimit,
+              DemoArtifact.verifyDigest(data, expectedSHA256: sha256) else {
+            throw DemoAssetError.corruptAsset
+        }
+        return DemoAssetPayload(data: data, mimeType: mimeType, sha256: sha256)
+    }
+
     public func readChangedFile(_ file: CodeReviewDiff.File, in chatID: String) async throws -> CodeReviewSource {
         guard let changedPath = file.newPath else {
             throw CodexLiveError.rejected("This file was deleted. Its previous contents are available in the diff.")

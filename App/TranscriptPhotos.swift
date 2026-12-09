@@ -150,6 +150,7 @@ struct TranscriptAssistantMessage: View {
     var onPurchaseApproved: ((PurchaseMandate) -> Void)?
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)?
+    var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
     var timestamp: Date?
 
     var body: some View {
@@ -163,7 +164,8 @@ struct TranscriptAssistantMessage: View {
                     purchaseApprovalModel: purchaseApprovalModel,
                     onPurchaseApproved: onPurchaseApproved,
                     actionCardResolutions: actionCardResolutions,
-                    onActionCardSubmit: onActionCardSubmit
+                    onActionCardSubmit: onActionCardSubmit,
+                    demoMediaLoader: demoMediaLoader
                 )
             }
             ForEach(photos.indices, id: \.self) { index in
