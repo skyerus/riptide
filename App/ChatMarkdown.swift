@@ -156,6 +156,7 @@ private struct MarkdownBlocks: View {
     let sourceLines: [Substring]
     let streaming: Bool
     let footer: ChatSourceFooter?
+    var inBlockQuote = false
     var requestBuy: ((ShoppingCardItem) -> Void)? = nil
     var purchaseApprovalModel: AgentChatModel? = nil
     var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
@@ -165,82 +166,210 @@ private struct MarkdownBlocks: View {
     var onOpenBrowser: ((ActionCard) -> Void)? = nil
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
     @ScaledMetric(relativeTo: .subheadline) private var minimumColumnWidth: CGFloat = 104
+    @ScaledMetric(relativeTo: .body) private var paragraphGapFontSize: CGFloat = 4
+
+    private enum RenderedBlock {
+        case textRun([any Markup])
+        case block(any Markup)
+    }
 
     var body: some View {
+        let groupedBlocks = Self.group(blocks, inBlockQuote: inBlockQuote)
         VStack(alignment: .leading, spacing: ChatSourceSpacing.paragraph) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                if let table = block as? Markdown.Table {
-                    tableView(table)
-                } else if let code = block as? CodeBlock {
-                    let language = code.language?.split(whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
-                    if (language == "shopping" || language == "products"), isClosed(code),
-                       let shelf = ShoppingShelf(jsonSource: code.code) {
-                        ChatShoppingCardsView(shelf: shelf, requestBuy: requestBuy).id(code.code)
-                    } else if language == "purchase-approval", isClosed(code),
-                              let approvalBlock = PurchaseApprovalBlock(jsonSource: code.code),
-                              let purchaseApprovalModel {
-                        PurchaseApprovalCard(
-                            mandateID: approvalBlock.mandateID,
-                            model: purchaseApprovalModel,
-                            onApproved: onPurchaseApproved
-                        )
-                        .id(approvalBlock.mandateID)
-                    } else if language == "action-card", isClosed(code),
-                              let actionCard = ActionCard(jsonSource: code.code) {
-                        ChatActionCardView(
-                            card: actionCard,
-                            resolution: actionCardResolutions[actionCard.id],
-                            openLink: openLink,
-                            onSubmit: onActionCardSubmit,
-                            onOpenBrowser: onOpenBrowser
-                        )
-                        .id(actionCard.id)
-                    } else if language == "demo", isClosed(code),
-                              let demo = DemoArtifact(jsonSource: code.code) {
-                        ChatDemoCardView(
-                            demo: demo,
-                            mediaLoader: demoMediaLoader
-                        )
-                        .id(demo.id)
-                    } else if language == "mermaid", isClosed(code) {
-                        DiagramPreview(source: code.code).id(code.code)
-                    } else if language == "diff" || language == "patch" {
-                        DiffPreview(source: code.code)
-                    } else {
-                        CodePreview(source: code.code, language: language, streaming: streaming && !isClosed(code))
-                    }
-                } else if let heading = block as? Heading {
-                    inline(content(of: heading))
-                        .font(heading.level == 1 ? .title3.weight(.semibold) : .headline)
-                        .accessibilityAddTraits(.isHeader)
-                } else if let paragraph = block as? Paragraph {
-                    inline(content(of: paragraph))
-                } else if let ordered = block as? OrderedList {
-                    list(ordered, start: Int(ordered.startIndex))
-                } else if let unordered = block as? UnorderedList {
-                    list(unordered, start: nil)
-                } else if let quote = block as? BlockQuote {
-                    nested(quote)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 12)
-                        .overlay(alignment: .leading) {
-                            Capsule().fill(ChatTheme.border).frame(width: 3)
-                        }
-                } else if block is ThematicBreak {
-                    Divider()
-                } else {
-                    inline(block.format().trimmingCharacters(in: .newlines))
+            ForEach(Array(groupedBlocks.enumerated()), id: \.offset) { _, item in
+                switch item {
+                case .textRun(let run):
+                    renderTextRun(run)
+                case .block(let block):
+                    renderBlock(block)
                 }
             }
         }
     }
 
-    private func nested(_ block: any Markup) -> MarkdownBlocks {
+    @ViewBuilder
+    private func renderBlock(_ block: any Markup) -> some View {
+        if let table = block as? Markdown.Table {
+            tableView(table)
+        } else if let code = block as? CodeBlock {
+            let language = code.language?.split(whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
+            if (language == "shopping" || language == "products"), isClosed(code),
+               let shelf = ShoppingShelf(jsonSource: code.code) {
+                ChatShoppingCardsView(shelf: shelf, requestBuy: requestBuy).id(code.code)
+            } else if language == "purchase-approval", isClosed(code),
+                      let approvalBlock = PurchaseApprovalBlock(jsonSource: code.code),
+                      let purchaseApprovalModel {
+                PurchaseApprovalCard(
+                    mandateID: approvalBlock.mandateID,
+                    model: purchaseApprovalModel,
+                    onApproved: onPurchaseApproved
+                )
+                .id(approvalBlock.mandateID)
+            } else if language == "action-card", isClosed(code),
+                      let actionCard = ActionCard(jsonSource: code.code) {
+                ChatActionCardView(
+                    card: actionCard,
+                    resolution: actionCardResolutions[actionCard.id],
+                    openLink: openLink,
+                    onSubmit: onActionCardSubmit,
+                    onOpenBrowser: onOpenBrowser
+                )
+                .id(actionCard.id)
+            } else if language == "demo", isClosed(code),
+                      let demo = DemoArtifact(jsonSource: code.code) {
+                ChatDemoCardView(
+                    demo: demo,
+                    mediaLoader: demoMediaLoader
+                )
+                .id(demo.id)
+            } else if language == "mermaid", isClosed(code) {
+                DiagramPreview(source: code.code).id(code.code)
+            } else if language == "diff" || language == "patch" {
+                DiffPreview(source: code.code)
+            } else {
+                CodePreview(source: code.code, language: language, streaming: streaming && !isClosed(code))
+            }
+        } else if let heading = block as? Heading {
+            inline(content(of: heading))
+                .font(heading.level == 1 ? .title3.weight(.semibold) : .headline)
+                .accessibilityAddTraits(.isHeader)
+        } else if let ordered = block as? OrderedList {
+            list(ordered, start: Int(ordered.startIndex))
+        } else if let unordered = block as? UnorderedList {
+            list(unordered, start: nil)
+        } else if let quote = block as? BlockQuote {
+            nested(quote, inBlockQuote: true)
+                .foregroundStyle(.secondary)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(ChatTheme.border).frame(width: 3)
+                }
+        } else if block is ThematicBreak {
+            Divider()
+        } else {
+            inline(block.format().trimmingCharacters(in: .newlines))
+        }
+    }
+
+    private static func group(_ blocks: [any Markup], inBlockQuote: Bool) -> [RenderedBlock] {
+        var result: [RenderedBlock] = []
+        var pendingText: [any Markup] = []
+        func flushPending() {
+            guard !pendingText.isEmpty else { return }
+            result.append(.textRun(pendingText))
+            pendingText.removeAll(keepingCapacity: true)
+        }
+        for block in blocks {
+            if isMergeableTextBlock(block, inBlockQuote: inBlockQuote) {
+                pendingText.append(block)
+            } else {
+                flushPending()
+                result.append(.block(block))
+            }
+        }
+        flushPending()
+        return result
+    }
+
+    private static func isMergeableTextBlock(_ block: any Markup, inBlockQuote: Bool) -> Bool {
+        if block is Paragraph { return true }
+        if block is Markdown.Table || block is CodeBlock || block is BlockQuote || block is ThematicBreak {
+            return false
+        }
+        if inBlockQuote {
+            if block is Heading { return true }
+            if let list = block as? any ListItemContainer {
+                return isSimpleTextList(list)
+            }
+            return true
+        }
+        if block is Heading || block is OrderedList || block is UnorderedList {
+            return false
+        }
+        return true
+    }
+
+    private static func isSimpleTextList(_ list: any ListItemContainer) -> Bool {
+        for child in list.children {
+            guard let item = child as? ListItem, item.checkbox == nil, item.childCount > 0 else {
+                return false
+            }
+            for itemChild in item.children where !(itemChild is Paragraph) {
+                return false
+            }
+        }
+        return true
+    }
+
+    @ViewBuilder
+    private func renderTextRun(_ run: [any Markup]) -> some View {
+        let styled = attributedRun(run)
+        if let footer {
+            footer.citing(styled).textRenderer(ChatCitationRenderer())
+        } else {
+            SwiftUI.Text(styled)
+        }
+    }
+
+    private var paragraphBreakAttributed: AttributedString {
+        var result = AttributedString("\n")
+        var spacer = AttributedString("\n")
+        spacer.font = .system(size: paragraphGapFontSize)
+        result.append(spacer)
+        return result
+    }
+
+    private func attributedRun(_ run: [any Markup]) -> AttributedString {
+        joinAttributed(run.map(attributedPiece(for:)), separator: paragraphBreakAttributed)
+    }
+
+    private func joinAttributed(_ pieces: [AttributedString], separator: AttributedString) -> AttributedString {
+        guard var combined = pieces.first else { return AttributedString() }
+        for piece in pieces.dropFirst() {
+            combined.append(separator)
+            combined.append(piece)
+        }
+        return combined
+    }
+
+    private func attributedPiece(for block: any Markup) -> AttributedString {
+        if let paragraph = block as? Paragraph {
+            return inlineAttributed(content(of: paragraph))
+        }
+        if let heading = block as? Heading {
+            var text = inlineAttributed(content(of: heading))
+            text.font = heading.level == 1 ? .title3.weight(.semibold) : .headline
+            return text
+        }
+        if let ordered = block as? OrderedList {
+            return inlineListAttributed(ordered, start: Int(ordered.startIndex))
+        }
+        if let unordered = block as? UnorderedList {
+            return inlineListAttributed(unordered, start: nil)
+        }
+        return inlineAttributed(block.format().trimmingCharacters(in: .newlines))
+    }
+
+    private func inlineListAttributed(_ list: any Markup, start: Int?) -> AttributedString {
+        let items = Array(list.children.enumerated()).map { index, item -> AttributedString in
+            var marker = AttributedString(start.map { "\($0 + index). " } ?? "• ")
+            if start != nil {
+                marker.font = .body.monospacedDigit()
+            }
+            let paragraphs = item.children.compactMap { $0 as? Paragraph }.map { inlineAttributed(content(of: $0)) }
+            marker.append(joinAttributed(paragraphs, separator: paragraphBreakAttributed))
+            return marker
+        }
+        return joinAttributed(items, separator: AttributedString("\n"))
+    }
+
+    private func nested(_ block: any Markup, inBlockQuote: Bool = false) -> MarkdownBlocks {
         MarkdownBlocks(
             blocks: Array(block.children),
             sourceLines: sourceLines,
             streaming: streaming,
             footer: footer,
+            inBlockQuote: inBlockQuote,
             requestBuy: requestBuy,
             purchaseApprovalModel: purchaseApprovalModel,
             onPurchaseApproved: onPurchaseApproved,
@@ -346,15 +475,19 @@ private struct MarkdownBlocks: View {
 
     @ViewBuilder
     private func inline(_ value: String) -> some View {
-        let rich = (try? AttributedString(
-            markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(value)
-        let styled = ChatLinks.styled(rich)
+        let styled = inlineAttributed(value)
         if let footer {
             footer.citing(styled).textRenderer(ChatCitationRenderer())
         } else {
             SwiftUI.Text(styled)
         }
+    }
+
+    private func inlineAttributed(_ value: String) -> AttributedString {
+        let rich = (try? AttributedString(
+            markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(value)
+        return ChatLinks.styled(rich)
     }
 }
 

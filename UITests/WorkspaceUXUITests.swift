@@ -324,7 +324,7 @@ final class WorkspaceUXUITests: XCTestCase {
         XCTAssertTrue(app.buttons["stop-reply"].exists, "The transcript did not follow until completion.")
         transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.43)).press(forDuration: 2)
 
-        let final = app.staticTexts["Long stream complete."]
+        let final = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch
         XCTAssertTrue(final.waitForExistence(timeout: 9))
         XCTAssertTrue(isVisible(final, in: transcript), "Releasing a stationary touch did not catch up to the live edge.")
         XCTAssertFalse(app.buttons["jump-to-latest"].exists)
@@ -342,7 +342,7 @@ final class WorkspaceUXUITests: XCTestCase {
         composer.typeText("streaming demo")
         app.buttons["send-message"].tap()
 
-        let latest = app.staticTexts["Long stream complete."]
+        let latest = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch
         let transcript = app.scrollViews["chat-transcript"]
         let jump = app.buttons["jump-to-latest"]
         XCTAssertTrue(latest.waitForExistence(timeout: 12))
@@ -390,7 +390,7 @@ final class WorkspaceUXUITests: XCTestCase {
         transcript.swipeDown()
         let jump = app.buttons["jump-to-latest"]
         XCTAssertTrue(jump.waitForExistence(timeout: 8))
-        let latest = app.staticTexts["Long stream complete."]
+        let latest = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch
         XCTAssertTrue(latest.waitForExistence(timeout: 10))
         XCTAssertTrue(jump.exists)
         XCTAssertFalse(isVisible(latest, in: transcript))
