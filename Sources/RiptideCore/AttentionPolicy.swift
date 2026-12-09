@@ -33,11 +33,26 @@ public struct AttentionPolicy: Codable, Equatable, Sendable {
     public var delivery: AttentionDelivery
     public var approvals: Bool
     public var replies: Bool
+    public var liveActivities: Bool
 
-    public init(delivery: AttentionDelivery = .off, approvals: Bool = true, replies: Bool = true) {
+    public init(delivery: AttentionDelivery = .off, approvals: Bool = true, replies: Bool = true,
+                liveActivities: Bool = true) {
         self.delivery = delivery
         self.approvals = approvals
         self.replies = replies
+        self.liveActivities = liveActivities
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case delivery, approvals, replies, liveActivities
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        delivery = try container.decode(AttentionDelivery.self, forKey: .delivery)
+        approvals = try container.decode(Bool.self, forKey: .approvals)
+        replies = try container.decode(Bool.self, forKey: .replies)
+        liveActivities = try container.decodeIfPresent(Bool.self, forKey: .liveActivities) ?? true
     }
 
     public func allows(_ reason: AttentionReason, appIsActive: Bool, desktop: DesktopPresence?, now: Date = .now) -> Bool {

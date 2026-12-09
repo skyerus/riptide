@@ -112,6 +112,7 @@ final class WorkspaceState {
     let remotes: RemoteStore
     let drafts = WorkspaceDrafts()
     let alerts: WorkspaceAlerts
+    let liveActivities = WorkspaceLiveActivityCoordinator()
     let calls: WorkspaceVoiceCalls
     let terminals = TerminalWorkspaceStore()
     let avatars: AgentAvatarStore
@@ -1067,6 +1068,60 @@ final class WorkspaceState {
                     await model.handleNetworkRestored()
                 }
             }
+        }
+    }
+
+    var liveActivitySnapshotInputs: [AgentActivityInput] {
+        var inputs: [AgentActivityInput] = []
+        for item in threadItems {
+            let phase: AgentActivityPhase?
+            switch item.status {
+            case .approval:
+                phase = .waitingForApproval
+            case .input:
+                phase = .waitingForInput
+            case .working:
+                phase = .running
+            case .queued:
+                phase = .starting
+            case .done, .offline, .connecting, .reconnecting, .failed, nil:
+                phase = nil
+            }
+            guard let phase else { continue }
+            inputs.append(AgentActivityInput(
+                chat: item.id,
+                agentName: item.agentName,
+                threadTitle: item.title,
+                phase: phase,
+                updatedAt: item.lastActivityAt ?? .distantPast
+            ))
+        }
+        return inputs
+    }
+
+    func hasTurnError(for chat: WorkspaceChatID) -> Bool {
+        if let model = models.first(where: { $0.target.id == chat.workspace }),
+           let error = model.state(for: chat.chat).error, !error.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    func syncLiveActivity() {
+        liveActivities.activate(alerts: alerts)
+        liveActivities.sync(workspace: self)
+    }
+
+    func handleLiveActivityForeground() {
+        liveActivities.activate(alerts: alerts)
+        liveActivities.handleForeground(workspace: self)
+    }
+
+    func openDeepLink(_ url: URL) {
+        if let chat = AgentActivityDeepLink.parse(url), agent(chat.workspace) != nil {
+            open(chat.workspace, chat: chat.chat)
+        } else if url.scheme?.lowercased() == AgentActivityConstants.urlScheme {
+            showSidebar(.threads)
         }
     }
 

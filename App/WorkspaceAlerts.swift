@@ -79,6 +79,7 @@ final class WorkspaceAlerts {
     private var recent: [WorkspaceAttention.ID: Date] = [:]
     private var revision = 0
     private var token: String?
+    private var liveActivityToken: String?
     @ObservationIgnored private var registrationTask: Task<Void, Never>?
     @ObservationIgnored private var changingRelay = false
     private(set) var relayAddress: String
@@ -150,11 +151,20 @@ final class WorkspaceAlerts {
         }
     }
 
+    func updateLiveActivityToken(_ newToken: String?) {
+        let normalized = newToken?.isEmpty == false ? newToken : nil
+        guard liveActivityToken != normalized else { return }
+        liveActivityToken = normalized
+        guard policy.delivery != .off, policy.liveActivities, pushAvailable,
+              (relay != nil || hasHermesPairing) else { return }
+        Task { await syncPush() }
+    }
+
     func setPolicy(_ value: AttentionPolicy) async {
         revision += 1
         let requestRevision = revision
         message = nil
-        if value.delivery != .off {
+        if value.delivery != .off && (policy.delivery == .off || value.approvals != policy.approvals || value.replies != policy.replies) {
             let permitted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) == true
             guard requestRevision == revision else { return }
             if !permitted { message = "Allow notifications in iOS Settings to receive alerts." }
@@ -311,6 +321,7 @@ final class WorkspaceAlerts {
 
     private struct PushRegistrationReceipt: Codable, Equatable {
         let tokenHash: String
+        let liveActivityTokenHash: String
         let environment: String
         let policy: AttentionPolicy
         let preloadKeyHash: String
@@ -318,6 +329,7 @@ final class WorkspaceAlerts {
 
         func matches(_ other: PushRegistrationReceipt) -> Bool {
             tokenHash == other.tokenHash
+                && liveActivityTokenHash == other.liveActivityTokenHash
                 && environment == other.environment
                 && policy == other.policy
                 && preloadKeyHash == other.preloadKeyHash
@@ -352,10 +364,14 @@ final class WorkspaceAlerts {
         let allowed = await permissionsAllowed()
         guard current == revision else { return }
         let remoteToken = value.delivery != .off && allowed ? token : nil
+        let activityToken = remoteToken != nil && value.liveActivities ? liveActivityToken : nil
         if value.delivery != .off && allowed && remoteToken == nil { return }
         if let relay {
             do {
-                try await relay.updateDevice(id: deviceID, token: remoteToken, environment: environment, policy: value)
+                try await relay.updateDevice(
+                    id: deviceID, token: remoteToken, environment: environment, policy: value,
+                    liveActivityToken: activityToken
+                )
                 guard revision == current else { return }
                 pushEnabled = remoteToken != nil
                 if pushEnabled { message = "Push device registered with the private relay." }
@@ -372,7 +388,9 @@ final class WorkspaceAlerts {
             return
         }
         let hermesToken = relay == nil ? remoteToken : nil
+        let hermesActivityToken = relay == nil ? activityToken : nil
         let tokenHash = Self.sha256Hex(hermesToken ?? "")
+        let activityTokenHash = Self.sha256Hex(hermesActivityToken ?? "")
         let now = Date()
         var receipts = loadPushReceipts()
         var receiptsChanged = false
@@ -397,6 +415,7 @@ final class WorkspaceAlerts {
             let profileID = profile.id.uuidString
             let desired = PushRegistrationReceipt(
                 tokenHash: tokenHash,
+                liveActivityTokenHash: activityTokenHash,
                 environment: environment,
                 policy: value,
                 preloadKeyHash: Self.sha256Hex(preloadKey ?? ""),
@@ -411,7 +430,8 @@ final class WorkspaceAlerts {
             do {
                 try await profile.registerHermesNotifications(credential: credential, token: hermesToken,
                                                                environment: environment, policy: value,
-                                                               replyPreloadKey: preloadKey)
+                                                               replyPreloadKey: preloadKey,
+                                                               liveActivityToken: hermesActivityToken)
                 receipts[profileID] = desired
                 receiptsChanged = true
                 if hermesToken != nil { registered.insert(profileID) }
@@ -449,9 +469,18 @@ struct WorkspaceAlertSettings: View {
                         .tint(nil)
                     Toggle("Replies I missed", isOn: binding(\.replies))
                         .tint(nil)
+                    Toggle("Live Activity", isOn: binding(\.liveActivities))
+                        .tint(nil)
+                        .accessibilityIdentifier("alerts-live-activity")
                 } footer: {
-                    Text("When I’m away keeps the Inbox current but holds alerts for workspaces you’re using on a desktop. It won’t mute other workspaces.")
-                        .foregroundStyle(ChatTheme.muted)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Live Activity shows running agents and approval requests on your Lock Screen and Dynamic Island.")
+                        if alerts.policy.liveActivities && !RiptideLiveActivityManager.shared.areLiveActivitiesEnabled() {
+                            Text("Enable Live Activities for Riptide in iOS Settings to display it on the Lock Screen.")
+                        }
+                        Text("When I’m away keeps the Inbox current but holds alerts for workspaces you’re using on a desktop. It won’t mute other workspaces.")
+                    }
+                    .foregroundStyle(ChatTheme.muted)
                 }
                 .listRowBackground(ChatTheme.surface)
                 Section {
