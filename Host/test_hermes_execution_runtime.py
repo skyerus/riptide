@@ -2246,6 +2246,31 @@ class AntigravityGeneratedImageTests(unittest.TestCase):
         self.assertEqual(refs, ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
         self.assertEqual(staged, [self.PNG_A])
 
+    def test_stage_includes_streamed_reply_resume_patch_after_generated_images(self):
+        stage_path = Path(__file__).parent / "deploy" / "stage-hermes-execution-runtime.py"
+        stage_spec = importlib.util.spec_from_file_location("stage_hermes_streamed_reply_test", stage_path)
+        stage_mod = importlib.util.module_from_spec(stage_spec)
+        stage_spec.loader.exec_module(stage_mod)
+        patch = stage_mod.STREAMED_REPLY_RESUME_PATCH
+        self.assertTrue(patch.is_file(), f"Missing compat patch: {patch}")
+        targets = stage_mod._patch_targets(patch)
+        self.assertEqual(
+            targets,
+            [
+                "acp_adapter/gateway_server.py",
+                "gateway/session_authority.py",
+                "gateway/session_contract.py",
+                "gateway/session_controls.py",
+                "gateway/session_events.py",
+                "tui_gateway/contracts/canonical_sessions.py",
+            ],
+        )
+        source = stage_path.read_text(encoding="utf-8")
+        self.assertLess(
+            source.index("GENERATED_IMAGES_PATCH,\n"),
+            source.index("STREAMED_REPLY_RESUME_PATCH,\n"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

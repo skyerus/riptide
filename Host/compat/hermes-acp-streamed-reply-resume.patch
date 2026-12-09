@@ -1,0 +1,345 @@
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index 0000001..0000002 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -116,6 +116,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         from hermes_cli.gateway_runtime import gateway_profile_home
+         self._home = gateway_profile_home(get_hermes_home())
+         self._snapshots = {}
++        self._resuming_events = {}
+         self._event_task = None
+         self._terminals = {}
+         self._streamed = {}
+@@ -618,57 +619,112 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             if "acp-session-mcp-v1" not in descriptor.get("capabilities", []):
+                 raise GatewayClientError("acp_mcp_policy_unavailable")
+             resume_params['editor'] = {'mcp_servers': [s.model_dump(by_alias=True) for s in mcp_servers]}
++        resume_queue = []
++        previous_queue = self._resuming_events.get(session_id)
++        self._resuming_events[session_id] = resume_queue
+         try:
+-            snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+-        except GatewayRPCError as exc:
+-            if str(exc) != "acp_mcp_policy_conflict":
+-                raise
+-            # The editor's MCP config changed: the owner re-binds the session's servers (control
+-            # capability, idle only), as the workspace move above, instead of refusing the thread.
+             try:
+-                await self._rebind_editor_mcp(client, session_id, resume_params['editor'])
+                 snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+-            except GatewayRPCError:
+-                # Session is busy with an active turn (or rebind was refused): attach using the
+-                # session's existing MCP policy so the client can observe and steer the live turn
+-                # instead of failing reconnect with an Internal error.
+-                resume_params.pop('editor', None)
+-                snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
+-        await self._adopt(session_id, snapshot, force_turn_publish=True)
+-        if 'editor' in resume_params:
+-            self._editor_mcp[session_id] = resume_params['editor']
+-        from acp_adapter.server import _history_replay_updates
+-        history = {}
+-        if self._conn:
+-            # The editor replays the live transcript in stored order, as main's ACP did; archived rows
+-            # (summarized away by a compression) are display-only.
+-            live = sorted((m for m in snapshot["messages"] if not m.get("archived")), key=lambda m: m.get("row_id") or 0)
+-            if self._assistant_progress:
+-                live = [message for message in live
+-                        if not (isinstance(meta := message.get("display_metadata"), dict)
+-                                and meta.get(ASSISTANT_PROGRESS) is True)]
+-            if riptide_checkpoint is None:
+-                for update in _history_replay_updates(live, generated_images=self._generated_images):
+-                    await self._conn.session_update(session_id=held_id, update=update)
+-            else:
+-                checkpoint, reuse = await asyncio.to_thread(_history_checkpoint, live, riptide_checkpoint, self._generated_images)
+-                start = riptide_checkpoint["rows"] if reuse else 0
+-                for update in _history_replay_updates(live[start:], generated_images=self._generated_images):
+-                    await self._conn.ext_notification("riptide/session/history", {
+-                        "sessionId": held_id, "update": _riptide_history_update(update)})
+-                history = {"riptide_history": {"checkpoint": checkpoint, "reuseHistory": reuse}}
+-            await self._restore_tool_progress(session_id, held_id, snapshot)
+-            await self._restore_assistant_progress(session_id, held_id, snapshot)
+-            last_message = next((m for m in reversed(live) if m.get("role") in {"user", "assistant"}), {})
+-            if (last_message.get("display_kind") == "failed_turn"
+-                    and isinstance(meta := last_message.get("display_metadata"), dict)
+-                    and meta.get("failure_reason") == "codex_turn_timeout"):
+-                await self._notify_turn_timeout(held_id)
+-        for pending in snapshot.get("prompts", []):
+-            self._permission(session_id, pending)
+-        await self._notify_unknown(session_id)
+-        await self._request_live_reasoning(client, session_id)
+-        return {**await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id), **history}
++            except GatewayRPCError as exc:
++                if str(exc) != "acp_mcp_policy_conflict":
++                    raise
++                # The editor's MCP config changed: the owner re-binds the session's servers (control
++                # capability, idle only), as the workspace move above, instead of refusing the thread.
++                try:
++                    await self._rebind_editor_mcp(client, session_id, resume_params['editor'])
++                    snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
++                except GatewayRPCError:
++                    # Session is busy with an active turn (or rebind was refused): attach using the
++                    # session's existing MCP policy so the client can observe and steer the live turn
++                    # instead of failing reconnect with an Internal error.
++                    resume_params.pop('editor', None)
++                    snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
++            await self._adopt(session_id, snapshot, force_turn_publish=True)
++            if 'editor' in resume_params:
++                self._editor_mcp[session_id] = resume_params['editor']
++            from acp_adapter.server import _history_replay_updates
++            history = {}
++            if self._conn:
++                # The editor replays the live transcript in stored order, as main's ACP did; archived rows
++                # (summarized away by a compression) are display-only.
++                live = sorted((m for m in snapshot["messages"] if not m.get("archived")), key=lambda m: m.get("row_id") or 0)
++                if self._assistant_progress:
++                    live = [message for message in live
++                            if not (isinstance(meta := message.get("display_metadata"), dict)
++                                    and meta.get(ASSISTANT_PROGRESS) is True)]
++                if riptide_checkpoint is None:
++                    for update in _history_replay_updates(live, generated_images=self._generated_images):
++                        await self._conn.session_update(session_id=held_id, update=update)
++                else:
++                    checkpoint, reuse = await asyncio.to_thread(_history_checkpoint, live, riptide_checkpoint, self._generated_images)
++                    start = riptide_checkpoint["rows"] if reuse else 0
++                    for update in _history_replay_updates(live[start:], generated_images=self._generated_images):
++                        await self._conn.ext_notification("riptide/session/history", {
++                            "sessionId": held_id, "update": _riptide_history_update(update)})
++                    history = {"riptide_history": {"checkpoint": checkpoint, "reuseHistory": reuse}}
++                await self._restore_tool_progress(session_id, held_id, snapshot)
++                await self._restore_assistant_progress(session_id, held_id, snapshot)
++                await self._restore_streamed_reply(session_id, held_id, snapshot)
++                last_message = next((m for m in reversed(live) if m.get("role") in {"user", "assistant"}), {})
++                if (last_message.get("display_kind") == "failed_turn"
++                        and isinstance(meta := last_message.get("display_metadata"), dict)
++                        and meta.get("failure_reason") == "codex_turn_timeout"):
++                    await self._notify_turn_timeout(held_id)
++            for pending in snapshot.get("prompts", []):
++                self._permission(session_id, pending)
++            await self._notify_unknown(session_id)
++            await self._request_live_reasoning(client, session_id)
++            await self._drain_resuming_events(session_id, resume_queue)
++        finally:
++            if self._resuming_events.get(session_id) is resume_queue:
++                if previous_queue is not None:
++                    self._resuming_events[session_id] = previous_queue
++                else:
++                    self._resuming_events.pop(session_id, None)
++        return {**await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id), **history}
++
++    async def _drain_resuming_events(self, sid, resume_queue):
++        while resume_queue:
++            batch = list(resume_queue)
++            resume_queue.clear()
++            for event in batch:
++                snapshot = self._snapshots.get(sid)
++                if snapshot is None:
++                    continue
++                epoch, seq = event.get("replay_epoch"), event.get("seq", 0)
++                if epoch == snapshot.get("replay_epoch") and seq <= snapshot.get("last_sequence", 0):
++                    continue
++                snapshot.update(
++                    replay_epoch=epoch,
++                    last_sequence=seq,
++                    execution_generation=event.get("execution_generation", snapshot.get("execution_generation")),
++                )
++                await self._project(event)
++
++    async def _restore_streamed_reply(self, sid, editor_id, snapshot):
++        streamed = snapshot.get("streamed_reply")
++        if not isinstance(streamed, dict) or not self._conn or self._snapshots.get(sid) is not snapshot:
++            return
++        text = streamed.get("text")
++        if not isinstance(text, str) or not text:
++            return
++        generation = snapshot.get("execution_generation")
++        active = self._riptide_turns.get(sid)
++        if not active or not any(row["admission_id"] == active and row["status"] == "started"
++                                 and row.get("execution_generation") == generation
++                                 for row in snapshot.get("pending", [])):
++            return
++        self._streamed.pop(active, None)
++        self._codex_stream_messages.pop(active, None)
++        self._end_message(sid)
++        update = self._chunk(sid, text)
++        item_id = streamed.get("codex_item_id") if self._assistant_progress else None
++        if isinstance(item_id, str) and item_id:
++            self._codex_stream_messages[active] = (item_id, update.message_id)
++        self._streamed[active] = text
++        if streamed.get("truncated") is True:
++            self._cut[active] = text
++        await self._conn.session_update(session_id=editor_id, update=update)
+ 
+     async def _restore_tool_progress(self, sid, editor_id, snapshot):
+         items = snapshot.get("tool_progress")
+@@ -1281,6 +1331,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                     continue
+                 event = frame.get("params", {})
+                 sid = event.get("session_id")
++                if (queued := self._resuming_events.get(sid)) is not None:
++                    queued.append(event)
++                    continue
+                 snapshot = self._snapshots.get(sid)
+                 if snapshot is None:
+                     continue
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index 0000001..0000002 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -419,7 +419,8 @@ class SessionAuthority:
+                                         context_compaction=live.event_stream.compaction_for(active_generation),
+                                         assistant_progress=live.event_stream.assistant_progress_for(active_generation),
+                                         turn_started_at=live.event_stream.turn_started_at_for(active_generation),
+-                                        tool_progress=tuple(live.event_stream.tool_progress_for(active_generation)))
++                                        tool_progress=tuple(live.event_stream.tool_progress_for(active_generation)),
++                                        streamed_reply=live.event_stream.streamed_reply_for(active_generation))
+         from gateway.session_viewer_close import cancel_persisted_close
+         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
+         from gateway.session_deferred_pick import reask_on_attach
+diff --git a/gateway/session_contract.py b/gateway/session_contract.py
+index 0000001..0000002 100644
+--- a/gateway/session_contract.py
++++ b/gateway/session_contract.py
+@@ -86,6 +86,7 @@ class SubscriptionSnapshot:
+     assistant_progress: JsonObject | None = None
+     turn_started_at: float | None = None
+     tool_progress: tuple[JsonObject, ...] = ()
++    streamed_reply: JsonObject | None = None
+ 
+ 
+ class SessionAuthority(Protocol):
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index 0000001..0000002 100644
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -782,6 +782,7 @@ class AuthorityConnection:
+                 **({'assistant_progress': snapshot.assistant_progress} if snapshot.assistant_progress else {}),
+                 **({'turn_started_at': snapshot.turn_started_at} if snapshot.turn_started_at is not None else {}),
+                 **({'tool_progress': list(snapshot.tool_progress)} if snapshot.tool_progress else {}),
++                **({'streamed_reply': snapshot.streamed_reply} if snapshot.streamed_reply else {}),
+                 'pending_connection': pending_connection(self.authority, ref.session_id),
+                 # Still-waiting server→client requests: the event ring cannot say "still open".
+                 'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
+diff --git a/gateway/session_events.py b/gateway/session_events.py
+index 0000001..0000002 100644
+--- a/gateway/session_events.py
++++ b/gateway/session_events.py
+@@ -10,6 +10,8 @@ from tui_gateway import event_replay
+ from tui_gateway.transport import FanoutTransport
+ 
+ 
++_STREAMED_REPLY_LIMIT = 512 * 1024
++
+ class SessionEvents:
+     def __init__(self):
+         self.lock = threading.RLock()
+@@ -34,16 +36,27 @@ class SessionEvents:
+         # poll reports them so the room shows which tool a member is in (``progress_for``).
+         self._progress = None
+ 
++    @staticmethod
++    def _reset_streamed_reply(progress):
++        progress['streamed_chunks'] = []
++        progress['streamed_len'] = 0
++        progress['streamed_item_id'] = None
++        progress['streamed_truncated'] = False
++
+     def note_progress(self, generation, event_type, payload):
+         """Record one execution frame (the caller holds ``lock`` and passed the generation fence)."""
+         progress = self._progress
+         if progress is None or progress['generation'] != generation:
+-            progress = self._progress = {'generation': generation, 'tools': {}, 'tool_history': []}
++            progress = self._progress = {
++                'generation': generation, 'tools': {}, 'tool_history': [],
++                'streamed_chunks': [], 'streamed_len': 0, 'streamed_item_id': None, 'streamed_truncated': False,
++            }
+         payload = payload if isinstance(payload, dict) else {}
+         tool_id = str(payload.get('tool_call_id') or payload.get('tool_id') or '')
+         tool_name = str(payload.get('tool_name') or payload.get('name') or '') or 'tool'
+         history = progress.setdefault('tool_history', [])
+         if event_type == 'tool.start':
++            self._reset_streamed_reply(progress)
+             progress['tools'][tool_id] = tool_name
+             if tool_id:
+                 raw_args = payload.get('args')
+@@ -88,9 +101,31 @@ class SessionEvents:
+             elif (progress.get('context_compaction') or {}).get('id') == payload.get('id'):
+                 progress.pop('context_compaction', None)
+         elif event_type == 'message.interim':
++            self._reset_streamed_reply(progress)
+             item_id, text = payload.get('codex_item_id'), payload.get('text')
+             if isinstance(item_id, str) and item_id and isinstance(text, str) and text.strip():
+                 progress['assistant_progress'] = {'id': item_id, 'text': text[:16_384]}
++        elif event_type == 'message.delta':
++            text = payload.get('text')
++            if text is None:
++                self._reset_streamed_reply(progress)
++            elif isinstance(text, str) and text:
++                raw_item = payload.get('codex_item_id')
++                item_id = raw_item if isinstance(raw_item, str) and raw_item else None
++                if item_id and progress.get('streamed_item_id') and progress['streamed_item_id'] != item_id:
++                    self._reset_streamed_reply(progress)
++                progress['streamed_item_id'] = item_id
++                if not progress.get('streamed_truncated'):
++                    current_len = progress.get('streamed_len', 0)
++                    remaining = _STREAMED_REPLY_LIMIT - current_len
++                    if len(text) <= remaining:
++                        progress.setdefault('streamed_chunks', []).append(text)
++                        progress['streamed_len'] = current_len + len(text)
++                    else:
++                        if remaining > 0:
++                            progress.setdefault('streamed_chunks', []).append(text[:remaining])
++                            progress['streamed_len'] = _STREAMED_REPLY_LIMIT
++                        progress['streamed_truncated'] = True
+         progress['at'] = time.time()
+ 
+     def assistant_progress_for(self, generation):
+@@ -108,6 +142,24 @@ class SessionEvents:
+                 return []
+             return [dict(item) for item in progress.get('tool_history') or ()]
+ 
++    def streamed_reply_for(self, generation):
++        with self.lock:
++            progress = self._progress
++            if progress is None or progress['generation'] != generation:
++                return None
++            chunks = progress.get('streamed_chunks')
++            if not chunks:
++                return None
++            text = ''.join(chunks)
++            if not text:
++                return None
++            result = {'text': text}
++            if item_id := progress.get('streamed_item_id'):
++                result['codex_item_id'] = item_id
++            if progress.get('streamed_truncated'):
++                result['truncated'] = True
++            return result
++
+     def compaction_for(self, generation):
+         with self.lock:
+             progress = self._progress
+diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
+index 0000001..0000002 100644
+--- a/tui_gateway/contracts/canonical_sessions.py
++++ b/tui_gateway/contracts/canonical_sessions.py
+@@ -162,6 +162,12 @@ class CanonicalToolProgress(Result):
+     is_error: bool = False
+ 
+ 
++class CanonicalStreamedReply(Result):
++    text: str
++    codex_item_id: str | None = None
++    truncated: bool = False
++
++
+ class CanonicalSnapshot(Result):
+     session_id: str
+     stored_session_id: str
+@@ -186,6 +192,7 @@ class CanonicalSnapshot(Result):
+     assistant_progress: CanonicalAssistantProgress | None = None
+     turn_started_at: float | None = None
+     tool_progress: list[CanonicalToolProgress] | None = None
++    streamed_reply: CanonicalStreamedReply | None = None
+     # The open ``manage_connections`` card, so a resume restores it while the tool waits.
+     pending_connection: ConnectionRequestPayload | None = None
+     # The session's todo snapshot (its transcript's newest todo result); null when it has none.
