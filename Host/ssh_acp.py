@@ -471,7 +471,7 @@ class _DaemonAgent:
             pass
 
 
-async def _connect_daemon(socket_path, workspace, command, *, talk_config=None, screen_home=None):
+async def _connect_daemon(socket_path, workspace, command, *, talk_config=None, screen_home=None, owner_key=None):
     if socket_path is None:
         return None, None
     path = Path(socket_path)
@@ -491,6 +491,8 @@ async def _connect_daemon(socket_path, workspace, command, *, talk_config=None, 
             payload["hermesTalkConfig"] = str(talk_config)
         if screen_home is not None:
             payload["hermesScreenHome"] = str(screen_home)
+        if owner_key is not None:
+            payload["ownerKey"] = str(owner_key)
         writer.write(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
         await writer.drain()
         line = await asyncio.wait_for(reader.readline(), timeout=3.0)
@@ -549,7 +551,8 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                         pairing_config=None, profile_state=None, attention_scope=None, *, dictation_enabled=False,
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
                         antigravity_audio_probe=None, usage_config=None, purchase_config=None, daemon_socket=None,
-                        hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False, on_ready=None):
+                        hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False,
+                        owner_key=None, on_ready=None):
     sender = validate_sender(sender)
     if purchase_config is None:
         try:
@@ -563,6 +566,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
         agent, daemon_audio_caps = await _connect_daemon(
             daemon_socket, workspace, command,
             talk_config=hermes_talk_config, screen_home=hermes_screen_home,
+            owner_key=owner_key,
         )
     if agent is None:
         agent = await asyncio.create_subprocess_exec(
