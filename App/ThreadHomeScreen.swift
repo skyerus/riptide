@@ -178,11 +178,9 @@ struct ThreadHomeScreen: View {
     }
 
     private var searchBarRow: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "magnifyingglass")
-                .font(.subheadline.weight(.medium))
+        HStack(spacing: 10) {
+            RiptideIcon(glyph: .search, size: 15, weight: 1.55)
                 .foregroundStyle(ChatTheme.muted)
-                .accessibilityHidden(true)
             TextField(
                 "Search threads",
                 text: $query,
@@ -199,8 +197,7 @@ struct ThreadHomeScreen: View {
                 Button {
                     query = ""
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.subheadline)
+                    RiptideIcon(glyph: .close, size: 13, weight: 1.7)
                         .foregroundStyle(ChatTheme.muted)
                         .frame(width: 28, height: 28)
                         .contentShape(Rectangle())
@@ -210,15 +207,15 @@ struct ThreadHomeScreen: View {
                 .accessibilityIdentifier("threads-search-clear")
             }
         }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 40)
-        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 11))
+        .padding(.horizontal, 13)
+        .frame(minHeight: 42)
+        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 11)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(ChatTheme.border, lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: ChatTheme.gutter, bottom: 6, trailing: ChatTheme.gutter))
+        .listRowInsets(EdgeInsets(top: 2, leading: ChatTheme.gutter, bottom: 8, trailing: ChatTheme.gutter))
         .listRowBackground(ChatTheme.background)
         .listRowSeparator(.hidden)
     }
@@ -280,10 +277,8 @@ struct ThreadHomeScreen: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "chevron.down")
-                                .font(.caption.weight(.semibold))
+                            RiptideIcon(glyph: .chevronDown, size: 13, weight: 1.6)
                                 .foregroundStyle(ChatTheme.muted)
-                                .accessibilityHidden(true)
                             Text("Show \(nextBatch) more")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(ChatTheme.muted)
@@ -311,18 +306,16 @@ struct ThreadHomeScreen: View {
             } label: {
                 HStack(spacing: 8) {
                     Text("Settled · \(totalCount)")
-                        .font(.footnote.weight(.semibold))
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(ChatTheme.muted)
                         .monospacedDigit()
                     Rectangle()
                         .fill(ChatTheme.sidebarDivider)
                         .frame(height: 0.5)
                         .accessibilityHidden(true)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
+                    RiptideIcon(glyph: .chevronRight, size: 12, weight: 1.55)
                         .foregroundStyle(ChatTheme.muted)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .accessibilityHidden(true)
                 }
                 .padding(.vertical, 6)
                 .contentShape(Rectangle())
@@ -410,37 +403,37 @@ struct ThreadHomeScreen: View {
     }
 
     private var noThreadsEmptyState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "bubble.left.and.text.bubble.right")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(ChatTheme.sidebarAccent)
-                .accessibilityHidden(true)
-            VStack(spacing: 5) {
+        VStack(spacing: 16) {
+            RiptideBrandMark(size: 28, color: ChatTheme.sidebarAccent)
+            VStack(spacing: 6) {
                 Text("No threads yet")
-                    .font(.headline.weight(.semibold))
+                    .font(.headline.weight(.medium))
                     .foregroundStyle(ChatTheme.ink)
                 Text("Start a thread with any paired agent to see live progress, approvals, and replies here.")
                     .font(.subheadline)
                     .foregroundStyle(ChatTheme.muted)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 300)
+                    .frame(maxWidth: 290)
             }
             Button {
                 workspace.presentNewThread()
             } label: {
-                Label("Start a thread", systemImage: "square.and.pencil")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(ChatTheme.background)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(ChatTheme.sidebarAccent, in: Capsule())
+                HStack(spacing: 7) {
+                    RiptideIcon(glyph: .compose, size: 15, weight: 1.75)
+                    Text("Start a thread")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(ChatTheme.background)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(ChatTheme.sidebarAccent, in: Capsule())
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
             .accessibilityIdentifier("start-first-thread")
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 48)
+        .padding(.vertical, 52)
         .padding(.horizontal, ChatTheme.gutter)
         .listRowInsets(EdgeInsets())
         .listRowBackground(ChatTheme.background)
@@ -448,14 +441,12 @@ struct ThreadHomeScreen: View {
     }
 
     private var filteredEmptyState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: isSearching ? "magnifyingglass" : "line.3.horizontal.decrease.circle")
-                .font(.system(size: 28, weight: .light))
+        VStack(spacing: 14) {
+            RiptideIcon(glyph: .search, size: 26, weight: 1.4)
                 .foregroundStyle(ChatTheme.muted)
-                .accessibilityHidden(true)
-            VStack(spacing: 4) {
+            VStack(spacing: 5) {
                 Text("No matching threads")
-                    .font(.headline.weight(.semibold))
+                    .font(.headline.weight(.medium))
                     .foregroundStyle(ChatTheme.ink)
                 Text(isSearching
                      ? "No threads match “\(trimmedQuery)” with the current filters."
@@ -471,14 +462,14 @@ struct ThreadHomeScreen: View {
                 statusFilter = .all
             } label: {
                 Text("Reset filters")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(ChatTheme.sidebarAccent)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(ChatTheme.sidebarAccent.opacity(0.14), in: Capsule())
+                    .background(ChatTheme.sidebarAccent.opacity(0.11), in: Capsule())
                     .overlay {
                         Capsule()
-                            .strokeBorder(ChatTheme.sidebarAccent.opacity(0.35), lineWidth: 0.5)
+                            .strokeBorder(ChatTheme.sidebarAccent.opacity(0.28), lineWidth: 0.5)
                             .allowsHitTesting(false)
                     }
             }
@@ -566,10 +557,15 @@ private struct ThreadListFilters: View {
 
                 if hasActiveFilters {
                     Button(action: onReset) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 18))
+                        RiptideIcon(glyph: .close, size: 13, weight: 1.65)
                             .foregroundStyle(ChatTheme.muted)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 30, height: 30)
+                            .background(ChatTheme.surface, in: Circle())
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                                    .allowsHitTesting(false)
+                            }
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -588,28 +584,26 @@ private struct FilterPillLabel: View {
     let active: Bool
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Text(title)
                 .font(.footnote.weight(.medium))
                 .lineLimit(1)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 10, weight: .semibold))
+            RiptideIcon(glyph: .chevronDown, size: 11, weight: 1.65)
                 .foregroundStyle(active ? ChatTheme.sidebarAccent : ChatTheme.muted)
-                .accessibilityHidden(true)
         }
-        .foregroundStyle(active ? ChatTheme.sidebarAccent : ChatTheme.ink)
+        .foregroundStyle(active ? ChatTheme.sidebarAccent : ChatTheme.ink.opacity(0.88))
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .frame(minHeight: 32)
         .background(
-            active ? ChatTheme.sidebarAccent.opacity(0.14) : ChatTheme.surface,
+            active ? ChatTheme.sidebarAccent.opacity(0.11) : ChatTheme.surface,
             in: Capsule()
         )
         .overlay {
             Capsule()
                 .strokeBorder(
-                    active ? ChatTheme.sidebarAccent.opacity(0.55) : ChatTheme.border,
-                    lineWidth: active ? 1 : 0.5
+                    active ? ChatTheme.sidebarAccent.opacity(0.4) : ChatTheme.border,
+                    lineWidth: 0.5
                 )
                 .allowsHitTesting(false)
         }
@@ -629,30 +623,21 @@ private struct ThreadShelfHeader: View {
     let tone: Tone
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Text(title)
-                .font(.footnote.weight(.semibold))
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(titleColor)
                 .accessibilityAddTraits(.isHeader)
-            if tone == .attention || tone == .working {
-                Text("\(count)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(badgeForeground)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(badgeBackground, in: Capsule())
-            } else {
-                Text("\(count)")
-                    .font(.caption2.weight(.medium).monospacedDigit())
-                    .foregroundStyle(ChatTheme.muted.opacity(0.75))
-            }
+            Text("\(count)")
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(badgeForeground)
             Rectangle()
                 .fill(ChatTheme.sidebarDivider)
                 .frame(height: 0.5)
                 .accessibilityHidden(true)
         }
         .textCase(nil)
-        .padding(.top, 4)
+        .padding(.top, 6)
         .padding(.bottom, 2)
     }
 
@@ -711,20 +696,18 @@ private struct ThreadHomeRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text(primaryTitle)
-                        .font(.body.weight(item.isSettled ? .medium : .semibold))
-                        .foregroundStyle(item.isSettled ? ChatTheme.ink.opacity(0.74) : ChatTheme.ink)
+                        .font(.body.weight(item.isSettled ? .regular : .medium))
+                        .foregroundStyle(item.isSettled ? ChatTheme.ink.opacity(0.72) : ChatTheme.ink)
                         .lineLimit(1)
                     if item.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.caption2.weight(.semibold))
+                        RiptideIcon(glyph: .pin, size: 12, weight: 1.55)
                             .foregroundStyle(ChatTheme.attention)
-                            .accessibilityHidden(true)
                     }
                 }
 
                 Text(metadataLine)
                     .font(.footnote)
-                    .foregroundStyle(item.isSettled ? ChatTheme.muted.opacity(0.8) : ChatTheme.muted)
+                    .foregroundStyle(item.isSettled ? ChatTheme.muted.opacity(0.75) : ChatTheme.muted)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -21,7 +21,6 @@ struct RiptideApp: App {
         let namespace = environment["RIPTIDE_FIXTURE_NAMESPACE"].flatMap(UUID.init(uuidString:))
         let demos = environment["RIPTIDE_DEMO"] == "1" || (namespace != nil && environment["RIPTIDE_DEMO"] != "0")
         let historyDelay: Duration = environment["RIPTIDE_DELAYED_CHAT_HISTORY"] == "1" ? .seconds(14) : .zero
-        let showGroupFixture = demos && namespace != nil && environment["RIPTIDE_HERMES_GROUP_FIXTURE"] == "1"
         var targets = AgentTarget.demos
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
         let showMultiUserDemo = demos && environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
@@ -33,13 +32,6 @@ struct RiptideApp: App {
         }
         if showAntigravityDemo {
             targets.insert(AgentTarget(id: "antigravity", name: "Hermes", mainSessionID: "demo-antigravity-main", cwd: "/demo"), at: 0)
-        }
-        if showGroupFixture {
-            targets.removeAll { $0.id == "hermes" }
-            targets += [
-                AgentTarget(id: "hermes", name: "Hermes VPS", mainSessionID: "demo-hermes-main", cwd: "/demo"),
-                AgentTarget(id: "hermes-studio", name: "Hermes Studio", mainSessionID: "demo-studio-main", cwd: "/demo")
-            ]
         }
         let base = demos ? targets.map { Self.makeDemo($0, namespace: namespace, historyDelay: historyDelay) } : []
         let busy = demos && namespace != nil && environment["RIPTIDE_BUSY_WORKSPACE"] == "1"
@@ -59,14 +51,6 @@ struct RiptideApp: App {
         remotes = RemoteStore(defaults: preferences)
         let state = WorkspaceState(roster: roster, localCodex: nil, remotes: remotes,
                                    defaults: preferences, avatarNamespace: namespace)
-        #if DEBUG
-        if let namespace, showGroupFixture {
-            for source in ["hermes", "hermes-studio"] {
-                let fixture = HermesGroupsFixture(namespace: namespace, source: source)
-                state.groupFixtures[source] = HermesGroupsClient { try await fixture.exchange($0) }
-            }
-        }
-        #endif
         _workspace = State(initialValue: state)
     }
 
@@ -302,19 +286,19 @@ struct RiptideApp: App {
 }
 
 enum ChatTheme {
-    static let background = Color(red: 15 / 255, green: 16 / 255, blue: 17 / 255)
-    static let surface = Color(red: 24 / 255, green: 26 / 255, blue: 27 / 255)
-    static let raised = Color(red: 35 / 255, green: 38 / 255, blue: 39 / 255)
-    static let ink = Color(red: 241 / 255, green: 243 / 255, blue: 242 / 255)
-    static let muted = Color(red: 166 / 255, green: 173 / 255, blue: 170 / 255)
-    static let inset = Color.white.opacity(0.05)
-    static let border = Color.white.opacity(0.13)
+    static let background = Color(red: 9 / 255, green: 11 / 255, blue: 11 / 255)
+    static let surface = Color(red: 17 / 255, green: 19 / 255, blue: 19 / 255)
+    static let raised = Color(red: 25 / 255, green: 28 / 255, blue: 28 / 255)
+    static let ink = Color(red: 242 / 255, green: 244 / 255, blue: 243 / 255)
+    static let muted = Color(red: 139 / 255, green: 148 / 255, blue: 145 / 255)
+    static let inset = Color.white.opacity(0.035)
+    static let border = Color.white.opacity(0.08)
     static let accent = ink
-    static let sidebarAccent = Color(red: 53 / 255, green: 239 / 255, blue: 164 / 255)
-    static let sidebarDivider = Color.white.opacity(0.09)
+    static let sidebarAccent = Color(red: 55 / 255, green: 239 / 255, blue: 179 / 255)
+    static let sidebarDivider = Color.white.opacity(0.065)
     static let selected = raised
-    static let warning = Color(red: 239 / 255, green: 183 / 255, blue: 191 / 255)
-    static let attention = Color(red: 240 / 255, green: 199 / 255, blue: 139 / 255)
+    static let warning = Color(red: 239 / 255, green: 174 / 255, blue: 182 / 255)
+    static let attention = Color(red: 236 / 255, green: 196 / 255, blue: 132 / 255)
     static let gutter: CGFloat = 20
     static let readingWidth: CGFloat = 680
 }

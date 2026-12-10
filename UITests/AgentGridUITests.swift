@@ -5,37 +5,34 @@ final class AgentGridUITests: XCTestCase {
     func testAgentsGridOpensWorkspaceAndEditsItsPhoto() {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
-        app.launchEnvironment["RIPTIDE_HERMES_GROUP_FIXTURE"] = "1"
         app.launchEnvironment["RIPTIDE_BUSY_WORKSPACE"] = "1"
         continueAfterFailure = false
         app.launch()
 
         XCTAssertTrue(app.buttons["sidebar-inbox"].isSelected)
-        XCTAssertTrue(app.buttons["sidebar-group-chats"].isHittable)
+        XCTAssertFalse(app.buttons["sidebar-group-chats"].exists)
         let grid = app.showAgentGrid()
         let agentsTab = app.buttons["sidebar-agents"]
         XCTAssertGreaterThan(agentsTab.frame.minY, app.frame.midY)
         let openClaw = grid.buttons["sidebar-agent-openclaw"]
-        let vps = grid.buttons["sidebar-agent-hermes"]
-        let studio = grid.buttons["sidebar-agent-hermes-studio"]
-        XCTAssertTrue(studio.waitForExistence(timeout: 8))
-        XCTAssertEqual(openClaw.frame.minY, studio.frame.minY, accuracy: 1)
-        XCTAssertLessThan(openClaw.frame.minX, vps.frame.minX)
-        XCTAssertLessThan(vps.frame.minX, studio.frame.minX)
+        let hermes = grid.buttons["sidebar-agent-hermes"]
+        XCTAssertTrue(openClaw.waitForExistence(timeout: 8))
+        XCTAssertTrue(hermes.waitForExistence(timeout: 8))
         capture(app, "agents-gradient-grid")
 
-        vps.tap()
+        hermes.tap()
         XCTAssertTrue(app.chatHeading.waitForExistence(timeout: 8))
         XCTAssertEqual(app.chatHeading.label, "Main Chat")
-        XCTAssertEqual(app.chatHeading.value as? String, "Hermes VPS")
+        XCTAssertTrue((app.chatHeading.value as? String)?.hasPrefix("Hermes") == true,
+                      "Unexpected chat heading value: \(String(describing: app.chatHeading.value))")
         XCTAssertFalse(app.scrollViews["main-chat-agents"].exists)
         XCTAssertFalse(app.buttons["open-side-chats"].exists)
         XCTAssertFalse(agentsTab.exists)
         app.buttons["BackButton"].tap()
-        XCTAssertTrue(vps.waitForExistence(timeout: 8))
+        XCTAssertTrue(hermes.waitForExistence(timeout: 8))
 
         func openPhotoEditor() {
-            vps.press(forDuration: 1)
+            hermes.press(forDuration: 1)
             let edit = app.buttons["edit-agent-photo"]
             XCTAssertTrue(edit.waitForExistence(timeout: 5))
             edit.tap()
@@ -66,7 +63,7 @@ final class AgentGridUITests: XCTestCase {
         XCTAssertTrue(reset.waitForExistence(timeout: 10), app.debugDescription)
         capture(app, "agents-custom-photo")
         app.navigationBars["Profile photo"].buttons["Done"].tap()
-        XCTAssertTrue(vps.isHittable)
+        XCTAssertTrue(hermes.isHittable)
         capture(app, "agents-grid-customized")
 
         app.terminate()

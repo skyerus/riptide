@@ -5,7 +5,6 @@ import SwiftUI
 enum WorkspaceTab: Hashable {
     case threads
     case agents
-    case groups
     case settings
 
     static let inbox: WorkspaceTab = .threads
@@ -38,7 +37,6 @@ struct WorkspaceRoute: Hashable {
     let workspace: String
     var chat: String?
     var newChatRequestID: UUID?
-    var hermesGroup: String?
     var opensMainChat = false
     var codexPage: CodexPage?
 
@@ -124,11 +122,6 @@ final class WorkspaceState {
         let capacity: Int
     }
     private var reportedContexts: [ReportedContext]
-    @ObservationIgnored private var hermesGroupsClients: [String: HermesGroupsClient] = [:]
-    @ObservationIgnored private var hermesGroupSessions: [WorkspaceChatID: HermesGroupSession] = [:]
-    #if DEBUG
-    var groupFixtures: [String: HermesGroupsClient] = [:]
-    #endif
     var path: [WorkspaceRoute] = []
     private(set) var sidebarTab: WorkspaceTab = .threads
     private(set) var inboxReset = 0
@@ -812,25 +805,9 @@ final class WorkspaceState {
         }
     }
 
-    func createAndOpenThread(in workspaceID: String, initialPrompt: String?, useMainChat: Bool) async -> Bool {
+    func createAndOpenThread(in workspaceID: String, initialPrompt: String?) async -> Bool {
         let trimmedPrompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
         let promptToSend = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt : nil
-
-        if useMainChat {
-            guard agent(workspaceID) != nil else { return false }
-            openMainChat(workspaceID)
-            if let prompt = promptToSend, let model = agentChatModel(for: workspaceID) {
-                let mainID = model.target.mainSessionID
-                model.selectMain()
-                if !model.isLoaded(mainID) && profile(workspaceID) == nil {
-                    await model.showMain()
-                }
-                if !model.submit(prompt) && !model.enqueue(prompt, in: mainID) {
-                    drafts[WorkspaceChatID(workspace: workspaceID, chat: mainID)] = prompt
-                }
-            }
-            return true
-        }
 
         guard let model = agentChatModel(for: workspaceID) else { return false }
         let isOpenClaw = profile(workspaceID)?.kind == .openClaw
@@ -1561,44 +1538,6 @@ final class WorkspaceState {
         return false
     }
 
-    var hermesGroupSources: [WorkspaceAgent] { agents.filter { supportsHermesGroups($0.id) } }
-
-    func supportsHermesGroups(_ workspaceID: String) -> Bool {
-        #if DEBUG
-        if groupFixtures[workspaceID] != nil { return true }
-        #endif
-        return profile(workspaceID)?.canOpenHermesGroups == true
-    }
-
-    func hermesGroupsClient(for workspaceID: String) -> HermesGroupsClient? {
-        #if DEBUG
-        if let groupFixture = groupFixtures[workspaceID] { return groupFixture }
-        #endif
-        guard let profile = profile(workspaceID), let bearer = remotes.bearer(for: profile) else {
-            hermesGroupsClients[workspaceID] = nil
-            return nil
-        }
-        if let client = hermesGroupsClients[workspaceID] { return client }
-        let client = profile.makeHermesGroups(credential: bearer)
-        hermesGroupsClients[workspaceID] = client
-        return client
-    }
-
-    func hermesGroupSession(roomID: String, workspaceID: String) -> HermesGroupSession? {
-        guard let client = hermesGroupsClient(for: workspaceID) else { return nil }
-        let key = WorkspaceChatID(workspace: workspaceID, chat: roomID)
-        if let session = hermesGroupSessions[key] { return session }
-        hermesGroupSessions = hermesGroupSessions.filter { $0.value.sending || $0.value.acting }
-        let session = HermesGroupSession(client: client, roomID: roomID, workspaceID: workspaceID)
-        hermesGroupSessions[key] = session
-        return session
-    }
-
-    func openHermesGroup(_ roomID: String, in workspaceID: String) {
-        guard supportsHermesGroups(workspaceID) else { return }
-        open(WorkspaceRoute(workspace: workspaceID, hermesGroup: roomID))
-    }
-
     func open(_ route: WorkspaceRoute) {
         let destination: [WorkspaceRoute]
         switch route.codexPage {
@@ -1623,7 +1562,7 @@ final class WorkspaceState {
         }
         showingSwitcher = false
         if path != destination {
-            if route.hermesGroup == nil, !route.startsNewChat, let model = agentChatModel(for: route.workspace),
+            if !route.startsNewChat, let model = agentChatModel(for: route.workspace),
                let chat = route.opensMainChat ? model.target.mainSessionID : route.chat {
                 model.prepareToOpen(chat)
             }
@@ -1765,9 +1704,6 @@ final class WorkspaceState {
         }
         reportedContexts.removeAll { $0.chat.workspace == workspaceID }
         persistReportedContexts()
-        hermesGroupsClients[workspaceID] = nil
-        hermesGroupSessions = hermesGroupSessions.filter { $0.key.workspace != workspaceID }
-        HermesGroupSession.removeDrafts(workspaceID: workspaceID)
         SentPhotoStore(workspace: workspaceID).removeWorkspace()
         if let model = remoteModels[workspaceID] {
             model.disconnect()

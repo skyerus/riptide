@@ -129,13 +129,11 @@ struct WorkspaceConnectionHeader: View {
 
     private var brandHeader: some View {
         VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(ChatTheme.sidebarAccent)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
+            HStack(spacing: 9) {
+                RiptideBrandMark(size: 16, color: ChatTheme.sidebarAccent)
                 Text(title)
-                    .font(.headline.weight(.semibold))
+                    .font(.title3.weight(.medium))
+                    .tracking(-0.3)
                     .foregroundStyle(ChatTheme.ink)
                     .lineLimit(1)
             }
@@ -144,7 +142,7 @@ struct WorkspaceConnectionHeader: View {
                     .font(.caption)
                     .foregroundStyle(ChatTheme.muted)
                     .lineLimit(1)
-                    .padding(.leading, 13)
+                    .padding(.leading, 25)
             }
         }
         .accessibilityElement(children: .ignore)

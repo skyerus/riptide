@@ -20,16 +20,15 @@ final class T3CodeUXReworkUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
-        app.launchEnvironment["RIPTIDE_HERMES_GROUP_FIXTURE"] = "1"
         app.launchEnvironment["RIPTIDE_BUSY_WORKSPACE"] = "1"
         app.launchEnvironment["RIPTIDE_BUSY_INBOX"] = "1"
         app.launch()
 
-        // 1. Verify Threads Home (T3 Code unified home with Needs You + Active shelves + Filter pills + 4-tab dock)
+        // 1. Verify Threads Home (unified home with Needs You + Active shelves + Filter pills + 3-tab dock)
         XCTAssertTrue(app.buttons["sidebar-inbox"].waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.buttons["sidebar-inbox"].isSelected)
         XCTAssertTrue(app.buttons["sidebar-agents"].exists)
-        XCTAssertTrue(app.buttons["sidebar-group-chats"].exists)
+        XCTAssertFalse(app.buttons["sidebar-group-chats"].exists)
         XCTAssertTrue(app.buttons["sidebar-settings"].exists)
         XCTAssertTrue(app.buttons["new-thread-button"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["thread-filter-agent"].waitForExistence(timeout: 5))
@@ -82,7 +81,7 @@ final class T3CodeUXReworkUITests: XCTestCase {
         let settingsTab = app.buttons["sidebar-settings"]
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 8), app.debugDescription)
         settingsTab.tap()
-        XCTAssertTrue(app.staticTexts["Client Storage"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Storage"].waitForExistence(timeout: 8), app.debugDescription)
         Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("05-settings.png", app: app)
     }

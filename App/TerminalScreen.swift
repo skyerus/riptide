@@ -65,7 +65,8 @@ struct TerminalScreen: View {
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
                         Text("Terminal")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.subheadline.weight(.medium))
+                            .tracking(-0.2)
                             .foregroundStyle(ChatTheme.ink)
                             .lineLimit(1)
                         HStack(spacing: 5) {

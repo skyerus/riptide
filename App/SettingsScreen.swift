@@ -36,8 +36,11 @@ struct SettingsScreen: View {
             aboutSection
         }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(12)
         .scrollContentBackground(.hidden)
         .background(ChatTheme.background)
+        .contentMargins(.top, 4, for: .scrollContent)
+        .contentMargins(.bottom, 24, for: .scrollContent)
         .accessibilityIdentifier("settings-screen")
         .onAppear {
             refreshStorageStats()
@@ -59,6 +62,16 @@ struct SettingsScreen: View {
         }
     }
 
+    private func settingsRowLabel(_ title: String, glyph: RiptideGlyph, tint: Color = ChatTheme.ink.opacity(0.86), textColor: Color = ChatTheme.ink) -> some View {
+        HStack(spacing: 13) {
+            RiptideIcon(glyph: glyph, size: 17, weight: 1.5)
+                .foregroundStyle(tint)
+                .frame(width: 22, height: 22)
+            Text(title)
+                .foregroundStyle(textColor)
+        }
+    }
+
     private var environmentsSection: some View {
         let count = pairedProfiles.count
         let status = workspace.connectionStatus
@@ -69,13 +82,7 @@ struct SettingsScreen: View {
                     .environment(workspace)
             } label: {
                 HStack(spacing: 12) {
-                    Label {
-                        Text("Environments")
-                            .foregroundStyle(ChatTheme.ink)
-                    } icon: {
-                        Image(systemName: "server.rack")
-                            .foregroundStyle(ChatTheme.ink)
-                    }
+                    settingsRowLabel("Environments", glyph: .environments)
                     Spacer(minLength: 8)
                     if count > 0 {
                         connectionStatusPill(count: count, status: status)
@@ -92,13 +99,7 @@ struct SettingsScreen: View {
             Button {
                 pairing = true
             } label: {
-                Label {
-                    Text("Pair remote")
-                        .foregroundStyle(ChatTheme.ink)
-                } icon: {
-                    Image(systemName: "plus")
-                        .foregroundStyle(ChatTheme.ink)
-                }
+                settingsRowLabel("Pair remote", glyph: .plus)
             }
             .accessibilityIdentifier("settings-pair-remote")
             .listRowBackground(ChatTheme.surface)
@@ -107,48 +108,42 @@ struct SettingsScreen: View {
                 Button {
                     workspace.reconnectAllWorkspaces()
                 } label: {
-                    Label {
-                        Text("Reconnect all")
-                            .foregroundStyle(ChatTheme.ink)
-                    } icon: {
-                        Image(systemName: "arrow.clockwise")
-                            .foregroundStyle(ChatTheme.ink)
-                    }
+                    settingsRowLabel("Reconnect all", glyph: .reconnect)
                 }
                 .accessibilityIdentifier("settings-reconnect-all")
                 .listRowBackground(ChatTheme.surface)
             }
         } header: {
             Text("Environments")
+                .textCase(nil)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
         }
     }
 
     private var notificationsSection: some View {
-        Section("Notifications") {
+        Section {
             Button {
                 workspace.showingAlerts = true
             } label: {
                 HStack(spacing: 12) {
-                    Label {
-                        Text("Notifications")
-                            .foregroundStyle(ChatTheme.ink)
-                    } icon: {
-                        Image(systemName: "bell.badge")
-                            .foregroundStyle(ChatTheme.ink)
-                    }
+                    settingsRowLabel("Notifications", glyph: .bell)
                     Spacer(minLength: 8)
                     Text(workspace.alerts.policy.delivery.title)
                         .font(.subheadline)
                         .foregroundStyle(ChatTheme.muted)
                         .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
+                    RiptideIcon(glyph: .chevronRight, size: 13, weight: 1.55)
                         .foregroundStyle(ChatTheme.muted.opacity(0.65))
-                        .accessibilityHidden(true)
                 }
             }
             .accessibilityIdentifier("settings-notifications")
             .listRowBackground(ChatTheme.surface)
+        } header: {
+            Text("Notifications")
+                .textCase(nil)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
         }
     }
 
@@ -160,19 +155,16 @@ struct SettingsScreen: View {
                     set: { workspace.setAlwaysSteer($0) }
                 )
             ) {
-                Label {
-                    Text("Always steer")
-                        .foregroundStyle(ChatTheme.ink)
-                } icon: {
-                    Image(systemName: "arrow.up.circle")
-                        .foregroundStyle(ChatTheme.ink)
-                }
+                settingsRowLabel("Always steer", glyph: .steer)
             }
-            .tint(nil)
+            .tint(ChatTheme.sidebarAccent)
             .accessibilityIdentifier("settings-always-steer")
             .listRowBackground(ChatTheme.surface)
         } header: {
             Text("Messaging")
+                .textCase(nil)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
         } footer: {
             Text("Turn off message queuing and always steer active replies instead.")
                 .foregroundStyle(ChatTheme.muted)
@@ -182,13 +174,7 @@ struct SettingsScreen: View {
     private var clientStorageSection: some View {
         Section {
             HStack {
-                Label {
-                    Text("Cached threads")
-                        .foregroundStyle(ChatTheme.ink)
-                } icon: {
-                    Image(systemName: "tray.full")
-                        .foregroundStyle(ChatTheme.ink)
-                }
+                settingsRowLabel("Cached threads", glyph: .cache)
                 Spacer(minLength: 8)
                 Text(cachedThreads.formatted())
                     .font(.subheadline.monospacedDigit())
@@ -198,13 +184,7 @@ struct SettingsScreen: View {
             .listRowBackground(ChatTheme.surface)
 
             HStack {
-                Label {
-                    Text("Local cache")
-                        .foregroundStyle(ChatTheme.ink)
-                } icon: {
-                    Image(systemName: "internaldrive")
-                        .foregroundStyle(ChatTheme.ink)
-                }
+                settingsRowLabel("Local cache", glyph: .storage)
                 Spacer(minLength: 8)
                 Text(formattedCacheSize)
                     .font(.subheadline.monospacedDigit())
@@ -216,14 +196,22 @@ struct SettingsScreen: View {
             Button(role: .destructive) {
                 confirmingClearCache = true
             } label: {
-                Label("Clear local cache", systemImage: "trash")
-                    .foregroundStyle(cacheBytes > 0 || cachedThreads > 0 ? ChatTheme.warning : ChatTheme.muted)
+                let enabled = cacheBytes > 0 || cachedThreads > 0
+                settingsRowLabel(
+                    "Clear local cache",
+                    glyph: .trash,
+                    tint: enabled ? ChatTheme.warning : ChatTheme.muted,
+                    textColor: enabled ? ChatTheme.warning : ChatTheme.muted
+                )
             }
             .disabled(cacheBytes == 0 && cachedThreads == 0)
             .accessibilityIdentifier("settings-clear-cache")
             .listRowBackground(ChatTheme.surface)
         } header: {
-            Text("Client Storage")
+            Text("Storage")
+                .textCase(nil)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
         } footer: {
             Text("Clearing local cache removes offline thread snapshots from this device. Credentials and host history stay untouched.")
                 .foregroundStyle(ChatTheme.muted)
@@ -232,7 +220,7 @@ struct SettingsScreen: View {
 
     #if DEBUG
     private var workspaceSection: some View {
-        Section("Workspace") {
+        Section {
             Toggle(
                 "Show demo agents",
                 isOn: Binding(
@@ -240,23 +228,25 @@ struct SettingsScreen: View {
                     set: { workspace.setShowDemoAgents($0) }
                 )
             )
-            .tint(nil)
+            .tint(ChatTheme.sidebarAccent)
             .accessibilityIdentifier("settings-show-demo-agents")
             .listRowBackground(ChatTheme.surface)
+        } header: {
+            Text("Workspace")
+                .textCase(nil)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
         }
     }
     #endif
 
     private var aboutSection: some View {
         Section {
-            HStack {
-                Label {
-                    Text("Version")
-                        .foregroundStyle(ChatTheme.ink)
-                } icon: {
-                    Image(systemName: "info.circle")
-                        .foregroundStyle(ChatTheme.ink)
-                }
+            HStack(spacing: 13) {
+                RiptideBrandMark(size: 16, color: ChatTheme.sidebarAccent)
+                    .frame(width: 22, height: 22)
+                Text("Version")
+                    .foregroundStyle(ChatTheme.ink)
                 Spacer(minLength: 8)
                 Text(appVersion)
                     .font(.subheadline.monospacedDigit())
@@ -266,9 +256,13 @@ struct SettingsScreen: View {
             .listRowBackground(ChatTheme.surface)
         } header: {
             Text("About")
-        } footer: {
-            Text("Riptide · Private mobile client for ACP agents.")
+                .textCase(nil)
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(ChatTheme.muted)
+        } footer: {
+            Text("Riptide · Private mobile cockpit for self-hosted agents.")
+                .foregroundStyle(ChatTheme.muted)
+                .padding(.bottom, 12)
         }
     }
 

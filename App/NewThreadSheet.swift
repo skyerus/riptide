@@ -9,7 +9,6 @@ struct NewThreadSheet: View {
     @FocusState private var promptFocused: Bool
 
     @State private var selectedAgentID: String?
-    @State private var useMainChat = false
     @State private var prompt = ""
     @State private var isCreating = false
     @State private var errorMessage: String?
@@ -49,9 +48,8 @@ struct NewThreadSheet: View {
                     .foregroundStyle(ChatTheme.muted)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 20) {
                             agentSection
-                            modeSection
                             promptSection
                             if let errorMessage {
                                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -97,9 +95,9 @@ struct NewThreadSheet: View {
     }
 
     private var agentSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             Text("Agent")
-                .font(.caption.weight(.semibold))
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(ChatTheme.muted)
                 .accessibilityAddTraits(.isHeader)
 
@@ -112,15 +110,15 @@ struct NewThreadSheet: View {
                             selectedAgentID = agent.id
                             errorMessage = nil
                         } label: {
-                            HStack(spacing: 8) {
-                                AgentAvatar(agent: agent, size: 26)
-                                VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 9) {
+                                AgentAvatar(agent: agent, size: 28)
+                                VStack(alignment: .leading, spacing: 1.5) {
                                     Text(agent.name)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.subheadline.weight(.medium))
                                         .foregroundStyle(ChatTheme.ink)
                                         .lineLimit(1)
                                     HStack(spacing: 4) {
-                                        ConnectionStatusDot(status: connectionStatus, size: 6)
+                                        ConnectionStatusDot(status: connectionStatus, size: 5.5)
                                             .accessibilityHidden(true)
                                         Text(connectionStatus.isConnected ? agent.connector : connectionStatus.statusLabel)
                                             .font(.caption2)
@@ -129,17 +127,17 @@ struct NewThreadSheet: View {
                                     }
                                 }
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
                             .background(
-                                isSelected ? ChatTheme.sidebarAccent.opacity(0.14) : ChatTheme.surface,
-                                in: RoundedRectangle(cornerRadius: 14)
+                                isSelected ? ChatTheme.raised : ChatTheme.surface,
+                                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                             )
                             .overlay {
-                                RoundedRectangle(cornerRadius: 14)
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
                                     .strokeBorder(
-                                        isSelected ? ChatTheme.sidebarAccent : ChatTheme.border,
-                                        lineWidth: isSelected ? 1.25 : 0.5
+                                        isSelected ? ChatTheme.sidebarAccent.opacity(0.45) : ChatTheme.border,
+                                        lineWidth: isSelected ? 0.75 : 0.5
                                     )
                                     .allowsHitTesting(false)
                             }
@@ -155,20 +153,10 @@ struct NewThreadSheet: View {
         }
     }
 
-    private var modeSection: some View {
-        Picker("Chat mode", selection: $useMainChat) {
-            Text("New side chat").tag(false)
-            Text("Main chat").tag(true)
-        }
-        .pickerStyle(.segmented)
-        .disabled(isCreating)
-        .accessibilityIdentifier("new-thread-mode")
-    }
-
     private var promptSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             Text("Prompt")
-                .font(.caption.weight(.semibold))
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(ChatTheme.muted)
                 .accessibilityAddTraits(.isHeader)
 
@@ -185,12 +173,12 @@ struct NewThreadSheet: View {
             .focused($promptFocused)
             .disabled(isCreating)
             .padding(14)
-            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 16)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(
-                        promptFocused ? ChatTheme.sidebarAccent.opacity(0.6) : ChatTheme.border,
-                        lineWidth: promptFocused ? 1 : 0.5
+                        promptFocused ? ChatTheme.ink.opacity(0.24) : ChatTheme.border,
+                        lineWidth: 0.5
                     )
                     .allowsHitTesting(false)
             }
@@ -200,8 +188,9 @@ struct NewThreadSheet: View {
 
     private var submitBar: some View {
         VStack(spacing: 0) {
-            Divider()
-                .overlay(ChatTheme.sidebarDivider)
+            Rectangle()
+                .fill(ChatTheme.sidebarDivider)
+                .frame(height: 0.5)
                 .accessibilityHidden(true)
 
             Button {
@@ -213,19 +202,17 @@ struct NewThreadSheet: View {
                             .controlSize(.small)
                             .tint(ChatTheme.background)
                     } else {
-                        Image(systemName: trimmedPrompt == nil ? "plus.bubble" : "arrow.up.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .accessibilityHidden(true)
+                        RiptideIcon(glyph: trimmedPrompt == nil ? .compose : .arrowUp, size: 15, weight: 1.85)
                     }
                     Text(isCreating ? "Starting…" : trimmedPrompt == nil ? "Start empty chat" : "Start thread")
-                        .font(.body.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                 }
                 .foregroundStyle(ChatTheme.background)
                 .frame(maxWidth: .infinity)
-                .frame(minHeight: 50)
+                .frame(minHeight: 48)
                 .background(
-                    (activeAgentID == nil || isCreating) ? ChatTheme.sidebarAccent.opacity(0.5) : ChatTheme.sidebarAccent,
-                    in: RoundedRectangle(cornerRadius: 16)
+                    (activeAgentID == nil || isCreating) ? ChatTheme.sidebarAccent.opacity(0.45) : ChatTheme.sidebarAccent,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
             }
             .buttonStyle(.plain)
@@ -243,12 +230,10 @@ struct NewThreadSheet: View {
         errorMessage = nil
         isCreating = true
         let initialPrompt = trimmedPrompt
-        let openMain = useMainChat
         Task {
             let created = await workspace.createAndOpenThread(
                 in: agentID,
-                initialPrompt: initialPrompt,
-                useMainChat: openMain
+                initialPrompt: initialPrompt
             )
             isCreating = false
             if created {

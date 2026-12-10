@@ -387,9 +387,6 @@ struct ChatScreen: View {
                         }
                         .accessibilityIdentifier("open-hermes-browser")
                     }
-                    if workspace.supportsHermesGroups(model.target.id) {
-                        Button("Group chats", systemImage: "person.2") { workspace.showSidebar(.groups) }
-                    }
                     WorkspaceSearchButton()
                     Button("Open Threads", systemImage: "tray") { workspace.showSidebar(.inbox) }
                 } label: {

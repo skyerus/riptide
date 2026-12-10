@@ -118,13 +118,17 @@ struct AgentGrid: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if let title {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ChatTheme.muted)
-                    .textCase(.uppercase)
-                    .tracking(0.6)
-                    .padding(.horizontal, 4)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    Text(title)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ChatTheme.muted)
+                        .accessibilityAddTraits(.isHeader)
+                    Rectangle()
+                        .fill(ChatTheme.sidebarDivider)
+                        .frame(height: 0.5)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 2)
             }
             LazyVStack(spacing: 10) {
                 ForEach(agents) { agent in
@@ -171,18 +175,18 @@ struct AgentGrid: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Text(agent.name)
-                                .font(.body.weight(.semibold))
+                                .font(.body.weight(.medium))
                                 .foregroundStyle(ChatTheme.ink)
                                 .lineLimit(1)
 
                             if isPinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.caption2)
+                                RiptideIcon(glyph: .pin, size: 12, weight: 1.55)
                                     .foregroundStyle(ChatTheme.muted)
-                                    .accessibilityHidden(true)
                             }
 
-                            connectorBadge(agent.connector)
+                            if !isDemo {
+                                connectorBadge(agent.connector)
+                            }
                         }
 
                         statusLine(
@@ -246,11 +250,10 @@ struct AgentGrid: View {
                         Button {
                             workspace.openTerminal(for: agent.id)
                         } label: {
-                            Image(systemName: "terminal")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(ChatTheme.ink)
+                            RiptideIcon(glyph: .terminal, size: 16, weight: 1.55)
+                                .foregroundStyle(ChatTheme.ink.opacity(0.84))
                                 .frame(width: 34, height: 34)
-                                .background(ChatTheme.raised, in: Circle())
+                                .background(ChatTheme.background.opacity(0.55), in: Circle())
                                 .overlay {
                                     Circle()
                                         .strokeBorder(ChatTheme.border, lineWidth: 0.5)
@@ -267,11 +270,10 @@ struct AgentGrid: View {
                     Button {
                         workspace.presentNewThread(workspaceID: agent.id)
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(ChatTheme.ink)
+                        RiptideIcon(glyph: .plus, size: 16, weight: 1.6)
+                            .foregroundStyle(ChatTheme.ink.opacity(0.84))
                             .frame(width: 34, height: 34)
-                            .background(ChatTheme.raised, in: Circle())
+                            .background(ChatTheme.background.opacity(0.55), in: Circle())
                             .overlay {
                                 Circle()
                                     .strokeBorder(ChatTheme.border, lineWidth: 0.5)
@@ -284,7 +286,7 @@ struct AgentGrid: View {
                     .accessibilityLabel("New thread in \(agent.name)")
                     .accessibilityIdentifier("agent-new-thread-\(agent.id)")
                 }
-                .padding(.trailing, 6)
+                .padding(.trailing, 8)
             }
         }
         .background(ChatTheme.surface, in: shape)
@@ -381,30 +383,32 @@ struct AgentGrid: View {
 
     private var emptyState: some View {
         VStack(spacing: 14) {
-            Image(systemName: "server.rack")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(ChatTheme.muted)
-                .accessibilityHidden(true)
+            RiptideBrandMark(size: 28, color: ChatTheme.sidebarAccent)
             Text("No agents paired")
-                .font(.headline)
+                .font(.headline.weight(.medium))
                 .foregroundStyle(ChatTheme.ink)
             Text("Pair a Hermes, OpenClaw, or ACP-compatible host to start chatting.")
                 .font(.subheadline)
                 .foregroundStyle(ChatTheme.muted)
                 .multilineTextAlignment(.center)
-            Button("Pair remote", systemImage: "plus") {
+            Button {
                 pairing = true
+            } label: {
+                HStack(spacing: 7) {
+                    RiptideIcon(glyph: .plus, size: 14, weight: 1.8)
+                    Text("Pair remote")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(ChatTheme.background)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(ChatTheme.sidebarAccent, in: Capsule())
             }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ChatTheme.background)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(ChatTheme.ink, in: Capsule())
             .buttonStyle(.plain)
             .accessibilityIdentifier("agent-grid-pair-remote")
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
+        .padding(.vertical, 40)
         .padding(.horizontal, 20)
         .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {

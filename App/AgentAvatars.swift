@@ -127,15 +127,28 @@ struct AgentAvatar: View {
     @Environment(WorkspaceState.self) private var workspace
 
     // Workspace IDs survive launch and reorder. Swift's hashValue is process-specific.
-    private var gradient: LinearGradient {
+    // Restrained dark mineral-obsidian tonal pairs so avatars stay architectural and calm.
+    private static let mineralPalettes: [(top: Color, bottom: Color, ink: Color)] = [
+        (Color(red: 23 / 255, green: 37 / 255, blue: 34 / 255), Color(red: 14 / 255, green: 21 / 255, blue: 20 / 255), Color(red: 130 / 255, green: 232 / 255, blue: 196 / 255)),
+        (Color(red: 26 / 255, green: 31 / 255, blue: 40 / 255), Color(red: 15 / 255, green: 18 / 255, blue: 24 / 255), Color(red: 184 / 255, green: 206 / 255, blue: 232 / 255)),
+        (Color(red: 33 / 255, green: 29 / 255, blue: 39 / 255), Color(red: 19 / 255, green: 17 / 255, blue: 23 / 255), Color(red: 206 / 255, green: 195 / 255, blue: 226 / 255)),
+        (Color(red: 34 / 255, green: 33 / 255, blue: 27 / 255), Color(red: 20 / 255, green: 19 / 255, blue: 16 / 255), Color(red: 222 / 255, green: 210 / 255, blue: 176 / 255)),
+        (Color(red: 24 / 255, green: 34 / 255, blue: 38 / 255), Color(red: 14 / 255, green: 20 / 255, blue: 23 / 255), Color(red: 168 / 255, green: 214 / 255, blue: 224 / 255)),
+        (Color(red: 36 / 255, green: 28 / 255, blue: 31 / 255), Color(red: 21 / 255, green: 16 / 255, blue: 18 / 255), Color(red: 226 / 255, green: 188 / 255, blue: 196 / 255)),
+    ]
+
+    private var palette: (top: Color, bottom: Color, ink: Color) {
         let seed = Array(SHA256.hash(data: Data(agent.id.utf8)).prefix(2))
-        let hue = Double(seed[0]) / 256
-        let shift = (Double(seed[1]) / 255 - 0.5) * 0.42
-        let shadow = (1 + hue + shift).truncatingRemainder(dividingBy: 1)
-        return LinearGradient(colors: [
-            Color(hue: hue, saturation: 0.65, brightness: 0.8),
-            Color(hue: shadow, saturation: 0.76, brightness: 0.42)
-        ], startPoint: .topLeading, endPoint: .bottomTrailing)
+        let index = Int(seed[0]) % Self.mineralPalettes.count
+        return Self.mineralPalettes[index]
+    }
+
+    private var gradient: LinearGradient {
+        LinearGradient(
+            colors: [palette.top, palette.bottom],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
     }
 
     private var initials: String {
@@ -152,8 +165,9 @@ struct AgentAvatar: View {
             } else {
                 gradient
                 Text(initials)
-                    .font(.system(size: size * 0.33, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: size * 0.34, weight: .medium))
+                    .tracking(0.3)
+                    .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.65)
                     .padding(.horizontal, size * 0.14)
@@ -161,7 +175,7 @@ struct AgentAvatar: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .overlay { Circle().strokeBorder(.white.opacity(0.14)) }
+        .overlay { Circle().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.5) }
         .task(id: agent.id) { workspace.avatars.load(agent.id) }
         .accessibilityHidden(true)
     }
