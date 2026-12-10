@@ -13,6 +13,7 @@ struct SignetAccountsScreen: View {
     }
 
     @Environment(WorkspaceState.self) private var workspace
+    @Namespace private var tabNamespace
     @State private var selectedTab: Tab = .connections
     @State private var overview: SignetOverview?
     @State private var loading = true
@@ -40,16 +41,13 @@ struct SignetAccountsScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Agent Signet Section", selection: $selectedTab) {
-                ForEach(Tab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
-            .background(ChatTheme.background)
+            SignetUnderlineTabBar(
+                tabs: Tab.allCases,
+                selection: $selectedTab,
+                namespace: tabNamespace,
+                idPrefix: "signet-tab"
+            )
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("signet-section-picker")
 
             List {
@@ -683,5 +681,62 @@ struct SignetAccountsScreen: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// Minimal editorial underline tab bar — pure obsidian ground, crisp hairline divider,
+/// and a spring-animated 2pt emerald active underline (replaces chunky gray UISegmentedControl pills).
+struct SignetUnderlineTabBar<Option: RawRepresentable & Hashable & Identifiable>: View where Option.RawValue == String {
+    let tabs: [Option]
+    @Binding var selection: Option
+    let namespace: Namespace.ID
+    let idPrefix: String
+    var background: Color = ChatTheme.background
+    var showBottomDivider: Bool = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ForEach(tabs) { tab in
+                    let isSelected = selection == tab
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            selection = tab
+                        }
+                    } label: {
+                        VStack(spacing: 10) {
+                            Text(tab.rawValue)
+                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.muted)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+
+                            ZStack {
+                                Color.clear.frame(height: 2)
+                                if isSelected {
+                                    Capsule(style: .continuous)
+                                        .fill(ChatTheme.sidebarAccent)
+                                        .frame(width: 44, height: 2)
+                                        .matchedGeometryEffect(id: "\(idPrefix)-indicator", in: namespace)
+                                }
+                            }
+                        }
+                        .padding(.top, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("\(idPrefix)-\(tab.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 16)
+
+            if showBottomDivider {
+                Rectangle()
+                    .fill(ChatTheme.border)
+                    .frame(height: 0.5)
+            }
+        }
+        .background(background)
     }
 }

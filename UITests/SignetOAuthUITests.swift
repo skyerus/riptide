@@ -74,15 +74,17 @@ final class SignetOAuthUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["freeagent/personal"].waitForExistence(timeout: 8), app.debugDescription)
 
         // 4. Switch to Agents tab -> verify Hermes + grants
-        let picker = app.segmentedControls["signet-section-picker"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 6), app.debugDescription)
-        picker.buttons["Agents"].tap()
+        let agentsTab = app.buttons["signet-tab-agents"]
+        XCTAssertTrue(agentsTab.waitForExistence(timeout: 6), app.debugDescription)
+        agentsTab.tap()
         XCTAssertTrue(app.buttons["signet-agent-hermes"].waitForExistence(timeout: 6), app.debugDescription)
         Thread.sleep(forTimeInterval: 0.3)
         capture(app, as: "03-signet-agents")
 
         // 5. Switch to Judge tab -> Run Live Test
-        picker.buttons["Judge"].tap()
+        let judgeTab = app.buttons["signet-tab-judge"]
+        XCTAssertTrue(judgeTab.waitForExistence(timeout: 6), app.debugDescription)
+        judgeTab.tap()
         let testJudgeBtn = app.buttons["signet-test-judge"]
         XCTAssertTrue(testJudgeBtn.waitForExistence(timeout: 6), app.debugDescription)
         testJudgeBtn.tap()

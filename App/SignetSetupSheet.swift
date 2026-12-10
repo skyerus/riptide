@@ -20,6 +20,7 @@ struct SignetIntegrationSetupSheet: View {
     let onConnected: (SignetOAuthCompletion) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Namespace private var modeNamespace
     @State private var mode: Mode
     @State private var instanceID: String
     @State private var label: String
@@ -84,12 +85,15 @@ struct SignetIntegrationSetupSheet: View {
                     .listRowBackground(ChatTheme.surface)
 
                     if item.supportsOAuth && item.supportsToken {
-                        Picker("Connection method", selection: $mode) {
-                            ForEach(Mode.allCases) { option in
-                                Text(option.rawValue).tag(option)
-                            }
-                        }
-                        .pickerStyle(.segmented)
+                        SignetUnderlineTabBar(
+                            tabs: Mode.allCases,
+                            selection: $mode,
+                            namespace: modeNamespace,
+                            idPrefix: "signet-setup-mode",
+                            background: .clear,
+                            showBottomDivider: false
+                        )
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                         .listRowBackground(ChatTheme.surface)
                     }
                 }
