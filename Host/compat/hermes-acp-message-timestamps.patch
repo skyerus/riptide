@@ -1,4 +1,5 @@
 diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index c92698e60c..05a3aa80ee 100644
 --- a/acp_adapter/gateway_server.py
 +++ b/acp_adapter/gateway_server.py
 @@ -30,7 +30,8 @@ _RIPTIDE_FAST_RESUME = "app.riptide.fastResume"
@@ -34,9 +35,10 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
  
      async def _riptide_resume(self, params):
 diff --git a/acp_adapter/server.py b/acp_adapter/server.py
+index 61446248fe..c9856e5111 100644
 --- a/acp_adapter/server.py
 +++ b/acp_adapter/server.py
-@@ -116,16 +116,29 @@ def _history_tool_call_name_args(tool_call: dict[str, Any]) -> tuple[str, dict[s
+@@ -117,6 +117,17 @@ def _history_tool_call_name_args(tool_call: dict[str, Any]) -> tuple[str, dict[s
      return name, coerce_tool_args(raw_args)
  
  
@@ -54,7 +56,7 @@ diff --git a/acp_adapter/server.py b/acp_adapter/server.py
  def _history_message_chunk(role: str, message: dict[str, Any]) -> UserMessageChunk | AgentMessageChunk | None:
      text = _flatten_history_text(message.get("content"))
      if not text or (role == "assistant" and is_legacy_image_view_text(text)):
-         return None
+@@ -124,9 +135,11 @@ def _history_message_chunk(role: str, message: dict[str, Any]) -> UserMessageChu
      if role == "assistant":
          text = legacy_image_generation_notice(text) or text
      cls, session_update = _HISTORY_CHUNK_TYPES[role]
@@ -67,7 +69,7 @@ diff --git a/acp_adapter/server.py b/acp_adapter/server.py
      )
  
  
-@@ -158,7 +171,7 @@ def _user_history_updates(message: dict[str, Any]):
+@@ -159,7 +172,7 @@ def _user_history_updates(message: dict[str, Any]):
              yield UserMessageChunk(
                  session_update="user_message_chunk",
                  content=TextContentBlock(type="text", text=text),

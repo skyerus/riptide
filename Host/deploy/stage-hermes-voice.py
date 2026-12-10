@@ -18,7 +18,7 @@ from ssh_pairing_files import Edit, hermes_commands, key_command, lock_keys, rea
 from update_ssh_release import find_key, stage, verify
 
 
-HERMES_REVISION = "8fc0374447313e276f6b9a2764bfc750190c966a"
+HERMES_REVISION = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
 
 
 def git(*args):

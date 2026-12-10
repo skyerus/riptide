@@ -1,64 +1,34 @@
---- a/gateway/run_turn_runner.py
-+++ b/gateway/run_turn_runner.py
-@@ -1159,7 +1159,9 @@
-                 agent._silence_marker_needs_reply = not silence_allowed(
-                     ctx.persist_user_display_kind, ctx.reply_expected)
-                 try:
--                    result = agent.run_conversation(api_message, **kwargs)
-+                    from agent.riptide_execution.owner import execution_scope
-+                    with execution_scope(self._approval_owner, getattr(agent, "session_cwd", None)):
-+                        result = agent.run_conversation(api_message, **kwargs)
-                 finally:
-                     agent._silence_marker_needs_reply = False
-             if captured is not None:
---- a/agent/conversation_loop.py
-+++ b/agent/conversation_loop.py
-@@ -1595,4 +1595,7 @@
-     if block_message:
-         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
-         return _finalize_from_state(agent, s)
-+    from agent.riptide_execution.turn import run_selected_turn
-+    if (selected_result := run_selected_turn(agent, s)) is not None:
-+        return selected_result
-     return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
---- a/gateway/session_busy_controls.py
-+++ b/gateway/session_busy_controls.py
-@@ -34,6 +34,9 @@
-         # three. Refused before authorization or any read: nothing is written or deferred.
-         raise AuthorityRefusal('use_session_mutation_model')
-     allowed = {'session_id', 'profile', 'key'} | ({'value'} if write else set())
-+    from agent.riptide_execution.owner import CONFIG_KEYS, runtime_config
-+    if params.get('key') in CONFIG_KEYS and not set(params) - allowed and ref.session_id:
-+        return await runtime_config(connection, ref, params, write)
-     if params.get('key') == 'verbose' and not set(params) - allowed and ref.session_id:
-         return verbose_config(connection, ref, params, write)
-     if params.get('key') == 'show_reasoning' and not set(params) - allowed and ref.session_id:
---- a/gateway/session_config.py
-+++ b/gateway/session_config.py
-@@ -68,6 +68,7 @@
-     key = params.get('key')
-     if not isinstance(key, str):
-         raise AuthorityRefusal('invalid_params')
--    if key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
-+    from agent.riptide_execution.owner import CONFIG_KEYS
-+    if key in CONFIG_KEYS or key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
-         from gateway.session_busy_controls import busy_config
-         return await busy_config(connection, ref, params)
---- a/gateway/session_tui_config.py
-+++ b/gateway/session_tui_config.py
-@@ -188,7 +188,8 @@
-     key = params.get('key')
-     if key == 'reasoning' or (key == 'yolo' and 'scope' in params):
-         return await _set_command_setting(connection, ref, params)
--    if key in _SESSION_CONTROL_KEYS or not isinstance(key, str):
-+    from agent.riptide_execution.owner import CONFIG_KEYS
-+    if not isinstance(key, str) or key in CONFIG_KEYS or key in _SESSION_CONTROL_KEYS:
-         from gateway.session_busy_controls import busy_config
-         return await busy_config(connection, ref, params, write=True)
-     if set(params) - {'session_id', 'profile', 'key', 'value'}:
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index 5990096bc3..c92698e60c 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -812,8 +812,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             reasoning_choices, session_config_options,
+         )
+         from acp_adapter.modes import EDIT_APPROVAL_POLICY_CONFIG_ID, EDIT_APPROVAL_POLICY_TO_MODE
++        from agent.riptide_execution.owner import CONFIG_KEYS
+         editor_id, session_id = session_id, self._held_session(session_id)
+-        if config_id == EDIT_APPROVAL_POLICY_CONFIG_ID:
++        if config_id in CONFIG_KEYS:
++            await (await self._client()).rpc("config.set", session_id=session_id, key=config_id, value=value)
++        elif config_id == EDIT_APPROVAL_POLICY_CONFIG_ID:
+             if value not in EDIT_APPROVAL_POLICY_TO_MODE:
+                 raise GatewayClientError("invalid_params")
+             await self._set_edit_policy(session_id, value)
+@@ -1373,7 +1376,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         ``current_mode_update``), so a mode, model, effort or tier change from another surface resends
+         the full list. A partial ``session.info`` keeps what it omits."""
+         from acp_adapter.gateway_session_meta import current_mode, model_state, session_config_options
+-        fields = ("model", "provider", "reasoning_effort")
++        fields = ("model", "provider", "reasoning_effort", "execution_runtime", "antigravity_config")
+         if not any(key in payload for key in (*fields, "edit_approval_policy", "service_tier")):
+             return
+         seen = self._configs.get(sid)
+diff --git a/acp_adapter/gateway_session_meta.py b/acp_adapter/gateway_session_meta.py
+index 5f5a58380e..b2ce0a62c1 100644
 --- a/acp_adapter/gateway_session_meta.py
 +++ b/acp_adapter/gateway_session_meta.py
-@@ -103,7 +103,30 @@
+@@ -103,7 +103,30 @@ async def session_config_options(client, session_id, models, info, mode_id):
      """Project the owner's eligible speed choices alongside the existing ACP pickers."""
      from hermes_cli.gateway_client import GatewayRPCError
      from hermes_cli.models import model_supports_fast_mode
@@ -89,27 +59,74 @@
      if not model_supports_fast_mode(info.get('model'), provider=info.get('provider'), base_url=info.get('base_url')):
          return options
      try:
---- a/acp_adapter/gateway_server.py
-+++ b/acp_adapter/gateway_server.py
-@@ -813,8 +813,11 @@
-             reasoning_choices, session_config_options,
-         )
-         from acp_adapter.modes import EDIT_APPROVAL_POLICY_CONFIG_ID, EDIT_APPROVAL_POLICY_TO_MODE
-+        from agent.riptide_execution.owner import CONFIG_KEYS
-         editor_id, session_id = session_id, self._held_session(session_id)
--        if config_id == EDIT_APPROVAL_POLICY_CONFIG_ID:
-+        if config_id in CONFIG_KEYS:
-+            await (await self._client()).rpc("config.set", session_id=session_id, key=config_id, value=value)
-+        elif config_id == EDIT_APPROVAL_POLICY_CONFIG_ID:
-             if value not in EDIT_APPROVAL_POLICY_TO_MODE:
-                 raise GatewayClientError("invalid_params")
-             await self._set_edit_policy(session_id, value)
-@@ -1374,7 +1377,7 @@
-         ``current_mode_update``), so a mode, model, effort or tier change from another surface resends
-         the full list. A partial ``session.info`` keeps what it omits."""
-         from acp_adapter.gateway_session_meta import current_mode, model_state, session_config_options
--        fields = ("model", "provider", "reasoning_effort")
-+        fields = ("model", "provider", "reasoning_effort", "execution_runtime", "antigravity_config")
-         if not any(key in payload for key in (*fields, "edit_approval_policy", "service_tier")):
-             return
-         seen = self._configs.get(sid)
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index c3a64c3932..fdc568a0e3 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1636,6 +1636,9 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
+     if block_message:
+         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
+         return _finalize_from_state(agent, s)
++    from agent.riptide_execution.turn import run_selected_turn
++    if (selected_result := run_selected_turn(agent, s)) is not None:
++        return selected_result
+     return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
+ 
+ 
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index 727fd1c9d8..75d8677e3f 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -1219,7 +1219,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+                 agent._silence_marker_needs_reply = not silence_allowed(
+                     ctx.persist_user_display_kind, ctx.reply_expected)
+                 try:
+-                    result = agent.run_conversation(api_message, **kwargs)
++                    from agent.riptide_execution.owner import execution_scope
++                    with execution_scope(self._approval_owner, getattr(agent, "session_cwd", None)):
++                        result = agent.run_conversation(api_message, **kwargs)
+                 finally:
+                     agent._silence_marker_needs_reply = False
+             if captured is not None:
+diff --git a/gateway/session_busy_controls.py b/gateway/session_busy_controls.py
+index 738fb6acec..70b77f62cc 100644
+--- a/gateway/session_busy_controls.py
++++ b/gateway/session_busy_controls.py
+@@ -34,6 +34,9 @@ async def busy_config(connection, ref, params, *, write=False):
+         # three. Refused before authorization or any read: nothing is written or deferred.
+         raise AuthorityRefusal('use_session_mutation_model')
+     allowed = {'session_id', 'profile', 'key'} | ({'value'} if write else set())
++    from agent.riptide_execution.owner import CONFIG_KEYS, runtime_config
++    if params.get('key') in CONFIG_KEYS and not set(params) - allowed and ref.session_id:
++        return await runtime_config(connection, ref, params, write)
+     if params.get('key') == 'verbose' and not set(params) - allowed and ref.session_id:
+         return verbose_config(connection, ref, params, write)
+     if params.get('key') == 'show_reasoning' and not set(params) - allowed and ref.session_id:
+diff --git a/gateway/session_config.py b/gateway/session_config.py
+index 74d0487496..edbab39e61 100644
+--- a/gateway/session_config.py
++++ b/gateway/session_config.py
+@@ -68,7 +68,8 @@ async def config_get(connection, ref, params):
+     key = params.get('key')
+     if not isinstance(key, str):
+         raise AuthorityRefusal('invalid_params')
+-    if key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
++    from agent.riptide_execution.owner import CONFIG_KEYS
++    if key in CONFIG_KEYS or key in ('busy', 'verbose', 'yolo', 'show_reasoning'):
+         from gateway.session_busy_controls import busy_config
+         return await busy_config(connection, ref, params)
+     policy = _authorize(connection, ref, params)
+diff --git a/gateway/session_tui_config.py b/gateway/session_tui_config.py
+index c7727f47a6..9d4c36b053 100644
+--- a/gateway/session_tui_config.py
++++ b/gateway/session_tui_config.py
+@@ -191,7 +191,8 @@ async def config_set(connection, ref, params):
+     key = params.get('key')
+     if key == 'reasoning' or (key == 'yolo' and 'scope' in params):
+         return await _set_command_setting(connection, ref, params)
+-    if key in _SESSION_CONTROL_KEYS or not isinstance(key, str):
++    from agent.riptide_execution.owner import CONFIG_KEYS
++    if not isinstance(key, str) or key in CONFIG_KEYS or key in _SESSION_CONTROL_KEYS:
+         from gateway.session_busy_controls import busy_config
+         return await busy_config(connection, ref, params, write=True)
+     if set(params) - {'session_id', 'profile', 'key', 'value'}:

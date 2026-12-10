@@ -1,8 +1,8 @@
 diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index 05a3aa80ee..ad3c2abf8a 100644
 --- a/acp_adapter/gateway_server.py
 +++ b/acp_adapter/gateway_server.py
-@@ -8,7 +8,8 @@ import hashlib
- import json
+@@ -8,6 +8,7 @@ import json
  import logging
  import os
  import re
@@ -10,9 +10,7 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
  import uuid
  
  import acp
-@@ -372,24 +373,50 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
-             self._changed.notify_all()
-         if (previous.get("replay_epoch") != snapshot.get("replay_epoch")
+@@ -374,12 +375,36 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                  or previous.get("last_sequence", 0) <= snapshot.get("last_sequence", 0)):
              active = next((row["admission_id"] for row in snapshot.get("pending", [])
                             if row.get("status") == "started"), None)
@@ -51,10 +49,7 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
          if not self._riptide_client or self._conn is None:
              return
          previous = self._riptide_turns.pop(session_id, None)
-         if admission:
-             self._riptide_turns[session_id] = admission
-         if previous != admission:
-             from acp.schema import SessionInfoUpdate
+@@ -390,6 +415,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
              meta = {"app.riptide.turnWorking": bool(admission)}
              if admission:
                  meta["app.riptide.steerAdmissionId"] = admission
@@ -63,7 +58,7 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
              await self._conn.session_update(session_id=self._editor_id(session_id), update=SessionInfoUpdate(
                  session_update="session_info_update", field_meta=meta))
  
-@@ -1212,7 +1222,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -1212,7 +1239,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
          if await self._gap_guard(kind, sid, aid):
              return
          if kind == "message.start" and aid:
@@ -76,9 +71,10 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
          if kind == "context.compaction":
              if aid and self._riptide_turns.get(sid) == aid:
 diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index d16b33c9b4..80eb1eaf00 100644
 --- a/gateway/session_authority.py
 +++ b/gateway/session_authority.py
-@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
+@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
  from functools import partial
  import sqlite3
  import threading
@@ -86,17 +82,17 @@ diff --git a/gateway/session_authority.py b/gateway/session_authority.py
  from types import SimpleNamespace
  import uuid
  
-@@ -416,7 +417,8 @@ class LocalSessionAuthority:
-                                         tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
-                                         transcript_target=target,
-                                         context_compaction=live.event_stream.compaction_for(active_generation),
--                                        assistant_progress=live.event_stream.assistant_progress_for(active_generation))
-+                                        assistant_progress=live.event_stream.assistant_progress_for(active_generation),
-+                                        turn_started_at=live.event_stream.turn_started_at_for(active_generation))
-         from gateway.session_viewer_close import cancel_persisted_close
-         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
-         from gateway.session_deferred_pick import reask_on_attach
-@@ -1246,7 +1248,7 @@ class LocalSessionAuthority:
+@@ -482,7 +483,8 @@ class SessionAuthority:
+         return SubscriptionSnapshot(subscription, handle, epoch, sequence, history, pending, prompts,
+                                     transcript_target=target,
+                                     context_compaction=live.event_stream.compaction_for(active_generation),
+-                                    assistant_progress=live.event_stream.assistant_progress_for(active_generation))
++                                    assistant_progress=live.event_stream.assistant_progress_for(active_generation),
++                                    turn_started_at=live.event_stream.turn_started_at_for(active_generation))
+ 
+     def _retire_overflowed(self, session_id, transport):
+         """The fanout dropped this peer's backlog: its subscription is over even though the
+@@ -1546,7 +1548,7 @@ class SessionAuthority:
              with live.event_stream.lock:
                  live.event_stream.execution = {
                      'authority_epoch': self.epoch, 'execution_generation': row['generation'],
@@ -104,11 +100,12 @@ diff --git a/gateway/session_authority.py b/gateway/session_authority.py
 +                    'admission_id': row['admission_id'], 'started_at': time.time()}
                  self.executing[ref.session_id] = row['generation']
                  from gateway.session_automation import admission_display
-                 live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
+                 from tui_gateway.stream_segments import TurnSegments, stamp_reply_frame
 diff --git a/gateway/session_contract.py b/gateway/session_contract.py
+index 138e710cd1..b505afb22e 100644
 --- a/gateway/session_contract.py
 +++ b/gateway/session_contract.py
-@@ -84,6 +84,7 @@ class SubscriptionSnapshot:
+@@ -93,6 +93,7 @@ class SubscriptionSnapshot:
      transcript_target: str | None = None
      context_compaction: JsonObject | None = None
      assistant_progress: JsonObject | None = None
@@ -117,9 +114,10 @@ diff --git a/gateway/session_contract.py b/gateway/session_contract.py
  
  class SessionAuthority(Protocol):
 diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index 91260cee95..b1a0fbb091 100644
 --- a/gateway/session_controls.py
 +++ b/gateway/session_controls.py
-@@ -780,6 +780,7 @@ class SessionControls:
+@@ -831,6 +831,7 @@ class AuthorityConnection:
                  'prompts': list(snapshot.prompts), 'info': info,
                  'context_compaction': snapshot.context_compaction,
                  **({'assistant_progress': snapshot.assistant_progress} if snapshot.assistant_progress else {}),
@@ -128,9 +126,10 @@ diff --git a/gateway/session_controls.py b/gateway/session_controls.py
                  # Still-waiting server→client requests: the event ring cannot say "still open".
                  'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
 diff --git a/gateway/session_events.py b/gateway/session_events.py
+index 53c0618ead..95ce30b0fe 100644
 --- a/gateway/session_events.py
 +++ b/gateway/session_events.py
-@@ -70,6 +70,13 @@ class SessionEvents:
+@@ -104,6 +104,13 @@ class SessionEvents:
                  return None
              return progress.get('context_compaction')
  

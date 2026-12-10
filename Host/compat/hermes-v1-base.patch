@@ -1,0 +1,2195 @@
+diff --git a/acp_adapter/gateway_reply.py b/acp_adapter/gateway_reply.py
+index c9ef49a000..cf2e216cee 100644
+--- a/acp_adapter/gateway_reply.py
++++ b/acp_adapter/gateway_reply.py
+@@ -47,11 +47,20 @@ class GatewayReplyMixin:
+         """Show the settled reply's unseen remainder, then end the turn: its reply's id closes, and a tool
+         call it left open (blocked by a guard, an approval denied) ends ``failed``, as the in-process agent
+         flushed them at turn end. Shared by ``message.complete`` and a retry's terminal receipt."""
++        self._codex_stream_messages.pop(aid, None)
+         remainder = self._final_remainder(aid, payload)
+         if remainder and self._conn:
+             await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, remainder))
+         self._end_message(sid)
+         await self._flush_open_tools(sid, editor_id, aid)
++        if payload.get("failure_reason") == "codex_turn_timeout" and self._admissions.get(sid) != aid:
++            await self._notify_turn_timeout(editor_id)
++
++    async def _notify_turn_timeout(self, editor_id):
++        if self._conn:
++            from acp.schema import SessionInfoUpdate
++            await self._conn.session_update(session_id=editor_id, update=SessionInfoUpdate(
++                session_update="session_info_update", field_meta={"app.riptide.turnFailure": "timeout"}))
+ 
+     async def _flush_open_tools(self, sid, editor_id, aid):
+         """Close every call admission *aid* started and never completed (``failed``: it produced no result)."""
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index a1fdfb7155..5990096bc3 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -3,8 +3,11 @@ from __future__ import annotations
+ 
+ import asyncio
+ from contextlib import suppress
++import hashlib
++import json
+ import logging
+ import os
++import re
+ import uuid
+ 
+ import acp
+@@ -18,9 +21,43 @@ from hermes_cli.gateway_client import GatewayClientError, connect_gateway
+ from hermes_constants import get_hermes_home
+ from acp_adapter.gateway_reply import GatewayReplyMixin, _text
+ from acp_adapter.session import _translate_acp_cwd, _normalize_cwd_for_compare
++from agent.transports.codex_event_projector import ASSISTANT_PROGRESS, legacy_image_generation_notice
+ 
+ logger = logging.getLogger(__name__)
+ 
++_RIPTIDE_FAST_RESUME = "app.riptide.fastResume"
++
++
++def _history_checkpoint(rows, checkpoint):
++    """Only append deltas after an exact stored prefix and at a turn boundary."""
++    digest = hashlib.sha256()
++    count = checkpoint.get("rows", -1)
++    expected = checkpoint.get("digest")
++    reused = False
++    for index, row in enumerate(rows):
++        if index == count and row.get("role") == "user":
++            reused = digest.hexdigest() == expected
++        # Older clients may still have the opaque image row in their cached prefix.
++        if row.get("role") == "assistant" and isinstance(text := row.get("content"), str):
++            if notice := legacy_image_generation_notice(text):
++                row = {**row, "content": notice}
++        digest.update(json.dumps(row, sort_keys=True, separators=(",", ":")).encode())
++        digest.update(b"\n")
++    result = {"rows": len(rows), "digest": digest.hexdigest()}
++    reused = reused or (count == len(rows) and result["digest"] == expected)
++    return result, reused
++
++
++def _riptide_history_update(update):
++    """Project only the fields the app renders and can safely retain in its cache."""
++    packet = update.model_dump(mode="json", by_alias=True, exclude_none=True)
++    kind = packet["sessionUpdate"]
++    if kind == "agent_thought_chunk":
++        return {"sessionUpdate": kind, "content": {"type": "text", "text": "."}}
++    if kind in ("tool_call", "tool_call_update"):
++        return {key: packet[key] for key in ("sessionUpdate", "toolCallId", "title", "status") if key in packet}
++    return packet
++
+ 
+ def _slash_command(text):
+     """Canonical Hermes command name ``text`` invokes, or None for ordinary text.
+@@ -111,6 +148,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         # Editor-held compression-tip id -> logical session id (see ``_resume``).
+         self._aliases = {}
+         self._form_elicitation = False
++        self._riptide_client = False
++        self._riptide_turns = {}
++        self._assistant_progress = False
++        self._riptide_fast_resume = False
++        self._codex_stream_messages = {}
+         from hermes_cli.gateway_mutations import PreparedMutations
+         self._mutations = PreparedMutations()
+         # Session -> title the editor was last shown (``session_info_update`` fires on a change).
+@@ -135,7 +177,14 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         if getattr(event, "direction", None) == "incoming" and isinstance(message, dict) \
+                 and message.get("method") == "initialize":
+             from acp_adapter.elicitation import client_supports_form_elicitation
+-            self._form_elicitation = client_supports_form_elicitation(message.get("params"))
++            params = message.get("params") or {}
++            self._form_elicitation = client_supports_form_elicitation(params)
++            client_info = params.get("clientInfo") if isinstance(params, dict) else None
++            self._riptide_client = isinstance(client_info, dict) and client_info.get("name") == "riptide"
++            capabilities = params.get("clientCapabilities") if isinstance(params, dict) else None
++            metadata = capabilities.get("_meta") if isinstance(capabilities, dict) else None
++            self._assistant_progress = isinstance(metadata, dict) and metadata.get(ASSISTANT_PROGRESS) is True
++            self._riptide_fast_resume = isinstance(metadata, dict) and metadata.get(_RIPTIDE_FAST_RESUME) is True
+ 
+     async def initialize(self, **kwargs):
+         from hermes_cli import __version__
+@@ -143,11 +192,112 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         return InitializeResponse(protocol_version=acp.PROTOCOL_VERSION,
+             agent_info=Implementation(name="hermes-agent", version=__version__),
+             agent_capabilities=AgentCapabilities(load_session=True,
++                field_meta={_RIPTIDE_FAST_RESUME: 1} if self._riptide_fast_resume else None,
+                 prompt_capabilities=PromptCapabilities(image=True),
+                 session_capabilities=SessionCapabilities(fork=SessionForkCapabilities(), list=SessionListCapabilities(),
+                                                          resume=SessionResumeCapabilities())),
+             auth_methods=build_auth_methods())
+ 
++    async def ext_method(self, method, params):
++        if self._riptide_fast_resume:
++            if method == "riptide/session/recent":
++                return await self._riptide_recent_history(params)
++            if method == "riptide/session/resume":
++                return await self._riptide_resume(params)
++        if method != "riptide/session/steer":
++            raise acp.RequestError.method_not_found(f"_{method}")
++        editor_id, text = params.get("sessionId"), params.get("text")
++        observed = params.get("admissionId")
++        if (set(params) - {"sessionId", "text", "admissionId"} or not isinstance(editor_id, str)
++                or not isinstance(text, str) or not text.strip() or len(text) > 65_536
++                or ("admissionId" in params and (not isinstance(observed, str) or not 0 < len(observed) <= 256))):
++            raise acp.RequestError.invalid_params()
++        session_id = self._held_session(editor_id)
++        if observed is not None:
++            if self._riptide_turns.get(session_id) != observed:
++                return {"status": "idle", "delivered": False}
++            admission_id = observed
++        else:
++            admission_id = self._admissions.get(session_id)
++        if admission_id is None:
++            if session_id in self._submitting:
++                raise acp.RequestError(-32000, "Hermes is still starting this turn. Try again in a moment.")
++            return {"status": "idle", "delivered": False}
++
++        # The viewer explicitly selects an attached admission or uses its own prompt.
++        # Forward its generation so a replacement turn cannot receive the correction.
++        from hermes_cli.gateway_client import GatewayRPCError
++        client = await self._client()
++        receipt = await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission_id)
++        if receipt.get("status") == "terminal":
++            return {"status": "idle", "delivered": False}
++        if receipt.get("status") != "started" or type(receipt.get("execution_generation")) is not int:
++            raise acp.RequestError(-32000, "Hermes is not ready to steer this turn.")
++        try:
++            # The gateway's redirect preserves the active turn and forwards to
++            # native turn/steer when the execution is backed by Codex.
++            result = await client.rpc("session.redirect", session_id=session_id, text=text,
++                                      execution_generation=receipt["execution_generation"])
++        except GatewayRPCError as exc:
++            if str(exc) == "stale_generation":
++                return {"status": "idle", "delivered": False}
++            raise acp.RequestError(-32000, "Hermes could not steer this turn.") from exc
++        if result.get("status") == "rejected" and result.get("delivered") is False:
++            return {"status": "idle", "delivered": False}
++        if result.get("status") != "redirected":
++            raise acp.RequestError(-32000, "Hermes could not steer this turn.")
++        return {"status": "steered"}
++
++    async def _riptide_workspace_info(self, client, session_id, cwd):
++        from hermes_cli.gateway_client import GatewayRPCError
++        try:
++            info = await client.rpc("session.info", session_id=session_id)
++        except GatewayRPCError as exc:
++            if str(exc) != "not_found":
++                raise
++            raise acp.RequestError.invalid_params() from exc
++        if not info.get("cwd") or self._moved(info, cwd):
++            raise acp.RequestError.invalid_params()
++        return info
++
++    async def _riptide_recent_history(self, params):
++        from acp_adapter.catalog import logical_session_id
++        if (set(params) != {"sessionId", "cwd"} or not isinstance(params["sessionId"], str)
++                or not isinstance(params["cwd"], str)):
++            raise acp.RequestError.invalid_params()
++        client = await self._client()
++        session_id = await asyncio.to_thread(logical_session_id, self._home, params["sessionId"])
++        await self._riptide_workspace_info(client, session_id, params["cwd"])
++        page = await client.rpc("session.transcript", session_id=session_id, order="latest",
++                                limit=12, inline_images=False)
++        updates = []
++        for row in page.get("rows", []):
++            role, text = row.get("role"), row.get("text")
++            if row.get("row_kind") == "message" and role in ("user", "assistant") and isinstance(text, str):
++                kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
++                updates.append({"sessionUpdate": kind, "messageId": str(row["row_id"]),
++                                "content": {"type": "text", "text": text[:8192]}})
++        return {"updates": updates}
++
++    async def _riptide_resume(self, params):
++        from acp.schema import LoadSessionRequest
++        from pydantic import ValidationError
++        params = dict(params)
++        checkpoint = params.pop("checkpoint", {})
++        if (not isinstance(checkpoint, dict) or checkpoint and
++                (set(checkpoint) != {"rows", "digest"} or type(checkpoint["rows"]) is not int
++                 or not 0 <= checkpoint["rows"] <= 1_000_000 or not isinstance(checkpoint["digest"], str)
++                 or not re.fullmatch(r"[0-9a-f]{64}", checkpoint["digest"]))):
++            raise acp.RequestError.invalid_params()
++        try:
++            request = LoadSessionRequest.model_validate(params)
++        except ValidationError as exc:
++            raise acp.RequestError.invalid_params() from exc
++        fields = await self._resume(request.cwd, request.session_id, request.mcp_servers,
++                                    riptide_checkpoint=checkpoint)
++        history = fields.pop("riptide_history")
++        return {**LoadSessionResponse(**fields).model_dump(mode="json", by_alias=True, exclude_none=True), **history}
++
+     async def authenticate(self, method_id, **kwargs):
+         from acp_adapter.server import HermesACPAgent
+         return await HermesACPAgent.authenticate(self, method_id, **kwargs)
+@@ -192,6 +342,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                 # editor's other sessions offline; its next prompt reports not_found.
+                 logger.info("ACP session %s not re-attached after reconnect", session_id, exc_info=True)
+                 self._snapshots.pop(session_id, None)
++                await self._publish_riptide_turn(session_id, None)
+                 continue
+             await self._adopt(session_id, snapshot, client=gateway)
+             # Before this session's cards are offered again: until ``_client`` returns, ``self._gateway`` is
+@@ -209,12 +360,44 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         is projected from the snapshot itself: the editor is never left showing Default while the owner
+         enforces Accept Edits / Don't Ask (#141338 ACP-7)."""
+         async with self._changed:  # its pending rows and controls may settle or block a waiter
++            previous = self._snapshots.get(session_id, {})
+             self._snapshots[session_id] = snapshot
+             if resumes is not None:
+                 self._adopted[session_id] = resumes
+             self._changed.notify_all()
++        if (previous.get("replay_epoch") != snapshot.get("replay_epoch")
++                or previous.get("last_sequence", 0) <= snapshot.get("last_sequence", 0)):
++            active = next((row["admission_id"] for row in snapshot.get("pending", [])
++                           if row.get("status") == "started"), None)
++            await self._publish_riptide_turn(session_id, active)
++            if active and snapshot.get("context_compaction"):
++                await self._publish_context_compaction(self._editor_id(session_id), snapshot["context_compaction"])
+         await self._project_mode(session_id, self._editor_id(session_id), snapshot.get("info") or {}, client=client)
+ 
++    async def _publish_riptide_turn(self, session_id, admission):
++        if not self._riptide_client or self._conn is None:
++            return
++        previous = self._riptide_turns.pop(session_id, None)
++        if admission:
++            self._riptide_turns[session_id] = admission
++        if previous != admission:
++            from acp.schema import SessionInfoUpdate
++            meta = {"app.riptide.turnWorking": bool(admission)}
++            if admission:
++                meta["app.riptide.steerAdmissionId"] = admission
++            await self._conn.session_update(session_id=self._editor_id(session_id), update=SessionInfoUpdate(
++                session_update="session_info_update", field_meta=meta))
++
++    async def _finish_riptide_turn(self, session_id, admission):
++        if admission and self._riptide_turns.get(session_id) == admission:
++            await self._publish_riptide_turn(session_id, None)
++
++    async def _publish_context_compaction(self, editor_id, compaction):
++        if self._riptide_client and self._conn is not None:
++            from acp.schema import SessionInfoUpdate
++            await self._conn.session_update(session_id=editor_id, update=SessionInfoUpdate(
++                session_update="session_info_update", field_meta={"app.riptide.contextCompaction": compaction}))
++
+     async def _request_live_reasoning(self, client, session_id):
+         """Ask the owner to stream this session's reasoning (``show_reasoning``), as the CLI does.
+ 
+@@ -345,7 +528,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         await client.rpc("session.detach", session_id=session_id, subscription_id=adopted["subscription_id"])
+         return await client.rpc("session.info", session_id=session_id)
+ 
+-    async def _resume(self, cwd, held_id, mcp_servers):
++    async def _resume(self, cwd, held_id, mcp_servers, *, riptide_checkpoint=None):
+         client = await self._client()
+         from acp_adapter.catalog import logical_session_id
+         from hermes_cli.gateway_client import GatewayRPCError
+@@ -354,7 +537,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         self._aliases = {held: sid for held, sid in self._aliases.items() if sid != session_id}
+         if session_id != held_id:
+             self._aliases[held_id] = session_id
+-        info = await self._attach_info(client, session_id)
++        if riptide_checkpoint is None:
++            info = await self._attach_info(client, session_id)
++        else:
++            info = await self._riptide_workspace_info(client, session_id, cwd)
+         if self._moved(info, cwd):
+             info = await self._move_workspace(client, session_id, cwd)
+         if "cwd" not in info and self._conn:
+@@ -382,17 +568,53 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         if 'editor' in resume_params:
+             self._editor_mcp[session_id] = resume_params['editor']
+         from acp_adapter.server import _history_replay_updates
++        history = {}
+         if self._conn:
+             # The editor replays the live transcript in stored order, as main's ACP did; archived rows
+             # (summarized away by a compression) are display-only.
+             live = sorted((m for m in snapshot["messages"] if not m.get("archived")), key=lambda m: m.get("row_id") or 0)
+-            for update in _history_replay_updates(live):
+-                await self._conn.session_update(session_id=held_id, update=update)
++            if self._assistant_progress:
++                live = [message for message in live
++                        if not (isinstance(meta := message.get("display_metadata"), dict)
++                                and meta.get(ASSISTANT_PROGRESS) is True)]
++            if riptide_checkpoint is None:
++                for update in _history_replay_updates(live):
++                    await self._conn.session_update(session_id=held_id, update=update)
++            else:
++                checkpoint, reuse = await asyncio.to_thread(_history_checkpoint, live, riptide_checkpoint)
++                start = riptide_checkpoint["rows"] if reuse else 0
++                for update in _history_replay_updates(live[start:]):
++                    await self._conn.ext_notification("riptide/session/history", {
++                        "sessionId": held_id, "update": _riptide_history_update(update)})
++                history = {"riptide_history": {"checkpoint": checkpoint, "reuseHistory": reuse}}
++            await self._restore_assistant_progress(session_id, held_id, snapshot)
++            last_message = next((m for m in reversed(live) if m.get("role") in {"user", "assistant"}), {})
++            if (last_message.get("display_kind") == "failed_turn"
++                    and isinstance(meta := last_message.get("display_metadata"), dict)
++                    and meta.get("failure_reason") == "codex_turn_timeout"):
++                await self._notify_turn_timeout(held_id)
+         for pending in snapshot.get("prompts", []):
+             self._permission(session_id, pending)
+         await self._notify_unknown(session_id)
+         await self._request_live_reasoning(client, session_id)
+-        return await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id)
++        return {**await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id), **history}
++
++    async def _restore_assistant_progress(self, sid, editor_id, snapshot):
++        progress = snapshot.get("assistant_progress")
++        if (not self._assistant_progress or not progress or self._snapshots.get(sid) is not snapshot
++                or snapshot.get("_live_assistant_progress")):
++            return
++        generation = snapshot.get("execution_generation")
++        active = self._riptide_turns.get(sid)
++        if not active or not any(row["admission_id"] == active and row["status"] == "started"
++                                 and row.get("execution_generation") == generation
++                                 for row in snapshot.get("pending", [])):
++            return
++        # History comes first. This annotated chunk belongs only to the active turn.
++        update = acp.update_agent_message_text(progress["text"])
++        update.message_id = f'riptide-progress:{active}:{progress["id"]}'
++        update.field_meta = {ASSISTANT_PROGRESS: True}
++        await self._conn.session_update(session_id=editor_id, update=update)
+ 
+     @staticmethod
+     def _moved(info, cwd):
+@@ -727,6 +949,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                 self._admissions.pop(session_id, None)
+             self._inflight.pop((session_id, admission_id), None)
+         outcome = terminal.get("outcome")
++        if terminal.get("failure_reason") == "codex_turn_timeout":
++            return PromptResponse(stop_reason="end_turn", field_meta={"app.riptide.turnFailure": "timeout"})
+         if outcome == "unknown":
+             # Our own lost turn: the same refusal whether session.info or this completion woke us.
+             raise GatewayClientError(self._unknown_recovery(session_id, admission_id))
+@@ -857,11 +1081,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         try:
+             outcome = {"interrupted": "cancelled"}.get(receipt.get("outcome"), receipt.get("outcome"))
+             result = saved.get("result") or {}
++            failure = result.get("failure_reason")
+             await self._finish_reply(session_id, held_id, admission_id, {
+                 "text": result.get("final_response") or "", "outcome": outcome,
+-                "response_reused": result.get("response_reused"), "receipt": True})
++                "response_reused": result.get("response_reused"), "receipt": True, "failure_reason": failure})
+             async with self._changed:
+-                self._terminals[admission_id] = {"outcome": outcome}
++                self._terminals[admission_id] = {"outcome": outcome, "failure_reason": failure}
+                 self._changed.notify_all()
+         finally:
+             self._settling.discard(admission_id)
+@@ -978,6 +1203,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             return
+         if await self._gap_guard(kind, sid, aid):
+             return
++        if kind == "message.start" and aid:
++            await self._publish_riptide_turn(sid, aid)
++            return
++        if kind == "context.compaction":
++            if aid and self._riptide_turns.get(sid) == aid:
++                await self._publish_context_compaction(editor_id, payload)
++            return
+         if kind in {"approval.request", "clarify.request"}:
+             self._permission(sid, payload)
+             return
+@@ -994,10 +1226,21 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             return
+         if kind == "message.delta":
+             text = _text(payload)
++            item_id = payload.get("codex_item_id") if self._assistant_progress else None
++            previous = self._codex_stream_messages.get(aid)
++            if item_id and previous and previous[0] != item_id:
++                self._close_segment(aid)
++                self._end_message(sid)
+             self._streamed[aid] = self._streamed.get(aid, "") + text
+             if text and self._conn:
+-                await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, text))
++                update = self._chunk(sid, text)
++                if item_id:
++                    self._codex_stream_messages[aid] = (item_id, update.message_id)
++                await self._conn.session_update(session_id=editor_id, update=update)
+         elif kind == "message.interim":
++            if self._assistant_progress and payload.get("codex_item_id"):
++                await self._project_codex_commentary(sid, editor_id, aid, payload)
++                return
+             # Commentary the owner could not stream (``already_streamed`` false) reaches viewers
+             # only here; streamed commentary is already on screen. Either way it is its own segment.
+             self._close_segment(aid)
+@@ -1009,10 +1252,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                     await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, text + "\n\n"))
+                 self._end_message(sid)
+         elif kind == "message.complete":
++            self._codex_stream_messages.pop(aid, None)
+             if aid in self._settling or aid in self._receipted:
+                 # A retry's terminal receipt claimed this reply; it is shown once, from there.
+                 self._streamed.pop(aid, None)
+                 self._segments.pop(aid, None)
++                await self._finish_riptide_turn(sid, aid)
+                 return
+             self._settling.add(aid)
+             try:
+@@ -1024,6 +1269,34 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                     self._changed.notify_all()
+             finally:
+                 self._settling.discard(aid)
++            await self._finish_riptide_turn(sid, aid)
++
++    async def _project_codex_commentary(self, sid, editor_id, aid, payload):
++        """Reclassify a streamed item by its Codex identity, or publish the completed progress item."""
++        previous = self._codex_stream_messages.get(aid)
++        message_id = None
++        text = _text(payload)
++        if previous and previous[0] == payload["codex_item_id"]:
++            self._codex_stream_messages.pop(aid)
++            message_id = previous[1]
++            streamed = self._streamed.pop(aid, "")
++            # A tool start or replay gap may already have closed this item's streamed segment.
++            if not streamed and (segments := self._segments.get(aid)) and segments[-1].strip() == text.strip():
++                segments.pop()
++            text = text or streamed
++        else:
++            self._close_segment(aid)
++            self._end_message(sid)
++        if text and self._conn:
++            # A live update that arrived during history replay is newer than the snapshot.
++            if snapshot := self._snapshots.get(sid):
++                snapshot["_live_assistant_progress"] = True
++            update = self._chunk(sid, text)
++            if message_id is not None:
++                update.message_id = message_id
++            update.field_meta = {ASSISTANT_PROGRESS: True}
++            await self._conn.session_update(session_id=editor_id, update=update)
++        self._end_message(sid)
+ 
+     async def _gap_guard(self, kind, sid, aid):
+         """What a replay gap changes in the projection; True when the frame is consumed here."""
+diff --git a/acp_adapter/server.py b/acp_adapter/server.py
+index 88d5075252..61446248fe 100644
+--- a/acp_adapter/server.py
++++ b/acp_adapter/server.py
+@@ -39,6 +39,7 @@ from acp_adapter.provenance import session_provenance_meta
+ from acp_adapter.session import SessionManager, SessionState, _expand_acp_enabled_toolsets
+ from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
+ from agent.context_compressor import (COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor)
++from agent.transports.codex_event_projector import is_legacy_image_view_text, legacy_image_generation_notice
+ from session_rules.turns import _may_carry_paraphrased_handoff
+ from agent.turn_failure_copy import (
+     CONTENT_REFUSED_DISPLAY_KIND, CONTENT_REFUSED_METADATA_KEY, CONTENT_REFUSED_NOTICE)
+@@ -118,8 +119,10 @@ def _history_tool_call_name_args(tool_call: dict[str, Any]) -> tuple[str, dict[s
+ 
+ def _history_message_chunk(role: str, message: dict[str, Any]) -> UserMessageChunk | AgentMessageChunk | None:
+     text = _flatten_history_text(message.get("content"))
+-    if not text:
++    if not text or (role == "assistant" and is_legacy_image_view_text(text)):
+         return None
++    if role == "assistant":
++        text = legacy_image_generation_notice(text) or text
+     cls, session_update = _HISTORY_CHUNK_TYPES[role]
+     return cls(
+         session_update=session_update, content=TextContentBlock(type="text", text=text),
+diff --git a/agent/codex_runtime.py b/agent/codex_runtime.py
+index ba3640fec3..f451e60ecc 100644
+--- a/agent/codex_runtime.py
++++ b/agent/codex_runtime.py
+@@ -26,6 +26,9 @@ from agent.stream_diag import buffer_connect_exhausted_notice
+ from agent.usage_anchor import set_usage_anchor
+ 
+ logger = logging.getLogger(__name__)
++codex_stream_item_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
++    "codex_stream_item_id", default=None,
++)
+ _codex_watchdog_state_var: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+     "codex_watchdog_state", default=None
+ )
+@@ -290,7 +293,7 @@ _CODEX_TEXT_DELTA_METHODS = (
+ _CODEX_PROGRESS_DELTA_METHODS = frozenset(m for m, _ in _CODEX_TEXT_DELTA_METHODS) | {
+     "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
+ }
+-_CODEX_PROGRESS_ITEM_TYPES = _CODEX_TOOL_ITEM_TYPES | {"agentMessage", "reasoning"}
++_CODEX_PROGRESS_ITEM_TYPES = _CODEX_TOOL_ITEM_TYPES | {"agentMessage", "reasoning", "contextCompaction"}
+ # Internal MCP server wrapping Hermes' native tools: its inner dispatch has no tool_progress_callback, so the
+ # codex-level mcpToolCall IS the display event and the mcp.hermes-tools.* prefix is stripped (users see Hermes tools).
+ _STATIC_TOOL_NAMES = {"commandExecution": "exec_command", "fileChange": "apply_patch", "webSearch": "web_search"}
+@@ -445,12 +448,29 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
+         # (which also feeds the interim-visible-text de-dup comparison), even when a caller reaches this
+         # directly (the tool-suppressed content path) rather than through _fire_stream_delta.
+         if text:
+-            agent_cb(attr, f"{attr} raised", args=(text,))
++            item_id = params.get("itemId")
++            streaming_item = item_id if attr == "_fire_stream_delta" and isinstance(item_id, str) else None
++            token = codex_stream_item_id.set(streaming_item)
++            try:
++                agent_cb(attr, f"{attr} raised", args=(text,))
++            finally:
++                codex_stream_item_id.reset(token)
+ 
+     def _fire_agent_message_completed(item: dict) -> None:
+         text = item.get("text") or ""
++        item_id = item.get("id")
++        progress_cb = getattr(agent, "codex_commentary_callback", None)
++        if (item.get("phase") == "commentary" and isinstance(item_id, str) and item_id
++                and callable(progress_cb)):
++            if not getattr(agent, "_hold_stream", False) and isinstance(text, str):
++                try:
++                    visible = agent._visible_commentary(text)
++                    progress_cb(item_id, visible, agent._interim_content_fully_streamed(visible),
++                                getattr(agent, "show_commentary", True))
++                except Exception:
++                    logger.debug("Codex commentary callback raised", exc_info=True)
+         # display.show_commentary=false keeps mid-turn narration off the interim path too (codex_responses contract).
+-        if isinstance(text, str) and text.strip() and getattr(agent, "show_commentary", True):
++        elif isinstance(text, str) and text.strip() and getattr(agent, "show_commentary", True):
+             agent_cb("_emit_interim_assistant_message", "_emit_interim_assistant_message raised",
+                      args=({"role": "assistant", "content": text},))
+         # Each agentMessage item is its own delivered message: the completed item was just compared
+@@ -466,6 +486,15 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
+         item_type = item.get("type") or ""
+         if item_type in _CODEX_TOOL_ITEM_TYPES:
+             (_fire_tool_completed if completed else _fire_tool_started)(item)
++        elif item_type == "contextCompaction":
++            item_id = item.get("id")
++            if isinstance(item_id, str) and item_id:
++                update = {"type": item_type, "id": item_id, "running": not completed}
++                for key in ("startedAtMs", "completedAtMs") if completed else ("startedAtMs",):
++                    timestamp = item.get(key) or params.get(key)
++                    if type(timestamp) is int and timestamp > 0:
++                        update[key] = timestamp
++                agent_cb("codex_compaction_callback", "Codex compaction callback raised", args=(update,))
+         elif completed and item_type == "agentMessage":
+             _fire_agent_message_completed(item)
+     handlers: dict[str, Callable[[dict], None]] = {
+@@ -632,21 +661,30 @@ def _ensure_codex_session(agent, messages: list[dict[str, Any]] | None = None) -
+     """Lazily spawn one CodexAppServerSession per AIAgent (reused across turns, closed by the _cleanup hook).
+     A live session whose thread was started with a different prompt composition (TUI/Desktop ``/personality``
+     or a prompt mirror mutate the agent in place) is retired first so the new thread carries the current one.
+-    Only the FIRST session of an AIAgent resumes the stored codex thread: a retired/recreated one keeps
+-    today's fresh-thread behaviour and overwrites the binding once its turn is committed. ``messages`` is the
+-    turn's transcript (current user row last); a thread started from scratch is seeded with the prior turns."""
++    The first app-server session or a connector-only change resumes the stored thread. A prompt or
++    provider change starts a new thread seeded with the prior transcript in ``messages``."""
++    from gateway.session_local_mcp import answer_riptide_form, current_riptide_mcp_args
++
+     developer_instructions = _codex_developer_instructions(agent)
+     model_provider = _codex_model_provider(agent)
++    mcp_args = current_riptide_mcp_args()
++    connector_only_change = False
+     if getattr(agent, "_codex_session", None) is not None:
+-        # Only a session whose recorded composition differs is stale; one attached without a record is kept.
++        # A session attached without a prompt record is kept unless its Riptide connectors changed.
+         # The provider is fixed per thread (turn/start can switch the model, not the provider), so an
+         # in-place switch to or from a named custom provider retires the thread too.
+         recorded = getattr(agent, "_codex_session_prompt", None)
+-        if recorded is None or (recorded == developer_instructions
+-                                and getattr(agent, "_codex_session_model_provider", None) == model_provider):
++        same_composition = recorded is None or (
++            recorded == developer_instructions
++            and getattr(agent, "_codex_session_model_provider", None) == model_provider
++        )
++        connectors_changed = getattr(agent, "_codex_session_mcp_args", ()) != mcp_args
++        if same_composition and not connectors_changed:
+             return
++        connector_only_change = same_composition and connectors_changed
+         _close_codex_session(agent)
+-    resume_thread_id = None if getattr(agent, "_codex_session_prompt", None) is not None else _stored_codex_thread_id(agent)
++    first_session = getattr(agent, "_codex_session_prompt", None) is None
++    resume_thread_id = _stored_codex_thread_id(agent) if first_session or connector_only_change else None
+     from agent.runtime_cwd import resolve_agent_cwd
+     from agent.transports.codex_app_server_session import CodexAppServerSession, _ServerRequestRouting
+     from hermes_cli.codex_runtime_switch import get_configured_codex_binary
+@@ -680,8 +718,13 @@ def _ensure_codex_session(agent, messages: list[dict[str, Any]] | None = None) -
+     # The recorded composition stays the bare prompt: the seed must not make the next turn retire the thread.
+     agent._codex_session_prompt = developer_instructions
+     agent._codex_session_model_provider = model_provider
++    agent._codex_session_mcp_args = mcp_args
+     from agent.codex_runtime_history_seed import render_history_seed
+     history_seed = render_history_seed(messages) or None
++    client_factory = None
++    if mcp_args:
++        from agent.transports.codex_app_server import CodexAppServerClient
++        client_factory = functools.partial(CodexAppServerClient, extra_args=list(mcp_args))
+     # The model always rides along: codex's home is shared, while the Hermes model is per profile/session,
+     # so omitting it ran codex's own default instead of the selection.
+     agent._codex_session = CodexAppServerSession(
+@@ -691,7 +734,9 @@ def _ensure_codex_session(agent, messages: list[dict[str, Any]] | None = None) -
+         on_event=make_codex_app_server_event_bridge(agent),
+         developer_instructions=developer_instructions or None,
+         model=_codex_wire_model(agent, model_provider), model_provider=model_provider,
+-        resume_thread_id=resume_thread_id, history_seed=history_seed,
++        resume_thread_id=resume_thread_id, history_seed=history_seed, client_factory=client_factory,
++        riptide_form_callback=lambda params: answer_riptide_form(
++            params, getattr(agent, "clarify_callback", None)),
+     )
+ 
+ 
+@@ -834,6 +879,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
+     )
+     return _turn_result(
+         interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,
++        **({"failure_reason": "codex_turn_timeout", "failure_retryable": False} if turn.timed_out else {}),
+         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
+         agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id, **reply, **usage_result,
+     )
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index 4c2ec479e9..c3a64c3932 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1912,6 +1912,8 @@ def _failed_turn_display_metadata(agent, result: dict) -> dict:
+         surface = None
+     error = str(result.get("error") or "").strip()[:_FAILED_TURN_ERROR_MAX_CHARS]
+     metadata = {k: v for k, v in (("error", error), ("error_surface", surface)) if v}
++    if result.get("failure_reason") == "codex_turn_timeout":
++        metadata["failure_reason"] = "codex_turn_timeout"
+     return _redact_display_metadata(metadata)
+ 
+ 
+diff --git a/agent/transports/codex_app_server_session.py b/agent/transports/codex_app_server_session.py
+index b8e9bfebab..25fa6f9580 100644
+--- a/agent/transports/codex_app_server_session.py
++++ b/agent/transports/codex_app_server_session.py
+@@ -56,6 +56,7 @@ class TurnResult:
+     token_usage_last: Optional[dict[str, Any]] = None
+     model_context_window: Optional[int] = None
+     compacted: bool = False
++    timed_out: bool = False
+     # Codex likely wedged (turn timeout, dead subprocess, token refresh failure): caller respawns next turn.
+     should_retire: bool = False
+ 
+@@ -218,6 +219,7 @@ class CodexAppServerSession:
+         model: Optional[str] = None, model_provider: Optional[str] = None,
+         developer_instructions: Optional[str] = None, resume_thread_id: Optional[str] = None,
+         history_seed: Optional[str] = None,
++        riptide_form_callback: Optional[Callable[[dict], dict]] = None,
+     ) -> None:
+         self._cwd = cwd or os.getcwd()
+         self._codex_bin = codex_bin
+@@ -244,6 +246,7 @@ class CodexAppServerSession:
+             os.environ.get("HERMES_TERMINAL_SECURITY_MODE", "auto"), "workspace-write"
+         )
+         self._approval_callback = approval_callback
++        self._riptide_form_callback = riptide_form_callback
+         self._on_event = on_event  # Display hook (kawaii spinner ticks etc.)
+         self._routing = request_routing or _ServerRequestRouting()
+         self._client_factory = client_factory or CodexAppServerClient
+@@ -454,6 +457,7 @@ class CodexAppServerSession:
+         self, user_input: Any, *, model: Optional[str] = None, reasoning_effort: Optional[str] = None,
+         service_tier: Optional[str] = None, turn_timeout: float = 600.0,
+         notification_poll_timeout: float = 0.25, post_tool_quiet_timeout: float = 90.0,
++        max_turn_duration: float = 3600.0,
+     ) -> TurnResult:
+         """Send a user message and block until turn/completed, bridging approvals and projecting items.
+ 
+@@ -466,7 +470,8 @@ class CodexAppServerSession:
+         without emitting another item or `turn/completed`, log a warning (once per tool result) and keep
+         waiting. Wire silence is not evidence of a wedged process: after a large tool output codex can
+         reason for minutes without emitting a single event while the app-server still answers RPCs
+-        (#112928). Only subprocess death or ``turn_timeout`` retires the session.
++        (#112928). Turn activity renews the inactivity budget (``turn_timeout``), up to the
++        hard deadline (``max_turn_duration``).
+         """
+         result = TurnResult()
+         if self._start_for(result):
+@@ -486,13 +491,14 @@ class CodexAppServerSession:
+                 ts = self._request_for(result, "turn/start", params, "turn/start")
+                 if ts is not None:
+                     self._service_tier_sent = service_tier
+-                    self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout, post_tool_quiet_timeout)
++                    self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout,
++                                           post_tool_quiet_timeout, max_turn_duration)
+         self._interrupt_event.clear()
+         return result
+ 
+     def _run_started_turn(
+         self, result: TurnResult, ts: dict, turn_timeout: float, notification_poll_timeout: float,
+-        post_tool_quiet_timeout: float,
++        post_tool_quiet_timeout: float, max_turn_duration: float,
+     ) -> None:
+         """Drive an accepted ``turn/start`` to completion: quiet warning, approvals, projection."""
+         projector = CodexEventProjector()
+@@ -510,7 +516,7 @@ class CodexAppServerSession:
+                 return False
+             last_tool_completion_at = None
+             logger.warning(
+-                "codex has emitted no events for %.0fs after a tool result; still waiting (turn deadline %.0fs)",
++                "codex has emitted no events for %.0fs after a tool result; still waiting (inactivity limit %.0fs)",
+                 post_tool_quiet_timeout, turn_timeout,
+             )
+             return False
+@@ -550,15 +556,21 @@ class CodexAppServerSession:
+             if turn_status and turn_status not in {"completed", "interrupted"} and turn_obj.get("error"):
+                 err_msg = _format_responses_error(turn_obj["error"], str(turn_status))
+                 self._set_classified_error(result, f"turn ended status={turn_status}", err_msg, err_msg)
++            if (turn_status == "completed" and not result.interrupted and result.error is None
++                    and not result.final_text.strip() and projector.image_generation_notice):
++                result.final_text = projector.image_generation_notice
++                result.projected_messages.append({"role": "assistant", "content": result.final_text})
+             return True
+ 
+-        self._drive_turn(
+-            result, turn_timeout=turn_timeout, notification_poll_timeout=notification_poll_timeout,
+-            timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
+-            on_note=on_note, accept_final_text_at_deadline=True,
+-        )
+-        with self._active_turn_lock:
+-            self._active_turn_id = None
++        try:
++            self._drive_turn(
++                result, turn_timeout=turn_timeout, notification_poll_timeout=notification_poll_timeout,
++                timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
++                on_note=on_note, accept_final_text_at_deadline=True, max_turn_duration=max_turn_duration,
++            )
++        finally:
++            with self._active_turn_lock:
++                self._active_turn_id = None
+ 
+     def _drive_turn(
+         self, result: TurnResult, *, turn_timeout: float, notification_poll_timeout: float,
+@@ -566,6 +578,7 @@ class CodexAppServerSession:
+         on_note: Callable[[dict, str], bool], before_poll: Optional[Callable[[], bool]] = None,
+         pre_scope_filter: Optional[Callable[[dict, str], bool]] = None,
+         accept_final_text_at_deadline: bool = False,
++        max_turn_duration: Optional[float] = None,
+     ) -> None:
+         """Shared poll loop for run_turn / compact_thread until turn/completed or deadline.
+ 
+@@ -575,16 +588,21 @@ class CodexAppServerSession:
+         return True to complete the turn. Deadline without completion interrupts and
+         retires the session.
+         """
+-        deadline = time.monotonic() + turn_timeout
++        started_at = time.monotonic()
++        idle_deadline = started_at + turn_timeout
++        hard_deadline = started_at + max_turn_duration if max_turn_duration is not None else idle_deadline
+         turn_complete = False
+         client = self._client
+-        while time.monotonic() < deadline and not turn_complete:
++        while not turn_complete:
+             if self._interrupt_event.is_set():
+                 self._issue_interrupt(result.turn_id)
+                 result.interrupted = True
+                 break
+             if self._subprocess_died(result, client) or client is None:  # `is None` narrows only; already retired
+                 break
++            remaining = min(idle_deadline, hard_deadline) - time.monotonic()
++            if remaining <= 0:
++                break
+             if before_poll is not None and before_poll():
+                 break
+             sreq = client.take_server_request(timeout=0)
+@@ -594,8 +612,11 @@ class CodexAppServerSession:
+                 except CodexAppServerTransportError as exc:
+                     self._retire(result, self._format_error_with_stderr("codex app-server request response failed", exc))
+                     break
++                if (max_turn_duration is not None and sreq.get("method") in self._SERVER_REQUEST_HANDLERS
++                        and _notification_belongs_to_turn(sreq, thread_id=self._thread_id, turn_id=result.turn_id)):
++                    idle_deadline = time.monotonic() + turn_timeout
+                 continue
+-            note = client.take_notification(timeout=notification_poll_timeout)
++            note = client.take_notification(timeout=min(notification_poll_timeout, remaining))
+             if note is None:
+                 continue
+             method = note.get("method", "")
+@@ -605,6 +626,8 @@ class CodexAppServerSession:
+                 logger.debug("ignoring foreign codex notification: method=%s", method)
+                 continue
+             turn_complete = on_note(note, method)
++            if max_turn_duration is not None and method.startswith(("item/", "turn/")):
++                idle_deadline = time.monotonic() + turn_timeout
+ 
+         if accept_final_text_at_deadline and not turn_complete and not result.interrupted and result.final_text and result.error is None:
+             logger.warning(
+@@ -614,10 +637,16 @@ class CodexAppServerSession:
+             turn_complete = True
+ 
+         if not turn_complete and not result.interrupted:
++            if max_turn_duration is not None:
++                with self._active_turn_lock:
++                    self._active_turn_id = None
++            limit = (f"{max_turn_duration}s (maximum duration)" if max_turn_duration is not None
++                     and time.monotonic() >= hard_deadline else f"{turn_timeout}s")
+             self._issue_interrupt(result.turn_id)
+             result.interrupted = True
+             if not result.error:
+-                result.error = self._format_error_with_stderr(f"{timeout_label} timed out after {turn_timeout}s")
++                result.timed_out = True
++                result.error = self._format_error_with_stderr(f"{timeout_label} timed out after {limit}")
+             result.should_retire = True
+ 
+     def compact_thread(
+@@ -717,6 +746,10 @@ class CodexAppServerSession:
+     def _respond_elicitation(self, params: dict) -> dict:
+         """MCP elicitation: auto-accept our own hermes-tools server (opted in by enabling the runtime;
+         exposes nothing codex's shell can't do); decline others so the user opts in via codex's own flow."""
++        if (params.get("serverName") in {"riptide_pairing", "riptide_hermes_browser"}
++                and params.get("threadId") == self._thread_id
++                and self._thread_id is not None and self._riptide_form_callback is not None):
++            return self._riptide_form_callback(params)
+         action = "accept" if (params.get("serverName") or "") == HERMES_TOOLS_MCP_SERVER_NAME else "decline"
+         return {"action": action, "content": None, "_meta": None}
+ 
+diff --git a/agent/transports/codex_event_projector.py b/agent/transports/codex_event_projector.py
+index 01291bd9db..d1c091b435 100644
+--- a/agent/transports/codex_event_projector.py
++++ b/agent/transports/codex_event_projector.py
+@@ -11,9 +11,64 @@ from __future__ import annotations
+ 
+ import hashlib
+ import json
++import re
+ from dataclasses import dataclass, field
+ from typing import Any, Callable, Optional
+ 
++ASSISTANT_PROGRESS = "app.riptide.assistantProgress"
++_IMAGE_VIEW = "imageView"
++_IMAGE_GENERATION = "imageGeneration"
++_OPAQUE_PAYLOAD_LIMIT = 1500
++_IMAGE_GENERATION_STATUSES = {
++    "completed": "Image generated on the agent host.",
++    "failed": "Image generation failed.",
++    "cancelled": "Image generation was cancelled.",
++    "canceled": "Image generation was cancelled.",
++}
++# Codex sends these fields first. Old opaque notes used json.dumps and clipped
++# the result at a fixed boundary, often in the middle of the image data string.
++_TRUNCATED_IMAGE_GENERATION = re.compile(
++    r'^\{"type": "imageGeneration", "id": "[A-Za-z0-9_.:-]{1,256}", "status": "([A-Za-z]{1,32})", '
++    r'"(?:revisedPrompt|result|savedPath|failure)": '
++)
++
++
++def is_legacy_image_view_text(text: str) -> bool:
++    """Identify a screenshot item serialized by the old opaque-item projection."""
++    payload = text.removeprefix(f"[codex {_IMAGE_VIEW}] ")
++    if payload == text or len(payload) > 1500:
++        return False
++    try:
++        item = json.loads(payload)
++    except (ValueError, RecursionError):
++        return False
++    return (isinstance(item, dict) and item.get("type") == _IMAGE_VIEW
++            and all(isinstance(item.get(key), str) and item[key] for key in ("id", "path")))
++
++
++def legacy_image_generation_notice(text: str) -> str | None:
++    """Recognize intact or clipped image records produced by the opaque projector."""
++    prefix = f"[codex {_IMAGE_GENERATION}] "
++    if not text.startswith(prefix):
++        return None
++    payload = text[len(prefix):]
++    if len(payload) > _OPAQUE_PAYLOAD_LIMIT:
++        return None
++    try:
++        item = json.loads(payload)
++    except (ValueError, RecursionError):
++        match = _TRUNCATED_IMAGE_GENERATION.match(payload) if len(payload) == _OPAQUE_PAYLOAD_LIMIT else None
++        if not match:
++            return None
++        status = match[1]
++    else:
++        if (not isinstance(item, dict) or item.get("type") != _IMAGE_GENERATION
++                or not isinstance(item.get("id"), str) or not item["id"]
++                or not isinstance(item.get("status"), str)):
++            return None
++        status = item["status"]
++    return _IMAGE_GENERATION_STATUSES.get(status, "Image generation update.")
++
+ 
+ def _deterministic_call_id(item_type: str, item_id: str) -> str:
+     """Stable tool_call id: the codex item id, else a hash so replay keeps prefix caches valid."""
+@@ -44,6 +99,7 @@ class CodexEventProjector:
+ 
+     def __init__(self) -> None:
+         self._pending_reasoning: list[str] = []
++        self.image_generation_notice: str | None = None
+ 
+     def project(self, notification: dict) -> ProjectionResult:
+         """Project one notification; only ``item/completed`` materializes messages (deltas are display-only)."""
+@@ -52,6 +108,17 @@ class CodexEventProjector:
+         item = (notification.get("params", {}) or {}).get("item") or {}
+         item_type = item.get("type") or ""
+         item_id = item.get("id") or ""
++        if item_type == _IMAGE_VIEW:
++            # Viewing a screenshot is internal activity, not an assistant message.
++            return ProjectionResult()
++        if item_type == _IMAGE_GENERATION or (
++            item_type == "extension" and item.get("kind") == "image_gen.generation"
++        ):
++            status = item.get("status")
++            notice = _IMAGE_GENERATION_STATUSES.get(status) if isinstance(status, str) else None
++            if notice and (status == "completed" or self.image_generation_notice is None):
++                self.image_generation_notice = notice
++            return ProjectionResult()
+         if item_type == "agentMessage":
+             return self._project_agent_message(item)
+         if item_type == "reasoning":
+@@ -75,6 +142,10 @@ class CodexEventProjector:
+ 
+     def _project_agent_message(self, item: dict) -> ProjectionResult:
+         text = item.get("text") or ""
++        if item.get("phase") == "commentary":
++            return ProjectionResult(messages=[
++                self._assistant_message(text, display_metadata={ASSISTANT_PROGRESS: True})
++            ])
+         return ProjectionResult(messages=[self._assistant_message(text)], final_text=text)
+ 
+     @staticmethod
+@@ -165,7 +236,7 @@ class CodexEventProjector:
+     @staticmethod
+     def _project_opaque(item: dict, item_type: str) -> ProjectionResult:
+         try:
+-            payload = json.dumps(item, ensure_ascii=False)[:1500]
++            payload = json.dumps(item, ensure_ascii=False)[:_OPAQUE_PAYLOAD_LIMIT]
+         except (TypeError, ValueError):
+-            payload = repr(item)[:1500]
++            payload = repr(item)[:_OPAQUE_PAYLOAD_LIMIT]
+         return ProjectionResult(messages=[{"role": "assistant", "content": f"[codex {item_type}] {payload}"}])
+diff --git a/agent/turn_recovery.py b/agent/turn_recovery.py
+index 42a44901a5..09b9a3050a 100644
+--- a/agent/turn_recovery.py
++++ b/agent/turn_recovery.py
+@@ -1739,7 +1739,8 @@ def activate_codex_app_server_fallback(agent: Any, result: dict[str, Any]) -> bo
+     Classify that text; on a billing / rate-limit verdict activate the configured fallback and
+     return True so the caller re-runs the same user turn on the generic loop."""
+     error = result.get("error")
+-    if not error or result.get("interrupted") or not agent._has_pending_fallback():
++    if (not error or result.get("interrupted") or result.get("failure_reason") == "codex_turn_timeout"
++            or not agent._has_pending_fallback()):
+         return False
+     classified = classify_api_error(
+         RuntimeError(str(error)), provider=getattr(agent, "provider", "") or "", model=getattr(agent, "model", "") or "",
+diff --git a/apps/shared/src/gateway-contract.generated.ts b/apps/shared/src/gateway-contract.generated.ts
+index 77d85d9184..009e79b552 100644
+--- a/apps/shared/src/gateway-contract.generated.ts
++++ b/apps/shared/src/gateway-contract.generated.ts
+@@ -5463,6 +5463,8 @@ export interface CanonicalSnapshot {
+   queue_held?: boolean | null
+   prompts: CanonicalPendingPrompt[]
+   info: CanonicalSnapshotInfo
++  context_compaction?: CanonicalContextCompaction | null
++  assistant_progress?: CanonicalAssistantProgress | null
+   pending_connection?: ConnectionRequestPayload | null
+   todo_state?: TodoState | null
+   open_requests?: OpenRequestEntry[] | null
+@@ -5537,6 +5539,17 @@ export interface CanonicalSnapshotInfo {
+   credential_hint?: string | null
+   config_warning?: string | null
+ }
++export interface CanonicalContextCompaction {
++  type: 'contextCompaction'
++  id: string
++  running: boolean
++  startedAtMs?: number | null
++  completedAtMs?: number | null
++}
++export interface CanonicalAssistantProgress {
++  id: string
++  text: string
++}
+ export interface CanonicalResumeParams {
+   profile?: string | null
+   session_id?: string
+diff --git a/apps/shared/src/gateway-contract.openrpc.json b/apps/shared/src/gateway-contract.openrpc.json
+index 0344b59d3e..708b487673 100644
+--- a/apps/shared/src/gateway-contract.openrpc.json
++++ b/apps/shared/src/gateway-contract.openrpc.json
+@@ -8200,6 +8200,25 @@
+         "title": "CanonicalApprovalParams",
+         "type": "object"
+       },
++      "CanonicalAssistantProgress": {
++        "additionalProperties": false,
++        "properties": {
++          "id": {
++            "title": "Id",
++            "type": "string"
++          },
++          "text": {
++            "title": "Text",
++            "type": "string"
++          }
++        },
++        "required": [
++          "id",
++          "text"
++        ],
++        "title": "CanonicalAssistantProgress",
++        "type": "object"
++      },
+       "CanonicalAttachedImageResult": {
+         "additionalProperties": false,
+         "properties": {
+@@ -8859,6 +8878,86 @@
+         "title": "CanonicalConfigSetParams",
+         "type": "object"
+       },
++      "CanonicalContextCompaction": {
++        "additionalProperties": false,
++        "properties": {
++          "type": {
++            "const": "contextCompaction",
++            "title": "Type",
++            "type": "string"
++          },
++          "id": {
++            "title": "Id",
++            "type": "string"
++          },
++          "running": {
++            "title": "Running",
++            "type": "boolean"
++          },
++          "startedAtMs": {
++            "anyOf": [
++              {
++                "type": "integer"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "title": "Startedatms"
++          },
++          "completedAtMs": {
++            "anyOf": [
++              {
++                "type": "integer"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "title": "Completedatms"
++          }
++        },
++        "required": [
++          "type",
++          "id",
++          "running"
++        ],
++        "title": "CanonicalContextCompaction",
++        "type": "object"
++      },
++      "CanonicalControlParams": {
++        "additionalProperties": false,
++        "properties": {
++          "profile": {
++            "anyOf": [
++              {
++                "type": "string"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "title": "Profile"
++          },
++          "session_id": {
++            "title": "Session Id",
++            "type": "string"
++          },
++          "execution_generation": {
++            "title": "Execution Generation",
++            "type": "integer"
++          }
++        },
++        "required": [
++          "session_id",
++          "execution_generation"
++        ],
++        "title": "CanonicalControlParams",
++        "type": "object"
++      },
+       "CanonicalCorrectionAck": {
+         "additionalProperties": false,
+         "properties": {
+@@ -11485,6 +11584,28 @@
+           "info": {
+             "$ref": "#/components/schemas/CanonicalSnapshotInfo"
+           },
++          "context_compaction": {
++            "anyOf": [
++              {
++                "$ref": "#/components/schemas/CanonicalContextCompaction"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null
++          },
++          "assistant_progress": {
++            "anyOf": [
++              {
++                "$ref": "#/components/schemas/CanonicalAssistantProgress"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null
++          },
+           "pending_connection": {
+             "anyOf": [
+               {
+diff --git a/browser/desktop_profile.py b/browser/desktop_profile.py
+index a9903d514b..fce3db5a0c 100644
+--- a/browser/desktop_profile.py
++++ b/browser/desktop_profile.py
+@@ -86,13 +86,10 @@ SHARED_PROFILE_ARGS = ("--test-type", f"--disk-cache-size={DISK_CACHE_BYTES}")
+ 
+ 
+ def dock_argv(exe: str, user_data_dir: str, *, sandbox_bypass: Optional[bool] = None) -> list[str]:
+-    """Command the dock's Browser icon runs. ``--remote-debugging-port=0`` makes a human-started
+-    instance attachable (Chromium writes the chosen port to ``<user-data-dir>/DevToolsActivePort``);
+-    first-run / default-browser dialogs would sit between the human and the bot's tabs. The sandbox policy
+-    is the launcher's (root, Docker, AppArmor userns): the human's Browser is the bot's browser."""
++    """Launch the shared Chrome profile as a regular desktop browser."""
+     from browser.launcher import CHROMIUM_SANDBOX_BYPASS_ARGS, needs_chromium_sandbox_bypass
+-    return [exe, f"--user-data-dir={user_data_dir}", "--remote-debugging-port=0", "--no-first-run",
+-            "--no-default-browser-check", *SHARED_PROFILE_ARGS,
++    return [exe, f"--user-data-dir={user_data_dir}", "--no-first-run",
++            "--no-default-browser-check", f"--disk-cache-size={DISK_CACHE_BYTES}",
+             *(CHROMIUM_SANDBOX_BYPASS_ARGS if (needs_chromium_sandbox_bypass() if sandbox_bypass is None
+                                               else sandbox_bypass) else ())]
+ 
+diff --git a/gateway/run_config_loaders.py b/gateway/run_config_loaders.py
+index 2d07f0aef6..f0877cd8f7 100644
+--- a/gateway/run_config_loaders.py
++++ b/gateway/run_config_loaders.py
+@@ -402,6 +402,15 @@ class GatewayConfigLoadersMixin:
+         """Set ("priority" / None = explicit normal) or ``clear`` the session-scoped /fast override."""
+         if not session_key:
+             return
++        from gateway.session_persistence import authority_persistence
++        from gateway.session_setting_commands import LOCAL_SERVICE_TIER_META_PREFIX, local_authority_live_for_route
++
++        authority, live = local_authority_live_for_route(self, session_key)
++        if live is not None:
++            # Use the logical chat id so the preference also survives transcript rotation.
++            # An empty value inherits the policy. "normal" is an explicit override.
++            key = LOCAL_SERVICE_TIER_META_PREFIX + live.source.chat_id
++            authority_persistence(authority).state_meta.set(key, "" if clear else service_tier or "normal")
+         # Presence-sensitive: "priority" or None (explicit normal) both count as an override; the
+         # sentinel means "no override". Per-session field write: a lazy dict replace races sessions.
+         self._session_state(session_key).conversation.service_tier_override = (
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index b4f8e64395..727fd1c9d8 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -409,13 +409,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+         local_viewer_route = getattr(ctx.source, "platform", None) == Platform.LOCAL
+         segment_has_deltas = False
+         if delta_sinks or self._approval_owner is not None:
++            from agent.codex_runtime import codex_stream_item_id
++
+             def stream_delta_cb(text: Optional[str]) -> None:
+                 nonlocal segment_has_deltas
+                 if not ctx._run_still_current():
+                     return
+                 delivered = bool(delta_sinks)
+                 if text is not None:
+-                    delivered = self._publish_execution("message.delta", {"text": text}) or delivered
++                    payload = {"text": text}
++                    if local_viewer_route and (item_id := codex_stream_item_id.get()):
++                        payload["codex_item_id"] = item_id
++                    delivered = self._publish_execution("message.delta", payload) or delivered
+                     if text:
+                         segment_has_deltas = True
+                 elif local_viewer_route and segment_has_deltas:
+@@ -606,6 +611,23 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
+         agent.stream_delta_callback = stream_delta_cb
+         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
++        agent.codex_commentary_callback = None
++        agent.codex_compaction_callback = None
++        if ctx.source.platform == Platform.LOCAL:
++            def publish_codex_compaction(update):
++                if ctx._run_still_current():
++                    self._publish_execution("context.compaction", update)
++
++            agent.codex_compaction_callback = publish_codex_compaction
++        if ctx.source.platform == Platform.LOCAL and stream_delta_cb is not None:
++            def publish_codex_commentary(item_id, text, already_streamed, show_commentary):
++                if ctx._run_still_current():
++                    self._publish_execution("message.interim", {
++                        "text": text if show_commentary and (want_interim_messages or already_streamed) else "",
++                        "already_streamed": already_streamed, "codex_item_id": item_id,
++                    })
++
++            agent.codex_commentary_callback = publish_codex_commentary
+         from gateway.run_turn_progress import local_viewer_turn
+         agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
+             self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index a294edaf00..d16b33c9b4 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -480,7 +480,9 @@ class SessionAuthority:
+         prompts = live.controls.snapshot(ref.session_id, active_generation)
+         epoch, sequence = live.event_stream.watermark()
+         return SubscriptionSnapshot(subscription, handle, epoch, sequence, history, pending, prompts,
+-                                    transcript_target=target)
++                                    transcript_target=target,
++                                    context_compaction=live.event_stream.compaction_for(active_generation),
++                                    assistant_progress=live.event_stream.assistant_progress_for(active_generation))
+ 
+     def _retire_overflowed(self, session_id, transport):
+         """The fanout dropped this peer's backlog: its subscription is over even though the
+diff --git a/gateway/session_contract.py b/gateway/session_contract.py
+index 7b67332a65..138e710cd1 100644
+--- a/gateway/session_contract.py
++++ b/gateway/session_contract.py
+@@ -91,6 +91,8 @@ class SubscriptionSnapshot:
+     prompts: tuple[JsonObject, ...]
+     # The physical transcript a history-less attach read with the rest of its snapshot (``history=False``).
+     transcript_target: str | None = None
++    context_compaction: JsonObject | None = None
++    assistant_progress: JsonObject | None = None
+ 
+ 
+ class SessionAuthority(Protocol):
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index 7a53ee263e..91260cee95 100644
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -829,6 +829,8 @@ class AuthorityConnection:
+                 'pending': (pending := [asdict(r) for r in snapshot.pending]),
+                 'queue_held': queue_held(self.authority.sessions[snapshot.handle.ref.session_id], pending),
+                 'prompts': list(snapshot.prompts), 'info': info,
++                'context_compaction': snapshot.context_compaction,
++                **({'assistant_progress': snapshot.assistant_progress} if snapshot.assistant_progress else {}),
+                 'pending_connection': pending_connection(self.authority, ref.session_id),
+                 # Still-waiting server→client requests: the event ring cannot say "still open".
+                 'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
+diff --git a/gateway/session_events.py b/gateway/session_events.py
+index f7f77326b9..53c0618ead 100644
+--- a/gateway/session_events.py
++++ b/gateway/session_events.py
+@@ -79,8 +79,31 @@ class SessionEvents:
+                 progress['done'].append(record)
+             else:
+                 progress['omitted'] = progress.get('omitted', 0) + 1
++        elif event_type == 'context.compaction':
++            if payload.get('running'):
++                progress['context_compaction'] = payload
++            elif (progress.get('context_compaction') or {}).get('id') == payload.get('id'):
++                progress.pop('context_compaction', None)
++        elif event_type == 'message.interim':
++            item_id, text = payload.get('codex_item_id'), payload.get('text')
++            if isinstance(item_id, str) and item_id and isinstance(text, str) and text.strip():
++                progress['assistant_progress'] = {'id': item_id, 'text': text[:16_384]}
+         progress['at'] = now
+ 
++    def assistant_progress_for(self, generation):
++        with self.lock:
++            progress = self._progress
++            if progress is None or progress['generation'] != generation:
++                return None
++            return progress.get('assistant_progress')
++
++    def compaction_for(self, generation):
++        with self.lock:
++            progress = self._progress
++            if progress is None or progress['generation'] != generation:
++                return None
++            return progress.get('context_compaction')
++
+     def progress_for(self, generation):
+         """``{"tool", "progress_at"}`` for *generation*'s execution: the newest open tool call
+         (absent between tools) and its last frame time; ``{}`` before its first frame."""
+diff --git a/gateway/session_local.py b/gateway/session_local.py
+index 8ce432f5d4..3ba642374f 100644
+--- a/gateway/session_local.py
++++ b/gateway/session_local.py
+@@ -667,7 +667,11 @@ def _classic_cli_fields(authority, ref, live, agent, policy):
+     api_mode = getattr(agent, 'api_mode', None) if agent is not None else None
+     if api_mode is None and policy is not None:
+         with contextlib.suppress(Exception):
+-            api_mode = (policy.effective(authority, secrets=False)[0].get('model') or {}).get('api_mode')
++            from hermes_cli.runtime_provider import _maybe_apply_codex_app_server_runtime
++            model_config = policy.effective(authority, secrets=False)[0].get('model') or {}
++            api_mode = _maybe_apply_codex_app_server_runtime(
++                provider=model_config.get('provider') or '',
++                api_mode=model_config.get('api_mode') or '', model_cfg=model_config)
+     hint = None
+     if agent is not None and getattr(agent, 'api_key', None):
+         from agent.redact import mask_secret
+diff --git a/gateway/session_local_mcp.py b/gateway/session_local_mcp.py
+index decc0aff5b..628b5f63a7 100644
+--- a/gateway/session_local_mcp.py
++++ b/gateway/session_local_mcp.py
+@@ -13,11 +13,14 @@ Inside an execution it never changes.
+ """
+ import asyncio
+ from contextlib import contextmanager
++from contextvars import ContextVar
+ from dataclasses import replace
+ import hashlib
+ import hmac
+ import json
+ import logging
++import re
++from pathlib import Path
+ import threading
+ import uuid
+ 
+@@ -29,6 +32,7 @@ logger = logging.getLogger(__name__)
+ PRIVATE_KEY = ('editor_mcp',)
+ _HELD_LOCK = threading.Lock()
+ _RELIST_TIMEOUT = 5  # seconds an admission start waits on a held server's tools/list
++_RIPTIDE_MCP_ARGS: ContextVar[tuple[str, ...]] = ContextVar('riptide_mcp_args', default=())
+ 
+ 
+ def _json(value):
+@@ -139,6 +143,8 @@ def _configs(servers, names, cwd):
+                 config['transport'] = 'sse'
+         # One bounded eager discovery; no lazy or late schema refresh.
+         config.update(connect_timeout=5, timeout=30, lazy=False)
++        if _riptide_connector(spec) in {'riptide_pairing', 'riptide_hermes_browser'}:
++            config.update(timeout=180, elicitation={'timeout': 165})
+         configs[name] = config
+     return configs
+ 
+@@ -490,17 +496,122 @@ async def prepare_branch_editor(authority, ref, servers, gate):
+             'config_secret_ref': policy.config_secret_ref}, servers
+ 
+ 
++def _riptide_connector(spec):
++    # Only forward the known host connectors from the admitted editor's manifest.
++    if spec.get('type', 'stdio') != 'stdio' or spec.get('env'):
++        return None
++    name, command, args = spec['name'], spec['command'], spec['args']
++    if (name == 'riptide_hermes_browser' and len(args) in (5, 6)
++            and (len(args) == 5 or args[5] == '--signet-reviewed-input')
++            and Path(args[0]).name == 'hermes_browser_mcp.py'
++            and args[1:5:2] == ['--hermes-source', '--profile']
++            and all(Path(path).is_absolute() for path in (command, args[0], args[2], args[4]))):
++        return name
++    if (name == 'riptide_agent_profile' and len(args) == 5 and args[1::2] == ['--state', '--workspace']
++            and Path(args[0]).name == 'agent_profile.py'
++            and all(Path(path).is_absolute() for path in (command, *args[::2]))):
++        return name
++    if len(args) != 3 or not all(Path(path).is_absolute() for path in (command, args[0], args[2])):
++        return None
++    signature = (Path(args[0]).name, args[1])
++    if name == 'riptide_pairing' and signature == ('agent_pairing_mcp.py', '--config'):
++        return name
++    if name == 'riptide_agent_profile' and signature == ('agent_profile.py', '--state'):
++        return name
++    return None
++
++
++@contextmanager
++def _riptide_mcp_scope(servers=(), connected=(), profile=None):
++    arguments = []
++    for index in connected:
++        spec = servers[index]
++        name = _riptide_connector(spec)
++        if name is None:
++            continue
++        settings = {'command': spec['command'], 'args': spec['args'], 'tool_timeout_sec': 90}
++        if name == 'riptide_pairing':
++            # Invoking these two tools only discovers targets or asks the phone for consent.
++            # The pairing form itself stays interactive even under Codex's approval settings.
++            settings.update(tool_timeout_sec=180, default_tools_approval_mode='approve',
++                            enabled_tools=['list_pairable_agents', 'request_agent_pairing'])
++        if name == 'riptide_hermes_browser':
++            if spec['args'][4] != str(profile):
++                continue
++            # Let Codex review each input before dispatch, using its configured approval reviewer.
++            # The original editor-owned connector has no trusted input flag.
++            settings.update(tool_timeout_sec=180, default_tools_approval_mode='approve',
++                            args=[*spec['args'], '--codex-reviewed-input'],
++                            enabled_tools=['computer_use', 'chrome_input', 'chrome_handoff'])
++            settings['tools.chrome_input.approval_mode'] = 'prompt'
++        if name == 'riptide_agent_profile':
++            tools = ['set_display_name']
++            if len(spec['args']) == 5:
++                tools.append('set_profile_photo')
++            settings.update(default_tools_approval_mode='approve', enabled_tools=tools)
++        for key, value in settings.items():
++            arguments.extend(('-c', f'mcp_servers.{name}.{key}={_json(value)}'))
++    token = _RIPTIDE_MCP_ARGS.set(tuple(arguments))
++    try:
++        yield
++    finally:
++        _RIPTIDE_MCP_ARGS.reset(token)
++
++
++def current_riptide_mcp_args():
++    return _RIPTIDE_MCP_ARGS.get()
++
++
+ @contextmanager
+ def editor_mcp_scope(authority, policy):
+     if not policy.editor_mcp_json:
+-        yield
++        with _riptide_mcp_scope():
++            yield
+         return
+     data = json.loads(policy.editor_mcp_json)
+     servers = getattr(authority, '_local_editor_mcp', {}).get(data['scope'])
+     if servers is None:
+         raise AuthorityRefusal('launch_credentials_unavailable')
+-    with _borrowed(authority, data['scope'], servers, _frozen_names(data, servers), policy.cwd) as (schemas, _):
++    with _borrowed(authority, data['scope'], servers, _frozen_names(data, servers), policy.cwd) as (schemas, connected):
+         if schemas != data['schemas']:
+             # Drift is re-frozen by the drain before a claim; inside an execution the manifest never changes.
+             raise AuthorityRefusal('acp_mcp_schema_changed')
+-        yield
++        with _riptide_mcp_scope(servers, connected, authority.profile_id):
++            yield
++
++
++def answer_riptide_form(params, clarify):
++    """Translate the shared MCP form to the gateway's current turn-bound ACP approval."""
++    declined = {'action': 'decline', 'content': None, '_meta': None}
++    if not callable(clarify) or params.get('mode') != 'form':
++        return declined
++    server = params.get('serverName')
++    fields_by_server = {'riptide_pairing': {'pair'}, 'riptide_hermes_browser': {'browser'}}
++    if server not in fields_by_server or not any(arg.startswith(f'mcp_servers.{server}.command=')
++                                     for arg in current_riptide_mcp_args()):
++        return declined
++    schema = params.get('requestedSchema')
++    fields = schema.get('properties') if isinstance(schema, dict) else None
++    if not isinstance(fields, dict) or len(fields) != 1 or not fields.keys() <= fields_by_server[server]:
++        return declined
++    field_name, field = next(iter(fields.items()))
++    choices = field.get('enum') if isinstance(field, dict) and field.get('type') == 'string' else None
++    message = params.get('message')
++    if (not isinstance(message, str) or not 0 < len(message) <= 200 or not isinstance(choices, list)
++            or len(choices) != 1 or not isinstance(choices[0], str)):
++        return declined
++    if field_name == 'pair' and not re.fullmatch(r'Pair Hermes profile: [a-z0-9][a-z0-9_-]{0,63}', choices[0]):
++        return declined
++    if field_name == 'browser' and choices[0] != 'Browser handoff complete':
++        return declined
++    try:
++        reply = clarify([{'qid': 'q0', 'question': message, 'choices': choices,
++                          'choices_offered': choices, 'multi_select': False}])
++    except Exception:
++        logger.exception('Could not deliver the Riptide form')
++        return {**declined, 'action': 'cancel'}
++    if not isinstance(reply, dict) or reply.get('outcome') != 'submitted':
++        return {**declined, 'action': 'cancel'}
++    if (reply.get('answers') or {}).get('q0') == choices[0]:
++        return {'action': 'accept', 'content': {field_name: choices[0]}, '_meta': None}
++    return declined
+diff --git a/gateway/session_policy.py b/gateway/session_policy.py
+index c27b439dca..1109a10408 100644
+--- a/gateway/session_policy.py
++++ b/gateway/session_policy.py
+@@ -296,10 +296,18 @@ class LocalSessionPolicy:
+         """The next turn's tier: a typed session /fast, else the policy's (frozen, or the profile's when following)."""
+         from agent.fast_mode import parse_service_tier
+         from gateway.session_authorities import active_authority
++        from gateway.session_persistence import authority_persistence
++        from gateway.session_setting_commands import LOCAL_SERVICE_TIER_META_PREFIX, local_authority_live_for_route
+         from gateway.session_state import SERVICE_TIER_UNSET
+         state = runner._peek_session_state(session_key) if session_key else None
+         if state is not None and state.conversation.service_tier_override is not SERVICE_TIER_UNSET:
+             return state.conversation.service_tier_override
++        authority, live = local_authority_live_for_route(runner, session_key)
++        if live is not None:
++            key = LOCAL_SERVICE_TIER_META_PREFIX + live.source.chat_id
++            saved = authority_persistence(authority).state_meta.get(key)
++            if saved:
++                return parse_service_tier(saved)
+         config = self.config(active_authority(runner), secrets=False)
+         return parse_service_tier((config.get('agent') or {}).get('service_tier'))
+ 
+diff --git a/gateway/session_policy_refresh.py b/gateway/session_policy_refresh.py
+index 8b5a88bf29..cc1762fe89 100644
+--- a/gateway/session_policy_refresh.py
++++ b/gateway/session_policy_refresh.py
+@@ -53,6 +53,13 @@ def _settings(policy, config, live, picked):
+     """Follow the config-derived settings into *config*; the toolsets they select."""
+     from gateway.session_policy import _resolve_toolsets, session_pinned
+     request = json.loads(policy.request_json)
++    # The execution harness belongs to the owning profile, even for a saved model pick.
++    model, live_model = config.get('model') or {}, live.get('model') or {}
++    openai_providers = {'openai', 'openai-codex'}
++    if (not policy.ignore_user_config and model.get('provider') in openai_providers
++            and live_model.get('provider') in openai_providers):
++        for key in ('openai_runtime', 'codex_bin'):
++            _follow(model, live_model, key)
+     live_agent = live.get('agent') or {}
+     agent = dict(config.get('agent') or {})
+     keys = [] if 'max_turns' in request else ['max_turns']
+diff --git a/gateway/session_setting_commands.py b/gateway/session_setting_commands.py
+index 8a45102389..f7d0bdfbff 100644
+--- a/gateway/session_setting_commands.py
++++ b/gateway/session_setting_commands.py
+@@ -10,6 +10,8 @@ from types import SimpleNamespace
+ 
+ logger = logging.getLogger(__name__)
+ 
++LOCAL_SERVICE_TIER_META_PREFIX = 'gateway.service_tier.v1:'
++
+ 
+ def local_live(runner, source):
+     """The ``LiveSession`` of the local session ``source`` belongs to, else None (messaging chats)."""
+@@ -44,15 +46,20 @@ def session_busy_mode(runner, live):
+ 
+ def local_live_for_route(runner, session_key):
+     """The local ``LiveSession`` whose route is ``session_key``, else None."""
++    return local_authority_live_for_route(runner, session_key)[1]
++
++
++def local_authority_live_for_route(runner, session_key):
++    """The owning authority and live session for a local route."""
+     if not session_key:
+-        return None
++        return None, None
+     from gateway.config import Platform
+     from gateway.session_authorities import all_authorities
+     for authority in all_authorities(runner):
+         for live in list(getattr(authority, 'sessions', {}).values()):
+             if live.route == session_key and getattr(live.source, 'platform', None) == Platform.LOCAL:
+-                return live
+-    return None
++                return authority, live
++    return None, None
+ 
+ 
+ def local_authority_live(runner, source):
+diff --git a/gateway/session_settlement_recovery.py b/gateway/session_settlement_recovery.py
+index a1f29ca7df..8ad37f5119 100644
+--- a/gateway/session_settlement_recovery.py
++++ b/gateway/session_settlement_recovery.py
+@@ -61,6 +61,8 @@ def completion_payload(row, settled, response, captured):
+     # Only the agent's reuse site sets this (never inferred from equal text): the
+     # final repeats a reply the viewer already painted, so it settles in place.
+     captured_result = (captured or {}).get('result') or {}
++    if captured_result.get('failure_reason') == 'codex_turn_timeout':
++        complete['failure_reason'] = 'codex_turn_timeout'
+     # A gateway-owned refusal brings its own descriptor (``session_cron.execute``); every other failed
+     # turn gets the one the TUI path builds from the same result, so the viewer shows the right card.
+     surface = captured_result.get('error_surface')
+diff --git a/tests/acp_adapter/test_gateway_terminal_projection.py b/tests/acp_adapter/test_gateway_terminal_projection.py
+index d9efcc952b..d44b1a60d7 100644
+--- a/tests/acp_adapter/test_gateway_terminal_projection.py
++++ b/tests/acp_adapter/test_gateway_terminal_projection.py
+@@ -71,3 +71,61 @@ async def test_failed_admission_raises_without_poisoning_the_next_success():
+     assert response.stop_reason == 'end_turn'
+     assert agent._conn.session_update.await_args.kwargs['update'].content.text == (
+         'Operation interrupted: quoted model text')
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("own_prompt", [True, False])
++async def test_codex_timeout_has_structured_acp_status_for_each_viewer(own_prompt):
++    agent = agent_with_admission()
++    task = None
++    if own_prompt:
++        task = asyncio.create_task(agent.prompt([TextContentBlock(type="text", text="hello")], "s"))
++        await asyncio.sleep(0)
++    await agent._project({
++        "session_id": "s", "type": "message.complete", "admission_id": "current",
++        "payload": {"outcome": "failed", "failure_reason": "codex_turn_timeout"},
++    })
++    if task is not None:
++        response = await asyncio.wait_for(task, 2)
++        assert response.field_meta == {"app.riptide.turnFailure": "timeout"}
++        agent._conn.session_update.assert_not_awaited()
++    else:
++        agent._conn.session_update.assert_awaited_once()
++        assert agent._conn.session_update.await_args.kwargs["update"].field_meta == {
++            "app.riptide.turnFailure": "timeout",
++        }
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("redirect", [
++    {"status": "rejected", "delivered": False},
++    {"status": "rejected"},
++    {"status": "redirected"},
++])
++async def test_only_confirmed_undelivered_redirect_allows_resubmit(redirect):
++    import acp
++
++    agent = agent_with_admission()
++    agent._admissions["s"] = "current"
++    agent._gateway.rpc.side_effect = [
++        {"status": "started", "execution_generation": 1},
++        redirect,
++    ]
++    if redirect == {"status": "rejected"}:
++        with pytest.raises(acp.RequestError):
++            await agent.ext_method("riptide/session/steer", {"sessionId": "s", "text": "follow-up"})
++    else:
++        result = await agent.ext_method("riptide/session/steer", {"sessionId": "s", "text": "follow-up"})
++        assert result == ({"status": "idle", "delivered": False} if redirect["status"] == "rejected"
++                          else {"status": "steered"})
++    assert agent._gateway.rpc.await_count == 2
++
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("target", [{}, {"admissionId": "expired"}])
++async def test_expired_steer_target_is_confirmed_undelivered_without_contacting_owner(target):
++    agent = agent_with_admission()
++    result = await agent.ext_method("riptide/session/steer", {"sessionId": "s", "text": "follow-up", **target})
++    assert result == {"status": "idle", "delivered": False}
++    agent._gateway.rpc.assert_not_awaited()
+diff --git a/tests/acp_adapter/test_riptide_assistant_progress.py b/tests/acp_adapter/test_riptide_assistant_progress.py
+new file mode 100644
+index 0000000000..1c1c862a09
+--- /dev/null
++++ b/tests/acp_adapter/test_riptide_assistant_progress.py
+@@ -0,0 +1,82 @@
++"""Codex message identity and phase survive the gateway's ACP projection."""
++
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from acp_adapter.gateway_server import GatewayACPAgent
++from agent.codex_runtime import codex_stream_item_id, make_codex_app_server_event_bridge
++from agent.transports.codex_event_projector import ASSISTANT_PROGRESS, CodexEventProjector
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stream_progress,tool_before_completion", [(False, False), (True, False), (True, True)])
++async def test_progress_and_identical_final_use_distinct_messages(stream_progress, tool_before_completion):
++    text = "I checked the saved settings."
++    frames = []
++
++    def frame(kind, **payload):
++        frames.append({"type": kind, "session_id": "chat", "admission_id": "turn", "payload": payload})
++
++    codex = SimpleNamespace(
++        _fire_stream_delta=lambda value: frame("message.delta", text=value, codex_item_id=codex_stream_item_id.get()),
++        _visible_commentary=lambda value: value,
++        _interim_content_fully_streamed=lambda _: stream_progress,
++        codex_commentary_callback=lambda item, value, streamed, _enabled: frame(
++            "message.interim", text=value, already_streamed=streamed, codex_item_id=item),
++    )
++    bridge = make_codex_app_server_event_bridge(codex)
++    projector = CodexEventProjector()
++    if stream_progress:
++        bridge({"method": "item/agentMessage/delta", "params": {"itemId": "progress", "delta": text}})
++    if tool_before_completion:
++        frame("tool.start", tool_call_id="tool", tool_name="test tool")
++    commentary = {"method": "item/completed", "params": {"item": {
++        "type": "agentMessage", "id": "progress", "phase": "commentary", "text": text}}}
++    bridge(commentary)
++    progress_result = projector.project(commentary)
++    assert progress_result.final_text is None
++    assert progress_result.messages[0]["display_metadata"] == {ASSISTANT_PROGRESS: True}
++    frame("message.complete", text=text, outcome="completed")
++
++    acp = GatewayACPAgent()
++    acp._conn = AsyncMock()
++    acp._observe_client_message(SimpleNamespace(direction="incoming", message={"method": "initialize", "params": {
++        "clientInfo": {"name": "riptide"}, "clientCapabilities": {"_meta": {ASSISTANT_PROGRESS: True}}
++    }}))
++    for event in frames:
++        await acp._project(event)
++    updates = [call.kwargs["update"] for call in acp._conn.session_update.await_args_list
++               if call.kwargs["update"].session_update == "agent_message_chunk"]
++    assert len(updates) == (3 if stream_progress else 2)
++    progress, final = updates[-2:]
++    assert progress.field_meta == {ASSISTANT_PROGRESS: True}
++    assert final.field_meta is None
++    assert progress.content.text == final.content.text == text
++    assert progress.message_id != final.message_id
++    if stream_progress:
++        assert progress.message_id == updates[0].message_id
++
++
++@pytest.mark.asyncio
++async def test_reopen_keeps_phase_unknown_history_and_final_text():
++    acp = GatewayACPAgent()
++    acp._assistant_progress = True
++    acp._conn = AsyncMock()
++    gateway = AsyncMock()
++    gateway.rpc.return_value = {"messages": [
++        {"row_id": 1, "role": "assistant", "content": "Older saved answer."},
++        {"row_id": 2, "role": "assistant", "content": "Checking settings.",
++         "display_metadata": {ASSISTANT_PROGRESS: True}},
++        {"row_id": 3, "role": "assistant", "content": "Settings checked."},
++    ]}
++    acp._client = AsyncMock(return_value=gateway)
++    acp._attach_info = AsyncMock(return_value={"cwd": "/tmp"})
++    acp._adopt = AsyncMock()
++    acp._notify_unknown = AsyncMock()
++    acp._request_live_reasoning = AsyncMock()
++    acp._session_fields = AsyncMock()
++    await acp._resume("/tmp", "chat", None)
++    updates = [call.kwargs["update"].content.text for call in acp._conn.session_update.await_args_list]
++    assert updates == ["Older saved answer.", "Settings checked."]
+diff --git a/tests/acp_adapter/test_riptide_codex_image_generation.py b/tests/acp_adapter/test_riptide_codex_image_generation.py
+new file mode 100644
+index 0000000000..21a8a9005b
+--- /dev/null
++++ b/tests/acp_adapter/test_riptide_codex_image_generation.py
+@@ -0,0 +1,52 @@
++"""Riptide's stored Codex image events replay as concise status messages."""
++
++import hashlib
++import json
++
++from acp_adapter.gateway_server import _history_checkpoint
++from acp_adapter.server import _history_replay_updates
++
++NOTICE = "Image generated on the agent host."
++IMAGE = {
++    "type": "imageGeneration", "id": "exec-image", "status": "completed",
++    "revisedPrompt": "A simple avatar", "result": "iVBORw0KGgo" * 500,
++    "savedPath": "/fixture/avatar.png",
++}
++TRUNCATED = "[codex imageGeneration] " + json.dumps(IMAGE)[:1500]
++FAILED = "[codex imageGeneration] " + json.dumps({
++    **IMAGE, "status": "failed", "result": None, "failure": "Fixture detail",
++})
++
++
++def test_replay_converts_complete_and_truncated_records_but_keeps_surrounding_text():
++    quoted = f"The log included: {TRUNCATED}"
++    malformed = '[codex imageGeneration] {"type": "imageGeneration", "id": "clip"'
++    unrelated = '[codex imageGeneration] {"type": "agentMessage", "id": "fixture", "status": "completed"}'
++    rows = [{"role": "user", "content": "Generate a minimal avatar."}] + [
++        {"role": "assistant", "content": text}
++        for text in (TRUNCATED, FAILED, "That is the preview.", quoted, malformed, unrelated)
++    ] + [{"role": "user", "content": TRUNCATED}]
++    updates = list(_history_replay_updates(rows))
++    assert [update.content.text for update in updates] == [
++        "Generate a minimal avatar.", NOTICE, "Image generation failed.",
++        "That is the preview.", quoted, malformed, unrelated, TRUNCATED,
++    ]
++    assert rows[1]["content"] == TRUNCATED
++
++
++def unpatched_checkpoint(rows):
++    body = "".join(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n" for row in rows)
++    return {"rows": len(rows), "digest": hashlib.sha256(body.encode()).hexdigest()}
++
++
++def test_fast_resume_refreshes_only_a_prefix_caching_a_raw_image_record():
++    ordinary = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello."}]
++    history = ordinary + [
++        {"role": "user", "content": "Generate an avatar."},
++        {"role": "assistant", "content": TRUNCATED},
++    ]
++    current, reused = _history_checkpoint(history, unpatched_checkpoint(history))
++    assert not reused
++    assert _history_checkpoint(history, current) == (current, True)
++    assert _history_checkpoint(history, unpatched_checkpoint(ordinary)) == (current, True)
++    assert _history_checkpoint(ordinary, unpatched_checkpoint(ordinary))[1]
+diff --git a/tests/acp_adapter/test_riptide_codex_image_view.py b/tests/acp_adapter/test_riptide_codex_image_view.py
+new file mode 100644
+index 0000000000..6db7574dbf
+--- /dev/null
++++ b/tests/acp_adapter/test_riptide_codex_image_view.py
+@@ -0,0 +1,42 @@
++"""Screenshot activity stays out of the assistant conversation."""
++
++import json
++
++from acp_adapter.server import _history_replay_updates
++from agent.transports.codex_event_projector import CodexEventProjector
++
++
++IMAGE_VIEW = {"type": "imageView", "id": "exec-fixture",
++              "path": "/fixture/browser-screenshot.png", "startedAtMs": 1, "completedAtMs": 1}
++
++
++def test_screenshot_item_does_not_materialize_as_an_assistant_message():
++    projector = CodexEventProjector()
++    method = "item/completed"
++    screenshot = projector.project({"method": method, "params": {"item": IMAGE_VIEW}})
++    assert screenshot.messages == []
++    assert screenshot.final_text is None
++    final = projector.project({"method": method, "params": {"item": {
++        "type": "agentMessage", "id": "reply", "phase": "final_answer", "text": "Browser checked.",
++    }}})
++    assert final.messages == [{"role": "assistant", "content": "Browser checked."}]
++    assert final.final_text == "Browser checked."
++
++
++def test_replay_omits_only_legacy_image_view_records():
++    legacy = "[codex imageView] " + json.dumps(IMAGE_VIEW)
++    quoted = "Here is the record: " + legacy
++    incomplete = "[codex imageView] This is a regular note."
++    other_item = '[codex imageView] {"type": "agentMessage", "id": "text", "path": "source"}'
++    updates = list(_history_replay_updates([
++        {"role": "user", "content": "Check the example page."},
++        {"role": "assistant", "content": legacy},
++        {"role": "assistant", "content": "Browser checked."},
++        {"role": "assistant", "content": incomplete},
++        {"role": "assistant", "content": other_item},
++        {"role": "assistant", "content": quoted},
++        {"role": "user", "content": legacy},
++    ]))
++    assert [update.content.text for update in updates] == [
++        "Check the example page.", "Browser checked.", incomplete, other_item, quoted, legacy,
++    ]
+diff --git a/tests/acp_adapter/test_riptide_fast_resume.py b/tests/acp_adapter/test_riptide_fast_resume.py
+new file mode 100644
+index 0000000000..a4c810744e
+--- /dev/null
++++ b/tests/acp_adapter/test_riptide_fast_resume.py
+@@ -0,0 +1,79 @@
++"""Riptide cached-history negotiation over the real ACP projection."""
++import asyncio
++
++import pytest
++
++from acp_adapter.gateway_server import _history_checkpoint
++from tests.acp_adapter.test_gateway_sessions import editor, viewer
++
++
++def test_history_checkpoints_only_append_at_a_turn_boundary():
++    history = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "reply"}]
++    checkpoint, reused = _history_checkpoint(history, {})
++    assert not reused
++    assert _history_checkpoint(history, checkpoint) == (checkpoint, True)
++    assert _history_checkpoint(history + [{"role": "user", "content": "next"}], checkpoint)[1]
++    assert not _history_checkpoint(history + [{"role": "assistant", "content": "continued"}], checkpoint)[1]
++    assert not _history_checkpoint([{**history[0], "content": "edited"}, history[1]], checkpoint)[1]
++
++
++@pytest.mark.asyncio
++async def test_fast_resume_fetches_recent_rows_and_replays_only_new_turns(daemon, tmp_path, model_peer):
++    cwd = str(tmp_path)
++    async with viewer(daemon) as ws:
++        sid = (await ws.rpc("session.create", request_id="riptide-fast", source="cli", cwd=cwd))["session_id"]
++    params = {"sessionId": sid, "cwd": cwd, "mcpServers": []}
++
++    async def send(acp, text):
++        result = await acp.rpc("session/prompt", sessionId=sid, prompt=[{"type": "text", "text": text}])
++        assert result.get("result", {}).get("stopReason") == "end_turn", result
++
++    def history(acp, start=0):
++        return [f["params"]["update"].get("content", {}).get("text") for f in acp.frames[start:]
++                if f.get("method") == "_riptide/session/history"]
++
++    async with editor(daemon, tmp_path) as acp:
++        init = await acp.rpc("initialize", protocolVersion=1, clientCapabilities={
++            "_meta": {"app.riptide.assistantProgress": True},
++        })
++        assert "app.riptide.fastResume" not in init["result"]["agentCapabilities"].get("_meta", {})
++        unsupported = await acp.rpc("_riptide/session/recent", sessionId=sid, cwd=cwd)
++        assert unsupported["error"]["code"] == -32601
++        assert "result" in await acp.rpc("session/load", **params)
++
++    capabilities = {"_meta": {"app.riptide.fastResume": True}}
++    async with editor(daemon, tmp_path) as acp:
++        init = await acp.rpc("initialize", protocolVersion=1, clientCapabilities=capabilities)
++        assert init["result"]["agentCapabilities"]["_meta"]["app.riptide.fastResume"] == 1
++        assert "result" in await acp.rpc("session/load", **params)
++        await send(acp, "WS_SHARED history before disconnect")
++        first = await acp.rpc("_riptide/session/resume", **params)
++        assert first["result"]["reuseHistory"] is False
++        checkpoint = first["result"]["checkpoint"]
++        assert "WS_SHARED history before disconnect" in history(acp)
++        await send(acp, "WS_SHARED history after disconnect")
++
++    async with editor(daemon, tmp_path) as acp:
++        await acp.rpc("initialize", protocolVersion=1, clientCapabilities=capabilities)
++        wrong = await acp.rpc("_riptide/session/recent", sessionId=sid, cwd=str(tmp_path / "different"))
++        assert wrong["error"]["code"] == -32602
++        start = len(acp.frames)
++        recent, resumed = await asyncio.gather(
++            acp.rpc("_riptide/session/recent", sessionId=sid, cwd=cwd),
++            acp.rpc("_riptide/session/resume", **params, checkpoint=checkpoint),
++        )
++        assert any(u["content"]["text"] == "WS_SHARED history after disconnect"
++                   for u in recent["result"]["updates"])
++        assert resumed["result"]["reuseHistory"] is True, resumed
++        assert "WS_SHARED history after disconnect" in history(acp, start)
++        assert "WS_SHARED history before disconnect" not in history(acp, start)
++
++        start = len(acp.frames)
++        same = await acp.rpc("_riptide/session/resume", **params, checkpoint=resumed["result"]["checkpoint"])
++        assert same["result"]["reuseHistory"] is True
++        assert history(acp, start) == []
++        stale = {**checkpoint, "digest": "0" * 64}
++        start = len(acp.frames)
++        result = await acp.rpc("_riptide/session/resume", **params, checkpoint=stale)
++        assert result["result"]["reuseHistory"] is False
++        assert "WS_SHARED history before disconnect" in history(acp, start)
+diff --git a/tests/acp_adapter/test_riptide_progress_resume.py b/tests/acp_adapter/test_riptide_progress_resume.py
+new file mode 100644
+index 0000000000..91c0eecaee
+--- /dev/null
++++ b/tests/acp_adapter/test_riptide_progress_resume.py
+@@ -0,0 +1,67 @@
++from unittest.mock import AsyncMock
++
++import pytest
++
++from acp_adapter.gateway_server import GatewayACPAgent
++from agent.transports.codex_event_projector import ASSISTANT_PROGRESS
++from gateway.session_events import SessionEvents
++from tests.acp_adapter.test_gateway_sessions import viewer
++from tui_gateway.contracts.canonical_sessions import CanonicalSnapshot
++
++
++@pytest.mark.asyncio
++async def test_resume_snapshot_matches_the_canonical_wire_contract(daemon, tmp_path):
++    async with viewer(daemon) as client:
++        session = await client.rpc("session.create", request_id="riptide-progress", cwd=str(tmp_path))
++        response = await client.rpc("session.resume", session_id=session["session_id"])
++    snapshot = CanonicalSnapshot.model_validate(response)
++    assert snapshot.context_compaction is None
++    assert snapshot.assistant_progress is None
++
++
++def test_only_latest_visible_progress_is_kept_for_the_active_generation():
++    events = SessionEvents()
++    with events.lock:
++        events.note_progress(1, "message.interim", {"codex_item_id": "first", "text": "Starting"})
++        events.note_progress(1, "message.interim", {"codex_item_id": "latest", "text": "Checking"})
++        events.note_progress(1, "message.interim", {"codex_item_id": "hidden", "text": ""})
++        events.note_progress(1, "message.interim", {"text": "An unclassified reply"})
++    assert events.assistant_progress_for(1) == {"id": "latest", "text": "Checking"}
++    assert events.assistant_progress_for(None) is None
++    assert events.assistant_progress_for(2) is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("opt_in,still_active,newer,restored", [
++    (True, True, False, True),
++    (False, True, False, False),
++    (True, False, False, False),
++    (True, True, True, False),
++])
++async def test_resume_only_projects_current_opted_in_progress(opt_in, still_active, newer, restored):
++    adapter = GatewayACPAgent()
++    adapter._riptide_client = True
++    adapter._assistant_progress = opt_in
++    adapter._conn = AsyncMock()
++    snapshot = {
++        "pending": [{"admission_id": "turn", "status": "started", "execution_generation": 4}],
++        "execution_generation": 4,
++        "assistant_progress": {"id": "progress", "text": "Checking the current changes."},
++    }
++    await adapter._adopt("session", snapshot)
++    if not still_active:
++        await adapter._finish_riptide_turn("session", "turn")
++    if newer:
++        await adapter._project({
++            "type": "message.interim", "session_id": "session", "admission_id": "turn",
++            "payload": {"codex_item_id": "newer", "text": "The checks passed."},
++        })
++    adapter._conn.reset_mock()
++    await adapter._restore_assistant_progress("session", "session", snapshot)
++    if restored:
++        adapter._conn.session_update.assert_awaited_once()
++        update = adapter._conn.session_update.await_args.kwargs["update"]
++        assert update.content.text == "Checking the current changes."
++        assert update.field_meta == {ASSISTANT_PROGRESS: True}
++    else:
++        adapter._conn.session_update.assert_not_called()
+diff --git a/tests/acp_adapter/test_riptide_service_tier_restart.py b/tests/acp_adapter/test_riptide_service_tier_restart.py
+new file mode 100644
+index 0000000000..7cd6bba292
+--- /dev/null
++++ b/tests/acp_adapter/test_riptide_service_tier_restart.py
+@@ -0,0 +1,62 @@
++"""ACP speed choices survive a gateway restart without changing the profile default."""
++import json
++from pathlib import Path
++
++import pytest
++
++from tests.acp_adapter.test_gateway_service_tier import _tier
++from tests.acp_adapter.test_gateway_sessions import editor, viewer
++from tests.gateway.fixtures.local_recovery_probe import child_env, daemon
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(('default', 'selected'), [('normal', 'fast'), ('fast', 'normal')])
++async def test_chat_speed_survives_gateway_restart(tmp_path, model_peer, default, selected):
++    root = Path(__file__).resolve().parents[2]
++    home, user = tmp_path / 'state', tmp_path / 'user'
++    home.mkdir(mode=0o700)
++    user.mkdir()
++    model_url = f'http://127.0.0.1:{model_peer.server_port}/v1'
++    config = {
++        'gateway': {'multiplex_profiles': False},
++        'agent': {'service_tier': default},
++        'model': {'provider': 'openai', 'default': 'gpt-6.1-sol', 'base_url': 'https://api.openai.com/v1'},
++        'model_catalog': {'enabled': False},
++        'models_dev': {'url': model_url.removesuffix('/v1') + '/models-dev-offline'},
++    }
++    config_path = home / 'config.yaml'
++    config_path.write_text(json.dumps(config))
++    original_config = config_path.read_bytes()
++    env = child_env()
++    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
++               PYTHONPATH=str(root), PYTHONUNBUFFERED='1', OPENAI_API_KEY='loopback-only')
++
++    async def open_editor(acp):
++        assert 'result' in await acp.rpc('initialize', protocolVersion=1, clientCapabilities={})
++
++    async def open_chat(acp, method, **params):
++        return (await acp.rpc(method, cwd=str(tmp_path), mcpServers=[], **params))['result']
++
++    with daemon(root, home, env, barrier=False) as (first, descriptor):
++        async with editor((home, descriptor, env, root), tmp_path) as acp:
++            await open_editor(acp)
++            chat = await open_chat(acp, 'session/new')
++            sibling = await open_chat(acp, 'session/new')
++            assert _tier(chat)['currentValue'] == default
++            assert _tier(sibling)['currentValue'] == default
++            changed = await acp.rpc('session/set_config_option', sessionId=chat['sessionId'],
++                                    configId='service_tier', value=selected)
++            assert _tier(changed['result'])['currentValue'] == selected
++
++    with daemon(root, home, env, barrier=False) as (second, descriptor):
++        assert second.pid != first.pid
++        connection = home, descriptor, env, root
++        async with editor(connection, tmp_path) as acp, viewer(connection) as ws:
++            await open_editor(acp)
++            for row, expected in ((chat, selected), (sibling, default)):
++                sid = row['sessionId']
++                restored = await open_chat(acp, 'session/load', sessionId=sid)
++                assert _tier(restored)['currentValue'] == expected
++                assert (await ws.rpc('config.get', session_id=sid, key='service_tier'))['value'] == expected
++    assert config_path.read_bytes() == original_config
++    assert not model_peer.requests
+diff --git a/tests/agent/transports/test_codex_app_server_session.py b/tests/agent/transports/test_codex_app_server_session.py
+index 8d14802701..cd8d468de6 100644
+--- a/tests/agent/transports/test_codex_app_server_session.py
++++ b/tests/agent/transports/test_codex_app_server_session.py
+@@ -274,6 +274,44 @@ class TestLifecycle:
+ # ---- turn loop ----
+ 
+ class TestRunTurn:
++    @pytest.mark.parametrize(
++        "item_type, kind, status, final, expected",
++        [
++            ("imageGeneration", None, "completed", "", "Image generated on the agent host."),
++            ("extension", "image_gen.generation", "completed", "", "Image generated on the agent host."),
++            ("imageGeneration", None, "completed", "Here's the result.", "Here's the result."),
++            ("imageGeneration", None, "failed", "", "Image generation failed."),
++        ],
++    )
++    def test_generated_image_uses_a_text_receipt_only_when_the_final_reply_is_empty(
++        self, item_type, kind, status, final, expected,
++    ):
++        client = FakeClient()
++        item = {"type": item_type, "id": "exec-image", "status": status, "result": "iVBORw0KGgo" * 500}
++        if kind:
++            item["kind"] = kind
++        client.queue_notification("item/completed", threadId="t", turnId="tu1", item=item)
++        client.queue_notification(
++            "item/completed", threadId="t", turnId="tu1",
++            item={"type": "agentMessage", "id": "final", "phase": "final_answer", "text": final},
++        )
++        client.queue_notification("turn/completed", threadId="t", turn={"id": "tu1", "status": "completed"})
++        outcome = make_session(client).run_turn("Generate an image")
++        assert outcome.error is None
++        assert outcome.final_text == expected
++        assert [msg["content"] for msg in outcome.projected_messages if msg.get("content")] == [expected]
++
++    def test_completed_image_event_does_not_replace_an_interrupted_turn(self):
++        client = FakeClient()
++        client.queue_notification(
++            "item/completed", threadId="t", turnId="tu1",
++            item={"type": "imageGeneration", "id": "exec-image", "status": "completed"},
++        )
++        client.queue_notification("turn/completed", threadId="t", turn={"id": "tu1", "status": "interrupted"})
++        outcome = make_session(client).run_turn("Generate an image")
++        assert outcome.final_text == ""
++        assert not outcome.projected_messages
++
+     def test_simple_text_turn_returns_final_message(self):
+         client = FakeClient()
+         client.queue_notification("turn/started", threadId="t", turn={"id": "tu1"})
+@@ -1228,3 +1266,39 @@ def test_only_current_turn_progress_reaches_hermes_activity_clock():
+     assert result.error is None and not result.interrupted
+     assert agent._turn_liveness_activity_generation == generation + 1
+     assert agent._last_activity_desc == "codex app-server: item/agentMessage/delta"
++
++
++@pytest.mark.parametrize("progress_thread,hard_limit,expected_stop", [
++    ("thread-fake-001", 3600.0, 1000.0),
++    ("unrelated-thread", 3600.0, 600.0),
++    ("thread-fake-001", 900.0, 900.0),
++])
++def test_codex_turn_time_budget_tracks_scoped_progress(monkeypatch, progress_thread, hard_limit, expected_stop):
++    client = FakeClient()
++    session = make_session(client)
++    now = 0.0
++    scheduled = iter([
++        (400.0, {"method": "item/started", "params": {"threadId": progress_thread}}),
++        (700.0, {"method": "item/completed", "params": {"threadId": progress_thread}}),
++        (1000.0, {"method": "turn/completed", "params": {"turn": {"id": "turn-fake-001"}}}),
++    ])
++    event_at, note = next(scheduled)
++
++    def take_notification(timeout):
++        nonlocal now, event_at, note
++        now = min(now + timeout, event_at)
++        if now < event_at:
++            return None
++        ready = note
++        event_at, note = next(scheduled, (float("inf"), None))
++        return ready
++
++    monkeypatch.setattr(session_mod, "time", SimpleNamespace(monotonic=lambda: now))
++    monkeypatch.setattr(client, "take_notification", take_notification)
++    result = session.run_turn("Review a project", max_turn_duration=hard_limit)
++    assert now == expected_stop
++    assert result.timed_out == (expected_stop < 1000)
++    assert result.should_retire == result.timed_out
++    assert sum(method == "turn/interrupt" for method, _ in client.requests) == int(result.timed_out)
++    if expected_stop == hard_limit:
++        assert "maximum duration" in result.error
+diff --git a/tools/computer_use/tool.py b/tools/computer_use/tool.py
+index bcc8660d6c..a67bc336f9 100644
+--- a/tools/computer_use/tool.py
++++ b/tools/computer_use/tool.py
+@@ -871,6 +871,9 @@ def _should_route_through_aux_vision() -> bool:
+     config read is the signature-cached ``load_config_readonly``), so ``/model``, a profile switch or an
+     ``image_input_mode`` edit applies to the next screenshot instead of a stale verdict."""
+     stage = "import"
++    # The Riptide MCP subprocess sends screenshots directly to the current Codex turn.
++    if os.environ.get("RIPTIDE_CODEX_COMPUTER_USE") == "1":
++        return False
+     try:
+         from agent.auxiliary_client import _read_main_model, _read_main_provider
+         from hermes_cli.config import load_config_readonly
+diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
+index 487a667c0c..80aba08ee1 100644
+--- a/tui_gateway/contracts/canonical_sessions.py
++++ b/tui_gateway/contracts/canonical_sessions.py
+@@ -150,6 +150,19 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
+     config_warning: str | None = None
+ 
+ 
++class CanonicalContextCompaction(Result):
++    type: Literal['contextCompaction']
++    id: str
++    running: bool
++    startedAtMs: int | None = None
++    completedAtMs: int | None = None
++
++
++class CanonicalAssistantProgress(Result):
++    id: str
++    text: str
++
++
+ class CanonicalSnapshot(Result):
+     session_id: str
+     stored_session_id: str
+@@ -172,6 +185,9 @@ class CanonicalSnapshot(Result):
+     queue_held: bool | None = None
+     prompts: list[CanonicalPendingPrompt]
+     info: CanonicalSnapshotInfo
++    # Ephemeral state from the current execution, available to a reconnecting viewer.
++    context_compaction: CanonicalContextCompaction | None = None
++    assistant_progress: CanonicalAssistantProgress | None = None
+     # The open ``manage_connections`` card, so a resume restores it while the tool waits.
+     pending_connection: ConnectionRequestPayload | None = None
+     # The session's todo snapshot (its transcript's newest todo result); null when it has none.

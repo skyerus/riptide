@@ -1,7 +1,11 @@
 diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index ad3c2abf8a..790c3cc0d2 100644
 --- a/acp_adapter/gateway_server.py
 +++ b/acp_adapter/gateway_server.py
-@@ -361,4 +361,4 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -358,7 +358,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                 self._permission(session_id, pending)
+             await self._notify_unknown(session_id)
+ 
 -    async def _adopt(self, session_id, snapshot, resumes=None, client=None):
 +    async def _adopt(self, session_id, snapshot, resumes=None, client=None, *, force_turn_publish=False):
          """Install a fresh ``session.resume`` snapshot as a session's projection: every install (create, load,
@@ -16,7 +20,10 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
              if active and snapshot.get("context_compaction"):
                  await self._publish_context_compaction(self._editor_id(session_id), snapshot["context_compaction"])
          await self._project_mode(session_id, self._editor_id(session_id), snapshot.get("info") or {}, client=client)
-@@ -407,15 +407,15 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -404,13 +404,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                     earliest = ts
+         return earliest
+ 
 -    async def _publish_riptide_turn(self, session_id, admission, started_at=None):
 +    async def _publish_riptide_turn(self, session_id, admission, started_at=None, *, force=False):
          if not self._riptide_client or self._conn is None:
@@ -29,11 +36,6 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
              from acp.schema import SessionInfoUpdate
              meta = {"app.riptide.turnWorking": bool(admission)}
              if admission:
-                 meta["app.riptide.steerAdmissionId"] = admission
-                 if type(started_at) in (int, float) and 0 < started_at < 253402300800:
-                     meta["app.riptide.turnStartedAt"] = started_at
-             await self._conn.session_update(session_id=self._editor_id(session_id), update=SessionInfoUpdate(
-                 session_update="session_info_update", field_meta=meta))
 @@ -596,7 +596,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
              # capability, idle only), as the workspace move above, instead of refusing the thread.
              await self._rebind_editor_mcp(client, session_id, resume_params['editor'])
@@ -44,9 +46,10 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
              self._editor_mcp[session_id] = resume_params['editor']
          from acp_adapter.server import _history_replay_updates
 diff --git a/acp_adapter/gateway_session_meta.py b/acp_adapter/gateway_session_meta.py
+index 809568d558..4955bc3b63 100644
 --- a/acp_adapter/gateway_session_meta.py
 +++ b/acp_adapter/gateway_session_meta.py
-@@ -149,7 +149,7 @@ async def session_config_options(gateway, session_id: str, models, info: dict, m
+@@ -149,7 +149,7 @@ async def session_config_options(client, session_id, models, info, mode_id):
      return options
  
  
@@ -56,9 +59,10 @@ diff --git a/acp_adapter/gateway_session_meta.py b/acp_adapter/gateway_session_m
  _MODEL_STATE_CACHE: dict[tuple[str, str], tuple[float, SessionModelState | None]] = {}
  
 diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
+index 80aba08ee1..0682b8e08f 100644
 --- a/tui_gateway/contracts/canonical_sessions.py
 +++ b/tui_gateway/contracts/canonical_sessions.py
-@@ -176,6 +176,7 @@ class CanonicalSnapshot(BaseModel):
+@@ -188,6 +188,7 @@ class CanonicalSnapshot(Result):
      # Ephemeral state from the current execution, available to a reconnecting viewer.
      context_compaction: CanonicalContextCompaction | None = None
      assistant_progress: CanonicalAssistantProgress | None = None
