@@ -83,6 +83,7 @@ struct WorkspaceConnectionHeader: View {
     let title: String
     var subtitle: String? = nil
     let status: HeaderConnectionStatus
+    var centered: Bool = false
     var onTapStatus: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -93,7 +94,7 @@ struct WorkspaceConnectionHeader: View {
     }
 
     var body: some View {
-        ZStack(alignment: .leading) {
+        ZStack(alignment: centered ? .center : .leading) {
             if showingStatus && isDegraded {
                 statusPill
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
@@ -128,21 +129,17 @@ struct WorkspaceConnectionHeader: View {
     }
 
     private var brandHeader: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 9) {
-                RiptideBrandMark(size: 16, color: ChatTheme.sidebarAccent)
-                Text(title)
-                    .font(.title3.weight(.medium))
-                    .tracking(-0.3)
-                    .foregroundStyle(ChatTheme.ink)
-                    .lineLimit(1)
-            }
+        VStack(alignment: centered ? .center : .leading, spacing: 1) {
+            Text(title)
+                .font(.headline.weight(.semibold))
+                .tracking(-0.2)
+                .foregroundStyle(ChatTheme.ink)
+                .lineLimit(1)
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(ChatTheme.muted)
                     .lineLimit(1)
-                    .padding(.leading, 25)
             }
         }
         .accessibilityElement(children: .ignore)

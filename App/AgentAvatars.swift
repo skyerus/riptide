@@ -308,22 +308,22 @@ struct AgentEtherealOrb: View {
     }
 
     private func orbContent(t: Double, animate: Bool) -> some View {
-        let breathe = animate ? (1.0 + 0.055 * sin(t * 1.45 + phase)) : 1.0
-        let auraRadius = diameter * 0.98
+        let breathe = animate ? (1.0 + 0.04 * sin(t * 1.45 + phase)) : 1.0
+        let auraRadius = diameter * 0.72
 
         return ZStack {
-            // 1. Soft optical backlight glow — shown ONLY when a response or approval is waiting
+            // Subtle rim backlight — whisper-quiet, only when a response or approval is waiting
             if let glowColor {
                 Circle()
                     .fill(
                         RadialGradient(
                             stops: [
-                                .init(color: glowColor.opacity(0.46), location: 0.14),
-                                .init(color: glowColor.opacity(0.18), location: 0.54),
+                                .init(color: glowColor.opacity(0.22), location: 0.38),
+                                .init(color: glowColor.opacity(0.06), location: 0.74),
                                 .init(color: glowColor.opacity(0.0), location: 1.0),
                             ],
                             center: .center,
-                            startRadius: diameter * 0.12,
+                            startRadius: diameter * 0.28,
                             endRadius: auraRadius
                         )
                     )
@@ -332,30 +332,14 @@ struct AgentEtherealOrb: View {
                     .allowsHitTesting(false)
             }
 
-            // 2. Core: assigned portrait OR calm mineral obsidian monogram circle
+            // Core: assigned portrait OR calm mineral obsidian monogram circle
             if let photo {
                 Image(uiImage: photo)
                     .resizable()
                     .scaledToFill()
                     .frame(width: diameter, height: diameter)
-                    .overlay {
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    stops: [
-                                        .init(color: Color.white.opacity(0.18), location: 0.0),
-                                        .init(color: Color.clear, location: 0.45),
-                                        .init(color: Color.black.opacity(0.28), location: 1.0),
-                                    ],
-                                    center: UnitPoint(x: 0.30, y: 0.24),
-                                    startRadius: 1,
-                                    endRadius: diameter * 0.68
-                                )
-                            )
-                    }
                     .clipShape(Circle())
-                    .opacity(isOffline ? 0.55 : 1.0)
-                    .shadow(color: Color.black.opacity(0.5), radius: 8, y: 3)
+                    .opacity(isOffline ? 0.45 : 1.0)
             } else {
                 ZStack {
                     LinearGradient(
@@ -363,24 +347,13 @@ struct AgentEtherealOrb: View {
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
-                    if let glowColor {
-                        RadialGradient(
-                            stops: [
-                                .init(color: glowColor.opacity(0.22), location: 0.0),
-                                .init(color: Color.clear, location: 0.85),
-                            ],
-                            center: UnitPoint(x: 0.32, y: 0.28),
-                            startRadius: 0,
-                            endRadius: diameter * 0.65
-                        )
-                    }
                     Text(initials)
-                        .font(.system(size: diameter * 0.32, weight: .medium))
-                        .tracking(0.3)
+                        .font(.system(size: diameter * 0.33, weight: .medium))
+                        .tracking(0.2)
                         .foregroundStyle(
                             glowColor != nil
                                 ? ChatTheme.ink
-                                : palette.ink.opacity(isOffline ? 0.45 : 0.9)
+                                : palette.ink.opacity(isOffline ? 0.4 : 0.92)
                         )
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
@@ -391,14 +364,15 @@ struct AgentEtherealOrb: View {
                 .overlay {
                     Circle()
                         .strokeBorder(
-                            (glowColor ?? Color.white).opacity(glowColor != nil ? 0.24 : 0.08),
-                            lineWidth: 0.5
+                            (glowColor ?? Color.white).opacity(glowColor != nil ? 0.22 : 0.08),
+                            lineWidth: glowColor != nil ? 0.75 : 0.5
                         )
                         .allowsHitTesting(false)
                 }
+                .opacity(isOffline ? 0.45 : 1.0)
             }
         }
-        .frame(width: diameter + 6, height: diameter + 6)
+        .frame(width: diameter + 4, height: diameter + 4)
     }
 }
 

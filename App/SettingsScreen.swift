@@ -104,7 +104,7 @@ struct SettingsScreen: View {
                     HStack(spacing: 13) {
                         Image(systemName: "lock.shield")
                             .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(ChatTheme.sidebarAccent)
+                            .foregroundStyle(ChatTheme.ink.opacity(0.86))
                             .frame(width: 22, height: 22)
                         Text("Agent Signet")
                             .foregroundStyle(ChatTheme.ink)

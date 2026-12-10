@@ -194,9 +194,14 @@ struct ChatScreen: View {
     private var floatingStatus: FloatingTurnStatus? {
         let chat = chatState
         if chat.working {
-            return .working(label: activeToolTitle ?? "Working", startedAt: chat.turnStartedAt)
+            // Avoid duplicating the live tool status when the inline tool card is already visible.
+            let showsInlineWorkLog = !hasVisiblePairingRequest && !chat.transcript.activeToolCalls.isEmpty
+            if !showsInlineWorkLog || !viewport.follow.following {
+                return .working(label: activeToolTitle ?? "Working", startedAt: chat.turnStartedAt)
+            }
+            return nil
         }
-        // Match T3 Code: transient connecting/reconnecting/syncing states stay in the header
+        // Transient connecting/reconnecting/syncing states stay in the header
         // subtitle so the composer area never jumps. Only genuine offline failures float here.
         if !chat.loaded, case .offline(let message) = model.connectionPhase {
             let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -390,7 +395,7 @@ struct ChatScreen: View {
                     WorkspaceSearchButton()
                     Button("Open Threads", systemImage: "tray") { workspace.showSidebar(.inbox) }
                 } label: {
-                    Label("Chat actions", systemImage: "ellipsis.circle")
+                    Label("Chat actions", systemImage: "ellipsis")
                 }
                 .disabled(couldNotOpen)
                 .accessibilityIdentifier("chat-actions")
@@ -970,15 +975,35 @@ struct ChatScreen: View {
         let blocks = built.blocks
         let messageCount = built.messageCount
         let calls = workspace.calls.records(in: chatKey)
+        let agent = workspace.agent(chatKey.workspace) ?? WorkspaceAgent(
+            id: chatKey.workspace,
+            name: agentName,
+            connector: "",
+            symbol: "sparkles"
+        )
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 24) {
                 if chat.loaded && chat.transcript.entries.isEmpty && calls.isEmpty {
-                    Text("Start a conversation")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 24)
-                        .accessibilityIdentifier("empty-chat")
+                    VStack(spacing: 16) {
+                        AgentEtherealOrb(
+                            agent: agent,
+                            diameter: 58,
+                            isWorking: false,
+                            needsAttention: false,
+                            isOffline: false,
+                            isFocused: false,
+                            phase: 0,
+                            animated: false
+                        )
+                        Text("What should \(agentName) work on?")
+                            .font(.subheadline)
+                            .foregroundStyle(ChatTheme.muted)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 140)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("empty-chat")
                 }
                 ForEach(calls.filter { $0.anchor == .acpMessages(0) }) { ChatCallReceipt(record: $0) }
                 ForEach(Array(blocks.enumerated()), id: \.element.id) { blockIndex, block in
@@ -1255,40 +1280,80 @@ struct ChatScreen: View {
 
     private func approvalCard(_ request: PermissionRequest) -> some View {
         let actions = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-            : AnyLayout(HStackLayout(spacing: 8))
-        let shape = RoundedRectangle(cornerRadius: 14)
-        return VStack(alignment: .leading, spacing: 10) {
-            Label("Approval requested", systemImage: "lock.shield.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ChatTheme.attention)
-            Text(request.title).font(.subheadline).foregroundStyle(ChatTheme.ink)
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 10))
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let rejectOption = request.options.first { $0.kind == "reject_once" }
+        let allowOption = request.options.first { $0.kind == "allow_once" }
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(ChatTheme.attention)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text("Permission needed")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChatTheme.muted)
+            }
+
+            Text(request.title)
+                .font(.body)
+                .foregroundStyle(ChatTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+
             actions {
-                ForEach(request.options.filter { ["allow_once", "reject_once"].contains($0.kind) }) { option in
-                    if option.kind == "allow_once" {
-                        Button(option.name) { Task { await model.answer(request, optionID: option.id) } }
-                            .buttonStyle(.borderedProminent)
-                            .tint(ChatTheme.sidebarAccent)
-                            .foregroundStyle(ChatTheme.background)
-                            .accessibilityIdentifier("approval-\(option.kind)")
-                    } else {
-                        Button(option.name) { Task { await model.answer(request, optionID: option.id) } }
-                            .buttonStyle(.bordered)
-                            .tint(ChatTheme.ink)
-                            .accessibilityIdentifier("approval-\(option.kind)")
+                if let rejectOption {
+                    Button {
+                        Task { await model.answer(request, optionID: rejectOption.id) }
+                    } label: {
+                        Text(rejectOption.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ChatTheme.ink)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .background(ChatTheme.raised, in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("approval-\(rejectOption.kind)")
+                } else {
+                    Button {
+                        Task { await model.answer(request, optionID: nil) }
+                    } label: {
+                        Text("Cancel")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ChatTheme.ink)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .background(ChatTheme.raised, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                if !request.options.contains(where: { $0.kind == "reject_once" }) {
-                    Button("Cancel request") { Task { await model.answer(request, optionID: nil) } }
-                        .foregroundStyle(ChatTheme.muted)
+
+                if let allowOption {
+                    Button {
+                        Task { await model.answer(request, optionID: allowOption.id) }
+                    } label: {
+                        Text(allowOption.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ChatTheme.background)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .background(ChatTheme.ink, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("approval-\(allowOption.kind)")
                 }
             }
-            .font(.subheadline.weight(.medium))
+            .padding(.top, 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
+        .padding(18)
         .background(ChatTheme.surface, in: shape)
-        .overlay { shape.strokeBorder(ChatTheme.attention.opacity(0.35), lineWidth: 0.75) }
+        .overlay {
+            shape
+                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
         .disabled(model.selected.stopping)
     }
 

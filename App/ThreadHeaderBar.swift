@@ -20,6 +20,27 @@ struct ThreadHeaderBar: View {
         return trimmed
     }
 
+    private var isMainChatTitle: Bool {
+        title.caseInsensitiveCompare("Main Chat") == .orderedSame
+    }
+
+    private var displayTitle: String {
+        isMainChatTitle ? agentName : title
+    }
+
+    private var secondaryLine: (text: String, showsDot: Bool)? {
+        if let status = trimmedStatusLabel {
+            return (status, true)
+        }
+        if !connectionStatus.isConnected {
+            return (connectionStatus.statusLabel, true)
+        }
+        if !isMainChatTitle && title.caseInsensitiveCompare(agentName) != .orderedSame {
+            return (agentName, false)
+        }
+        return nil
+    }
+
     private var accessibilityDescription: String {
         if let status = trimmedStatusLabel {
             return "\(agentName), \(status)"
@@ -33,42 +54,25 @@ struct ThreadHeaderBar: View {
     }
 
     var body: some View {
-        let content = VStack(alignment: .center, spacing: 1) {
-            Text(title)
-                .font(.subheadline.weight(.medium))
+        let content = VStack(alignment: .center, spacing: 1.5) {
+            Text(displayTitle)
+                .font(.headline.weight(.semibold))
                 .tracking(-0.2)
                 .foregroundStyle(ChatTheme.ink)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
-            HStack(spacing: 5) {
-                ConnectionStatusDot(status: connectionStatus)
-                    .accessibilityHidden(true)
-
-                if let status = trimmedStatusLabel {
-                    Text(status)
+            if let secondary = secondaryLine {
+                HStack(spacing: 5) {
+                    if secondary.showsDot {
+                        ConnectionStatusDot(status: connectionStatus, size: 6)
+                            .accessibilityHidden(true)
+                    }
+                    Text(secondary.text)
                         .font(.caption)
                         .foregroundStyle(ChatTheme.muted)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                } else {
-                    Text(agentName)
-                        .font(.caption)
-                        .foregroundStyle(ChatTheme.muted)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-
-                    if let badge = trimmedModelBadge {
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(ChatTheme.muted.opacity(0.7))
-                            .accessibilityHidden(true)
-                        Text(badge)
-                            .font(.caption)
-                            .foregroundStyle(ChatTheme.muted)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
                 }
             }
         }

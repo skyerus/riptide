@@ -16,7 +16,7 @@ extension View {
 
     func transcriptColumn() -> some View {
         padding(.horizontal, ChatTheme.gutter)
-            .padding(.vertical, 14)
+            .padding(.vertical, 20)
             .frame(maxWidth: ChatTheme.readingWidth, alignment: .leading)
             .frame(maxWidth: .infinity)
     }
@@ -31,46 +31,47 @@ struct TranscriptUserMessage: View {
     var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
+        VStack(alignment: .trailing, spacing: 5) {
             TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
             if !text.isEmpty {
+                let bubbleShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
                 if let action = ActionCardSubmission.parse(text) {
                     TranscriptActionCardResponseBubble(submission: action, outgoing: true)
                 } else if AssistantCitation.containsCitation(text) {
                     let parsed = AssistantCitation.parseMessage(text)
                     if parsed.hasCitations {
                         CitationMessageBodyView(parsed: parsed, onOpenCitationSource: onOpenCitationSource)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .background(ChatTheme.raised, in: bubbleShape)
                     } else {
                         Text(ChatLinks.styled(AttributedString(text)))
                             .textSelection(.enabled)
                             .environment(\.openURL, ChatLinks.openURL)
                             .foregroundStyle(ChatTheme.ink)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .background(ChatTheme.raised, in: bubbleShape)
                     }
                 } else {
                     Text(ChatLinks.styled(AttributedString(text)))
                         .textSelection(.enabled)
                         .environment(\.openURL, ChatLinks.openURL)
                         .foregroundStyle(ChatTheme.ink)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(ChatTheme.raised, in: bubbleShape)
                 }
             }
             if let receipt {
                 Text(receipt.rawValue)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(ChatTheme.muted)
-                    .padding(.trailing, 6)
+                    .font(.caption2)
+                    .foregroundStyle(ChatTheme.muted.opacity(0.8))
+                    .padding(.trailing, 8)
                     .accessibilityIdentifier("message-receipt")
             }
         }
-        .padding(.leading, 32)
+        .padding(.leading, 48)
         .transcriptTimestamp(timestamp, outgoing: true)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -713,63 +714,74 @@ struct CollapsibleWorkLogGroup: View {
         }
     }
 
+    private var stepSummary: String {
+        let count = max(1, tools.count)
+        let noun = count == 1 ? "step" : "steps"
+        return isWorking ? "Working · \(count) \(noun)" : "\(count) \(noun)"
+    }
+
     private var disclosurePill: some View {
         Button {
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
                 expanded.toggle()
             }
         } label: {
-            HStack(spacing: 7) {
-                if isWorking {
+            if isWorking {
+                HStack(spacing: 12) {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(ChatTheme.sidebarAccent)
+                        .tint(ChatTheme.muted)
+                        .frame(width: 18, height: 18)
                         .accessibilityHidden(true)
-                    ActivityShimmer(
-                        title: summaryTitle,
-                        baseColor: ChatTheme.muted,
-                        highlightColor: ChatTheme.ink,
-                        highlightTint: ChatTheme.sidebarAccent,
-                        cadence: 2.8
-                    )
-                    .font(.footnote.weight(.medium))
-                } else {
-                    Image(systemName: hasFailure ? "xmark.circle" : "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(hasFailure ? ChatTheme.warning : ChatTheme.sidebarAccent)
-                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        ActivityShimmer(
+                            title: summaryTitle,
+                            baseColor: ChatTheme.ink.opacity(0.92),
+                            highlightColor: ChatTheme.ink,
+                            highlightTint: nil,
+                            cadence: 2.8
+                        )
+                        .font(.subheadline.weight(.medium))
+
+                        HStack(spacing: 4) {
+                            Text(stepSummary)
+                                .font(.caption)
+                                .foregroundStyle(ChatTheme.muted)
+                                .monospacedDigit()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(ChatTheme.muted.opacity(0.75))
+                                .rotationEffect(.degrees(expanded ? 90 : 0))
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                HStack(spacing: 6) {
+                    if hasFailure {
+                        Image(systemName: "exclamationmark.circle")
+                            .font(.caption)
+                            .foregroundStyle(ChatTheme.warning)
+                            .accessibilityHidden(true)
+                    }
                     Text(summaryTitle)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(ChatTheme.ink)
-                        .lineLimit(1)
-                }
-
-                if isWorking && tools.count > 1 {
-                    Text("\(tools.count)")
-                        .font(.caption2.weight(.semibold))
-                        .monospacedDigit()
+                        .font(.footnote)
                         .foregroundStyle(ChatTheme.muted)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(ChatTheme.raised, in: Capsule())
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(ChatTheme.muted.opacity(0.7))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .accessibilityHidden(true)
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(ChatTheme.muted)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-                    .accessibilityHidden(true)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .frame(minHeight: 32)
-            .background(ChatTheme.surface, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(summaryTitle)
@@ -779,20 +791,20 @@ struct CollapsibleWorkLogGroup: View {
     }
 
     private var expandedCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 12)
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             if tools.isEmpty {
                 Text("No tool calls yet")
                     .font(.caption)
                     .foregroundStyle(ChatTheme.muted)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
             } else {
                 ForEach(Array(tools.enumerated()), id: \.element.id) { index, tool in
                     if index > 0 {
                         Divider()
                             .overlay(ChatTheme.sidebarDivider)
-                            .padding(.leading, 34)
+                            .padding(.leading, 38)
                             .accessibilityHidden(true)
                     }
                     toolRow(tool)
@@ -802,10 +814,6 @@ struct CollapsibleWorkLogGroup: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatTheme.surface, in: shape)
         .clipShape(shape)
-        .overlay {
-            shape.strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
         .accessibilityIdentifier("collapsible-work-log-list")
     }
 
