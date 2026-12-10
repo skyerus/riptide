@@ -229,6 +229,9 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     private(set) var audioRoute = VoiceCallAudioRoute()
     private var systemAudioActive = false
     private var held = false
+    private var peerConnected = false
+    private var hostReady = true
+    @ObservationIgnored private let ringback = VoiceRingbackTone()
     @ObservationIgnored private var began = false
     @ObservationIgnored private var startup: Task<Void, Never>?
     @ObservationIgnored private var media: CodexVoiceMedia?
@@ -332,30 +335,39 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
                 let offer = try await peer.offer(listenOnly: listenOnly)
                 try checkCurrent()
                 let answer = try await talk.answer(offer: offer, sessionID: chatID, voice: voice)
+                hostReady = !(await talk.awaitsHostReady())
                 if await talk.playsOnlyChatReplies() {
                     replyPlayback = VoiceReplyPlayback()
                     peer.setPlaybackAllowed(false)
                 }
                 try checkCurrent()
                 try await peer.accept(answer)
+                finalizeAnsweredIfReady()
                 while !finished {
                     let activity = try await talk.poll()
                     if finished { break }
                     try checkCurrent()
                     if let activity {
-                        talkActivity = activity
                         switch activity {
+                        case .ready:
+                            hostReady = true
+                            finalizeAnsweredIfReady()
                         case .listening:
+                            talkActivity = activity
                             if connected { status = listenOnly ? "Connected · Microphone off" : "Connected" }
-                        case .working: break
+                        case .working:
+                            talkActivity = activity
                         case .result:
+                            talkActivity = activity
                             if connected {
                                 status = "Hermes returned a result"
                                 await model.refreshTalkHistory(in: chatID)
                             }
                         }
                     }
-                    try await Task.sleep(for: .seconds(1))
+                    if hostReady {
+                        try await Task.sleep(for: .seconds(1))
+                    }
                 }
                 _ = try? await talk.poll()
             case .openClaw(let claw):
@@ -432,6 +444,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
         else { drainTalk = false }
         finished = true
         muted = true
+        ringback.stop()
         status = message ?? "Call ended"
         if !drainTalk { startup?.cancel() }
         model.setVoiceConnectionInUse(false)
@@ -480,6 +493,12 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     private func updateAudio() {
         media?.setSystemAudioEnabled(audioControlsEnabled)
         updateMicrophone()
+        updateRingback()
+    }
+
+    private func updateRingback() {
+        let shouldRing = !finished && !listenOnly && !connected && !held && systemAudioActive
+        if shouldRing { ringback.start() } else { ringback.stop() }
     }
 
     private func updateMicrophone() {
@@ -489,17 +508,23 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
         if case .hermes = link { media?.send(HermesLiveEvents.muteFrame(shouldMute)) }
     }
 
+    private func finalizeAnsweredIfReady() {
+        guard !finished, !connected, peerConnected, hostReady else { return }
+        ringback.stop()
+        connectedAt = Date()
+        connectedInstant = clock.now
+        status = listenOnly ? "Connected · Microphone off" : "Connected"
+        updateMicrophone()
+        if !listenOnly { NativeCallSystem.shared.connected(self) }
+        deadline?.cancel()
+    }
+
     private func receive(_ state: CodexVoiceMedia.State) {
         guard !finished else { return }
         switch state {
         case .connected:
-            guard !connected else { return }
-            connectedAt = Date()
-            connectedInstant = clock.now
-            status = listenOnly ? "Connected · Microphone off" : "Connected"
-            updateMicrophone()
-            if !listenOnly { NativeCallSystem.shared.connected(self) }
-            deadline?.cancel()
+            peerConnected = true
+            finalizeAnsweredIfReady()
         case .interrupted, .failed:
             finish("Voice connection lost.")
         }

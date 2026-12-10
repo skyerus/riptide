@@ -244,6 +244,31 @@ struct NativeVoiceTests {
         #expect(try await talk.poll() == .result)
         await talk.end()
     }
+
+    @Test func sshTalkStartsDirectlyWithEarlyAnswerAndReceivesReadyActivity() async throws {
+        let talk = HermesSSHTalk {
+            ScriptedTransport { request in
+                switch request["operation"]?.string {
+                case "start":
+                    #expect(request["sessionID"] == "chat-1")
+                    #expect(request["voice"] == "Arlo")
+                    #expect(request["earlyAnswer"] == .boolean(true))
+                    return [["ok": .boolean(true), "sdp": "v=0 early-answer\r\n", "awaitingReady": .boolean(true)]]
+                case "events":
+                    return [["ok": .boolean(true), "cursor": .integer(1),
+                             "events": .array([["sequence": .integer(1), "type": "ready"]])]]
+                default:
+                    Issue.record("Expected direct start without extra status roundtrip")
+                    return []
+                }
+            }
+        }
+        let answer = try await talk.answer(offer: "v=0\r\n", sessionID: "chat-1", voice: "Arlo")
+        #expect(answer == "v=0 early-answer\r\n")
+        #expect(await talk.awaitsHostReady() == true)
+        #expect(try await talk.poll() == .ready)
+        await talk.end()
+    }
 }
 
 private final class VoiceTestTransport: JSONMessageTransport {

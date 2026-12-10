@@ -19,6 +19,7 @@ public protocol HermesTalkCalling: Sendable {
     func answer(offer: String, sessionID: String, voice: String?) async throws -> String
     func preview(offer: String, voice: String) async throws -> String
     func playsOnlyChatReplies() async -> Bool
+    func awaitsHostReady() async -> Bool
     func availableVoices() async throws -> [String]
     func voiceCatalog() async throws -> VoiceRouteCatalog
     func poll() async throws -> HermesTalkVoice.Activity?
@@ -34,6 +35,7 @@ public extension HermesTalkCalling {
         throw NativeVoiceError.unavailable
     }
     func playsOnlyChatReplies() async -> Bool { false }
+    func awaitsHostReady() async -> Bool { false }
 
     func answer(offer: String, sessionID: String) async throws -> String {
         try await answer(offer: offer, sessionID: sessionID, voice: nil)
@@ -41,7 +43,7 @@ public extension HermesTalkCalling {
 }
 
 public actor HermesTalkVoice: HermesTalkCalling {
-    public enum Activity: Equatable, Sendable { case listening, working, result }
+    public enum Activity: Equatable, Sendable { case ready, listening, working, result }
 
     private let profile: NativeVoiceProfile
     private let dashboardToken: String
@@ -224,6 +226,8 @@ struct HermesTalkEvents {
                   sequence <= last, let type = event["type"]?.string else { throw HermesTalkVoiceError.lostBinding }
             cursor = sequence
             switch type {
+            case "ready":
+                activity = .ready
             case "operation":
                 if case .boolean(let pending)? = event["pending"] { activity = pending ? .working : .listening }
             case "result":

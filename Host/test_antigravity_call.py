@@ -14,10 +14,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from antigravity_call import ACCOUNT, AGENT, PREVIEW_AGENT, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall, write_agent, write_preview_agent
+from antigravity_call import (
+    ACCOUNT, AGENT, PREVIEW_AGENT, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall,
+    check_no_plugins, write_agent, write_preview_agent,
+)
 from antigravity_call_media import (
     SILENCE_FRAME, SPEAKER_FRAME_BYTES, SPEAKER_MAX_BUFFERED_FRAMES,
-    SpeakerFrameBuffer, append_media_diag, pcm_peak, pump_speaker, scale_pcm, summarize_sdp,
+    SpeakerFrameBuffer, answer_uses_opus, append_media_diag, ensure_opus_fec_sdp,
+    pcm_peak, pump_speaker, scale_pcm, strip_mdns_candidates, summarize_sdp,
 )
 from antigravity_dictation import DictationTerminal
 from antigravity_handoff import (
@@ -333,18 +337,24 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buffer.dropped, 252 - SPEAKER_MAX_BUFFERED_FRAMES)
 
     async def test_live_speaker_buffer_backpressures_and_flushes_on_barge_in(self):
-        buffer = SpeakerFrameBuffer(max_frames=3, live_max_frames=3)
+        buffer = SpeakerFrameBuffer(max_frames=3, live_max_frames=3, preroll_frames=2)
         for _ in range(10):
             buffer.push(SILENCE_FRAME)
         buffer.set_live(True)
         # Leading pre-connect silence is trimmed to at most 2 frames on live transition.
-        while pcm_peak(buffer.pop_or_silence()) == 0 and len(buffer._frames) > 0:
-            pass
+        while len(buffer._frames) > 0:
+            buffer.pop_or_silence()
+        # Reset to idle so pre-roll priming starts cleanly on a new utterance.
+        self.assertEqual(buffer.pop_or_silence(), SILENCE_FRAME)
+        buffer.begin_utterance()
         speech_frames = [struct.pack("<h", 2000 + i) * (SPEAKER_FRAME_BYTES // 2) for i in range(6)]
-        pushed = []
+        # With 1 frame queued during priming, pre-roll emits silence until preroll_frames (2) are ready.
+        await buffer.put(speech_frames[0])
+        self.assertEqual(buffer.pop_or_silence(), SILENCE_FRAME)
+        pushed = [0]
 
         async def producer():
-            for idx, frame in enumerate(speech_frames):
+            for idx, frame in enumerate(speech_frames[1:], start=1):
                 await buffer.put(frame)
                 pushed.append(idx)
 
@@ -362,13 +372,68 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(drained, speech_frames)
         self.assertEqual(buffer.voiced_dropped, 0)
 
+        # Short 1-frame utterances flush immediately once graceful EOF is marked.
+        self.assertEqual(buffer.pop_or_silence(), SILENCE_FRAME)
+        buffer.begin_utterance()
+        await buffer.put(speech_frames[0])
+        buffer.end_utterance()
+        self.assertEqual(buffer.pop_or_silence(), speech_frames[0])
+
         # Barge-in clear immediately drops stale queued speech and unblocks any waiting producer.
+        buffer.begin_utterance()
         for frame in speech_frames[:3]:
             await buffer.put(frame)
         buffer.clear()
         self.assertEqual(buffer.pop_or_silence(), SILENCE_FRAME)
         self.assertEqual(pcm_peak(scale_pcm(struct.pack("<2h", 1000, -2000), 0.5)), 1000)
         self.assertEqual(pcm_peak(scale_pcm(struct.pack("<2h", 1000, -2000), 0.0)), 0)
+
+    def test_sdp_helpers_strip_mdns_and_enable_opus_fec(self):
+        offer = (
+            "v=0\r\n"
+            "m=audio 40000 UDP/TLS/RTP/SAVPF 111 0\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n"
+            "a=candidate:1 1 udp 2122260223 abcdef.local 50000 typ host\r\n"
+            "a=candidate:2 1 udp 2122260222 203.0.113.5 50001 typ host\r\n"
+        )
+        cleaned = strip_mdns_candidates(offer)
+        self.assertNotIn("abcdef.local", cleaned)
+        self.assertIn("203.0.113.5", cleaned)
+
+        fec_sdp = ensure_opus_fec_sdp(cleaned)
+        self.assertIn("a=fmtp:111 minptime=10;useinbandfec=1", fec_sdp)
+        self.assertTrue(answer_uses_opus(fec_sdp))
+        self.assertFalse(answer_uses_opus("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=rtpmap:0 PCMU/8000\r\n"))
+
+    def test_check_no_plugins_allows_empty_and_rejects_installed_plugins(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home = root / "home"
+            work = root / "work"
+            home.mkdir()
+            work.mkdir()
+            check_no_plugins(home, work)
+            plugins_dir = home / ".gemini" / "antigravity-cli" / "plugins"
+            plugins_dir.mkdir(parents=True)
+            check_no_plugins(home, work)
+            (plugins_dir / "third-party").mkdir()
+            with self.assertRaisesRegex(TalkError, "disabled"):
+                check_no_plugins(home, work)
+
+    async def test_poll_events_wakes_immediately_when_ready_emits(self):
+        self.call.session = SimpleNamespace(connected=True)
+        self.call._startup_done.clear()
+
+        async def emit_soon():
+            await asyncio.sleep(0.03)
+            self.call.emit("ready")
+            self.call._startup_done.set()
+
+        emitter = asyncio.create_task(emit_soon())
+        reply = await asyncio.wait_for(self.call.poll_events(0), 1.0)
+        await emitter
+        self.assertEqual(reply["cursor"], 1)
+        self.assertEqual([e["type"] for e in reply["events"]], ["ready"])
 
     def test_summarize_sdp_and_media_diag_avoid_ips_and_bound_log_size(self):
         sample_sdp = (
