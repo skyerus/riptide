@@ -12,28 +12,27 @@ struct AgentPairingCard: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "person.badge.plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(ChatTheme.attention)
-                    .frame(width: 42, height: 42)
-                    .background(ChatTheme.attention.opacity(0.12), in: Circle())
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(name)
-                        .font(.headline)
-                        .foregroundStyle(ChatTheme.ink)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(ChatTheme.attention)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
                     Text("Add to Agents")
-                        .font(.subheadline)
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(ChatTheme.muted)
                 }
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("agent-pairing-title")
+
+                Text(name)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(ChatTheme.ink)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("agent-pairing-title")
 
             if let error {
                 Label(error, systemImage: "exclamationmark.circle")
@@ -44,58 +43,62 @@ struct AgentPairingCard: View {
             }
 
             let layout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 4))
-                : AnyLayout(HStackLayout(spacing: 8))
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                : AnyLayout(HStackLayout(spacing: 10))
             layout {
                 skipButton
                 connectButton
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.top, 2)
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 20))
+        .background(ChatTheme.surface, in: shape)
+        .overlay {
+            shape
+                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("agent-pairing-card")
         .disabled(isDisabled)
     }
 
     private var skipButton: some View {
-        Button("Skip", role: .cancel, action: skip)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(ChatTheme.muted)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("skip-agent-pairing")
+        Button(action: skip) {
+            Text("Skip")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ChatTheme.ink)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 44)
+                .background(ChatTheme.raised, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("skip-agent-pairing")
     }
 
     private var connectButton: some View {
         Button(action: connect) {
-            ZStack {
-                Text("Connecting…")
-                    .padding(.leading, 27)
-                    .hidden()
-                    .accessibilityHidden(true)
-
-                HStack(spacing: 7) {
-                    if connecting {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(ChatTheme.ink)
-                            .accessibilityHidden(true)
-                    }
-                    Text(connecting ? "Connecting…" : error == nil ? "Connect agent" : "Try again")
+            HStack(spacing: 7) {
+                if connecting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(ChatTheme.background)
+                        .accessibilityHidden(true)
                 }
+                Text(connecting ? "Connecting…" : error == nil ? "Connect" : "Try again")
+                    .font(.subheadline.weight(.semibold))
             }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(isDisabled ? ChatTheme.ink : ChatTheme.background)
-            .frame(minHeight: 31)
+            .foregroundStyle(ChatTheme.background)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: 44)
+            .background(
+                isDisabled ? ChatTheme.sidebarAccent.opacity(0.45) : ChatTheme.sidebarAccent,
+                in: Capsule()
+            )
         }
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.capsule)
-        .tint(ChatTheme.sidebarAccent)
+        .buttonStyle(.plain)
+        .accessibilityLabel(connecting ? "Connecting…" : error == nil ? "Connect agent" : "Try again")
         .accessibilityIdentifier("connect-hermes-agent")
     }
 }

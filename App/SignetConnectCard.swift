@@ -55,17 +55,23 @@ struct SignetConnectCard: View {
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         VStack(alignment: .leading, spacing: 14) {
             headerRow
 
             if let reason = block.reason, !reason.isEmpty {
                 Text(reason)
                     .font(.subheadline)
-                    .foregroundStyle(ChatTheme.ink.opacity(0.88))
+                    .foregroundStyle(ChatTheme.ink.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            metadataRows
+            if !scopeSummary.isEmpty && !isConnected {
+                Text(scopeSummary)
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.muted)
+                    .lineLimit(2)
+            }
 
             if let errorMessage {
                 Text(errorMessage)
@@ -76,18 +82,17 @@ struct SignetConnectCard: View {
 
             actionArea
         }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(ChatTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(
-                    isConnected ? ChatTheme.sidebarAccent.opacity(0.42) : ChatTheme.border,
-                    lineWidth: 1
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ChatTheme.surface, in: shape)
+        .overlay {
+            shape
+                .strokeBorder(
+                    isConnected ? ChatTheme.sidebarAccent.opacity(0.32) : ChatTheme.border,
+                    lineWidth: 0.5
                 )
-        )
+                .allowsHitTesting(false)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("signet-connect-card-\(block.integrationID)")
         .task(id: block.id) {
@@ -109,68 +114,18 @@ struct SignetConnectCard: View {
     }
 
     private var headerRow: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(ChatTheme.sidebarAccent.opacity(0.14))
-                    .frame(width: 40, height: 40)
-                Image(systemName: Self.symbolName(for: block.integrationID))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(ChatTheme.sidebarAccent)
-            }
+        HStack(spacing: 9) {
+            Image(systemName: Self.symbolName(for: block.integrationID))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(ChatTheme.sidebarAccent)
+                .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Connect \(displayName)")
-                    .font(.headline)
-                    .foregroundStyle(ChatTheme.ink)
-                    .lineLimit(1)
-                Text("Sign in once · Signet MCP")
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.muted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.9)
-            }
+            Text("Connect \(displayName)")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ChatTheme.ink)
+                .lineLimit(1)
 
             Spacer(minLength: 8)
-
-            Text("Signet Vault")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(ChatTheme.sidebarAccent)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(ChatTheme.sidebarAccent.opacity(0.12))
-                )
-        }
-    }
-
-    private var metadataRows: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            infoRow(label: "MCP route", value: "\(block.integrationID)/\(block.instanceID)")
-            if !scopeSummary.isEmpty {
-                infoRow(label: "Access", value: scopeSummary)
-            }
-            infoRow(label: "Credentials", value: "Encrypted on host · Never sent to model")
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(ChatTheme.background.opacity(0.65))
-        )
-    }
-
-    private func infoRow(label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(ChatTheme.muted)
-                .frame(width: 78, alignment: .leading)
-            Text(value)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(ChatTheme.ink.opacity(0.92))
-                .lineLimit(2)
-            Spacer(minLength: 0)
         }
     }
 
@@ -178,64 +133,42 @@ struct SignetConnectCard: View {
     private var actionArea: some View {
         if isConnected {
             let upstream = completion?.upstreamID ?? connectedInstance?.upstreamID ?? block.id
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.circle.fill")
+            HStack(spacing: 8) {
+                RiptideIcon(glyph: .check, size: 13, weight: 1.8)
                     .foregroundStyle(ChatTheme.sidebarAccent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Connected")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ChatTheme.ink)
-                        .lineLimit(1)
-                    Text("\(upstream) · Signet Vault")
-                        .font(.caption)
-                        .foregroundStyle(ChatTheme.muted)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-                Spacer(minLength: 6)
-                Text("Active in MCP")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ChatTheme.sidebarAccent)
+                Text("Connected")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ChatTheme.ink)
+                Text("· \(upstream)")
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.muted)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(ChatTheme.sidebarAccent.opacity(0.12))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(ChatTheme.sidebarAccent.opacity(0.32), lineWidth: 1)
-            )
+            .padding(.top, 2)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("signet-connect-connected-\(block.integrationID)")
         } else if loadingStatus {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
+                    .tint(ChatTheme.sidebarAccent)
                 Text("Checking Agent Signet…")
                     .font(.subheadline)
                     .foregroundStyle(ChatTheme.muted)
             }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
         } else if provider?.configured == false {
             Button {
                 showingSetupSheet = true
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Set up & Sign in with \(displayName)")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .foregroundStyle(Color.black)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(ChatTheme.sidebarAccent)
-                )
+                Text("Set up \(displayName)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ChatTheme.background)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 44)
+                    .background(ChatTheme.sidebarAccent, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("signet-connect-setup-\(block.integrationID)")
@@ -246,22 +179,16 @@ struct SignetConnectCard: View {
                 HStack(spacing: 8) {
                     if authorizing {
                         ProgressView()
-                            .tint(.black)
+                            .tint(ChatTheme.background)
                             .controlSize(.small)
-                    } else {
-                        Image(systemName: "lock.shield.fill")
-                            .font(.subheadline.weight(.semibold))
                     }
-                    Text(authorizing ? "Connecting to Agent Signet…" : "Sign in with \(displayName)")
+                    Text(authorizing ? "Connecting…" : "Sign in with \(displayName)")
                         .font(.subheadline.weight(.semibold))
                 }
-                .foregroundStyle(Color.black)
+                .foregroundStyle(ChatTheme.background)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(ChatTheme.sidebarAccent)
-                )
+                .frame(minHeight: 44)
+                .background(ChatTheme.sidebarAccent, in: Capsule())
             }
             .buttonStyle(.plain)
             .disabled(authorizing)

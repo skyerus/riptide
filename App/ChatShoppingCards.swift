@@ -16,19 +16,13 @@ struct ChatShoppingCardsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "bag")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(ChatTheme.sidebarAccent)
-                        .accessibilityHidden(true)
-                    Text(shelf.title ?? "Products")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ChatTheme.ink)
-                        .lineLimit(1)
-                }
-                .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(shelf.title ?? "Products")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChatTheme.muted)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
 
                 Spacer(minLength: 8)
 
@@ -38,18 +32,13 @@ struct ChatShoppingCardsView: View {
                     } label: {
                         HStack(spacing: 3) {
                             Text(shelf.items.count > 1 ? "All \(shelf.items.count)" : "Expand")
-                                .font(.caption.weight(.medium))
+                                .font(.footnote.weight(.medium))
                             Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
+                                .font(.system(size: 10, weight: .semibold))
                         }
                         .foregroundStyle(ChatTheme.muted)
-                        .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(ChatTheme.surface, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open larger product carousel")
@@ -107,59 +96,39 @@ private struct ShoppingProductCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             Button(action: expandItem) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     ShoppingRemoteImage(url: item.imageURL, contentMode: .fill)
                         .frame(width: cardWidth, height: thumbnailHeight)
                         .clipped()
-                        .overlay(alignment: .bottom) {
-                            Rectangle()
-                                .fill(ChatTheme.border.opacity(0.6))
-                                .frame(height: 0.5)
-                        }
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .center, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(item.merchant)
-                                .font(.caption.weight(.medium))
+                                .font(.caption)
                                 .foregroundStyle(ChatTheme.muted)
                                 .lineLimit(1)
-
                             if let badge = item.badge {
-                                Spacer(minLength: 4)
+                                Text("·")
+                                    .font(.caption)
+                                    .foregroundStyle(ChatTheme.muted.opacity(0.6))
+                                    .accessibilityHidden(true)
                                 Text(badge)
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption.weight(.medium))
                                     .foregroundStyle(ChatTheme.sidebarAccent)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2.5)
-                                    .background(ChatTheme.sidebarAccent.opacity(0.14), in: Capsule())
                                     .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
 
                         Text(item.title)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(ChatTheme.ink)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
-
-                        if let variant = item.variant {
-                            Text(variant)
-                                .font(.caption)
-                                .foregroundStyle(ChatTheme.muted)
-                                .lineLimit(1)
-                        }
-
-                        Text(item.summary)
-                            .font(.footnote)
-                            .foregroundStyle(ChatTheme.muted)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -169,35 +138,23 @@ private struct ShoppingProductCard: View {
             .accessibilityHint("Opens larger product carousel")
             .accessibilityIdentifier("shopping-card-\(item.id)")
 
-            Spacer(minLength: 12)
+            Spacer(minLength: 14)
 
             HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.price)
-                        .font(.headline.monospacedDigit())
-                        .foregroundStyle(ChatTheme.ink)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    if let rating = item.rating {
-                        Text(rating)
-                            .font(.caption2)
-                            .foregroundStyle(ChatTheme.muted)
-                            .lineLimit(1)
-                    }
-                }
+                Text(item.price)
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(ChatTheme.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
 
                 Spacer(minLength: 4)
 
                 Button(action: openSafari) {
                     Image(systemName: "safari")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(ChatTheme.ink)
-                        .frame(width: 36, height: 36)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(ChatTheme.ink.opacity(0.84))
+                        .frame(width: 34, height: 34)
                         .background(ChatTheme.raised, in: Circle())
-                        .overlay {
-                            Circle()
-                                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                        }
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("View \(item.title) in Safari")
@@ -209,7 +166,7 @@ private struct ShoppingProductCard: View {
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(ChatTheme.background)
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 34)
                             .background(ChatTheme.sidebarAccent, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -217,16 +174,12 @@ private struct ShoppingProductCard: View {
                     .accessibilityIdentifier("shopping-card-buy-\(item.id)")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
         }
         .frame(width: cardWidth, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(ChatTheme.surface, in: shape)
-        .overlay {
-            shape.strokeBorder(ChatTheme.border, lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
         .clipShape(shape)
     }
 }
@@ -360,22 +313,12 @@ private struct ExpandedShoppingProductCard: View {
                             .frame(width: cardWidth, height: imageHeight)
                             .clipped()
 
-                        Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.74), in: Capsule())
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
-                            }
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 32, height: 32)
+                            .background(Color.black.opacity(0.58), in: Circle())
                             .padding(12)
-                    }
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(ChatTheme.border.opacity(0.6))
-                            .frame(height: 0.5)
                     }
                 }
                 .buttonStyle(.plain)
@@ -384,11 +327,6 @@ private struct ExpandedShoppingProductCard: View {
             } else {
                 ShoppingRemoteImage(url: nil, contentMode: .fill)
                     .frame(width: cardWidth, height: 140)
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(ChatTheme.border.opacity(0.6))
-                            .frame(height: 0.5)
-                    }
             }
 
             ScrollView(.vertical, showsIndicators: false) {

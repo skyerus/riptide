@@ -166,7 +166,7 @@ private struct TranscriptActionCardResponseBubble: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         let accent = isNegative ? ChatTheme.warning : ChatTheme.sidebarAccent
         let symbol = isNegative ? "xmark.circle.fill" : "checkmark.circle.fill"
 
@@ -188,14 +188,9 @@ private struct TranscriptActionCardResponseBubble: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(outgoing ? ChatTheme.raised : ChatTheme.surface, in: shape)
-        .overlay {
-            shape
-                .strokeBorder(outgoing ? accent.opacity(0.28) : ChatTheme.border, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("action-card-user-response")
     }
@@ -592,21 +587,21 @@ struct TurnPlanCard: View {
     let steps: [TurnPlanStep]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Label("Plan", systemImage: "list.bullet.rectangle")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(ChatTheme.ink)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Plan")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
             ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
                 Label(step.text, systemImage: step.state == .completed ? "checkmark.circle.fill"
                       : step.state == .inProgress ? "circle.lefthalf.filled" : "circle")
-                    .font(.footnote)
-                    .foregroundStyle(step.state == .inProgress ? ChatTheme.accent : ChatTheme.muted)
+                    .font(.subheadline)
+                    .foregroundStyle(step.state == .inProgress ? ChatTheme.sidebarAccent : ChatTheme.muted)
                     .accessibilityValue(step.state == .completed ? "Complete" : step.state == .inProgress ? "In progress" : "Pending")
             }
         }
-        .padding(12)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentPanel()
+        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
