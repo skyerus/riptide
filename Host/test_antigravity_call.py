@@ -17,7 +17,7 @@ from unittest.mock import patch
 from antigravity_call import ACCOUNT, AGENT, PREVIEW_AGENT, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall, write_agent, write_preview_agent
 from antigravity_call_media import (
     SILENCE_FRAME, SPEAKER_FRAME_BYTES, SPEAKER_MAX_BUFFERED_FRAMES,
-    SpeakerFrameBuffer, append_media_diag, pcm_peak, pump_speaker, summarize_sdp,
+    SpeakerFrameBuffer, append_media_diag, pcm_peak, pump_speaker, scale_pcm, summarize_sdp,
 )
 from antigravity_dictation import DictationTerminal
 from antigravity_handoff import (
@@ -332,26 +332,43 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(drained[-2:], [speech_a, speech_b])
         self.assertEqual(buffer.dropped, 252 - SPEAKER_MAX_BUFFERED_FRAMES)
 
-    def test_live_speaker_buffer_preserves_speech_bursts_and_trims_silence(self):
-        buffer = SpeakerFrameBuffer()
+    async def test_live_speaker_buffer_backpressures_and_flushes_on_barge_in(self):
+        buffer = SpeakerFrameBuffer(max_frames=3, live_max_frames=3)
         for _ in range(10):
             buffer.push(SILENCE_FRAME)
         buffer.set_live(True)
         # Leading pre-connect silence is trimmed to at most 2 frames on live transition.
-        speech_frames = [struct.pack("<h", 2000 + i) * (SPEAKER_FRAME_BYTES // 2) for i in range(15)]
-        for frame in speech_frames:
-            buffer.push(frame)
-        # Trailing silence beyond the low-water mark is dropped instead of bloating latency.
-        for _ in range(5):
-            buffer.push(SILENCE_FRAME)
-        buffer.mark_eof()
+        while pcm_peak(buffer.pop_or_silence()) == 0 and len(buffer._frames) > 0:
+            pass
+        speech_frames = [struct.pack("<h", 2000 + i) * (SPEAKER_FRAME_BYTES // 2) for i in range(6)]
+        pushed = []
+
+        async def producer():
+            for idx, frame in enumerate(speech_frames):
+                await buffer.put(frame)
+                pushed.append(idx)
+
+        task = asyncio.create_task(producer())
+        await asyncio.sleep(0.02)
+        # Bounded backpressure stops the producer at live_max_frames without dropping speech.
+        self.assertEqual(len(pushed), 3)
+        self.assertEqual(buffer.voiced_dropped, 0)
 
         drained = []
-        while (frame := buffer.pop_or_silence()) is not None:
-            drained.append(frame)
-        voiced_out = [f for f in drained if pcm_peak(f) > 100]
-        self.assertEqual(voiced_out, speech_frames)
+        for _ in range(len(speech_frames)):
+            drained.append(buffer.pop_or_silence())
+            await asyncio.sleep(0)
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(drained, speech_frames)
         self.assertEqual(buffer.voiced_dropped, 0)
+
+        # Barge-in clear immediately drops stale queued speech and unblocks any waiting producer.
+        for frame in speech_frames[:3]:
+            await buffer.put(frame)
+        buffer.clear()
+        self.assertEqual(buffer.pop_or_silence(), SILENCE_FRAME)
+        self.assertEqual(pcm_peak(scale_pcm(struct.pack("<2h", 1000, -2000), 0.5)), 1000)
+        self.assertEqual(pcm_peak(scale_pcm(struct.pack("<2h", 1000, -2000), 0.0)), 0)
 
     def test_summarize_sdp_and_media_diag_avoid_ips_and_bound_log_size(self):
         sample_sdp = (
@@ -387,26 +404,16 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         media = CallMedia(Path("/tmp"), os.getuid(), os.getgid())
         cli = SimpleNamespace(returncode=None)
         retries = 0
-        polls = 0
-
-        async def fake_pulse(*args):
-            nonlocal polls
-            if args == ("--format=json", "list", "sources"):
-                return json.dumps([{"index": 7, "name": "riptide_microphone.monitor"}]).encode()
-            polls += 1
-            if retries >= 1:
-                return json.dumps([{"source": 7, "corked": False}]).encode()
-            return b"[]"
 
         async def fake_retry():
             nonlocal retries
             retries += 1
+            if retries >= 2:
+                media._mic_connected.set()
 
-        with patch.object(media, "pulse_command", side_effect=fake_pulse):
-            await media.wait_for_voice_input(cli, retry=fake_retry, retry_interval=0.05)
+        await media.wait_for_voice_input(cli, retry=fake_retry, retry_interval=0.05)
 
-        self.assertGreaterEqual(retries, 1)
-        self.assertGreaterEqual(polls, 2)
+        self.assertEqual(retries, 2)
 
     async def test_cli_output_disables_agy_auto_update(self):
         captured = {}
@@ -461,9 +468,10 @@ class GoogleCallMediaTests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(7):
                     while peer.connectionState != "connected" or not media.connected:
                         await asyncio.sleep(0.05)
-                recorder = await media.process("/usr/bin/arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1",
-                                               "--period-time=20000", "--buffer-time=100000", stdout=asyncio.subprocess.PIPE,
-                                               stderr=asyncio.subprocess.PIPE)
+                recorder = await media.process(
+                    str(path / "bin" / "parec"), "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=40",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
                 try:
                     await media.wait_for_voice_input(recorder)
                 except OSError as error:
@@ -475,19 +483,26 @@ class GoogleCallMediaTests(unittest.IsolatedAsyncioTestCase):
                         break
                 else:
                     self.fail("The virtual CLI microphone received only silence")
-                playback = await media.process("/usr/bin/aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1",
-                                               stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
-                playback.stdin.write(b"".join(struct.pack("<h", round(5500 * math.sin(index * 0.23)))
-                                               for index in range(24000)))
-                await playback.stdin.drain()
-                playback.stdin.close()
                 speaker = await asyncio.wait_for(received.get(), 3)
-                for _ in range(150):
-                    frame = await asyncio.wait_for(speaker.recv(), 2)
-                    if volume(bytes(frame.planes[0])) > 500:
-                        break
-                else:
-                    self.fail("The phone received only silence from the virtual CLI speaker")
+                # Verify two consecutive paplay turns both reach the phone cleanly without dropping speech.
+                tone = b"".join(struct.pack("<h", round(5500 * math.sin(index * 0.23))) for index in range(12000))
+                for _turn in range(2):
+                    playback = await media.process(
+                        str(path / "bin" / "paplay"), "--raw", "--rate=24000", "--channels=1", "--format=s16le",
+                        "--latency-msec=60", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+                    )
+                    playback.stdin.write(tone)
+                    await playback.stdin.drain()
+                    playback.stdin.close()
+                    for _ in range(120):
+                        frame = await asyncio.wait_for(speaker.recv(), 2)
+                        valid = bytes(frame.planes[0])[:frame.samples * frame.layout.nb_channels * 2]
+                        if volume(valid) > 500:
+                            break
+                    else:
+                        self.fail("The phone received only silence from the virtual CLI speaker")
+                    await asyncio.wait_for(playback.wait(), 3)
+                self.assertEqual(media._speaker_buffer.voiced_dropped, 0)
             finally:
                 await peer.close()
                 await media.close()
@@ -521,18 +536,22 @@ class GoogleCallMediaTests(unittest.IsolatedAsyncioTestCase):
                 # Drain any initial frames already queued on the receiver before injecting the tone.
                 for _ in range(15):
                     await asyncio.wait_for(speaker.recv(), 2)
-                playback = await media.process("/usr/bin/aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", "24000", "-c", "1",
-                                               stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
+                playback = await media.process(
+                    str(path / "bin" / "paplay"), "--raw", "--rate=24000", "--channels=1", "--format=s16le",
+                    "--latency-msec=60", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+                )
                 playback.stdin.write(b"".join(struct.pack("<h", round(5500 * math.sin(index * 0.23)))
                                                for index in range(12000)))
                 await playback.stdin.drain()
                 playback.stdin.close()
                 for _ in range(35):  # 700 ms ceiling; would fail with multi-second pre-connect backlog.
                     frame = await asyncio.wait_for(speaker.recv(), 2)
-                    if volume(bytes(frame.planes[0])) > 500:
+                    valid = bytes(frame.planes[0])[:frame.samples * frame.layout.nb_channels * 2]
+                    if volume(valid) > 500:
                         break
                 else:
                     self.fail("Speaker audio was delayed past 700 ms after a 3-second startup wait")
+                await asyncio.wait_for(playback.wait(), 3)
             finally:
                 await peer.close()
                 await media.close()
