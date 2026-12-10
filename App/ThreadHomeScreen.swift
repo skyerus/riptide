@@ -836,14 +836,23 @@ private struct ThreadHomeRow: View {
         .frame(minHeight: isUrgent ? 62 : 52)
         .background {
             if isUrgent {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(ChatTheme.attention.opacity(0.055))
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                ChatTheme.attention.opacity(0.075),
+                                Color.white.opacity(0.02),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
             }
         }
         .overlay {
             if isUrgent {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(ChatTheme.attention.opacity(0.24), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(ChatTheme.attention.opacity(0.22), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
         }
@@ -861,21 +870,39 @@ private struct ThreadHomeRow: View {
             avatar
                 .background {
                     Circle()
-                        .strokeBorder(ChatTheme.attention.opacity(0.55), lineWidth: 1.2)
-                        .frame(width: Self.avatarSize + 6, height: Self.avatarSize + 6)
-                        .shadow(color: ChatTheme.attention.opacity(0.32), radius: 6)
+                        .fill(
+                            RadialGradient(
+                                stops: [
+                                    .init(color: ChatTheme.attention.opacity(0.42), location: 0.2),
+                                    .init(color: ChatTheme.attention.opacity(0.0), location: 1.0),
+                                ],
+                                center: .center,
+                                startRadius: Self.avatarSize * 0.25,
+                                endRadius: Self.avatarSize * 0.82
+                            )
+                        )
+                        .frame(width: Self.avatarSize * 1.65, height: Self.avatarSize * 1.65)
                         .accessibilityHidden(true)
                 }
         } else if isWorking {
             TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { timeline in
                 let t = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
-                let pulse = reduceMotion ? 0.72 : (0.48 + 0.44 * (0.5 + 0.5 * sin(t * 2.6)))
+                let pulse = reduceMotion ? 0.42 : (0.28 + 0.22 * (0.5 + 0.5 * sin(t * 2.2)))
                 avatar
                     .background {
                         Circle()
-                            .strokeBorder(ChatTheme.sidebarAccent.opacity(pulse), lineWidth: 1.2)
-                            .frame(width: Self.avatarSize + 6, height: Self.avatarSize + 6)
-                            .shadow(color: ChatTheme.sidebarAccent.opacity(pulse * 0.45), radius: 6)
+                            .fill(
+                                RadialGradient(
+                                    stops: [
+                                        .init(color: ChatTheme.sidebarAccent.opacity(pulse), location: 0.2),
+                                        .init(color: ChatTheme.sidebarAccent.opacity(0.0), location: 1.0),
+                                    ],
+                                    center: .center,
+                                    startRadius: Self.avatarSize * 0.25,
+                                    endRadius: Self.avatarSize * 0.82
+                                )
+                            )
+                            .frame(width: Self.avatarSize * 1.65, height: Self.avatarSize * 1.65)
                             .accessibilityHidden(true)
                     }
             }

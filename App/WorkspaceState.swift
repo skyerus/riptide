@@ -127,6 +127,7 @@ final class WorkspaceState {
     private(set) var inboxReset = 0
     var showingSwitcher = false
     var showingAlerts = false
+    var showingSettings = false
     var showingNewThread = false
     var newThreadInitialWorkspaceID: String? = nil
     var terminalPresentation: TerminalPresentation? = nil
@@ -1572,10 +1573,15 @@ final class WorkspaceState {
     }
 
     func showSidebar(_ tab: WorkspaceTab) {
-        sidebarTab = tab
+        showingSwitcher = false
+        if tab == .settings {
+            showingSettings = true
+            return
+        }
+        showingSettings = false
+        sidebarTab = .threads
         if tab == .inbox { inboxReset += 1 }
         visibleChat = nil
-        showingSwitcher = false
         if !path.isEmpty { path = [] }
     }
 

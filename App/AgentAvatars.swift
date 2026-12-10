@@ -255,9 +255,9 @@ struct AgentAvatar: View {
     }
 }
 
-/// Ethereal smoked-glass orbital sphere used on the Agents tab.
-/// Encapsulates the agent's assigned profile picture with a color-matched atmospheric halo
-/// and falls back cleanly to a pure luminous mist orb when no custom photo is set.
+/// Ringless diffused-light presence orb used in the Unified Home agent strip.
+/// Encapsulates an agent's assigned profile picture with a feathered edge and color-matched
+/// atmospheric glow, or renders a pure luminous mist cloud when no custom photo is set.
 struct AgentEtherealOrb: View {
     let agent: WorkspaceAgent
     let diameter: CGFloat
@@ -286,14 +286,14 @@ struct AgentEtherealOrb: View {
 
     private var auraStrength: Double {
         if isOffline { return 0.14 }
-        if needsAttention || isWorking { return 0.36 }
-        if isFocused { return 0.32 }
-        return 0.24
+        if needsAttention || isWorking { return 0.46 }
+        if photo == nil { return 0.36 }
+        return 0.28
     }
 
     var body: some View {
         Group {
-            if animated && !reduceMotion {
+            if animated && !reduceMotion && (isWorking || needsAttention || photo == nil) {
                 TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
                     orbContent(t: timeline.date.timeIntervalSinceReferenceDate, animate: true)
                 }
@@ -306,159 +306,120 @@ struct AgentEtherealOrb: View {
     }
 
     private func orbContent(t: Double, animate: Bool) -> some View {
-        let breathe = animate ? (1.0 + 0.032 * sin(t * (isWorking ? 2.1 : 1.05) + phase)) : 1.0
-        let driftX = animate ? (sin(t * 0.68 + phase) * 2.8) : 0.0
-        let driftY = animate ? (cos(t * 0.82 + phase * 0.85) * 3.4) : 0.0
-        let auraRadius = diameter * (isFocused ? 1.24 : 1.08)
+        let breathe = animate ? (1.0 + 0.05 * sin(t * (isWorking ? 1.85 : 1.05) + phase)) : 1.0
+        let auraRadius = diameter * (isWorking || needsAttention ? 0.98 : 0.86)
 
         return ZStack {
-            // 1. Wide feathered atmospheric mist aura radiating into obsidian
+            // 1. Wide optical diffusion backlight — zero hard rings or strokes
             Circle()
                 .fill(
                     RadialGradient(
                         stops: [
-                            .init(color: baseAura.opacity(auraStrength), location: 0.18),
-                            .init(color: baseAura.opacity(auraStrength * 0.32), location: 0.56),
+                            .init(color: baseAura.opacity(auraStrength), location: 0.10),
+                            .init(color: baseAura.opacity(auraStrength * 0.36), location: 0.52),
                             .init(color: baseAura.opacity(0.0), location: 1.0),
                         ],
                         center: .center,
-                        startRadius: diameter * 0.16,
+                        startRadius: diameter * 0.08,
                         endRadius: auraRadius
                     )
                 )
                 .frame(width: auraRadius * 2, height: auraRadius * 2)
                 .scaleEffect(breathe)
-                .offset(x: driftX, y: driftY)
                 .allowsHitTesting(false)
 
-            // 2. Slow concentric presence ripple for working / needs-attention agents
-            if (isWorking || needsAttention) && animate {
-                let u = (t * 0.38 + phase * 0.2).truncatingRemainder(dividingBy: 1.0)
-                let progress = u < 0 ? u + 1.0 : u
-                let ringScale = 1.05 + progress * 0.68
-                let ringOpacity = (1.0 - progress) * (1.0 - progress) * 0.44
-                Circle()
-                    .strokeBorder(baseAura.opacity(ringOpacity), lineWidth: 1.1)
+            // 2. Core: feathered portrait OR pure volumetric mist cloud (zero border)
+            if let photo {
+                Image(uiImage: photo)
+                    .resizable()
+                    .scaledToFill()
                     .frame(width: diameter, height: diameter)
-                    .scaleEffect(ringScale)
-                    .offset(x: driftX, y: driftY)
-                    .allowsHitTesting(false)
-            }
-
-            // 3. Core orb: encapsulated custom photo OR pure ethereal mist sphere
-            Group {
-                if let photo {
-                    Image(uiImage: photo)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: diameter, height: diameter)
-                        .clipShape(Circle())
-                        .overlay {
-                            // Subtle smoked-glass specular dome over the avatar
-                            Circle()
-                                .fill(
-                                    RadialGradient(
-                                        stops: [
-                                            .init(color: Color.white.opacity(0.24), location: 0.0),
-                                            .init(color: Color.white.opacity(0.03), location: 0.42),
-                                            .init(color: Color.black.opacity(0.32), location: 1.0),
-                                        ],
-                                        center: UnitPoint(x: 0.30, y: 0.24),
-                                        startRadius: 1,
-                                        endRadius: diameter * 0.68
-                                    )
+                    .overlay {
+                        // Subtle chiaroscuro top-left optical sheen
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.20), location: 0.0),
+                                        .init(color: Color.clear, location: 0.45),
+                                        .init(color: Color.black.opacity(0.28), location: 1.0),
+                                    ],
+                                    center: UnitPoint(x: 0.30, y: 0.24),
+                                    startRadius: 1,
+                                    endRadius: diameter * 0.68
                                 )
-                        }
-                        .overlay {
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.65)
-                        }
-                        .shadow(color: Color.black.opacity(0.65), radius: 14, y: 6)
-                } else {
-                    etherealMistSphere(t: t)
-                        .frame(width: diameter, height: diameter)
-                }
-            }
-            .offset(x: driftX, y: driftY)
-
-            // 4. Delicate luminous ring for the currently focused quick-bar agent
-            if isFocused {
-                Circle()
-                    .strokeBorder(baseAura.opacity(0.36), lineWidth: 0.9)
-                    .frame(width: diameter + 8, height: diameter + 8)
-                    .offset(x: driftX, y: driftY)
-                    .allowsHitTesting(false)
+                            )
+                    }
+                    .mask {
+                        // Soft rim feather so portrait melts into ambient light without a sticker outline
+                        RadialGradient(
+                            stops: [
+                                .init(color: .black, location: 0.0),
+                                .init(color: .black, location: 0.74),
+                                .init(color: .black.opacity(0.86), location: 0.90),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: diameter * 0.5
+                        )
+                    }
+                    .shadow(color: Color.black.opacity(0.55), radius: 10, y: 4)
+            } else {
+                etherealMistCloud(t: t, animate: animate)
+                    .frame(width: diameter, height: diameter)
             }
         }
-        .frame(width: diameter + 18, height: diameter + 18)
+        .frame(width: diameter + 6, height: diameter + 6)
     }
 
-    private func etherealMistSphere(t: Double) -> some View {
+    private func etherealMistCloud(t: Double, animate: Bool) -> some View {
         let palette = AgentAvatar.mineralPalette(for: agent.id)
         let tint = (isWorking || needsAttention) ? baseAura : palette.ink
-        return ZStack {
-            Canvas { context, size in
-                let r = min(size.width, size.height) * 0.5
-                let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-                let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+        let drift = animate ? t : 0.0
 
-                // Deep smoked-glass obsidian sphere body
-                let shellGrad = Gradient(stops: [
-                    .init(color: tint.opacity(0.20), location: 0.0),
-                    .init(color: tint.opacity(0.30), location: 0.62),
-                    .init(color: Color.white.opacity(0.14), location: 0.92),
+        return Canvas { context, size in
+            let r = min(size.width, size.height) * 0.5
+            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+
+            // Soft translucent mist body fading organically into obsidian — no hard outer stroke
+            let baseRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+            let bodyGrad = Gradient(stops: [
+                .init(color: Color.white.opacity(0.66), location: 0.0),
+                .init(color: tint.opacity(0.76), location: 0.42),
+                .init(color: tint.opacity(0.32), location: 0.74),
+                .init(color: tint.opacity(0.0), location: 1.0),
+            ])
+            context.fill(
+                Path(ellipseIn: baseRect),
+                with: .radialGradient(
+                    bodyGrad,
+                    center: CGPoint(x: center.x - r * 0.14, y: center.y - r * 0.16),
+                    startRadius: 0,
+                    endRadius: r
+                )
+            )
+
+            // Subtle internal drifting luminosity
+            context.blendMode = .plusLighter
+            let lobes: [(spd: Double, rad: CGFloat, dist: CGFloat, col: Color, alpha: Double)] = [
+                (0.62, 0.56, 0.18, tint, 0.42),
+                (-0.48, 0.44, 0.20, Color.white, 0.28),
+            ]
+            for (k, lb) in lobes.enumerated() {
+                let ang = drift * lb.spd + phase + Double(k) * 2.3
+                let ox = center.x + CGFloat(cos(ang)) * r * lb.dist
+                let oy = center.y + CGFloat(sin(ang * 1.15)) * r * lb.dist
+                let lRad = r * lb.rad
+                let lRect = CGRect(x: ox - lRad, y: oy - lRad, width: lRad * 2, height: lRad * 2)
+                let lGrad = Gradient(stops: [
+                    .init(color: lb.col.opacity(lb.alpha), location: 0.0),
                     .init(color: tint.opacity(0.0), location: 1.0),
                 ])
                 context.fill(
-                    Path(ellipseIn: rect),
-                    with: .radialGradient(shellGrad, center: center, startRadius: r * 0.08, endRadius: r)
+                    Path(ellipseIn: lRect),
+                    with: .radialGradient(lGrad, center: CGPoint(x: ox, y: oy), startRadius: 0, endRadius: lRad)
                 )
-
-                // Drifting volumetric mist lobes clipped inside sphere
-                context.clip(to: Path(ellipseIn: rect.insetBy(dx: 0.5, dy: 0.5)))
-                context.blendMode = .plusLighter
-
-                let lobes: [(spd: Double, rad: CGFloat, dist: CGFloat, col: Color, alpha: Double)] = [
-                    (0.72, 0.76, 0.24, tint, 0.64),
-                    (-0.56, 0.58, 0.28, Color.white, 0.30),
-                    (1.02, 0.48, 0.18, tint, 0.48),
-                ]
-                for (k, lb) in lobes.enumerated() {
-                    let ang = t * lb.spd + phase + Double(k) * 2.1
-                    let ox = center.x + CGFloat(cos(ang)) * r * lb.dist
-                    let oy = center.y + CGFloat(sin(ang * 1.18)) * r * lb.dist
-                    let lRad = r * lb.rad
-                    let lRect = CGRect(x: ox - lRad, y: oy - lRad, width: lRad * 2, height: lRad * 2)
-                    let lGrad = Gradient(stops: [
-                        .init(color: lb.col.opacity(lb.alpha), location: 0.0),
-                        .init(color: tint.opacity(lb.alpha * 0.28), location: 0.55),
-                        .init(color: tint.opacity(0.0), location: 1.0),
-                    ])
-                    context.fill(
-                        Path(ellipseIn: lRect),
-                        with: .radialGradient(lGrad, center: CGPoint(x: ox, y: oy), startRadius: 0, endRadius: lRad)
-                    )
-                }
-            }
-            .clipShape(Circle())
-            .overlay {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            stops: [
-                                .init(color: Color.white.opacity(0.20), location: 0.0),
-                                .init(color: Color.clear, location: 0.45),
-                                .init(color: Color.black.opacity(0.28), location: 1.0),
-                            ],
-                            center: UnitPoint(x: 0.28, y: 0.22),
-                            startRadius: 1,
-                            endRadius: diameter * 0.65
-                        )
-                    )
-            }
-            .overlay {
-                Circle()
-                    .strokeBorder(Color.white.opacity(isFocused ? 0.28 : 0.15), lineWidth: 0.7)
             }
         }
     }

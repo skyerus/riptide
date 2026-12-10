@@ -4,16 +4,15 @@ final class AgentGridUITests: XCTestCase {
     @MainActor
     func testAgentsGridOpensWorkspaceAndEditsItsPhoto() {
         let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launchEnvironment["RIPTIDE_BUSY_WORKSPACE"] = "1"
         continueAfterFailure = false
         app.launch()
 
-        XCTAssertTrue(app.buttons["sidebar-inbox"].isSelected)
         XCTAssertFalse(app.buttons["sidebar-group-chats"].exists)
+        XCTAssertFalse(app.buttons["sidebar-agents"].exists)
         let grid = app.showAgentGrid()
-        let agentsTab = app.buttons["sidebar-agents"]
-        XCTAssertGreaterThan(agentsTab.frame.minY, app.frame.midY)
         let openClaw = grid.buttons["sidebar-agent-openclaw"]
         let hermes = grid.buttons["sidebar-agent-hermes"]
         XCTAssertTrue(openClaw.waitForExistence(timeout: 8))
@@ -27,7 +26,6 @@ final class AgentGridUITests: XCTestCase {
                       "Unexpected chat heading value: \(String(describing: app.chatHeading.value))")
         XCTAssertFalse(app.scrollViews["main-chat-agents"].exists)
         XCTAssertFalse(app.buttons["open-side-chats"].exists)
-        XCTAssertFalse(agentsTab.exists)
         app.buttons["BackButton"].tap()
         XCTAssertTrue(hermes.waitForExistence(timeout: 8))
 
@@ -91,9 +89,6 @@ extension XCUIApplication {
 
     @discardableResult
     func showAgentGrid() -> XCUIElement {
-        let tab = buttons["sidebar-agents"]
-        XCTAssertTrue(tab.waitForExistence(timeout: 8))
-        if !tab.isSelected { tab.tap() }
         let grid = scrollViews["agent-grid"]
         XCTAssertTrue(grid.waitForExistence(timeout: 8))
         return grid
