@@ -633,6 +633,7 @@ public struct SignetAuditRecord: Equatable, Hashable, Identifiable, Sendable {
 
 public struct SignetOverview: Equatable, Sendable {
     public let hubOnline: Bool
+    public let redirectURI: String
     public let catalog: [SignetCatalogItem]
     public let providers: [SignetOAuthProvider]
     public let accounts: [SignetConnectedAccount]
@@ -656,6 +657,8 @@ public struct SignetOverview: Equatable, Sendable {
     init?(wire: JSON) {
         guard wire["ok"] == .boolean(true) else { return nil }
         self.hubOnline = wire["hubOnline"] != .boolean(false)
+        let rawRedirect = wire["redirectUri"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.redirectURI = rawRedirect.isEmpty ? SignetOAuthStart.defaultRedirectURI : rawRedirect
         self.catalog = (wire["catalog"]?.array ?? []).compactMap(SignetCatalogItem.init(wire:))
         self.providers = (wire["providers"]?.array ?? []).compactMap(SignetOAuthProvider.init(wire:))
         self.accounts = (wire["accounts"]?.array ?? []).compactMap(SignetConnectedAccount.init(wire:))

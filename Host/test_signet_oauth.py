@@ -241,6 +241,29 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
             hub.shutdown()
             hub.server_close()
 
+    def test_resolve_default_redirect_uri_from_ws_mux_config_and_caddy_block(self) -> None:
+        import importlib.util
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "acp-daemon.json"
+            cfg_path.write_text(json.dumps({"wsMuxUrl": "wss://riptide.sablehouse.studio/mux"}), encoding="utf-8")
+            self.assertEqual(
+                signet_oauth.resolve_default_redirect_uri(cfg_path),
+                "https://riptide.sablehouse.studio/signet/oauth/callback",
+            )
+            self.assertEqual(
+                signet_oauth.resolve_default_redirect_uri(Path(tmp) / "missing.json"),
+                "riptide://signet/oauth/callback",
+            )
+
+        spec = importlib.util.spec_from_file_location("enable_acp_daemon", HOST_DIR / "deploy" / "enable-acp-daemon.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        block = mod.render_caddy_ws_block("riptide.sablehouse.studio", 8789)
+        self.assertIn("handle /signet/oauth/callback", block)
+        self.assertIn("redir riptide://signet/oauth/callback?{query} 302", block)
+
 
 if __name__ == "__main__":
     unittest.main()

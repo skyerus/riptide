@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+from pathlib import Path
 import re
 import urllib.parse
 
@@ -21,6 +24,27 @@ SIGNET_JUDGE_UPDATE = "_riptide/signet/judge/update"
 SIGNET_JUDGE_TEST = "_riptide/signet/judge/test"
 SIGNET_ESCALATION_RESOLVE = "_riptide/signet/escalation/resolve"
 SIGNET_REDIRECT_URI = "riptide://signet/oauth/callback"
+SIGNET_OAUTH_CALLBACK_PATH = "/signet/oauth/callback"
+DEFAULT_DAEMON_CONFIG_PATH = Path("/etc/riptide/acp-daemon.json")
+
+
+def resolve_default_redirect_uri(daemon_config_path: Path = DEFAULT_DAEMON_CONFIG_PATH) -> str:
+    """Resolve the public HTTPS OAuth callback bounce URL (preferred by Google/Slack/FreeAgent) when configured."""
+    env_uri = os.environ.get("SIGNET_OAUTH_REDIRECT_URI", "").strip()
+    if env_uri.startswith(("https://", "riptide://", "http://127.0.0.1", "http://localhost")):
+        return env_uri
+    try:
+        if daemon_config_path.is_file():
+            raw = json.loads(daemon_config_path.read_text(encoding="utf-8"))
+            ws_url = str(raw.get("wsMuxUrl") or "").strip() if isinstance(raw, dict) else ""
+            if ws_url:
+                parsed = urllib.parse.urlparse(ws_url)
+                if parsed.scheme == "wss" and parsed.hostname:
+                    port = f":{parsed.port}" if parsed.port else ""
+                    return f"https://{parsed.hostname}{port}{SIGNET_OAUTH_CALLBACK_PATH}"
+    except (OSError, ValueError):
+        pass
+    return SIGNET_REDIRECT_URI
 
 SIGNET_RPC_PARAMS: dict[str, set[str]] = {
     SIGNET_OAUTH_STATUS: set(),
@@ -161,6 +185,7 @@ def read_signet_status_sync(config: PurchaseBridgeConfig) -> dict:
     return {
         "ok": True,
         "hubOnline": True,
+        "redirectUri": resolve_default_redirect_uri(),
         "providers": providers,
         "accounts": accounts,
     }
@@ -194,6 +219,7 @@ def read_signet_overview_sync(config: PurchaseBridgeConfig) -> dict:
     return {
         "ok": True,
         "hubOnline": True,
+        "redirectUri": resolve_default_redirect_uri(),
         "health": {
             "status": str(health.get("status") or "ok"),
             "integrations": int(health.get("integrations") or 0),
@@ -467,7 +493,12 @@ def start_signet_oauth_sync(
         return {"ok": False, "error": "Invalid integrationId."}
     if not SAFE_ID_RE.fullmatch(inst):
         return {"ok": False, "error": "Invalid instanceId."}
-    redir = str(redirect_uri or SIGNET_REDIRECT_URI).strip()
+    default_redir = resolve_default_redirect_uri()
+    raw_redir = str(redirect_uri or "").strip()
+    if not raw_redir or raw_redir == SIGNET_REDIRECT_URI:
+        redir = default_redir
+    else:
+        redir = raw_redir
     if not redir.startswith(("riptide://", "https://", "http://127.0.0.1", "http://localhost")):
         return {"ok": False, "error": "Unsupported redirectUri scheme."}
     token = config.resolve_admin_token()

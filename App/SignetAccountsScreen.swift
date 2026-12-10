@@ -138,7 +138,11 @@ struct SignetAccountsScreen: View {
         }
         .sheet(item: $setupItem) { item in
             if let model = activeModel {
-                SignetIntegrationSetupSheet(item: item, model: model) { done in
+                SignetIntegrationSetupSheet(
+                    item: item,
+                    model: model,
+                    redirectURI: overview?.redirectURI ?? SignetOAuthStart.defaultRedirectURI
+                ) { done in
                     bannerMessage = "Connected \(done.upstreamID) in Agent Signet Vault."
                     Task { await loadOverview() }
                 }
