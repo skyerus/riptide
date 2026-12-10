@@ -44,7 +44,7 @@ public actor FixtureTransport: ACPTransport {
     private var startObservedTurn: Bool
     private var purchaseMandateStatus = "pending"
     private var signetPendingFlows: [String: (integrationID: String, instanceID: String, label: String, scopes: String)] = [:]
-    private var signetSavedOAuthClients: Set<String> = ["github", "google-workspace", "google-gmail", "slack", "linear"]
+    private var signetSavedOAuthClients: Set<String> = ["github", "google-workspace", "google-gmail", "google-drive", "google-calendar", "slack", "linear"]
     private var signetConnectedUpstreams: [(integrationID: String, instanceID: String, accountID: String, label: String, authType: String, url: String)] = [
         ("google-workspace", "sable-house", "google-workspace-sable-house", "Google Workspace (Sable House)", "oauth2", "")
     ]
@@ -750,12 +750,22 @@ public actor FixtureTransport: ACPTransport {
     private static func fixtureSignetDefaultScopes(_ id: String) -> String {
         switch id {
         case "github": "repo read:user"
-        case "google-workspace": "drive docs sheets calendar tasks"
-        case "google-gmail": "gmail.modify gmail.send"
+        case "google-workspace":
+            "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/presentations https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/userinfo.email"
+        case "google-gmail":
+            "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.settings.basic"
+        case "google-drive":
+            "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email"
+        case "google-calendar":
+            "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email"
         case "slack": "channels:read chat:write users:read"
         case "linear": "read write"
         default: ""
         }
+    }
+
+    private static func fixtureSignetScopeArray(_ id: String) -> [JSON] {
+        SignetScopeCatalog.parseScopes(fixtureSignetDefaultScopes(id)).map { .string($0) }
     }
 
     private func fixtureSignetAgentJSON(_ agent: (id: String, name: String, grants: [(integration: String, instance: String)])) -> JSON {
@@ -772,11 +782,13 @@ public actor FixtureTransport: ACPTransport {
 
     private func fixtureSignetStatus() -> JSON {
         let catalog: [(id: String, name: String, desc: String, scopes: String)] = [
-            ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", "repo read:user"),
-            ("google-workspace", "Google Workspace", "Drive, Docs, Sheets, Calendar, and Tasks via Agent Signet MCP.", "drive docs sheets calendar tasks"),
-            ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", "gmail.modify gmail.send"),
-            ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", "channels:read chat:write users:read"),
-            ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", "read write"),
+            ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", Self.fixtureSignetDefaultScopes("github")),
+            ("google-workspace", "Google Workspace", "Drive, Docs, Sheets, Calendar, and Tasks via Agent Signet MCP.", Self.fixtureSignetDefaultScopes("google-workspace")),
+            ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", Self.fixtureSignetDefaultScopes("google-gmail")),
+            ("google-drive", "Google Drive", "Search, read, and upload Drive files through Agent Signet MCP.", Self.fixtureSignetDefaultScopes("google-drive")),
+            ("google-calendar", "Google Calendar", "Inspect schedules and manage events through Agent Signet MCP.", Self.fixtureSignetDefaultScopes("google-calendar")),
+            ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", Self.fixtureSignetDefaultScopes("slack")),
+            ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", Self.fixtureSignetDefaultScopes("linear")),
             ("freeagent", "FreeAgent", "Invoices, bills, and bank transactions via MCP.", ""),
         ]
         let providersJSON: [JSON] = catalog.map { item in
@@ -793,6 +805,7 @@ public actor FixtureTransport: ACPTransport {
                         "transport": .string("http"),
                         "url": .string(inst.url),
                         "authType": .string(inst.authType),
+                        "scopes": .array(Self.fixtureSignetScopeArray(inst.integrationID)),
                     ]
                 }
             return [
@@ -825,11 +838,13 @@ public actor FixtureTransport: ACPTransport {
     private func fixtureSignetOverview() -> JSON {
         let status = fixtureSignetStatus()
         let fullCatalog: [(id: String, name: String, desc: String, cat: String, oauth: Bool, token: Bool, tokenLabel: String, authType: String, scopes: String)] = [
-            ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", "developer", true, true, "Personal Access Token", "bearer", "repo read:user"),
-            ("google-workspace", "Google Workspace", "Drive, Docs, Sheets, Calendar, and Tasks via Agent Signet MCP.", "productivity", true, false, "Access Token", "oauth2", "drive docs sheets calendar tasks"),
-            ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", "communication", true, false, "Access Token", "oauth2", "gmail.modify gmail.send"),
-            ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", "communication", true, true, "Bot Token", "oauth2", "channels:read chat:write"),
-            ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", "developer", true, true, "API Key", "oauth2", "read write"),
+            ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", "developer", true, true, "Personal Access Token", "bearer", Self.fixtureSignetDefaultScopes("github")),
+            ("google-workspace", "Google Workspace", "Drive, Docs, Sheets, Calendar, and Tasks via Agent Signet MCP.", "productivity", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-workspace")),
+            ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", "communication", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-gmail")),
+            ("google-drive", "Google Drive", "Search, read, and upload Drive files through Agent Signet MCP.", "productivity", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-drive")),
+            ("google-calendar", "Google Calendar", "Inspect schedules and manage events through Agent Signet MCP.", "productivity", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-calendar")),
+            ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", "communication", true, true, "Bot Token", "oauth2", Self.fixtureSignetDefaultScopes("slack")),
+            ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", "developer", true, true, "API Key", "oauth2", Self.fixtureSignetDefaultScopes("linear")),
             ("freeagent", "FreeAgent", "Invoices, bills, and bank transactions via MCP.", "finance", true, false, "Access Token", "oauth2", ""),
             ("elevenlabs", "ElevenLabs", "Studio text-to-speech voiceovers and voice catalog via MCP.", "media", false, true, "API Key", "api_key", ""),
             ("netlify", "Netlify", "Sites, deploys, forms, and environment variables via MCP.", "hosting", false, true, "Personal Access Token", "bearer", ""),
@@ -849,6 +864,7 @@ public actor FixtureTransport: ACPTransport {
                         "transport": .string("http"),
                         "url": .string(inst.url),
                         "authType": .string(inst.authType),
+                        "scopes": .array(Self.fixtureSignetScopeArray(inst.integrationID)),
                     ]
                 }
             return [
@@ -878,6 +894,7 @@ public actor FixtureTransport: ACPTransport {
                 "transport": .string("http"),
                 "url": .string(inst.url),
                 "authType": .string(inst.authType),
+                "scopes": .array(Self.fixtureSignetScopeArray(inst.integrationID)),
             ]
         }
         return [

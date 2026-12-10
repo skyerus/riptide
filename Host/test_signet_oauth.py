@@ -264,6 +264,28 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         self.assertIn("handle /signet/oauth/callback", block)
         self.assertIn("redir riptide://signet/oauth/callback?{query} 302", block)
 
+    def test_format_instance_forwards_granted_scopes(self) -> None:
+        formatted = signet_oauth._format_instance({
+            "upstream_id": "google-workspace/personal",
+            "integration_id": "google-workspace",
+            "instance_id": "personal",
+            "account_id": "google-workspace-personal",
+            "label": "Skye Workspace",
+            "transport": "stdio",
+            "auth_type": "oauth2",
+            "scopes": [
+                "https://www.googleapis.com/auth/drive",
+                "https://www.googleapis.com/auth/calendar",
+            ],
+        })
+        self.assertEqual(
+            formatted["scopes"],
+            [
+                "https://www.googleapis.com/auth/drive",
+                "https://www.googleapis.com/auth/calendar",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

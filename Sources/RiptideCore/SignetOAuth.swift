@@ -61,6 +61,160 @@ public struct SignetConnectBlock: Equatable, Sendable {
     }
 }
 
+public struct SignetScopeDescriptor: Equatable, Hashable, Identifiable, Sendable {
+    public let raw: String
+    public let title: String
+    public let symbolName: String
+    public let isIdentityOnly: Bool
+
+    public var id: String { raw }
+
+    public init(raw: String, title: String, symbolName: String, isIdentityOnly: Bool = false) {
+        self.raw = raw
+        self.title = title
+        self.symbolName = symbolName
+        self.isIdentityOnly = isIdentityOnly
+    }
+}
+
+public enum SignetScopeCatalog {
+    /// Split space- or comma-separated scope strings into unique ordered raw scope tokens.
+    public static func parseScopes(_ raw: String) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for piece in raw.components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ","))) {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// Normalize equivalent full URL and shorthand scope tokens for coverage matching.
+    public static func canonicalScopeKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let strippedGoogle: String
+        if trimmed.hasPrefix("https://www.googleapis.com/auth/") {
+            strippedGoogle = String(trimmed.dropFirst("https://www.googleapis.com/auth/".count))
+        } else {
+            strippedGoogle = trimmed
+        }
+        switch strippedGoogle {
+        case "drive", "drive.readonly", "drive.file":
+            return strippedGoogle == "drive" ? "google:drive" : "google:\(strippedGoogle)"
+        case "documents", "docs":
+            return "google:documents"
+        case "spreadsheets", "sheets":
+            return "google:spreadsheets"
+        case "presentations", "slides":
+            return "google:presentations"
+        case "calendar", "calendar.events", "calendar.readonly":
+            return "google:\(strippedGoogle)"
+        case "tasks", "tasks.readonly":
+            return "google:\(strippedGoogle)"
+        case "gmail.modify", "gmail.send", "gmail.readonly", "gmail.compose", "gmail.settings.basic":
+            return "google:\(strippedGoogle)"
+        case "userinfo.email", "userinfo.profile", "openid", "email", "profile":
+            return "identity:\(strippedGoogle)"
+        default:
+            return strippedGoogle
+        }
+    }
+
+    public static func describe(_ rawScope: String) -> SignetScopeDescriptor {
+        let trimmed = rawScope.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = canonicalScopeKey(trimmed)
+        switch key {
+        case "google:drive":
+            return SignetScopeDescriptor(raw: trimmed, title: "Google Drive", symbolName: "folder")
+        case "google:drive.readonly":
+            return SignetScopeDescriptor(raw: trimmed, title: "Drive (Read)", symbolName: "folder")
+        case "google:drive.file":
+            return SignetScopeDescriptor(raw: trimmed, title: "Drive Files", symbolName: "folder")
+        case "google:documents":
+            return SignetScopeDescriptor(raw: trimmed, title: "Google Docs", symbolName: "doc.text")
+        case "google:spreadsheets":
+            return SignetScopeDescriptor(raw: trimmed, title: "Google Sheets", symbolName: "tablecells")
+        case "google:presentations":
+            return SignetScopeDescriptor(raw: trimmed, title: "Google Slides", symbolName: "rectangle.on.rectangle")
+        case "google:calendar":
+            return SignetScopeDescriptor(raw: trimmed, title: "Google Calendar", symbolName: "calendar")
+        case "google:calendar.events":
+            return SignetScopeDescriptor(raw: trimmed, title: "Calendar Events", symbolName: "calendar")
+        case "google:calendar.readonly":
+            return SignetScopeDescriptor(raw: trimmed, title: "Calendar (Read)", symbolName: "calendar")
+        case "google:tasks":
+            return SignetScopeDescriptor(raw: trimmed, title: "Google Tasks", symbolName: "checkmark.circle")
+        case "google:gmail.modify":
+            return SignetScopeDescriptor(raw: trimmed, title: "Gmail (Read & Modify)", symbolName: "envelope")
+        case "google:gmail.send":
+            return SignetScopeDescriptor(raw: trimmed, title: "Gmail (Send)", symbolName: "paperplane")
+        case "google:gmail.readonly":
+            return SignetScopeDescriptor(raw: trimmed, title: "Gmail (Read)", symbolName: "envelope")
+        case "google:gmail.compose":
+            return SignetScopeDescriptor(raw: trimmed, title: "Gmail (Compose)", symbolName: "square.and.pencil")
+        case "google:gmail.settings.basic":
+            return SignetScopeDescriptor(raw: trimmed, title: "Gmail Settings", symbolName: "gearshape")
+        case "identity:userinfo.email", "identity:email":
+            return SignetScopeDescriptor(raw: trimmed, title: "Account Email", symbolName: "person.crop.circle", isIdentityOnly: true)
+        case "identity:userinfo.profile", "identity:profile", "identity:openid":
+            return SignetScopeDescriptor(raw: trimmed, title: "Account Profile", symbolName: "person.crop.circle", isIdentityOnly: true)
+        case "repo":
+            return SignetScopeDescriptor(raw: trimmed, title: "Repositories", symbolName: "chevron.left.forwardslash.chevron.right")
+        case "read:user":
+            return SignetScopeDescriptor(raw: trimmed, title: "User Profile", symbolName: "person.crop.circle")
+        case "channels:read":
+            return SignetScopeDescriptor(raw: trimmed, title: "Channels (Read)", symbolName: "number")
+        case "chat:write":
+            return SignetScopeDescriptor(raw: trimmed, title: "Messages (Send)", symbolName: "bubble.left.and.bubble.right")
+        case "users:read":
+            return SignetScopeDescriptor(raw: trimmed, title: "Workspace Users", symbolName: "person.2")
+        case "read":
+            return SignetScopeDescriptor(raw: trimmed, title: "Read", symbolName: "eye")
+        case "write":
+            return SignetScopeDescriptor(raw: trimmed, title: "Write", symbolName: "pencil")
+        default:
+            let tail: String
+            if let lastSlash = trimmed.lastIndex(of: "/") {
+                tail = String(trimmed[trimmed.index(after: lastSlash)...])
+            } else {
+                tail = trimmed
+            }
+            let pretty = tail
+                .replacingOccurrences(of: ".", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: ":", with: " · ")
+                .split(separator: " ")
+                .map { word in
+                    word == "·" ? "·" : word.prefix(1).uppercased() + word.dropFirst()
+                }
+                .joined(separator: " ")
+            return SignetScopeDescriptor(raw: trimmed, title: pretty.isEmpty ? trimmed : pretty, symbolName: "checkmark.shield")
+        }
+    }
+
+    public static func describe(_ rawScopes: [String]) -> [SignetScopeDescriptor] {
+        var seen: Set<String> = []
+        var out: [SignetScopeDescriptor] = []
+        for raw in rawScopes {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = canonicalScopeKey(trimmed)
+            if seen.insert(key).inserted {
+                out.append(describe(trimmed))
+            }
+        }
+        return out
+    }
+
+    public static func capabilityScopes(from rawScopes: [String]) -> [SignetScopeDescriptor] {
+        let described = describe(rawScopes)
+        let nonIdentity = described.filter { !$0.isIdentityOnly }
+        return nonIdentity.isEmpty ? described : nonIdentity
+    }
+}
+
 public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendable {
     public let upstreamID: String
     public let integrationID: String
@@ -70,6 +224,7 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
     public let transport: String
     public let url: String
     public let authType: String
+    public let scopes: [String]
 
     public var id: String { upstreamID.isEmpty ? "\(integrationID)/\(instanceID)" : upstreamID }
 
@@ -81,7 +236,8 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
         label: String,
         transport: String = "http",
         url: String = "",
-        authType: String = ""
+        authType: String = "",
+        scopes: [String] = []
     ) {
         self.upstreamID = upstreamID
         self.integrationID = integrationID
@@ -91,7 +247,19 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
         self.transport = transport
         self.url = url
         self.authType = authType
+        self.scopes = scopes
     }
+
+    public func effectiveCapabilityScopes(defaultScopes: String = "") -> [SignetScopeDescriptor] {
+        if !scopes.isEmpty {
+            return SignetScopeCatalog.capabilityScopes(from: scopes)
+        }
+        let fallback = SignetScopeCatalog.parseScopes(defaultScopes)
+        guard !fallback.isEmpty else { return [] }
+        return SignetScopeCatalog.capabilityScopes(from: fallback)
+    }
+
+    public var hasExplicitScopes: Bool { !scopes.isEmpty }
 
     init?(wire: JSON) {
         guard let integrationID = wire["integrationId"]?.string, !integrationID.isEmpty else {
@@ -99,6 +267,14 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
         }
         let instanceID = wire["instanceId"]?.string ?? "default"
         let upstreamID = wire["upstreamId"]?.string ?? "\(integrationID)/\(instanceID)"
+        let rawScopes: [String]
+        if let arr = wire["scopes"]?.array {
+            rawScopes = arr.compactMap(\.string).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        } else if let str = wire["scopes"]?.string {
+            rawScopes = SignetScopeCatalog.parseScopes(str)
+        } else {
+            rawScopes = []
+        }
         self.init(
             upstreamID: upstreamID,
             integrationID: integrationID,
@@ -107,7 +283,8 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
             label: wire["label"]?.string ?? upstreamID,
             transport: wire["transport"]?.string ?? "http",
             url: wire["url"]?.string ?? "",
-            authType: wire["authType"]?.string ?? ""
+            authType: wire["authType"]?.string ?? "",
+            scopes: rawScopes
         )
     }
 }
@@ -122,6 +299,10 @@ public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
     public let connectedInstances: [SignetConnectedInstance]
 
     public var isConnected: Bool { !connectedInstances.isEmpty }
+
+    public var capabilityScopes: [SignetScopeDescriptor] {
+        SignetScopeCatalog.capabilityScopes(from: SignetScopeCatalog.parseScopes(defaultScopes))
+    }
 
     public init(
         id: String,
@@ -342,6 +523,10 @@ public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
     public let connectedInstances: [SignetConnectedInstance]
 
     public var isConnected: Bool { !connectedInstances.isEmpty }
+
+    public var capabilityScopes: [SignetScopeDescriptor] {
+        SignetScopeCatalog.capabilityScopes(from: SignetScopeCatalog.parseScopes(defaultScopes))
+    }
 
     public init(
         id: String,
@@ -651,6 +836,29 @@ public struct SignetOverview: Equatable, Sendable {
         upstreams.first {
             $0.integrationID.caseInsensitiveCompare(integrationID) == .orderedSame &&
                 $0.instanceID.caseInsensitiveCompare(instanceID) == .orderedSame
+        }
+    }
+
+    /// Returns connected upstreams from another integration (e.g. `google-workspace/personal`)
+    /// whose scopes already cover every non-identity scope requested by `item` (e.g. `google-drive`).
+    public func coveringUpstreams(for item: SignetCatalogItem) -> [SignetConnectedInstance] {
+        guard !item.isConnected else { return [] }
+        let requiredKeys = Set(
+            SignetScopeCatalog.parseScopes(item.defaultScopes)
+                .map(SignetScopeCatalog.canonicalScopeKey)
+                .filter { !$0.hasPrefix("identity:") }
+        )
+        guard !requiredKeys.isEmpty else { return [] }
+        return upstreams.filter { upstream in
+            guard upstream.integrationID.caseInsensitiveCompare(item.id) != .orderedSame else {
+                return false
+            }
+            let fallbackDefaults = catalogItem(id: upstream.integrationID)?.defaultScopes ?? ""
+            let grantedRaw = upstream.scopes.isEmpty
+                ? SignetScopeCatalog.parseScopes(fallbackDefaults)
+                : upstream.scopes
+            let grantedKeys = Set(grantedRaw.map(SignetScopeCatalog.canonicalScopeKey))
+            return requiredKeys.isSubset(of: grantedKeys)
         }
     }
 

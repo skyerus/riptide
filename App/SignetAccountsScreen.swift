@@ -22,6 +22,8 @@ struct SignetAccountsScreen: View {
     @State private var showingCustomMCP = false
     @State private var showingNewAgent = false
     @State private var pendingDisconnect: SignetConnectedInstance?
+    @State private var expandedConnectedIDs: Set<String> = []
+    @State private var expandedCatalogIDs: Set<String> = []
     @State private var judgeProvider = ""
     @State private var judgeModel = ""
     @State private var savingJudge = false
@@ -219,15 +221,17 @@ struct SignetAccountsScreen: View {
         }
 
         let sortedCatalog = overview.catalog.sorted { lhs, rhs in
-            if lhs.isConnected != rhs.isConnected {
-                return !lhs.isConnected
+            let lhsSettled = lhs.isConnected || !overview.coveringUpstreams(for: lhs).isEmpty
+            let rhsSettled = rhs.isConnected || !overview.coveringUpstreams(for: rhs).isEmpty
+            if lhsSettled != rhsSettled {
+                return !lhsSettled
             }
             return false
         }
 
         Section {
             ForEach(sortedCatalog) { item in
-                catalogRow(item)
+                catalogRow(item, overview: overview)
             }
 
             Button {
@@ -301,107 +305,255 @@ struct SignetAccountsScreen: View {
     }
 
     private func connectedRow(instance: SignetConnectedInstance, overview: SignetOverview) -> some View {
-        let catalogName = overview.catalogItem(id: instance.integrationID)?.name
+        let catalogItem = overview.catalogItem(id: instance.integrationID)
+        let catalogName = catalogItem?.name
             ?? SignetConnectCard.fallbackDisplayName(for: instance.integrationID)
-        return HStack(spacing: 12) {
-            Image(systemName: SignetConnectCard.symbolName(for: instance.integrationID))
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(ChatTheme.sidebarAccent)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(ChatTheme.sidebarAccent.opacity(0.14))
-                )
+        let fallbackScopes = instance.authType.lowercased() == "oauth2" ? (catalogItem?.defaultScopes ?? "") : ""
+        let scopes = instance.effectiveCapabilityScopes(defaultScopes: fallbackScopes)
+        let isExpandable = !scopes.isEmpty
+        let isExpanded = expandedConnectedIDs.contains(instance.id)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(catalogName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(ChatTheme.ink)
-                Text(instance.upstreamID)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: SignetConnectCard.symbolName(for: instance.integrationID))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(ChatTheme.sidebarAccent.opacity(0.14))
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(catalogName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChatTheme.ink)
+                    Group {
+                        if scopes.isEmpty {
+                            Text(instance.upstreamID)
+                        } else {
+                            Text("\(instance.upstreamID) · \(scopes.count) \(scopes.count == 1 ? "scope" : "scopes")")
+                        }
+                    }
                     .font(.caption)
                     .foregroundStyle(ChatTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(ChatTheme.sidebarAccent)
+                            .frame(width: 7, height: 7)
+                        Text("Connected")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ChatTheme.sidebarAccent)
+                    }
+                    if isExpandable {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(ChatTheme.muted)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    }
+                }
             }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard isExpandable else { return }
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    if isExpanded {
+                        expandedConnectedIDs.remove(instance.id)
+                    } else {
+                        expandedConnectedIDs.insert(instance.id)
+                    }
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(isExpandable ? .isButton : [])
+            .accessibilityIdentifier("signet-connected-\(instance.integrationID)")
 
-            Spacer(minLength: 8)
+            if isExpanded, !scopes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Rectangle()
+                        .fill(ChatTheme.border)
+                        .frame(height: 0.5)
+                        .padding(.top, 10)
 
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(ChatTheme.sidebarAccent)
-                    .frame(width: 7, height: 7)
-                Text("Connected")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    Text(instance.hasExplicitScopes ? "Granted scopes" : "Included scopes")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(ChatTheme.muted)
+
+                    SignetScopeFlowLayout(spacing: 6) {
+                        ForEach(scopes) { scope in
+                            SignetScopeChip(scope: scope, accent: true)
+                        }
+                    }
+                }
+                .padding(.leading, 40)
+                .padding(.bottom, 2)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+                .accessibilityIdentifier("signet-connected-scopes-\(instance.integrationID)")
             }
         }
         .padding(.vertical, 3)
         .listRowBackground(ChatTheme.surface)
-        .accessibilityIdentifier("signet-connected-\(instance.integrationID)")
     }
 
-    private func catalogRow(_ item: SignetCatalogItem) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: SignetConnectCard.symbolName(for: item.id))
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(ChatTheme.ink)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(ChatTheme.background.opacity(0.7))
-                )
+    private func catalogRow(_ item: SignetCatalogItem, overview: SignetOverview) -> some View {
+        let scopes = item.capabilityScopes
+        let coveredBy = overview.coveringUpstreams(for: item)
+        let coveringName: String? = coveredBy.first.map { upstream in
+            overview.catalogItem(id: upstream.integrationID)?.name
+                ?? SignetConnectCard.fallbackDisplayName(for: upstream.integrationID)
+        }
+        let isExpandable = !scopes.isEmpty
+        let isExpanded = expandedCatalogIDs.contains(item.id)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(ChatTheme.ink)
-                Text(item.description.isEmpty ? "Connect via Agent Signet Vault" : item.description)
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.muted)
-                    .lineLimit(2)
-            }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: SignetConnectCard.symbolName(for: item.id))
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(coveringName != nil ? ChatTheme.sidebarAccent : ChatTheme.ink)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(
+                                coveringName != nil
+                                    ? ChatTheme.sidebarAccent.opacity(0.12)
+                                    : ChatTheme.background.opacity(0.7)
+                            )
+                    )
 
-            Spacer(minLength: 8)
-
-            if connectingID == item.id {
-                ProgressView()
-                    .controlSize(.small)
-            } else if item.supportsOAuth && item.oauthConfigured {
-                Button(item.isConnected ? "Add" : "Connect") {
-                    Task { await quickOAuthConnect(item) }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ChatTheme.ink)
+                        if isExpandable {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(ChatTheme.muted)
+                                .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        }
+                    }
+                    if let coveringName {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                            Text("Included in \(coveringName)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                        }
+                        .accessibilityIdentifier("signet-covered-\(item.id)")
+                    } else {
+                        Text(item.description.isEmpty ? "Connect via Agent Signet Vault" : item.description)
+                            .font(.caption)
+                            .foregroundStyle(ChatTheme.muted)
+                            .lineLimit(2)
+                    }
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.black)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(ChatTheme.sidebarAccent)
-                )
-                .buttonStyle(.plain)
-                .disabled(connectingID != nil)
-                .accessibilityIdentifier("signet-settings-connect-\(item.id)")
-            } else {
-                Button(item.isConnected ? "Add" : "Set up") {
+
+                Spacer(minLength: 8)
+
+                if connectingID == item.id {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if item.supportsOAuth && item.oauthConfigured {
+                    let isSecondary = item.isConnected || coveringName != nil
+                    Button(isSecondary ? "Add" : "Connect") {
+                        Task { await quickOAuthConnect(item) }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isSecondary ? ChatTheme.sidebarAccent : .black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(isSecondary ? ChatTheme.sidebarAccent.opacity(0.14) : ChatTheme.sidebarAccent)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(isSecondary ? ChatTheme.sidebarAccent.opacity(0.35) : .clear, lineWidth: 1)
+                    )
+                    .buttonStyle(.plain)
+                    .disabled(connectingID != nil)
+                    .accessibilityIdentifier("signet-settings-connect-\(item.id)")
+                } else {
+                    Button(item.isConnected ? "Add" : "Set up") {
+                        setupItem = item
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(ChatTheme.sidebarAccent.opacity(0.14))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(ChatTheme.sidebarAccent.opacity(0.35), lineWidth: 1)
+                    )
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("signet-settings-setup-\(item.id)")
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isExpandable {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        if isExpanded {
+                            expandedCatalogIDs.remove(item.id)
+                        } else {
+                            expandedCatalogIDs.insert(item.id)
+                        }
+                    }
+                } else {
                     setupItem = item
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(ChatTheme.sidebarAccent)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(ChatTheme.sidebarAccent.opacity(0.14))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(ChatTheme.sidebarAccent.opacity(0.35), lineWidth: 1)
-                )
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("signet-settings-setup-\(item.id)")
             }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            setupItem = item
+
+            if isExpanded, !scopes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Rectangle()
+                        .fill(ChatTheme.border)
+                        .frame(height: 0.5)
+                        .padding(.top, 10)
+
+                    HStack {
+                        Text("Scopes included")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(ChatTheme.muted)
+                        Spacer()
+                        Button("Configure…") {
+                            setupItem = item
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                        .buttonStyle(.plain)
+                    }
+
+                    SignetScopeFlowLayout(spacing: 6) {
+                        ForEach(scopes) { scope in
+                            SignetScopeChip(scope: scope, accent: coveringName != nil)
+                        }
+                    }
+
+                    if !coveredBy.isEmpty {
+                        let viaList = coveredBy.map(\.upstreamID).joined(separator: ", ")
+                        Text("Already active via \(viaList)")
+                            .font(.caption2)
+                            .foregroundStyle(ChatTheme.muted)
+                    }
+                }
+                .padding(.leading, 40)
+                .padding(.bottom, 2)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+                .accessibilityIdentifier("signet-catalog-scopes-\(item.id)")
+            }
         }
         .padding(.vertical, 3)
         .listRowBackground(ChatTheme.surface)
@@ -742,5 +894,76 @@ struct SignetUnderlineTabBar<Option: RawRepresentable & Hashable & Identifiable>
             }
         }
         .background(background)
+    }
+}
+
+private struct SignetScopeChip: View {
+    let scope: SignetScopeDescriptor
+    var accent: Bool = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: scope.symbolName)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(accent ? ChatTheme.sidebarAccent : ChatTheme.muted)
+            Text(scope.title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(ChatTheme.ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(ChatTheme.background.opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(
+                    accent ? ChatTheme.sidebarAccent.opacity(0.24) : ChatTheme.border,
+                    lineWidth: 0.75
+                )
+        )
+    }
+}
+
+private struct SignetScopeFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return CGSize(width: min(maxWidth, x), height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
     }
 }

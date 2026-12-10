@@ -44,16 +44,42 @@ final class SignetOAuthUITests: XCTestCase {
             signetScreen.waitForExistence(timeout: 8) || signetTable.waitForExistence(timeout: 2),
             app.debugDescription
         )
-        XCTAssertTrue(app.staticTexts["github/personal"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(
+            app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "github/personal")).firstMatch.waitForExistence(timeout: 8),
+            app.debugDescription
+        )
         // Verify ZERO "Host setup" dead ends exist anywhere!
         XCTAssertFalse(app.staticTexts["Host setup"].exists)
-        Thread.sleep(forTimeInterval: 0.4)
-        capture(app, as: "01-signet-connections")
+        Thread.sleep(forTimeInterval: 0.3)
 
-        // 3. Tap "Set up" on FreeAgent (unconfigured OAuth provider) -> opens full in-app OAuth setup sheet!
-        let setupFreeAgent = app.buttons["signet-settings-setup-freeagent"]
-        if !setupFreeAgent.isHittable {
+        // Expand Google Workspace connected row to inspect granted scopes (Google Drive, Docs, Calendar, etc.)
+        let workspaceConnected = app.buttons["signet-connected-google-workspace"].exists
+            ? app.buttons["signet-connected-google-workspace"]
+            : app.otherElements["signet-connected-google-workspace"]
+        XCTAssertTrue(workspaceConnected.waitForExistence(timeout: 6), app.debugDescription)
+        workspaceConnected.tap()
+        XCTAssertTrue(app.staticTexts["Google Drive"].waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Google Docs"].waitForExistence(timeout: 4), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Google Calendar"].waitForExistence(timeout: 4), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "01-signet-connections-expanded")
+
+        // Scroll down to verify Google Drive catalog item clearly shows "Included in Google Workspace"
+        app.swipeUp()
+        Thread.sleep(forTimeInterval: 0.3)
+        if !app.staticTexts["Included in Google Workspace"].exists {
             app.swipeUp()
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        XCTAssertTrue(app.staticTexts["Included in Google Workspace"].waitForExistence(timeout: 6), app.debugDescription)
+        capture(app, as: "02-signet-included-in-workspace")
+
+        // Scroll back up to locate FreeAgent "Set up"
+        var setupFreeAgent = app.buttons["signet-settings-setup-freeagent"]
+        for _ in 0..<4 where !setupFreeAgent.isHittable {
+            app.swipeDown()
+            Thread.sleep(forTimeInterval: 0.25)
+            setupFreeAgent = app.buttons["signet-settings-setup-freeagent"]
         }
         XCTAssertTrue(setupFreeAgent.waitForExistence(timeout: 6), app.debugDescription)
         setupFreeAgent.tap()
@@ -61,7 +87,7 @@ final class SignetOAuthUITests: XCTestCase {
         let clientIDField = app.textFields["signet-setup-client-id"]
         XCTAssertTrue(clientIDField.waitForExistence(timeout: 6), app.debugDescription)
         Thread.sleep(forTimeInterval: 0.3)
-        capture(app, as: "02-signet-oauth-setup-sheet")
+        capture(app, as: "03-signet-oauth-setup-sheet")
 
         clientIDField.tap()
         clientIDField.typeText("fa_mobile_client_123")
@@ -71,7 +97,10 @@ final class SignetOAuthUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.6)
         app.swipeDown()
         app.swipeDown()
-        XCTAssertTrue(app.staticTexts["freeagent/personal"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(
+            app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "freeagent/personal")).firstMatch.waitForExistence(timeout: 8),
+            app.debugDescription
+        )
 
         // 4. Switch to Agents tab -> verify Hermes + grants
         let agentsTab = app.buttons["signet-tab-agents"]
@@ -93,6 +122,7 @@ final class SignetOAuthUITests: XCTestCase {
         capture(app, as: "04-signet-judge")
     }
 
+    @MainActor
     private func capture(_ app: XCUIApplication, as name: String) {
         let screenshot = app.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)
