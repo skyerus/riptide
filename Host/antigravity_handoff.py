@@ -22,6 +22,7 @@ MAX_BRAIN_BYTES = 16 * 1024 * 1024
 _CONVERSATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GEMINI_DIR = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
+_SCREENSHOT_MARKER = re.compile(r"^\[screenshot(?:\s+detail=[A-Za-z0-9_-]+)?\]$")
 
 EXCLUDED_CLI_ENTRIES = frozenset({
     "annotations",
@@ -72,18 +73,37 @@ def valid_gemini_dir(value):
     return isinstance(value, str) and value not in (".", "..") and bool(_GEMINI_DIR.fullmatch(value))
 
 
+def _strip_image_markers(text):
+    if not text:
+        return ""
+    lines = [line for line in text.splitlines() if not _SCREENSHOT_MARKER.fullmatch(line.strip())]
+    return "\n".join(lines).strip()
+
+
 def text_content(content):
     if isinstance(content, str):
-        return content
+        return _strip_image_markers(content)
     if not isinstance(content, list):
         return ""
-    return "\n".join(
+    joined = "\n".join(
         part["text"]
         for part in content
         if isinstance(part, dict)
         and part.get("type") in ("text", "input_text", "output_text")
         and isinstance(part.get("text"), str)
     )
+    return _strip_image_markers(joined)
+
+
+def _coalesce_turns(turns):
+    """Merge adjacent same-role text entries so handoff digests match antigravity_session."""
+    coalesced = []
+    for role, text in turns:
+        if coalesced and coalesced[-1][0] == role:
+            coalesced[-1] = (role, coalesced[-1][1] + "\n" + text)
+        else:
+            coalesced.append((role, text))
+    return coalesced
 
 
 def visible_turns(messages):
@@ -100,10 +120,10 @@ def visible_turns(messages):
             continue
         if message.get("display_kind") or message.get("_compressed_summary") or message.get("archived"):
             continue
-        text = text_content(message.get("content")).strip()
+        text = text_content(message.get("content"))
         if text:
             turns.append((role, text))
-    return turns
+    return _coalesce_turns(turns)
 
 
 def fingerprint(turns):

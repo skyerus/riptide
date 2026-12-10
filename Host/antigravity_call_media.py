@@ -21,7 +21,9 @@ MIC = "riptide_microphone"
 SPEAKER = "riptide_speaker"
 SPEAKER_FRAME_SAMPLES = 960
 SPEAKER_FRAME_BYTES = SPEAKER_FRAME_SAMPLES * 2
-SPEAKER_MAX_BUFFERED_FRAMES = 6  # Cap buffered speaker audio at 120 ms (6 x 20 ms frames).
+SPEAKER_MAX_BUFFERED_FRAMES = 6  # Cap pre-connect / silence backlog at 120 ms (6 x 20 ms frames).
+SPEAKER_LIVE_MAX_BUFFERED_FRAMES = 25  # Allow 500 ms of voiced jitter headroom during live calls.
+SPEAKER_SILENCE_PEAK = 100
 SILENCE_FRAME = b"\0" * SPEAKER_FRAME_BYTES
 DIAG_LOG = Path("/var/lib/riptide-hermes-voice/antigravity-call-media.log")
 DIAG_MAX_BYTES = 128 * 1024
@@ -32,7 +34,8 @@ def pcm_peak(raw):
     length = len(raw) - (len(raw) % 2)
     if length <= 0:
         return 0
-    return max((abs(sample[0]) for sample in struct.iter_unpack("<h", memoryview(raw)[:length])), default=0)
+    samples = memoryview(raw)[:length].cast("h")
+    return max(-min(samples), max(samples))
 
 
 def summarize_sdp(sdp_text):
@@ -82,16 +85,46 @@ def append_media_diag(event, *, log_path=DIAG_LOG, **fields):
 
 
 class SpeakerFrameBuffer:
-    """Bounded real-time PCM frame buffer that drops stale backlog instead of adding call latency."""
+    """Real-time PCM jitter buffer that trims silence aggressively while protecting live speech."""
 
-    def __init__(self, max_frames=SPEAKER_MAX_BUFFERED_FRAMES):
-        self._frames = deque(maxlen=max_frames)
+    def __init__(self, max_frames=SPEAKER_MAX_BUFFERED_FRAMES, *, live_max_frames=SPEAKER_LIVE_MAX_BUFFERED_FRAMES):
+        self._max_frames = max_frames
+        self._live_max_frames = max(max_frames, live_max_frames)
+        self._frames = deque()
+        self._live = False
         self._eof = False
         self.dropped = 0
+        self.voiced_dropped = 0
+
+    def set_live(self, live=True):
+        self._live = bool(live)
+        if self._live:
+            while len(self._frames) > 2 and pcm_peak(self._frames[0]) <= SPEAKER_SILENCE_PEAK:
+                self._frames.popleft()
+                self.dropped += 1
 
     def push(self, frame):
-        if self._frames.maxlen is not None and len(self._frames) == self._frames.maxlen:
+        if not self._live:
+            if len(self._frames) >= self._max_frames:
+                evicted = self._frames.popleft()
+                self.dropped += 1
+                if pcm_peak(evicted) > SPEAKER_SILENCE_PEAK:
+                    self.voiced_dropped += 1
+            self._frames.append(frame)
+            return
+
+        if len(self._frames) >= self._max_frames:
+            if pcm_peak(frame) <= SPEAKER_SILENCE_PEAK:
+                self.dropped += 1
+                return
+            if pcm_peak(self._frames[0]) <= SPEAKER_SILENCE_PEAK:
+                self._frames.popleft()
+                self.dropped += 1
+        if len(self._frames) >= self._live_max_frames:
+            evicted = self._frames.popleft()
             self.dropped += 1
+            if pcm_peak(evicted) > SPEAKER_SILENCE_PEAK:
+                self.voiced_dropped += 1
         self._frames.append(frame)
 
     def mark_eof(self):
@@ -199,12 +232,13 @@ class CallMedia:
         await self.pulse_command("set-default-sink", SPEAKER)
         self._playback = await self.process(
             PACAT, "--playback", "--raw", "--format=s16le", "--channels=1", "--rate=16000",
-            "--latency-msec=40", f"--device={MIC}", stdin=asyncio.subprocess.PIPE,
+            "--latency-msec=20", f"--device={MIC}", stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
         )
         speaker = await self.process(
             PACAT, "--record", "--raw", "--format=s16le", "--channels=1", "--rate=48000",
-            "--latency-msec=40", f"--device={SPEAKER}.monitor", stdout=asyncio.subprocess.PIPE,
+            "--latency-msec=20", "--process-time-msec=10", f"--device={SPEAKER}.monitor",
+            stdout=asyncio.subprocess.PIPE,
         )
         self._speaker_buffer = SpeakerFrameBuffer()
         speaker_pump = asyncio.create_task(pump_speaker(speaker.stdout, self._speaker_buffer))
@@ -234,6 +268,9 @@ class CallMedia:
                 pts, time_base = await self.next_timestamp()
                 if media.closed:
                     raise MediaStreamError
+                if not getattr(self, "_live_marked", False):
+                    self._live_marked = True
+                    speaker_buffer.set_live(True)
                 samples = speaker_buffer.pop_or_silence()
                 if samples is None:
                     raise MediaStreamError
@@ -250,12 +287,18 @@ class CallMedia:
 
             async def next_timestamp(self):
                 # The call uses Opus at 48 kHz, with one frame per 20 ms.
+                now = asyncio.get_running_loop().time()
                 if not hasattr(self, "_cursor"):
                     self._cursor = 0
-                    self._start = asyncio.get_running_loop().time()
+                    self._start = now
                 else:
                     self._cursor += SPEAKER_FRAME_SAMPLES
-                    await asyncio.sleep(max(0, self._start + self._cursor / 48000 - asyncio.get_running_loop().time()))
+                    target = self._start + self._cursor / 48000
+                    if now - target > 0.1:
+                        # Re-anchor after an event-loop stall instead of firing synthetic silence bursts.
+                        self._start = now - self._cursor / 48000
+                    elif target > now:
+                        await asyncio.sleep(target - now)
                 return self._cursor, Fraction(1, 48000)
 
         peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
@@ -315,6 +358,7 @@ class CallMedia:
                         ice=peer.iceConnectionState,
                         playback_rc=playback.returncode,
                         spk_dropped=speaker_buffer.dropped,
+                        spk_voiced_dropped=speaker_buffer.voiced_dropped,
                         **stats,
                     )
             except asyncio.CancelledError:
@@ -386,6 +430,7 @@ class CallMedia:
                 ice=self._peer.iceConnectionState if self._peer else None,
                 playback_rc=self._playback.returncode if self._playback else None,
                 spk_dropped=self._speaker_buffer.dropped if self._speaker_buffer else 0,
+                spk_voiced_dropped=self._speaker_buffer.voiced_dropped if self._speaker_buffer else 0,
                 **self._stats,
             )
         for task in self.tasks:

@@ -99,6 +99,10 @@ def verify(argv, verify_talk=False):
         reply = json.loads(run("riptide-hermes-talk", '{"operation":"status"}\n'))
         require(isinstance(reply, dict) and reply.get("ok") is True,
                 "The staged SSH call route could not reach subscription-backed Hermes Talk.")
+        if os.access("/var/lib/riptide-antigravity/.local/bin/agy", os.X_OK):
+            agy_reply = json.loads(run("riptide-antigravity-talk", '{"operation":"status"}\n'))
+            require(isinstance(agy_reply, dict) and agy_reply.get("ok") is True,
+                    "The staged Antigravity call route is unavailable (check aiortc/av in the Hermes Python venv).")
     if "--hermes-screen" in argv:
         require(run("riptide-hermes-screen", "") == "", "The Hermes screen command did not close cleanly.")
     if "--hermes-browser-mcp" in argv:

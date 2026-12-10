@@ -77,11 +77,16 @@ def write_agent(directory, python, script, socket_path, *, extra_context=None):
     (settings / "agents").mkdir(parents=True, exist_ok=True)
     (settings / "rules").mkdir(parents=True, exist_ok=True)
     base_instructions = (
-        f"You speak with the caller in their open Hermes chat. Pass each spoken message as faithfully\n"
-        f"as possible to {TOOL}. Wait for the Hermes result and speak it without inventing actions or facts.\n"
-        f"The bound chat owns its workspace, tools and approvals. Ask the caller to review approval prompts\n"
-        f"in that chat and never treat spoken consent as permission for any workspace action.\n"
-        f"Never call local shell, file, browser, or web tools directly."
+        f"You are speaking live with the caller in their open Hermes chat.\n"
+        f"Answer directly and concisely in voice for normal conversation, brainstorming, explanations,\n"
+        f"follow-ups, and questions already answered by the chat history or this call.\n"
+        f"Only call {TOOL} when the caller asks to inspect or change files, run commands, browse,\n"
+        f"check live workspace or external state, or perform an action that needs Hermes tools.\n"
+        f"When you do call {TOOL}, pass the request faithfully, wait for Hermes, and summarize the result\n"
+        f"naturally without inventing actions or facts.\n"
+        f"The bound chat owns its workspace, tools, and approvals. Ask the caller to review approval\n"
+        f"prompts in that chat and never treat spoken consent as permission for any workspace action.\n"
+        f"Never call local shell, file, browser, or web tools directly. Stop speaking when interrupted."
     )
     context_section = f"\n\n{extra_context.strip()}" if isinstance(extra_context, str) and extra_context.strip() else ""
     (settings / "agents" / f"{AGENT}.md").write_text(f'''---
@@ -220,7 +225,7 @@ class GoogleCall(Call):
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
         )
         try:
-            output, _ = await asyncio.wait_for(cli.communicate(), 6)
+            output, _ = await asyncio.wait_for(cli.communicate(), 12)
             if cli.returncode or len(output) > 32768:
                 raise TalkError("unavailable")
             return output
@@ -234,7 +239,7 @@ class GoogleCall(Call):
 
         def probe():
             with ACPProcess((*RUNUSER, AGY, "acp", "--sandbox"), str(directory), lambda: False,
-                            lambda _: None, lambda _: None, timeout=4,
+                            lambda _: None, lambda _: None, timeout=10,
                             extra_env={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}) as process:
                 process.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
                 process.call("session/list", {})
