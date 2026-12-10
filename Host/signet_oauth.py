@@ -66,6 +66,12 @@ STATE_RE = re.compile(r"^[A-Za-z0-9._-]{12,256}$")
 
 
 def _format_instance(inst: dict) -> dict:
+    raw_scopes = inst.get("scopes")
+    scopes: list[str] = []
+    if isinstance(raw_scopes, list):
+        scopes = [str(s).strip() for s in raw_scopes if isinstance(s, str) and s.strip()]
+    elif isinstance(raw_scopes, str) and raw_scopes.strip():
+        scopes = [s.strip() for s in re.split(r"[\s,]+", raw_scopes.strip()) if s.strip()]
     return {
         "upstreamId": str(inst.get("upstream_id") or ""),
         "integrationId": str(inst.get("integration_id") or ""),
@@ -75,6 +81,7 @@ def _format_instance(inst: dict) -> dict:
         "transport": str(inst.get("transport") or "http"),
         "url": str(inst.get("url") or ""),
         "authType": str(inst.get("auth_type") or ""),
+        "scopes": scopes,
     }
 
 

@@ -106,4 +106,28 @@ struct SignetOAuthTests {
         let ovAfterDisc = try await client.readSignetOverview()
         #expect(ovAfterDisc.connectedInstance(integrationID: "elevenlabs", instanceID: "studio") == nil)
     }
+
+    @Test func describesScopesAndDetectsWorkspaceCoverageForDriveAndCalendar() async throws {
+        let transport = try FixtureTransport(target: AgentTarget.demos[1], signetOAuthDemo: true)
+        let client = ACPClient(transport: transport)
+        let ov = try await client.readSignetOverview()
+
+        let workspace = try #require(ov.connectedInstance(integrationID: "google-workspace", instanceID: "sable-house"))
+        let workspaceScopes = workspace.effectiveCapabilityScopes()
+        let titles = workspaceScopes.map(\.title)
+        #expect(titles.contains("Google Drive"))
+        #expect(titles.contains("Google Docs"))
+        #expect(titles.contains("Google Sheets"))
+        #expect(titles.contains("Google Calendar"))
+        #expect(titles.contains("Google Tasks"))
+        #expect(!titles.contains("Account Email"))
+
+        let driveCatalog = try #require(ov.catalogItem(id: "google-drive"))
+        let calendarCatalog = try #require(ov.catalogItem(id: "google-calendar"))
+        let gmailCatalog = try #require(ov.catalogItem(id: "google-gmail"))
+
+        #expect(ov.coveringUpstreams(for: driveCatalog).map(\.upstreamID) == ["google-workspace/sable-house"])
+        #expect(ov.coveringUpstreams(for: calendarCatalog).map(\.upstreamID) == ["google-workspace/sable-house"])
+        #expect(ov.coveringUpstreams(for: gmailCatalog).isEmpty)
+    }
 }
