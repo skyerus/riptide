@@ -834,7 +834,7 @@ private struct ThreadHomeRow: View {
                 if let lastActivityAt = item.lastActivityAt {
                     RelativeActivityLabel(date: lastActivityAt)
                 }
-                if let status = item.status {
+                if let status = item.status, status != .done {
                     ThreadStatusPill(kind: status)
                 }
             }
@@ -849,20 +849,13 @@ private struct ThreadHomeRow: View {
                     .fill(
                         LinearGradient(
                             colors: [
-                                urgentTint.opacity(0.075),
-                                Color.white.opacity(0.02),
+                                urgentTint.opacity(0.08),
+                                Color.white.opacity(0.015),
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                     )
-            }
-        }
-        .overlay {
-            if isUrgent {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(urgentTint.opacity(0.22), lineWidth: 0.5)
-                    .allowsHitTesting(false)
             }
         }
         .contentShape(Rectangle())
