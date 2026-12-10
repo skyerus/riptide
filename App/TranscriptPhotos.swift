@@ -148,6 +148,7 @@ struct TranscriptAssistantMessage: View {
     var requestBuy: ((ShoppingCardItem) -> Void)?
     var purchaseApprovalModel: AgentChatModel?
     var onPurchaseApproved: ((PurchaseMandate) -> Void)?
+    var onSignetConnected: ((SignetOAuthCompletion) -> Void)?
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)?
     var onOpenBrowser: ((ActionCard) -> Void)?
@@ -167,6 +168,7 @@ struct TranscriptAssistantMessage: View {
                     requestBuy: requestBuy,
                     purchaseApprovalModel: purchaseApprovalModel,
                     onPurchaseApproved: onPurchaseApproved,
+                    onSignetConnected: onSignetConnected,
                     actionCardResolutions: actionCardResolutions,
                     onActionCardSubmit: onActionCardSubmit,
                     onOpenBrowser: onOpenBrowser,

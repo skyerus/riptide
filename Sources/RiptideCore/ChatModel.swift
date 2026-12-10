@@ -2075,6 +2075,49 @@ public final class AgentChatModel {
         return try await client.decidePurchaseMandate(mandateID, approve: false, note: note)
     }
 
+    public func readSignetOAuthStatus() async throws -> SignetOAuthStatus {
+        guard let client else {
+            throw SignetOAuthError.unavailable
+        }
+        return try await client.readSignetOAuthStatus()
+    }
+
+    public func startSignetOAuth(
+        integrationID: String,
+        instanceID: String = "personal",
+        label: String? = nil,
+        scopes: String? = nil,
+        redirectURI: String = SignetOAuthStart.defaultRedirectURI,
+        grantAgentID: String = "*"
+    ) async throws -> SignetOAuthStart {
+        guard let client else {
+            throw SignetOAuthError.unavailable
+        }
+        return try await client.startSignetOAuth(
+            integrationID: integrationID,
+            instanceID: instanceID,
+            label: label,
+            scopes: scopes,
+            redirectURI: redirectURI,
+            grantAgentID: grantAgentID
+        )
+    }
+
+    public func completeSignetOAuth(
+        state: String,
+        code: String,
+        grantAgentID: String = "*"
+    ) async throws -> SignetOAuthCompletion {
+        guard let client else {
+            throw SignetOAuthError.unavailable
+        }
+        return try await client.completeSignetOAuth(
+            state: state,
+            code: code,
+            grantAgentID: grantAgentID
+        )
+    }
+
     private func observe(_ client: ACPClient) {
         guard observer == nil else { return }
         scheduleIdleExpiration()

@@ -1029,6 +1029,9 @@ struct ChatScreen: View {
                                     onPurchaseApproved: { mandate in
                                         deliverFollowUpPrompt(mandate.completionPrompt)
                                     },
+                                    onSignetConnected: { completion in
+                                        deliverFollowUpPrompt("Connected \(completion.upstreamID) in Agent Signet MCP. Please continue.")
+                                    },
                                     actionCardResolutions: actionCardResolutions,
                                     onActionCardSubmit: chat.loaded ? { submission in
                                         deliverFollowUpPrompt(submission.formattedPrompt())

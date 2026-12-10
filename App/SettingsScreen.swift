@@ -96,6 +96,28 @@ struct SettingsScreen: View {
             .accessibilityIdentifier("settings-environments")
             .listRowBackground(ChatTheme.surface)
 
+            NavigationLink {
+                SignetAccountsScreen()
+                    .environment(workspace)
+            } label: {
+                HStack(spacing: 12) {
+                    HStack(spacing: 13) {
+                        Image(systemName: "lock.shield")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(ChatTheme.sidebarAccent)
+                            .frame(width: 22, height: 22)
+                        Text("Agent Signet MCP")
+                            .foregroundStyle(ChatTheme.ink)
+                    }
+                    Spacer(minLength: 8)
+                    Text("OAuth Vault")
+                        .font(.subheadline)
+                        .foregroundStyle(ChatTheme.muted)
+                }
+            }
+            .accessibilityIdentifier("settings-signet-accounts")
+            .listRowBackground(ChatTheme.surface)
+
             Button {
                 pairing = true
             } label: {
