@@ -25,8 +25,8 @@ final class DemoCardUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.0)
         capture(app, as: "01-demo-inline-interactive")
 
-        // 2. Switch to Video via the native segmented picker and verify AVPlayer stage mounts.
-        let picker = app.segmentedControls["demo-card-demo_wave_emblem-picker"]
+        // 2. Switch to Video via the minimal underline tab bar and verify AVPlayer stage mounts.
+        let picker = app.otherElements["demo-card-demo_wave_emblem-picker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 4), app.debugDescription)
         picker.buttons["Video"].tap()
 

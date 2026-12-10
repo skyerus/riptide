@@ -291,7 +291,7 @@ struct RiptideApp: App {
 enum ChatTheme {
     static let background = Color(red: 9 / 255, green: 11 / 255, blue: 11 / 255)
     static let surface = Color(red: 17 / 255, green: 19 / 255, blue: 19 / 255)
-    static let raised = Color(red: 25 / 255, green: 28 / 255, blue: 28 / 255)
+    static let raised = Color(red: 28 / 255, green: 31 / 255, blue: 31 / 255)
     static let ink = Color(red: 242 / 255, green: 244 / 255, blue: 243 / 255)
     static let muted = Color(red: 139 / 255, green: 148 / 255, blue: 145 / 255)
     static let inset = Color.white.opacity(0.035)

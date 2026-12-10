@@ -39,10 +39,10 @@ struct AgentGrid: View {
             if agents.isEmpty {
                 emptyPairBanner
                     .padding(.horizontal, ChatTheme.gutter)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 16)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 18) {
+                    LazyHStack(alignment: .top, spacing: 20) {
                         ForEach(Array(agents.enumerated()), id: \.element.id) { index, agent in
                             stripAgentNode(
                                 agent: agent,
@@ -52,20 +52,15 @@ struct AgentGrid: View {
                                 isWorking: working.contains(agent.id)
                             )
                         }
-                        pairHostNode
                     }
                     .padding(.horizontal, ChatTheme.gutter)
                     .padding(.top, 14)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 18)
                 }
                 .scrollClipDisabled(true)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("agent-grid")
             }
-
-            Rectangle()
-                .fill(ChatTheme.border.opacity(0.65))
-                .frame(height: 0.5)
         }
         .sheet(item: $editingPhoto) { agent in
             AgentAvatarEditor(agent: agent).environment(workspace)
@@ -118,20 +113,7 @@ struct AgentGrid: View {
             if case .offline = status { return true }
             return false
         }()
-        let statusText = shortStatusLabel(
-            isDemo: isDemo,
-            status: status,
-            needsAttention: needsAttention,
-            hasReplyWaiting: hasReplyWaiting,
-            isWorking: isWorking
-        )
-        let statusColor = shortStatusColor(
-            isDemo: isDemo,
-            status: status,
-            needsAttention: needsAttention,
-            hasReplyWaiting: hasReplyWaiting,
-            isWorking: isWorking
-        )
+        let isHighlighted = needsAttention || hasReplyWaiting || isWorking
         let summary = accessibilitySummary(
             isDemo: isDemo,
             status: status,
@@ -143,10 +125,10 @@ struct AgentGrid: View {
         return Button {
             workspace.openMainChat(agent.id)
         } label: {
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 AgentEtherealOrb(
                     agent: agent,
-                    diameter: 50,
+                    diameter: 54,
                     isWorking: isWorking,
                     needsAttention: needsAttention,
                     hasReplyWaiting: hasReplyWaiting,
@@ -155,20 +137,13 @@ struct AgentGrid: View {
                     phase: Double(index) * 1.45
                 )
 
-                VStack(spacing: 2) {
-                    Text(agent.name)
-                        .font(.caption.weight(.medium))
-                        .tracking(-0.2)
-                        .foregroundStyle(ChatTheme.ink)
-                        .lineLimit(1)
-
-                    Text(statusText.uppercased())
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(statusColor)
-                        .lineLimit(1)
-                }
-                .frame(width: 68)
+                Text(agent.name)
+                    .font(.system(size: 13, weight: isHighlighted ? .medium : .regular))
+                    .tracking(-0.1)
+                    .foregroundStyle(isHighlighted ? ChatTheme.ink : ChatTheme.muted)
+                    .opacity(isOffline ? 0.55 : 1)
+                    .lineLimit(1)
+                    .frame(width: 64)
             }
             .contentShape(Rectangle())
         }
@@ -240,50 +215,8 @@ struct AgentGrid: View {
         }
     }
 
-    private var pairHostNode: some View {
-        Button {
-            pairing = true
-        } label: {
-            VStack(spacing: 6) {
-                ZStack {
-                    Circle()
-                        .fill(Color.white.opacity(0.032))
-                        .frame(width: 50, height: 50)
-                    Circle()
-                        .strokeBorder(
-                            Color.white.opacity(0.16),
-                            style: StrokeStyle(lineWidth: 0.75, dash: [3, 3])
-                        )
-                        .frame(width: 50, height: 50)
-                    RiptideIcon(glyph: .plus, size: 17, weight: 1.5)
-                        .foregroundStyle(ChatTheme.ink.opacity(0.55))
-                }
-                .frame(width: 56, height: 56)
-
-                VStack(spacing: 2) {
-                    Text("Pair")
-                        .font(.caption.weight(.medium))
-                        .tracking(-0.2)
-                        .foregroundStyle(ChatTheme.muted)
-                        .lineLimit(1)
-
-                    Text("HOST")
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(ChatTheme.muted.opacity(0.6))
-                        .lineLimit(1)
-                }
-                .frame(width: 60)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Pair remote host")
-        .accessibilityIdentifier("agent-grid-pair-remote")
-    }
-
     private var emptyPairBanner: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("No agents paired")
                     .font(.subheadline.weight(.medium))
@@ -296,27 +229,19 @@ struct AgentGrid: View {
             Button {
                 pairing = true
             } label: {
-                HStack(spacing: 5) {
-                    RiptideIcon(glyph: .plus, size: 13, weight: 1.8)
-                    Text("Pair")
-                        .font(.caption.weight(.semibold))
-                }
-                .foregroundStyle(ChatTheme.background)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 8)
-                .background(ChatTheme.sidebarAccent, in: Capsule())
+                Text("Pair")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ChatTheme.background)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(ChatTheme.sidebarAccent, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("agent-grid-pair-remote")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     // MARK: - Helpers
@@ -360,43 +285,6 @@ struct AgentGrid: View {
         if working.contains(agent.id) { return 2 }
         if workspace.favorites.contains(agent.id) { return 3 }
         return 4
-    }
-
-    private func shortStatusLabel(
-        isDemo: Bool,
-        status: HeaderConnectionStatus,
-        needsAttention: Bool,
-        hasReplyWaiting: Bool,
-        isWorking: Bool
-    ) -> String {
-        if needsAttention { return "Approval" }
-        if hasReplyWaiting { return "Reply" }
-        if isWorking { return "Working" }
-        if isDemo { return "Ready" }
-        switch status {
-        case .connected: return "Ready"
-        case .connecting: return "Linking"
-        case .reconnecting: return "Retry"
-        case .offline: return "Offline"
-        }
-    }
-
-    private func shortStatusColor(
-        isDemo: Bool,
-        status: HeaderConnectionStatus,
-        needsAttention: Bool,
-        hasReplyWaiting: Bool,
-        isWorking: Bool
-    ) -> Color {
-        if needsAttention { return ChatTheme.attention }
-        if hasReplyWaiting { return ChatTheme.sidebarAccent }
-        if isWorking { return ChatTheme.sidebarAccent.opacity(0.82) }
-        if isDemo { return ChatTheme.muted.opacity(0.68) }
-        switch status {
-        case .connected: return ChatTheme.muted.opacity(0.68)
-        case .connecting, .reconnecting: return ChatTheme.attention
-        case .offline: return ChatTheme.warning
-        }
     }
 
     private func accessibilitySummary(

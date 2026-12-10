@@ -24,23 +24,34 @@ final class T3CodeUXReworkUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_BUSY_INBOX"] = "1"
         app.launch()
 
-        // 1. Verify Unified Home (top living agent strip + Threads triage + Settings/New Thread header, zero bottom tab bar)
+        // 1. Verify Unified Home (balanced minimal header, clean agent strip, zero permanent filter wall)
         XCTAssertFalse(app.buttons["sidebar-inbox"].exists)
         XCTAssertFalse(app.buttons["sidebar-agents"].exists)
         XCTAssertFalse(app.buttons["sidebar-group-chats"].exists)
         XCTAssertTrue(app.buttons["sidebar-settings"].waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.buttons["new-thread-button"].waitForExistence(timeout: 5))
+        let searchToggle = app.buttons["threads-search-toggle"]
+        XCTAssertTrue(searchToggle.waitForExistence(timeout: 5))
         let agentStrip = app.scrollViews["agent-grid"]
         XCTAssertTrue(agentStrip.waitForExistence(timeout: 8), app.debugDescription)
-        XCTAssertTrue(app.buttons["thread-filter-agent"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["thread-filter-status-all"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["thread-filter-status-needs"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["thread-filter-status-working"].waitForExistence(timeout: 5))
+        // Filters stay tucked away until requested
+        XCTAssertFalse(app.buttons["thread-filter-status-all"].exists)
         // Let busy approvals finish seeding
         let approvalRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "thread-row-")).firstMatch
         XCTAssertTrue(approvalRow.waitForExistence(timeout: 8))
         Thread.sleep(forTimeInterval: 1.0)
         saveScreenshot("01-threads-home.png", app: app)
+
+        // Reveal on-demand search and filters, verify all filter controls exist, then collapse cleanly
+        searchToggle.tap()
+        XCTAssertTrue(app.buttons["thread-filter-agent"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["thread-filter-status-all"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["thread-filter-status-needs"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["thread-filter-status-working"].waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 0.3)
+        saveScreenshot("02-threads-search-filters.png", app: app)
+        searchToggle.tap()
+        XCTAssertTrue(app.buttons["thread-filter-status-all"].waitForNonExistence(timeout: 5))
 
         // 2. Open Hermes Main Chat straight from the top agent strip -> verify header, composer, context ring, approval
         let hermesAgent = agentStrip.buttons["sidebar-agent-hermes"]
@@ -55,6 +66,8 @@ final class T3CodeUXReworkUITests: XCTestCase {
         XCTAssertTrue(contextRing.waitForExistence(timeout: 8), app.debugDescription)
         let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
         XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        saveScreenshot("02b-chat-idle-composer.png", app: app)
         editor.tap()
         editor.typeText("Run approval check and summarize status")
         app.buttons["send-message"].tap()

@@ -34,7 +34,7 @@ enum FloatingTurnStatus: Equatable, Sendable {
 }
 
 struct FloatingWorkingControl: View {
-    private static let controlHeight: CGFloat = 38
+    private static let controlHeight: CGFloat = 34
 
     let status: FloatingTurnStatus?
     var queuedCount: Int = 0
@@ -107,11 +107,6 @@ struct FloatingWorkingControl: View {
         }
         .frame(minHeight: Self.controlHeight)
         .chatGlass(in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
         .accessibilityIdentifier("floating-working-capsule")
     }
 
@@ -239,11 +234,6 @@ struct FloatingWorkingControl: View {
         }
         .buttonStyle(.plain)
         .chatGlass(in: Circle())
-        .overlay {
-            Circle()
-                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
         .accessibilityLabel("Jump to latest message")
         .accessibilityIdentifier("jump-to-latest")
     }

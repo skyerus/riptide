@@ -46,7 +46,7 @@ struct ChatModelControls: View {
                 isExpanded.toggle()
             } label: {
                 ModelSelectionLabel(summary: summary, chevron: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.subheadline)
+                    .font(.footnote)
                     .padding(.horizontal, 6)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
@@ -57,7 +57,8 @@ struct ChatModelControls: View {
             .accessibilityIdentifier("model-options")
         } else if let name = settings.modelName {
             Text(name)
-                .font(.subheadline.weight(.semibold))
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
                 .lineLimit(1)
                 .padding(.horizontal, 6)
                 .frame(minHeight: 44)
@@ -76,7 +77,7 @@ struct FastModeButton: View {
                 Task { await settings.select(option.id, enabled ? standard : fast) }
             } label: {
                 Image(systemName: enabled ? "bolt.fill" : "bolt")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(enabled ? ChatTheme.sidebarAccent : ChatTheme.muted)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
@@ -162,9 +163,10 @@ private struct ModelSelectionLabel: View {
     let chevron: String
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Text(summary.title)
-                .fontWeight(.semibold)
+                .fontWeight(.medium)
+                .foregroundStyle(ChatTheme.ink.opacity(0.84))
                 .lineLimit(1)
                 .accessibilityHidden(true)
             if let intelligence = summary.intelligence {
@@ -175,8 +177,8 @@ private struct ModelSelectionLabel: View {
                     .accessibilityHidden(true)
             }
             Image(systemName: chevron)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(ChatTheme.muted)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(ChatTheme.muted.opacity(0.8))
                 .accessibilityHidden(true)
         }
     }

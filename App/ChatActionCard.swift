@@ -36,43 +36,26 @@ struct ChatActionCardView: View {
     }
 
     private var browserCardBody: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let host = card.browserDisplayHost ?? card.badge ?? "VPS Chrome"
-        let isSecure = card.browserURL?.scheme?.lowercased() == "https"
-        return VStack(alignment: .leading, spacing: 12) {
-            // Mini mobile-Chrome address pill
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(ChatTheme.sidebarAccent)
-                    .frame(width: 6, height: 6)
-                RiptideIcon(glyph: isSecure ? .lock : .globe, size: 12, weight: 1.6)
-                    .foregroundStyle(ChatTheme.muted)
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let host = card.browserDisplayHost ?? card.badge ?? "Browser"
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 7) {
+                RiptideIcon(glyph: .globe, size: 13, weight: 1.6)
+                    .foregroundStyle(ChatTheme.sidebarAccent)
                 Text(host)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(ChatTheme.ink.opacity(0.9))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("VPS Chrome")
-                    .font(.caption2.weight(.medium))
                     .foregroundStyle(ChatTheme.muted)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(ChatTheme.inset, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                    .allowsHitTesting(false)
+                    .lineLimit(1)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(card.title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.body.weight(.medium))
                     .foregroundStyle(ChatTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                 if let subtitle = card.subtitle {
                     Text(subtitle)
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(ChatTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -84,7 +67,7 @@ struct ChatActionCardView: View {
 
             if let effectiveResolution {
                 HStack(spacing: 8) {
-                    RiptideIcon(glyph: .check, size: 14, weight: 1.8)
+                    RiptideIcon(glyph: .check, size: 13, weight: 1.8)
                         .foregroundStyle(ChatTheme.sidebarAccent)
                     Text(effectiveResolution.actionLabel)
                         .font(.footnote.weight(.medium))
@@ -94,7 +77,7 @@ struct ChatActionCardView: View {
                         Button("Open again") {
                             onOpenBrowser(card)
                         }
-                        .font(.caption.weight(.medium))
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(ChatTheme.sidebarAccent)
                         .accessibilityIdentifier("action-card-reopen-browser-\(card.id)")
                     }
@@ -107,27 +90,24 @@ struct ChatActionCardView: View {
                         openMediaURL(url)
                     }
                 } label: {
-                    HStack(spacing: 7) {
-                        RiptideIcon(glyph: .globe, size: 15, weight: 1.75)
-                        Text(card.actions.first?.label ?? "Open Browser")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .foregroundStyle(ChatTheme.background)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(ChatTheme.sidebarAccent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    Text(card.actions.first?.label ?? "Open Browser")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChatTheme.background)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 44)
+                        .background(ChatTheme.sidebarAccent, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(onOpenBrowser == nil && card.browserURL == nil)
                 .accessibilityIdentifier("action-card-open-browser-\(card.id)")
             }
         }
-        .padding(14)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatTheme.surface, in: shape)
         .overlay {
             shape
-                .strokeBorder(borderColor, lineWidth: isResolved ? 0.75 : 0.5)
+                .strokeBorder(borderColor, lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
@@ -135,8 +115,8 @@ struct ChatActionCardView: View {
     }
 
     private var standardCardBody: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(alignment: .leading, spacing: 12) {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return VStack(alignment: .leading, spacing: 14) {
             headerRow
 
             if let body = card.body {
@@ -167,12 +147,12 @@ struct ChatActionCardView: View {
                 actionButtonsSection
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatTheme.surface, in: shape)
         .overlay {
             shape
-                .strokeBorder(borderColor, lineWidth: isResolved ? 0.75 : 0.5)
+                .strokeBorder(borderColor, lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
@@ -191,20 +171,15 @@ struct ChatActionCardView: View {
     }
 
     private var headerRow: some View {
-        HStack(alignment: .top, spacing: 11) {
+        HStack(alignment: .top, spacing: 10) {
             RiptideIcon(glyph: kindGlyph, size: 15, weight: 1.6)
                 .foregroundStyle(kindAccent)
-                .frame(width: 28, height: 28)
-                .background(kindAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(kindAccent.opacity(0.22), lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
+                .frame(width: 24, height: 24)
+                .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(card.title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ChatTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                 if let subtitle = card.subtitle {
@@ -241,14 +216,9 @@ struct ChatActionCardView: View {
 
     private func editablePreviewBox(_ editable: ActionCardEditableText) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Rectangle()
-                .fill(ChatTheme.sidebarDivider)
-                .frame(height: 0.5)
-                .padding(.bottom, 5)
-                .accessibilityHidden(true)
             if let label = editable.label {
                 Text(label)
-                    .font(.caption2.weight(.medium))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(ChatTheme.muted)
             }
             Text(editable.value)
@@ -257,16 +227,12 @@ struct ChatActionCardView: View {
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.top, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var metadataSection: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Rectangle()
-                .fill(ChatTheme.sidebarDivider)
-                .frame(height: 0.5)
-                .padding(.bottom, 3)
-                .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(card.metadata) { item in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(item.label)
@@ -280,6 +246,7 @@ struct ChatActionCardView: View {
                 }
             }
         }
+        .padding(.top, 2)
     }
 
     private var mediaSection: some View {
@@ -408,7 +375,6 @@ struct ChatActionCardView: View {
 
     private func actionButton(_ action: ActionCardAction, fullWidth: Bool) -> some View {
         let isDisabled = onSubmit == nil
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         return Button {
             handleActionTap(action)
         } label: {
@@ -416,17 +382,10 @@ struct ChatActionCardView: View {
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
                 .foregroundStyle(buttonForeground(for: action.style))
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .frame(maxWidth: fullWidth ? .infinity : nil)
-                .frame(minHeight: 41)
-                .background(buttonBackground(for: action.style), in: shape)
-                .overlay {
-                    if let border = buttonBorder(for: action.style) {
-                        shape
-                            .strokeBorder(border, lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                }
+                .frame(minHeight: 44)
+                .background(buttonBackground(for: action.style), in: Capsule())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
@@ -536,7 +495,6 @@ struct ChatActionCardView: View {
         let negative = isNegativeResolution(resolved)
         let accent = negative ? ChatTheme.warning : ChatTheme.sidebarAccent
         let glyph: RiptideGlyph = negative ? .close : .check
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
@@ -544,18 +502,11 @@ struct ChatActionCardView: View {
                     .foregroundStyle(accent)
                 Text(resolved.statusSummary)
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(ChatTheme.ink)
+                    .foregroundStyle(negative ? ChatTheme.muted : ChatTheme.ink)
                     .lineLimit(2)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(accent.opacity(0.11), in: shape)
-            .overlay {
-                shape
-                    .strokeBorder(accent.opacity(0.28), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
+            .padding(.top, 2)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("action-card-resolved-\(card.id)")
 
@@ -571,9 +522,6 @@ struct ChatActionCardView: View {
                         .lineLimit(expandedResolvedText ? nil : 2)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(ChatTheme.inset, in: shape)
                 }
                 .buttonStyle(.plain)
             }
@@ -654,8 +602,8 @@ struct ChatActionCardView: View {
     private func buttonBackground(for style: ActionCardButtonStyle) -> Color {
         switch style {
         case .primary: ChatTheme.sidebarAccent
-        case .secondary: ChatTheme.background.opacity(0.6)
-        case .destructive: ChatTheme.warning.opacity(0.11)
+        case .secondary: ChatTheme.raised
+        case .destructive: ChatTheme.warning.opacity(0.14)
         }
     }
 

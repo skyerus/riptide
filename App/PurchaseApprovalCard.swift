@@ -22,6 +22,7 @@ struct PurchaseApprovalCard: View {
     @State private var submitting = false
     @State private var errorMessage: String?
     @State private var showingScreenshot = false
+    @State private var showingOrderDetails = false
     @State private var retryCount = 0
     @State private var loadedRetryCount = -1
 
@@ -95,8 +96,8 @@ struct PurchaseApprovalCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        VStack(alignment: .leading, spacing: 14) {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        VStack(alignment: .leading, spacing: 16) {
             header
 
             if loading {
@@ -125,11 +126,11 @@ struct PurchaseApprovalCard: View {
                 actions
             }
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatTheme.surface, in: shape)
         .overlay {
-            shape.strokeBorder(accentBorderColor, lineWidth: 0.75)
+            shape.strokeBorder(accentBorderColor.opacity(0.65), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
         .disabled(request != nil && model.selected.stopping)
@@ -163,64 +164,33 @@ struct PurchaseApprovalCard: View {
 
     @ViewBuilder
     private var header: some View {
-        let verificationBadge = mandate.map { mandate in
-            Text("#\(mandate.verificationCode)")
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(ChatTheme.muted)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(ChatTheme.raised, in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(ChatTheme.border.opacity(0.7), lineWidth: 0.5)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .accessibilityLabel("Verification code \(mandate.verificationCode)")
-                .accessibilityIdentifier("purchase-approval-code")
-        }
+        HStack(alignment: .center, spacing: 8) {
+            RiptideIcon(glyph: .shield, size: 14, weight: 1.7)
+                .foregroundStyle(headerIconColor)
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: headerIconName)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(headerIconColor)
-                    .frame(width: 40, height: 40)
-                    .background(headerIconColor.opacity(0.14), in: Circle())
-                    .accessibilityHidden(true)
+            Text(mandate?.merchant ?? "Purchase approval")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ChatTheme.ink)
+                .lineLimit(1)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Purchase approval")
-                        .font(.headline)
-                        .foregroundStyle(ChatTheme.ink)
-                    if let mandate {
-                        Text(mandate.merchant)
-                            .font(.subheadline)
-                            .foregroundStyle(ChatTheme.muted)
-                    } else {
-                        Text(fallbackTitle)
-                            .font(.subheadline)
-                            .foregroundStyle(ChatTheme.muted)
-                            .lineLimit(2)
-                    }
-                }
+            Spacer(minLength: 8)
 
-                if !dynamicTypeSize.isAccessibilitySize {
-                    Spacer(minLength: 6)
-                    verificationBadge
-                }
-            }
-
-            if dynamicTypeSize.isAccessibilitySize {
-                verificationBadge
+            if let mandate {
+                Text("#\(mandate.verificationCode)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(ChatTheme.muted.opacity(0.85))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel("Verification code \(mandate.verificationCode)")
+                    .accessibilityIdentifier("purchase-approval-code")
             }
         }
     }
 
     @ViewBuilder
     private func orderDetails(_ mandate: PurchaseMandate) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             if let image = screenshotImage {
-                let previewShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                let previewShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
                 Button {
                     showingScreenshot = true
                 } label: {
@@ -228,24 +198,15 @@ struct PurchaseApprovalCard: View {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFill()
-                            .frame(maxWidth: .infinity, minHeight: 152, maxHeight: 152, alignment: .top)
+                            .frame(maxWidth: .infinity, minHeight: 136, maxHeight: 136, alignment: .top)
                             .clipped()
                             .clipShape(previewShape)
-                            .overlay {
-                                previewShape
-                                    .strokeBorder(ChatTheme.border, lineWidth: 0.75)
-                            }
 
-                        Label("Inspect checkout", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.76), in: Capsule())
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
-                            }
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 28, height: 28)
+                            .background(Color.black.opacity(0.58), in: Circle())
                             .padding(8)
                     }
                 }
@@ -254,65 +215,93 @@ struct PurchaseApprovalCard: View {
                 .accessibilityIdentifier("purchase-approval-inspect-checkout")
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(mandate.items) { item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(item.quantity)×")
-                            .font(.footnote.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(ChatTheme.muted)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(ChatTheme.ink)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if let variant = item.variant, !variant.isEmpty {
-                                Text(variant)
-                                    .font(.caption)
-                                    .foregroundStyle(ChatTheme.muted)
-                            }
+                        if item.quantity > 1 {
+                            Text("\(item.quantity)×")
+                                .font(.subheadline.monospacedDigit().weight(.medium))
+                                .foregroundStyle(ChatTheme.muted)
                         }
+                        Text(item.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ChatTheme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         if let price = item.unitPrice, !price.isEmpty {
                             Text(price)
-                                .font(.footnote.monospacedDigit())
+                                .font(.subheadline.monospacedDigit())
                                 .foregroundStyle(ChatTheme.muted)
                         }
                     }
                     .accessibilityElement(children: .combine)
                 }
             }
-            .padding(12)
-            .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(ChatTheme.border.opacity(0.6), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
 
-            VStack(alignment: .leading, spacing: 7) {
-                if !mandate.groundedOrigin.isEmpty {
-                    detailRow(label: "Verified site", value: mandate.groundedOrigin, monospaced: true)
-                }
-                if !mandate.shippingAddress.isEmpty {
-                    detailRow(label: "Ship to", value: mandate.shippingAddress)
-                }
-                if !mandate.paymentMethod.isEmpty {
-                    detailRow(label: "Payment", value: mandate.paymentMethod)
-                }
-                Divider().overlay(ChatTheme.border)
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Exact total")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(ChatTheme.muted)
-                    Spacer()
-                    Text(mandate.totalDisplay)
-                        .font(.title3.weight(.bold).monospacedDigit())
-                        .foregroundStyle(ChatTheme.ink)
-                        .accessibilityIdentifier("purchase-approval-total")
-                }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Total")
+                    .font(.subheadline)
+                    .foregroundStyle(ChatTheme.muted)
+                Spacer()
+                Text(mandate.totalDisplay)
+                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(ChatTheme.ink)
+                    .accessibilityIdentifier("purchase-approval-total")
             }
+            .padding(.top, 2)
+
+            compactMetadataDisclosure(mandate)
 
             statusFooter(mandate)
+        }
+    }
+
+    @ViewBuilder
+    private func compactMetadataDisclosure(_ mandate: PurchaseMandate) -> some View {
+        let summaryParts = [
+            mandate.paymentMethod.isEmpty ? nil : mandate.paymentMethod,
+            mandate.shippingAddress.isEmpty ? nil : mandate.shippingAddress,
+        ].compactMap { $0 }
+
+        if !summaryParts.isEmpty || !mandate.groundedOrigin.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        showingOrderDetails.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(summaryParts.isEmpty ? "Order details" : summaryParts.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(ChatTheme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(ChatTheme.muted.opacity(0.65))
+                            .rotationEffect(.degrees(showingOrderDetails ? 90 : 0))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("purchase-approval-details-toggle")
+
+                if showingOrderDetails {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !mandate.groundedOrigin.isEmpty {
+                            detailRow(label: "Site", value: mandate.groundedOrigin, monospaced: true)
+                        }
+                        if !mandate.shippingAddress.isEmpty {
+                            detailRow(label: "Ship to", value: mandate.shippingAddress)
+                        }
+                        if !mandate.paymentMethod.isEmpty {
+                            detailRow(label: "Payment", value: mandate.paymentMethod)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
         }
     }
 
@@ -322,51 +311,38 @@ struct PurchaseApprovalCard: View {
         switch status {
         case "consumed":
             HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.caption)
+                RiptideIcon(glyph: .check, size: 12, weight: 1.8)
                     .foregroundStyle(ChatTheme.sidebarAccent)
-                Text("Approved and submitted to checkout")
+                Text("Approved and submitted")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(ChatTheme.sidebarAccent)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityIdentifier("purchase-approval-status")
         case "approved":
             HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.caption)
+                RiptideIcon(glyph: .check, size: 12, weight: 1.8)
                     .foregroundStyle(ChatTheme.sidebarAccent)
                 Text("Approved · completing order…")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(ChatTheme.sidebarAccent)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityIdentifier("purchase-approval-status")
         case "declined":
-            HStack(spacing: 6) {
-                Image(systemName: "xmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.muted)
-                Text("Purchase declined")
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .accessibilityIdentifier("purchase-approval-status")
+            Text("Purchase declined")
+                .font(.caption)
+                .foregroundStyle(ChatTheme.muted)
+                .accessibilityIdentifier("purchase-approval-status")
         default:
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let remaining = mandate.remainingSeconds(now: context.date)
-                let isActive = remaining > 0 && !expired && status == "pending"
-                HStack(spacing: 6) {
-                    Image(systemName: isActive ? "lock.fill" : "clock.badge.exclamationmark")
+                if remaining <= 0 || expired || status != "pending" {
+                    Text("Request expired")
                         .font(.caption)
-                        .foregroundStyle(isActive ? ChatTheme.sidebarAccent : ChatTheme.warning)
-                    Text(isActive
-                         ? "Bound to this exact checkout page · expires in \(remaining)s"
-                         : "This approval request has expired.")
-                        .font(.caption)
-                        .foregroundStyle(isActive ? ChatTheme.muted : ChatTheme.warning)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(ChatTheme.warning)
+                } else if remaining <= 60 {
+                    Text("Expires in \(remaining)s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(ChatTheme.muted)
                 }
             }
         }
@@ -405,28 +381,27 @@ struct PurchaseApprovalCard: View {
         if isInline && mandate == nil {
             primaryActionButton
         } else {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    declineButton
-                    Spacer(minLength: 6)
-                    primaryActionButton
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    primaryActionButton
-                    declineButton
-                }
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                : AnyLayout(HStackLayout(spacing: 10))
+            layout {
+                declineButton
+                primaryActionButton
             }
         }
     }
 
     private var declineButton: some View {
-        Button("Decline", role: .cancel) {
+        Button {
             decline()
+        } label: {
+            Text("Decline")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ChatTheme.ink)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 44)
+                .background(ChatTheme.raised, in: Capsule())
         }
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(ChatTheme.muted)
-        .padding(.horizontal, 14)
-        .frame(minHeight: 44)
         .buttonStyle(.plain)
         .disabled(submitting)
         .accessibilityIdentifier("purchase-approval-decline")
@@ -435,15 +410,20 @@ struct PurchaseApprovalCard: View {
     @ViewBuilder
     private var primaryActionButton: some View {
         if mandate == nil && !loading {
-            Button("Retry") {
+            Button {
                 if !model.connectionPhase.isConnected {
                     Task { await model.reconnectNow() }
                 }
                 retryCount += 1
+            } label: {
+                Text("Retry")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ChatTheme.ink)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 44)
+                    .background(ChatTheme.raised, in: Capsule())
             }
-            .buttonStyle(.bordered)
-            .tint(ChatTheme.ink)
-            .frame(minHeight: 44)
+            .buttonStyle(.plain)
             .disabled(submitting)
         } else if let mandate {
             let isUnavailable = expired || mandate.isExpired() || effectiveStatus(for: mandate) != "pending"
@@ -459,12 +439,12 @@ struct PurchaseApprovalCard: View {
                         Image(systemName: PurchaseApprovalSigning.authSymbol)
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text(submitting ? "Approving…" : "Approve \(mandate.totalDisplay)")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    Text(submitting ? "Approving…" : "Approve")
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                 }
                 .foregroundStyle(ChatTheme.background)
-                .padding(.horizontal, 18)
+                .frame(maxWidth: .infinity)
                 .frame(minHeight: 44)
                 .background(
                     isUnavailable ? ChatTheme.muted.opacity(0.45) : ChatTheme.sidebarAccent,
@@ -473,6 +453,7 @@ struct PurchaseApprovalCard: View {
             }
             .buttonStyle(.plain)
             .disabled(submitting || isUnavailable)
+            .accessibilityLabel("Approve \(mandate.totalDisplay)")
             .accessibilityIdentifier("purchase-approval-approve")
         }
     }

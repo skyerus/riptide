@@ -66,7 +66,7 @@ struct ChatMarkdown: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .lineSpacing(3)
+        .lineSpacing(4)
         .textSelection(.enabled)
         .environment(\.openURL, openLink.map { openLink in
             OpenURLAction { url in

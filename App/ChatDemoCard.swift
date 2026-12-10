@@ -27,18 +27,12 @@ struct ChatDemoCardView: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        VStack(alignment: .leading, spacing: 10) {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        VStack(alignment: .leading, spacing: 12) {
             headerRow
 
             if demo.items.count > 1 {
-                Picker("Demo view", selection: $selectedItemID) {
-                    ForEach(demo.items) { item in
-                        Text(item.label).tag(item.id)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("demo-card-\(demo.id)-picker")
+                minimalTabBar
             }
 
             DemoItemStageView(
@@ -52,12 +46,7 @@ struct ChatDemoCardView: View {
             .id("\(activeItem.id)-\(reloadToken)")
             .frame(maxWidth: .infinity)
             .frame(height: inlineStageHeight(for: activeItem))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(ChatTheme.border.opacity(0.8), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             if let caption = demo.caption {
                 Text(caption)
@@ -66,14 +55,9 @@ struct ChatDemoCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatTheme.surface, in: shape)
-        .overlay {
-            shape
-                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("demo-card-\(demo.id)")
         .fullScreenCover(isPresented: $showingFullscreen) {
@@ -85,21 +69,47 @@ struct ChatDemoCardView: View {
         }
     }
 
-    private var headerRow: some View {
-        HStack(alignment: .center, spacing: 11) {
-            RiptideIcon(glyph: demoGlyph(for: activeItem.kind), size: 15, weight: 1.6)
-                .foregroundStyle(ChatTheme.sidebarAccent)
-                .frame(width: 28, height: 28)
-                .background(ChatTheme.sidebarAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(ChatTheme.sidebarAccent.opacity(0.22), lineWidth: 0.5)
-                        .allowsHitTesting(false)
+    private var minimalTabBar: some View {
+        HStack(spacing: 18) {
+            ForEach(demo.items) { item in
+                let isSelected = item.id == activeItem.id
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        selectedItemID = item.id
+                    }
+                } label: {
+                    VStack(spacing: 6) {
+                        Text(item.label)
+                            .font(.footnote.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.muted)
+                            .lineLimit(1)
+                        Rectangle()
+                            .fill(isSelected ? ChatTheme.sidebarAccent : Color.clear)
+                            .frame(height: 1.5)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+            Spacer(minLength: 0)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(ChatTheme.sidebarDivider)
+                .frame(height: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("demo-card-\(demo.id)-picker")
+    }
 
+    private var headerRow: some View {
+        HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(demo.title)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ChatTheme.ink)
                     .lineLimit(1)
                 if let subtitle = demo.subtitle {
@@ -111,33 +121,13 @@ struct ChatDemoCardView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let badge = demo.badge {
-                Text(badge)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(ChatTheme.muted)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(ChatTheme.background.opacity(0.55), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .lineLimit(1)
-            }
-
             Button {
                 showingFullscreen = true
             } label: {
                 RiptideIcon(glyph: .expand, size: 14, weight: 1.6)
-                    .foregroundStyle(ChatTheme.ink.opacity(0.84))
-                    .frame(width: 32, height: 32)
-                    .background(ChatTheme.background.opacity(0.55), in: Circle())
-                    .overlay {
-                        Circle()
-                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
+                    .foregroundStyle(ChatTheme.muted)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Expand \(demo.title)")

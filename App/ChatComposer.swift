@@ -178,14 +178,14 @@ struct ChatComposer: View {
             showContext = true
         } label: {
             ZStack {
-                Circle().strokeBorder(ChatTheme.border, lineWidth: 2)
+                Circle().strokeBorder(ChatTheme.border, lineWidth: 1.75)
                 if let usage {
                     Circle().trim(from: 0, to: usage.fraction)
-                        .stroke(ChatTheme.sidebarAccent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .stroke(ChatTheme.sidebarAccent, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
             }
-            .frame(width: 17, height: 17)
+            .frame(width: 16, height: 16)
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
@@ -306,7 +306,7 @@ struct ComposerSurface<Field: View, Attachment: View, Options: View, Actions: Vi
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 26)
+        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         let expanded = showsOptions && !compact
         let layout = expanded ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
             : AnyLayout(HStackLayout(alignment: compact ? .center : .bottom, spacing: 8))
@@ -316,20 +316,20 @@ struct ComposerSurface<Field: View, Attachment: View, Options: View, Actions: Vi
                 .font(.body)
                 .foregroundStyle(ChatTheme.ink)
                 .tint(ChatTheme.ink)
-                .padding(.leading, compact ? attachmentInset + 5 : 15)
-                .padding(.trailing, expanded ? 15 : 0)
-                .padding(.vertical, compact ? 0 : expanded ? 8 : 10)
+                .padding(.leading, compact ? attachmentInset + 4 : 16)
+                .padding(.trailing, expanded ? 16 : 0)
+                .padding(.vertical, compact ? 0 : expanded ? 9 : 10)
                 .frame(minHeight: 44, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 1) {
+            HStack(spacing: 0) {
                 if showsOptions {
                     options
                     if expanded { Spacer(minLength: 4) }
                 }
                 actions
             }
-            .padding(.leading, expanded ? attachmentInset + 1 : 0)
-            .padding(.trailing, 4)
+            .padding(.leading, expanded ? attachmentInset : 0)
+            .padding(.trailing, 5)
         }
         .overlay(alignment: .bottomLeading) {
             // Keep picker state when the editor expands or a turn finishes.
@@ -339,8 +339,8 @@ struct ComposerSurface<Field: View, Attachment: View, Options: View, Actions: Vi
         .chatGlass(in: shape, focused: focused)
         .frame(maxWidth: ChatTheme.readingWidth)
         .padding(.horizontal, ChatTheme.gutter)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
     }
 }
 

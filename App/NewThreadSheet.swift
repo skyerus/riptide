@@ -31,6 +31,10 @@ struct NewThreadSheet: View {
         return availableAgents.first?.id
     }
 
+    private var activeAgentName: String {
+        availableAgents.first(where: { $0.id == activeAgentID })?.name ?? "we"
+    }
+
     private var trimmedPrompt: String? {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
@@ -58,7 +62,6 @@ struct NewThreadSheet: View {
                                     .accessibilityIdentifier("new-thread-error")
                             }
                         }
-                        .padding(.horizontal, ChatTheme.gutter)
                         .padding(.top, 12)
                         .padding(.bottom, 16)
                     }
@@ -95,133 +98,98 @@ struct NewThreadSheet: View {
     }
 
     private var agentSection: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("Agent")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(ChatTheme.muted)
-                .accessibilityAddTraits(.isHeader)
-
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    ForEach(availableAgents) { agent in
-                        let isSelected = agent.id == activeAgentID
-                        let connectionStatus = workspace.connectionStatus(for: agent.id)
-                        Button {
-                            selectedAgentID = agent.id
-                            errorMessage = nil
-                        } label: {
-                            HStack(spacing: 9) {
-                                AgentAvatar(agent: agent, size: 28)
-                                VStack(alignment: .leading, spacing: 1.5) {
-                                    Text(agent.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(ChatTheme.ink)
-                                        .lineLimit(1)
-                                    HStack(spacing: 4) {
-                                        ConnectionStatusDot(status: connectionStatus, size: 5.5)
-                                            .accessibilityHidden(true)
-                                        Text(connectionStatus.isConnected ? agent.connector : connectionStatus.statusLabel)
-                                            .font(.caption2)
-                                            .foregroundStyle(ChatTheme.muted)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(
-                                isSelected ? ChatTheme.raised : ChatTheme.surface,
-                                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            )
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .strokeBorder(
-                                        isSelected ? ChatTheme.sidebarAccent.opacity(0.45) : ChatTheme.border,
-                                        lineWidth: isSelected ? 0.75 : 0.5
-                                    )
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(availableAgents) { agent in
+                    let isSelected = agent.id == activeAgentID
+                    Button {
+                        selectedAgentID = agent.id
+                        errorMessage = nil
+                    } label: {
+                        HStack(spacing: 8) {
+                            AgentAvatar(agent: agent, size: 26)
+                            Text(agent.name)
+                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.muted)
+                                .lineLimit(1)
+                        }
+                        .padding(.leading, 7)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 7)
+                        .background(
+                            isSelected ? ChatTheme.raised : ChatTheme.surface,
+                            in: Capsule()
+                        )
+                        .overlay {
+                            if isSelected {
+                                Capsule()
+                                    .strokeBorder(ChatTheme.sidebarAccent.opacity(0.38), lineWidth: 0.75)
                                     .allowsHitTesting(false)
                             }
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isCreating)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        .accessibilityIdentifier("new-thread-agent-\(agent.id)")
                     }
+                    .buttonStyle(.plain)
+                    .disabled(isCreating)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("new-thread-agent-\(agent.id)")
                 }
             }
-            .scrollIndicators(.hidden)
+            .padding(.horizontal, ChatTheme.gutter)
         }
     }
 
     private var promptSection: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("Prompt")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(ChatTheme.muted)
-                .accessibilityAddTraits(.isHeader)
+        let placeholder = activeAgentID != nil
+            ? "What should \(activeAgentName) work on?"
+            : "What should we work on?"
 
-            TextField(
-                "What should we work on?",
-                text: $prompt,
-                prompt: Text("What should we work on?").foregroundStyle(ChatTheme.muted),
-                axis: .vertical
-            )
-            .font(.body)
-            .foregroundStyle(ChatTheme.ink)
-            .tint(ChatTheme.sidebarAccent)
-            .lineLimit(3...8)
-            .focused($promptFocused)
-            .disabled(isCreating)
-            .padding(14)
-            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        promptFocused ? ChatTheme.ink.opacity(0.24) : ChatTheme.border,
-                        lineWidth: 0.5
-                    )
-                    .allowsHitTesting(false)
-            }
-            .accessibilityIdentifier("new-thread-prompt")
-        }
+        return TextField(
+            placeholder,
+            text: $prompt,
+            prompt: Text(placeholder).foregroundStyle(ChatTheme.muted),
+            axis: .vertical
+        )
+        .font(.body)
+        .foregroundStyle(ChatTheme.ink)
+        .tint(ChatTheme.sidebarAccent)
+        .lineLimit(4...8)
+        .focused($promptFocused)
+        .disabled(isCreating)
+        .padding(16)
+        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.horizontal, ChatTheme.gutter)
+        .accessibilityIdentifier("new-thread-prompt")
     }
 
     private var submitBar: some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(ChatTheme.sidebarDivider)
-                .frame(height: 0.5)
-                .accessibilityHidden(true)
-
-            Button {
-                startThread()
-            } label: {
-                HStack(spacing: 8) {
-                    if isCreating {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(ChatTheme.background)
-                    } else {
-                        RiptideIcon(glyph: trimmedPrompt == nil ? .compose : .arrowUp, size: 15, weight: 1.85)
-                    }
-                    Text(isCreating ? "Starting…" : trimmedPrompt == nil ? "Start empty chat" : "Start thread")
-                        .font(.subheadline.weight(.semibold))
+        Button {
+            startThread()
+        } label: {
+            HStack(spacing: 8) {
+                if isCreating {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(ChatTheme.background)
+                } else {
+                    RiptideIcon(glyph: trimmedPrompt == nil ? .compose : .arrowUp, size: 15, weight: 1.85)
                 }
-                .foregroundStyle(ChatTheme.background)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 48)
-                .background(
-                    (activeAgentID == nil || isCreating) ? ChatTheme.sidebarAccent.opacity(0.45) : ChatTheme.sidebarAccent,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
+                Text(isCreating ? "Starting…" : trimmedPrompt == nil ? "Start chat" : "Start thread")
+                    .font(.subheadline.weight(.semibold))
             }
-            .buttonStyle(.plain)
-            .disabled(activeAgentID == nil || isCreating)
-            .padding(.horizontal, ChatTheme.gutter)
-            .padding(.vertical, 12)
-            .accessibilityIdentifier("new-thread-submit")
+            .foregroundStyle(ChatTheme.background)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: 50)
+            .background(
+                (activeAgentID == nil || isCreating) ? ChatTheme.sidebarAccent.opacity(0.45) : ChatTheme.sidebarAccent,
+                in: Capsule()
+            )
         }
+        .buttonStyle(.plain)
+        .disabled(activeAgentID == nil || isCreating)
+        .padding(.horizontal, ChatTheme.gutter)
+        .padding(.vertical, 12)
         .background(ChatTheme.background)
+        .accessibilityIdentifier("new-thread-submit")
     }
 
     private func startThread() {

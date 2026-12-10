@@ -25,10 +25,17 @@ struct CodexApprovalCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(ChatTheme.attention)
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 7) {
+                RiptideIcon(glyph: .shield, size: 13, weight: 1.7)
+                    .foregroundStyle(ChatTheme.attention)
+                Text(title)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChatTheme.attention)
+            }
             if let command = approval.command { CodePreview(source: command, language: "shell") }
-            if let cwd = approval.cwd { Text(verbatim: cwd).font(.caption).foregroundStyle(.secondary) }
+            if let cwd = approval.cwd { Text(verbatim: cwd).font(.caption).foregroundStyle(ChatTheme.muted) }
             if let network = approval.network {
                 LabeledContent("Host") { Text(verbatim: network.host).textSelection(.enabled) }
                     .font(.footnote.monospaced())
@@ -46,7 +53,10 @@ struct CodexApprovalCard: View {
                     .font(.footnote.monospaced())
             }
             if let files = approval.fileChanges {
-                Button("Review changes (\(files.count))") { reviewFiles = true }.buttonStyle(.bordered)
+                Button("Review changes (\(files.count))") { reviewFiles = true }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("codex-approval-review-files")
             }
             if let tool = approval.mcpTool {
@@ -59,7 +69,9 @@ struct CodexApprovalCard: View {
                 if let environment = tool.environment { LabeledContent("Environment", value: environment) }
                 if tool.arguments != nil {
                     Button("Review tool arguments") { reviewToolArguments = true }
-                        .buttonStyle(.bordered)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                        .buttonStyle(.plain)
                         .accessibilityIdentifier("codex-approval-tool-arguments")
                 }
             }
@@ -75,15 +87,16 @@ struct CodexApprovalCard: View {
                     .accessibilityIdentifier("codex-approval-permission-\(path.access.rawValue)")
                 }
             }
-            if let reason = approval.reason { Text(verbatim: reason).font(.footnote) }
+            if let reason = approval.reason { Text(verbatim: reason).font(.subheadline).foregroundStyle(ChatTheme.ink) }
             if !approval.canAllow && !approval.decisions.contains(.acceptForSession) {
                 Text(approval.isInput ? "Answer this request in Codex on the host." : "Review this action in Codex on the host.")
                     .font(.footnote)
+                    .foregroundStyle(ChatTheme.muted)
             }
             if requireDeviceAuthentication, approval.decisions.contains(where: \.grantsAccess) {
                 Label("Authenticate to grant access", systemImage: "lock.shield")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.muted)
                     .accessibilityIdentifier("codex-approval-authentication-required")
             }
             if requireDeviceAuthentication, let authenticationIssue {
@@ -93,14 +106,20 @@ struct CodexApprovalCard: View {
                     .accessibilityIdentifier("codex-approval-authentication-issue")
             }
             ViewThatFits(in: .horizontal) {
-                HStack { actions }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading) { actions }
+                HStack(spacing: 8) { actions }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { actions }
             }
+            .padding(.top, 2)
             .disabled(responding)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .contentPanel()
+        .padding(18)
+        .background(ChatTheme.surface, in: shape)
+        .overlay {
+            shape
+                .strokeBorder(ChatTheme.attention.opacity(0.24), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
         .onDisappear { CodexApprovalAuthentication.shared.cancel(approval.id) }
         .alert("Allow for this chat?", isPresented: $confirmSession, presenting: sessionScope) { scope in
             Button("Confirm chat access") { submit(scope, .acceptForSession) }
@@ -129,15 +148,23 @@ struct CodexApprovalCard: View {
     @ViewBuilder
     private var actions: some View {
         ForEach(approval.decisions, id: \.self) { decision in
-            Button(label(for: decision), role: decision == .cancel ? .destructive : nil) {
+            let isPrimary = decision == .accept
+            Button {
                 if decision == .acceptForSession {
                     sessionScope = approval
                     confirmSession = true
                 } else {
                     submit(approval, decision)
                 }
+            } label: {
+                Text(label(for: decision))
+                    .font(.subheadline.weight(isPrimary ? .semibold : .medium))
+                    .foregroundStyle(isPrimary ? ChatTheme.background : (decision == .cancel ? ChatTheme.warning : ChatTheme.ink))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 40)
+                    .background(isPrimary ? ChatTheme.sidebarAccent : ChatTheme.raised, in: Capsule())
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.plain)
             .disabled(decision.grantsAccess && CodexApprovalAuthentication.shared.requestID != nil)
             .accessibilityIdentifier("codex-approval-\(decision.rawValue)")
         }

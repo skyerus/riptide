@@ -16,6 +16,8 @@ final class SignetOAuthUITests: XCTestCase {
 
         let connectButton = app.buttons["signet-connect-button-github"]
         XCTAssertTrue(connectButton.waitForExistence(timeout: 10), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "00-signet-connect-card-inline")
         connectButton.tap()
 
         let connectedBadge = app.otherElements["signet-connect-connected-github"]
