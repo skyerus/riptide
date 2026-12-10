@@ -120,6 +120,13 @@ struct NewThreadSheet: View {
                             isSelected ? ChatTheme.raised : ChatTheme.surface,
                             in: Capsule()
                         )
+                        .overlay {
+                            if isSelected {
+                                Capsule()
+                                    .strokeBorder(ChatTheme.sidebarAccent.opacity(0.38), lineWidth: 0.75)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
                     .disabled(isCreating)
@@ -144,7 +151,7 @@ struct NewThreadSheet: View {
         )
         .font(.body)
         .foregroundStyle(ChatTheme.ink)
-        .tint(ChatTheme.ink)
+        .tint(ChatTheme.sidebarAccent)
         .lineLimit(4...8)
         .focused($promptFocused)
         .disabled(isCreating)
@@ -164,8 +171,7 @@ struct NewThreadSheet: View {
                         .controlSize(.small)
                         .tint(ChatTheme.background)
                 } else {
-                    Image(systemName: trimmedPrompt == nil ? "square.and.pencil" : "arrow.up")
-                        .font(.system(size: 14, weight: .semibold))
+                    RiptideIcon(glyph: trimmedPrompt == nil ? .compose : .arrowUp, size: 15, weight: 1.85)
                 }
                 Text(isCreating ? "Starting…" : trimmedPrompt == nil ? "Start chat" : "Start thread")
                     .font(.subheadline.weight(.semibold))
@@ -174,7 +180,7 @@ struct NewThreadSheet: View {
             .frame(maxWidth: .infinity)
             .frame(minHeight: 50)
             .background(
-                (activeAgentID == nil || isCreating) ? ChatTheme.ink.opacity(0.4) : ChatTheme.ink,
+                (activeAgentID == nil || isCreating) ? ChatTheme.sidebarAccent.opacity(0.45) : ChatTheme.sidebarAccent,
                 in: Capsule()
             )
         }

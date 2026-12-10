@@ -730,7 +730,7 @@ struct CollapsibleWorkLogGroup: View {
                 HStack(spacing: 12) {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(ChatTheme.muted)
+                        .tint(ChatTheme.sidebarAccent)
                         .frame(width: 18, height: 18)
                         .accessibilityHidden(true)
 
@@ -739,7 +739,7 @@ struct CollapsibleWorkLogGroup: View {
                             title: summaryTitle,
                             baseColor: ChatTheme.ink.opacity(0.92),
                             highlightColor: ChatTheme.ink,
-                            highlightTint: nil,
+                            highlightTint: ChatTheme.sidebarAccent,
                             cadence: 2.8
                         )
                         .font(.subheadline.weight(.medium))

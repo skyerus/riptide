@@ -178,10 +178,10 @@ struct ChatComposer: View {
             showContext = true
         } label: {
             ZStack {
-                Circle().strokeBorder(ChatTheme.muted.opacity(0.32), lineWidth: 1.75)
+                Circle().strokeBorder(ChatTheme.border, lineWidth: 1.75)
                 if let usage {
                     Circle().trim(from: 0, to: usage.fraction)
-                        .stroke(ChatTheme.ink.opacity(0.85), style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
+                        .stroke(ChatTheme.sidebarAccent, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
             }

@@ -289,19 +289,19 @@ struct RiptideApp: App {
 }
 
 enum ChatTheme {
-    static let background = Color.black
-    static let surface = Color(red: 21 / 255, green: 21 / 255, blue: 23 / 255)
-    static let raised = Color(red: 38 / 255, green: 38 / 255, blue: 41 / 255)
-    static let ink = Color(red: 245 / 255, green: 245 / 255, blue: 247 / 255)
-    static let muted = Color(red: 142 / 255, green: 142 / 255, blue: 147 / 255)
-    static let inset = Color.white.opacity(0.04)
-    static let border = Color.white.opacity(0.075)
+    static let background = Color(red: 9 / 255, green: 11 / 255, blue: 11 / 255)
+    static let surface = Color(red: 17 / 255, green: 19 / 255, blue: 19 / 255)
+    static let raised = Color(red: 28 / 255, green: 31 / 255, blue: 31 / 255)
+    static let ink = Color(red: 242 / 255, green: 244 / 255, blue: 243 / 255)
+    static let muted = Color(red: 139 / 255, green: 148 / 255, blue: 145 / 255)
+    static let inset = Color.white.opacity(0.035)
+    static let border = Color.white.opacity(0.08)
     static let accent = ink
     static let sidebarAccent = Color(red: 55 / 255, green: 239 / 255, blue: 179 / 255)
-    static let sidebarDivider = Color.white.opacity(0.055)
+    static let sidebarDivider = Color.white.opacity(0.065)
     static let selected = raised
-    static let warning = Color(red: 239 / 255, green: 164 / 255, blue: 172 / 255)
-    static let attention = Color(red: 238 / 255, green: 192 / 255, blue: 118 / 255)
+    static let warning = Color(red: 239 / 255, green: 174 / 255, blue: 182 / 255)
+    static let attention = Color(red: 236 / 255, green: 196 / 255, blue: 132 / 255)
     static let gutter: CGFloat = 20
     static let readingWidth: CGFloat = 680
 }

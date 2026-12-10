@@ -1287,13 +1287,11 @@ struct ChatScreen: View {
         let allowOption = request.options.first { $0.kind == "allow_once" }
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 7) {
-                Circle()
-                    .fill(ChatTheme.attention)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
+                RiptideIcon(glyph: .shield, size: 13, weight: 1.7)
+                    .foregroundStyle(ChatTheme.attention)
                 Text("Permission needed")
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(ChatTheme.muted)
+                    .foregroundStyle(ChatTheme.attention)
             }
 
             Text(request.title)
@@ -1338,7 +1336,7 @@ struct ChatScreen: View {
                             .foregroundStyle(ChatTheme.background)
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: 44)
-                            .background(ChatTheme.ink, in: Capsule())
+                            .background(ChatTheme.sidebarAccent, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("approval-\(allowOption.kind)")
@@ -1351,7 +1349,7 @@ struct ChatScreen: View {
         .background(ChatTheme.surface, in: shape)
         .overlay {
             shape
-                .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                .strokeBorder(ChatTheme.attention.opacity(0.24), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
         .disabled(model.selected.stopping)

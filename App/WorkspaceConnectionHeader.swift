@@ -130,16 +130,20 @@ struct WorkspaceConnectionHeader: View {
 
     private var brandHeader: some View {
         VStack(alignment: centered ? .center : .leading, spacing: 1) {
-            Text(title)
-                .font(.headline.weight(.semibold))
-                .tracking(-0.2)
-                .foregroundStyle(ChatTheme.ink)
-                .lineLimit(1)
+            HStack(spacing: 9) {
+                RiptideBrandMark(size: 16, color: ChatTheme.sidebarAccent)
+                Text(title)
+                    .font(.title3.weight(.medium))
+                    .tracking(-0.3)
+                    .foregroundStyle(ChatTheme.ink)
+                    .lineLimit(1)
+            }
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(ChatTheme.muted)
                     .lineLimit(1)
+                    .padding(.leading, centered ? 0 : 25)
             }
         }
         .accessibilityElement(children: .ignore)

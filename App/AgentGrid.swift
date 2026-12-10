@@ -230,11 +230,11 @@ struct AgentGrid: View {
                 pairing = true
             } label: {
                 Text("Pair")
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ChatTheme.background)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(ChatTheme.ink, in: Capsule())
+                    .background(ChatTheme.sidebarAccent, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("agent-grid-pair-remote")

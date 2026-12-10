@@ -9,9 +9,39 @@ struct WorkspaceSidebar: View {
     @State private var showingSearch = false
     @State private var hasActiveFilters = false
 
+    private var topWashColor: Color? {
+        let attentionItems = workspace.threadItems.filter { $0.shelf == .attention }
+        if !workspace.approvalIDs.isEmpty
+            || attentionItems.contains(where: {
+                $0.status == .approval || $0.status == .input
+                    || $0.attentionReason == .approval || $0.attentionReason == .input
+            }) {
+            return ChatTheme.attention
+        }
+        if !attentionItems.isEmpty {
+            return ChatTheme.sidebarAccent
+        }
+        return nil
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             ChatTheme.background.ignoresSafeArea()
+
+            // Subtle ambient ocean glow only when an approval or unread reply is waiting
+            if let topWashColor {
+                RadialGradient(
+                    stops: [
+                        .init(color: topWashColor.opacity(0.085), location: 0.0),
+                        .init(color: Color.clear, location: 1.0),
+                    ],
+                    center: UnitPoint(x: 0.22, y: 0.05),
+                    startRadius: 12,
+                    endRadius: 230
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
 
             VStack(spacing: 0) {
                 header
@@ -33,44 +63,26 @@ struct WorkspaceSidebar: View {
     }
 
     private var header: some View {
-        ZStack {
+        HStack(alignment: .center, spacing: 8) {
             WorkspaceConnectionHeader(
                 title: "Riptide",
                 subtitle: nil,
                 status: workspace.connectionStatus,
-                centered: true,
                 onTapStatus: { workspace.showingSettings = true }
             )
 
-            HStack(spacing: 0) {
-                Button {
-                    workspace.showingSettings = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(ChatTheme.ink.opacity(0.9))
-                        .frame(width: 40, height: 40)
-                        .chatGlass(in: Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Settings")
-                .accessibilityIdentifier("sidebar-settings")
+            Spacer(minLength: 8)
 
-                Spacer(minLength: 8)
-
-                trailingPill
-            }
+            trailingGlassBar
         }
         .frame(minHeight: 48)
         .foregroundStyle(ChatTheme.ink)
-        .padding(.horizontal, ChatTheme.gutter - 2)
-        .padding(.top, 6)
+        .padding(.horizontal, ChatTheme.gutter)
+        .padding(.top, 8)
         .padding(.bottom, 6)
     }
 
-    private var trailingPill: some View {
+    private var trailingGlassBar: some View {
         HStack(spacing: 0) {
             Button {
                 withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
@@ -78,10 +90,9 @@ struct WorkspaceSidebar: View {
                 }
             } label: {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 16, weight: showingSearch ? .semibold : .regular))
+                    RiptideIcon(glyph: .search, size: 16, weight: showingSearch ? 1.85 : 1.55)
                         .foregroundStyle(
-                            (showingSearch || hasActiveFilters) ? ChatTheme.ink : ChatTheme.ink.opacity(0.86)
+                            (showingSearch || hasActiveFilters) ? ChatTheme.sidebarAccent : ChatTheme.ink.opacity(0.84)
                         )
                         .frame(width: 40, height: 40)
 
@@ -100,11 +111,22 @@ struct WorkspaceSidebar: View {
             .accessibilityIdentifier("threads-search-toggle")
 
             Button {
+                workspace.showingSettings = true
+            } label: {
+                RiptideIcon(glyph: .settings, size: 16, weight: 1.55)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.84))
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Settings")
+            .accessibilityIdentifier("sidebar-settings")
+
+            Button {
                 workspace.presentNewThread()
             } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 16, weight: .regular))
-                    .foregroundStyle(ChatTheme.ink.opacity(0.9))
+                RiptideIcon(glyph: .compose, size: 16, weight: 1.7)
+                    .foregroundStyle(ChatTheme.sidebarAccent)
                     .frame(width: 40, height: 40)
                     .contentShape(Rectangle())
             }
@@ -112,7 +134,7 @@ struct WorkspaceSidebar: View {
             .accessibilityLabel("New thread")
             .accessibilityIdentifier("new-thread-button")
         }
-        .padding(.horizontal, 3)
+        .padding(.horizontal, 4)
         .frame(height: 40)
         .chatGlass(in: Capsule())
     }

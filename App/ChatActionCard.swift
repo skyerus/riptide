@@ -640,7 +640,7 @@ struct ChatActionCardView: View {
 
     private func buttonBackground(for style: ActionCardButtonStyle) -> Color {
         switch style {
-        case .primary: ChatTheme.ink
+        case .primary: ChatTheme.sidebarAccent
         case .secondary: ChatTheme.raised
         case .destructive: ChatTheme.warning.opacity(0.14)
         }

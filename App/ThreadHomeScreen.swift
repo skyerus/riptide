@@ -252,10 +252,8 @@ struct ThreadHomeScreen: View {
 
     private var searchBarRow: some View {
         HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
+            RiptideIcon(glyph: .search, size: 15, weight: 1.55)
                 .foregroundStyle(ChatTheme.muted)
-                .accessibilityHidden(true)
             TextField(
                 "Search threads",
                 text: $query,
@@ -482,7 +480,7 @@ struct ThreadHomeScreen: View {
 
     private var noThreadsEmptyState: some View {
         VStack(spacing: 18) {
-            RiptideBrandMark(size: 26, color: ChatTheme.muted.opacity(0.75))
+            RiptideBrandMark(size: 28, color: ChatTheme.sidebarAccent)
             VStack(spacing: 6) {
                 Text("No threads yet")
                     .font(.headline.weight(.medium))
@@ -495,12 +493,15 @@ struct ThreadHomeScreen: View {
             Button {
                 workspace.presentNewThread()
             } label: {
-                Text("Start a thread")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(ChatTheme.background)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(ChatTheme.ink, in: Capsule())
+                HStack(spacing: 7) {
+                    RiptideIcon(glyph: .compose, size: 15, weight: 1.75)
+                    Text("Start a thread")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(ChatTheme.background)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .background(ChatTheme.sidebarAccent, in: Capsule())
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
@@ -720,10 +721,8 @@ private struct ThreadShelfHeader: View {
     var body: some View {
         HStack(spacing: 5) {
             if tone == .pinned {
-                Image(systemName: "pin.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(ChatTheme.muted)
-                    .accessibilityHidden(true)
+                RiptideIcon(glyph: .pin, size: 11, weight: 1.6)
+                    .foregroundStyle(ChatTheme.attention)
             }
             Text(title)
                 .font(.footnote.weight(.medium))
