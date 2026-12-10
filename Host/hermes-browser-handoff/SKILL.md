@@ -44,8 +44,11 @@ to the owner's desktop and its signed-in Chrome sessions.
    The Chrome profile and the signed-in website account are separate checks.
 
 When `cua_driver: "available"`, legacy pixel-only `computer_use(action="capture")` and `chrome_input` are hidden/disabled — use the typed CUA tools instead:
-- Call `cua_observe(target="browser")` (after `cua_browser(action="prepare")` if needed) for semantic DOM `ref` handles on Chromium pages, or `cua_observe(target="window")` for accessibility `element_token` handles + screenshot.
-- Use `cua_browser` (`prepare`, `navigate`, `click`, `type`, `select`, `pointer`, `dialog`) for Chromium pages — always prefer semantic `ref` tokens over pixel coordinates.
+- Call `cua_observe(target="browser", snapshot_format="semantic_v2")` (after `cua_browser(action="prepare")` if needed) for ranked semantic DOM `ref` handles on Chromium pages, or `cua_observe(target="window")` for accessibility `element_token` handles + screenshot.
+- For fast read-only page lookups (prices, variants, cart totals, tables, links), prefer `cua_observe(target="extract", queries=[...], include_text=true, include_browser_state=true)` (or `target="page"`) to pull compact structured data in ONE read-only call instead of multi-turn scrolling.
+- Use `cua_browser` (`prepare`, `navigate`, `click`, `type`, `select`, `pointer`, `dialog`, `batch`) for Chromium pages — always prefer semantic `ref` tokens over pixel coordinates.
+  - For low-risk multi-step sequences on the same page (e.g., filling shipping fields, picking variants, scrolling), batch up to 12 declarative steps in one `cua_browser(action="batch", steps=[...], observe_after=true)` call. Agent Signet verifies every DOM `ref` against the fresh snapshot in a single judge pass and hard-escalates any sensitive target (payments, checkout submit, passwords, auth, delete, external send).
+  - Verify state directly in the returned post-batch observation before claiming success; if a batch fails mid-way (`may_have_mutated: true`), inspect the page before retrying.
 - Use `cua_desktop` (`click`, `double_click`, `right_click`, `type_text`, `set_value`, `press_key`, `hotkey`, `scroll`, `drag`, `invoke_menu`, `launch_app`, `bring_to_front`) for native desktop windows, file dialogs, or non-browser apps on the paired desktop.
 - Only fall back to `computer_use(action="capture")` and `chrome_input` on older hosts where `cua-driver` is unavailable. Every mutating browser or desktop input is reviewed by Agent Signet or the Codex approval reviewer.
 
