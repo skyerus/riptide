@@ -16,6 +16,7 @@ struct ChatMarkdown: View {
     var requestBuy: ((ShoppingCardItem) -> Void)? = nil
     var purchaseApprovalModel: AgentChatModel? = nil
     var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
+    var onSignetConnected: ((SignetOAuthCompletion) -> Void)? = nil
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
     var onOpenBrowser: ((ActionCard) -> Void)? = nil
@@ -44,6 +45,7 @@ struct ChatMarkdown: View {
                     canApprovePurchase: purchaseApprovalModel != nil,
                     purchaseApprovalModel: purchaseApprovalModel,
                     onPurchaseApproved: onPurchaseApproved,
+                    onSignetConnected: onSignetConnected,
                     openLink: openLink,
                     actionCardResolutions: actionCardResolutions,
                     canSubmitActionCard: onActionCardSubmit != nil,
@@ -90,6 +92,7 @@ private struct FormattedMarkdown: View, Equatable {
     let canApprovePurchase: Bool
     let purchaseApprovalModel: AgentChatModel?
     let onPurchaseApproved: ((PurchaseMandate) -> Void)?
+    let onSignetConnected: ((SignetOAuthCompletion) -> Void)?
     let openLink: ((URL) -> Void)?
     let actionCardResolutions: [String: ActionCardResolution]
     let canSubmitActionCard: Bool
@@ -176,6 +179,7 @@ private struct FormattedMarkdown: View, Equatable {
                 requestBuy: requestBuy,
                 purchaseApprovalModel: purchaseApprovalModel,
                 onPurchaseApproved: onPurchaseApproved,
+                onSignetConnected: onSignetConnected,
                 openLink: openLink,
                 actionCardResolutions: actionCardResolutions,
                 onActionCardSubmit: onActionCardSubmit,
@@ -244,6 +248,7 @@ private struct MarkdownBlocks: View {
     var requestBuy: ((ShoppingCardItem) -> Void)? = nil
     var purchaseApprovalModel: AgentChatModel? = nil
     var onPurchaseApproved: ((PurchaseMandate) -> Void)? = nil
+    var onSignetConnected: ((SignetOAuthCompletion) -> Void)? = nil
     var openLink: ((URL) -> Void)? = nil
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
@@ -294,6 +299,15 @@ private struct MarkdownBlocks: View {
                     onApproved: onPurchaseApproved
                 )
                 .id(approvalBlock.mandateID)
+            } else if language == "signet-connect", isClosed(code),
+                      let connectBlock = SignetConnectBlock(jsonSource: code.code),
+                      let purchaseApprovalModel {
+                SignetConnectCard(
+                    block: connectBlock,
+                    model: purchaseApprovalModel,
+                    onConnected: onSignetConnected
+                )
+                .id(connectBlock.id)
             } else if language == "action-card", isClosed(code),
                       let actionCard = ActionCard(jsonSource: code.code) {
                 ChatActionCardView(

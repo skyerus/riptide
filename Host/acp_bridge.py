@@ -16,6 +16,10 @@ from agent_usage import USAGE_READ, UsageConfig, read_usage, validate_config as 
 from purchase_approval import (
     PURCHASE_DECIDE, PURCHASE_READ, decide_purchase, default_config as default_purchase_config, read_purchase,
 )
+from signet_oauth import (
+    SIGNET_OAUTH_COMPLETE, SIGNET_OAUTH_START, SIGNET_OAUTH_STATUS, SIGNET_REDIRECT_URI,
+    complete_signet_oauth, read_signet_status, start_signet_oauth,
+)
 from ssh_acp import STAGE_ATTACHMENTS, advertise_host_capabilities, rpc_id, stage_attachments
 
 MAX_FRAME = 2 * 1024 * 1024
@@ -125,6 +129,39 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
                         await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
                                                      ensure_ascii=False, separators=(",", ":")))
                         continue
+                    if (method == SIGNET_OAUTH_STATUS and purchase_config is not None and purchase_config.enabled
+                            and initialized.is_set() and rpc_id(packet.get("id"))):
+                        result = await read_signet_status(purchase_config)
+                        await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
+                                                     ensure_ascii=False, separators=(",", ":")))
+                        continue
+                    if (method == SIGNET_OAUTH_START and purchase_config is not None and purchase_config.enabled
+                            and initialized.is_set() and rpc_id(packet.get("id"))):
+                        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                        result = await start_signet_oauth(
+                            purchase_config,
+                            integration_id=params.get("integrationId", ""),
+                            instance_id=params.get("instanceId", "personal"),
+                            label=params.get("label", ""),
+                            scopes=params.get("scopes"),
+                            redirect_uri=params.get("redirectUri", SIGNET_REDIRECT_URI),
+                            grant_agent_id=params.get("grantAgentId", "*"),
+                        )
+                        await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
+                                                     ensure_ascii=False, separators=(",", ":")))
+                        continue
+                    if (method == SIGNET_OAUTH_COMPLETE and purchase_config is not None and purchase_config.enabled
+                            and initialized.is_set() and rpc_id(packet.get("id"))):
+                        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                        result = await complete_signet_oauth(
+                            purchase_config,
+                            state=params.get("state", ""),
+                            code=params.get("code", ""),
+                            grant_agent_id=params.get("grantAgentId", "*"),
+                        )
+                        await socket.send(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result},
+                                                     ensure_ascii=False, separators=(",", ":")))
+                        continue
                     if method == "initialize" and rpc_id(packet.get("id")):
                         initialize_id = packet["id"]
                     if connector and method in ("session/new", "session/load"):
@@ -142,7 +179,8 @@ def bridge_server(port, token, command, dictation_auth=None, profile_state=None,
                     if rpc_id(packet.get("id")) and packet["id"] == initialize_id and "method" not in packet:
                         if advertise_host_capabilities(packet, dictation_enabled=bool(dictation_auth),
                                                        usage_enabled=bool(usage_config and usage_config.enabled),
-                                                       purchase_enabled=bool(purchase_config and purchase_config.enabled)):
+                                                       purchase_enabled=bool(purchase_config and purchase_config.enabled),
+                                                       signet_oauth_enabled=bool(purchase_config and purchase_config.enabled)):
                             initialized.set()
                     await socket.send(json.dumps(packet, ensure_ascii=False, separators=(",", ":")))
 

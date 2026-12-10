@@ -658,6 +658,84 @@ public actor ACPClient {
         )
     }
 
+    public func readSignetOAuthStatus() async throws -> SignetOAuthStatus {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/signet-oauth"] == .integer(1) else {
+            throw SignetOAuthError.unavailable
+        }
+        let result: JSON
+        do {
+            result = try await call("_riptide/signet/status", [:])
+        } catch ACPError.methodUnavailable {
+            throw SignetOAuthError.unavailable
+        }
+        guard let status = SignetOAuthStatus(wire: result) else {
+            let reason = result["error"]?.string ?? "Could not reach Agent Signet on this host."
+            throw SignetOAuthError.rejected(reason)
+        }
+        return status
+    }
+
+    public func startSignetOAuth(
+        integrationID: String,
+        instanceID: String = "personal",
+        label: String? = nil,
+        scopes: String? = nil,
+        redirectURI: String = SignetOAuthStart.defaultRedirectURI,
+        grantAgentID: String = "*"
+    ) async throws -> SignetOAuthStart {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/signet-oauth"] == .integer(1) else {
+            throw SignetOAuthError.unavailable
+        }
+        var params: [String: JSON] = [
+            "integrationId": .string(integrationID),
+            "instanceId": .string(instanceID),
+            "redirectUri": .string(redirectURI),
+            "grantAgentId": .string(grantAgentID),
+        ]
+        if let label, !label.isEmpty { params["label"] = .string(label) }
+        if let scopes, !scopes.isEmpty { params["scopes"] = .string(scopes) }
+
+        let result: JSON
+        do {
+            result = try await call("_riptide/signet/oauth/start", .object(params))
+        } catch ACPError.methodUnavailable {
+            throw SignetOAuthError.unavailable
+        }
+        guard let started = SignetOAuthStart(wire: result) else {
+            let reason = result["error"]?.string ?? "Could not start Agent Signet OAuth sign-in."
+            throw SignetOAuthError.rejected(reason)
+        }
+        return started
+    }
+
+    public func completeSignetOAuth(
+        state: String,
+        code: String,
+        grantAgentID: String = "*"
+    ) async throws -> SignetOAuthCompletion {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/signet-oauth"] == .integer(1) else {
+            throw SignetOAuthError.unavailable
+        }
+        let result: JSON
+        do {
+            result = try await call("_riptide/signet/oauth/complete", [
+                "state": .string(state),
+                "code": .string(code),
+                "grantAgentId": .string(grantAgentID),
+            ])
+        } catch ACPError.methodUnavailable {
+            throw SignetOAuthError.unavailable
+        }
+        guard let completion = SignetOAuthCompletion(wire: result) else {
+            let reason = result["error"]?.string ?? "Could not complete Agent Signet OAuth sign-in."
+            throw SignetOAuthError.rejected(reason)
+        }
+        return completion
+    }
+
     public func prompt(_ text: String, sessionID: String, attachments: [ChatAttachment] = []) async throws -> String {
         try await runPrompt(text, sessionID: sessionID, collectReply: false, attachments: attachments).reason
     }

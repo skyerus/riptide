@@ -14,6 +14,9 @@ PROFILE_UPDATE = "_riptide/agent/profile"
 USAGE_READ = "_riptide/usage/read"
 PURCHASE_READ = "_riptide/purchase/read"
 PURCHASE_DECIDE = "_riptide/purchase/decide"
+SIGNET_OAUTH_STATUS = "_riptide/signet/status"
+SIGNET_OAUTH_START = "_riptide/signet/oauth/start"
+SIGNET_OAUTH_COMPLETE = "_riptide/signet/oauth/complete"
 
 MAX_FRAME = 2 * 1024 * 1024
 MAX_ATTACHMENT_BYTES = 1024 * 1024
@@ -44,6 +47,9 @@ REQUESTS = {
         "mandateId", "decision", "mandateSha256", "signatureBase64",
         "publicKeyBase64", "deviceId", "authMethod", "note",
     },
+    SIGNET_OAUTH_STATUS: set(),
+    SIGNET_OAUTH_START: {"integrationId", "instanceId", "label", "scopes", "redirectUri", "grantAgentId"},
+    SIGNET_OAUTH_COMPLETE: {"state", "code", "grantAgentId"},
 }
 BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
 CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
@@ -112,7 +118,7 @@ def rpc_id(value):
 
 def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False,
                                 antigravity_call_enabled=False, usage_enabled=False, purchase_enabled=False,
-                                demo_media_enabled=False, sender=None):
+                                signet_oauth_enabled=False, demo_media_enabled=False, sender=None):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -127,6 +133,7 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
                          ("riptide.app/antigravity-dictation", antigravity_dictation_enabled),
                          ("riptide.app/antigravity-call", antigravity_call_enabled),
                          ("riptide.app/purchase-approval", purchase_enabled),
+                         ("riptide.app/signet-oauth", signet_oauth_enabled),
                          ("riptide.app/demo-media", demo_media_enabled)):
         if enabled:
             metadata[key] = 1
@@ -658,6 +665,36 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                     note=params.get("note", ""),
                 )
                 write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            elif (method == SIGNET_OAUTH_STATUS and purchase_config is not None and purchase_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from signet_oauth import read_signet_status
+                result = await read_signet_status(purchase_config)
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            elif (method == SIGNET_OAUTH_START and purchase_config is not None and purchase_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from signet_oauth import SIGNET_REDIRECT_URI, start_signet_oauth
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                result = await start_signet_oauth(
+                    purchase_config,
+                    integration_id=params.get("integrationId", ""),
+                    instance_id=params.get("instanceId", "personal"),
+                    label=params.get("label", ""),
+                    scopes=params.get("scopes"),
+                    redirect_uri=params.get("redirectUri", SIGNET_REDIRECT_URI),
+                    grant_agent_id=params.get("grantAgentId", "*"),
+                )
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            elif (method == SIGNET_OAUTH_COMPLETE and purchase_config is not None and purchase_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from signet_oauth import complete_signet_oauth
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                result = await complete_signet_oauth(
+                    purchase_config,
+                    state=params.get("state", ""),
+                    code=params.get("code", ""),
+                    grant_agent_id=params.get("grantAgentId", "*"),
+                )
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
             elif admitted(packet, workspace, pending, session_settings):
                 if method == "initialize":
                     initialize_id = packet["id"]
@@ -707,6 +744,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                                                antigravity_call_enabled=antigravity_call_enabled,
                                                usage_enabled=bool(usage_config and usage_config.enabled),
                                                purchase_enabled=bool(purchase_config and purchase_config.enabled),
+                                               signet_oauth_enabled=bool(purchase_config and purchase_config.enabled),
                                                demo_media_enabled=True,
                                                sender=sender):
                     initialized.set()
