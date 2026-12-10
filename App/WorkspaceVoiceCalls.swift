@@ -77,6 +77,7 @@ final class WorkspaceVoiceCalls {
     private var records: [ChatCallRecord]
     private var voices: [String: String]
     private var harnessVoices: [String: String]
+    private var defaultHarnessVoices: [String: String]
     private(set) var active: Call?
     private var expanded = false
     private var closingCodex = false
@@ -101,6 +102,7 @@ final class WorkspaceVoiceCalls {
         records = (try? JSONDecoder().decode([ChatCallRecord].self, from: Data(contentsOf: file))) ?? []
         voices = defaults.dictionary(forKey: "voice.preferences") as? [String: String] ?? [:]
         harnessVoices = defaults.dictionary(forKey: "voice.preferences.harnesses.v1") as? [String: String] ?? [:]
+        defaultHarnessVoices = defaults.dictionary(forKey: "voice.preferences.defaults.v1") as? [String: String] ?? [:]
     }
 
     func canOpen(chat: WorkspaceChatID? = nil) -> Bool {
@@ -146,11 +148,21 @@ final class WorkspaceVoiceCalls {
         persist(chat: record.chat)
     }
 
-    func voice(for workspace: String, harness: VoiceHarness = .codex) -> String {
+    func defaultVoice(for harness: VoiceHarness) -> String {
+        defaultHarnessVoices[harness.rawValue] ?? ""
+    }
+
+    func explicitVoice(for workspace: String, harness: VoiceHarness = .codex) -> String {
         if let stored = harnessVoices[Self.voiceKey(workspace: workspace, harness: harness)] {
             return stored
         }
         return harness == .codex ? (voices[workspace] ?? "") : ""
+    }
+
+    func voice(for workspace: String, harness: VoiceHarness = .codex) -> String {
+        let explicit = explicitVoice(for: workspace, harness: harness)
+        if !explicit.isEmpty { return explicit }
+        return defaultVoice(for: harness)
     }
 
     func setVoice(_ voice: String, for workspace: String, harness: VoiceHarness = .codex) {
@@ -160,6 +172,26 @@ final class WorkspaceVoiceCalls {
         if harness == .codex {
             voices[workspace] = voice.isEmpty ? nil : voice
             defaults.set(voices, forKey: "voice.preferences")
+        }
+    }
+
+    func setDefaultVoice(_ voice: String, for harness: VoiceHarness, clearingOverrides: Bool = true) {
+        defaultHarnessVoices[harness.rawValue] = voice.isEmpty ? nil : voice
+        defaults.set(defaultHarnessVoices, forKey: "voice.preferences.defaults.v1")
+        if clearingOverrides {
+            let suffix = "::\(harness.rawValue)"
+            var changedHarness = false
+            for key in Array(harnessVoices.keys) where key.hasSuffix(suffix) {
+                harnessVoices.removeValue(forKey: key)
+                changedHarness = true
+            }
+            if changedHarness {
+                defaults.set(harnessVoices, forKey: "voice.preferences.harnesses.v1")
+            }
+            if harness == .codex && !voices.isEmpty {
+                voices.removeAll()
+                defaults.set(voices, forKey: "voice.preferences")
+            }
         }
     }
 

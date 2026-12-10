@@ -213,6 +213,14 @@ struct AgentVoiceSettings: View {
         return VoiceCatalog.resolve(wireVoices: catalog.voices, for: selectedHarness)
     }
 
+    private var explicitVoiceID: String {
+        workspace.calls.explicitVoice(for: workspaceID, harness: selectedHarness)
+    }
+
+    private var defaultVoiceID: String {
+        workspace.calls.defaultVoice(for: selectedHarness)
+    }
+
     private var savedVoiceID: String {
         workspace.calls.voice(for: workspaceID, harness: selectedHarness)
     }
@@ -347,6 +355,7 @@ struct AgentVoiceSettings: View {
         let options = activeOptions
         let current = focusedOption ?? options[0]
         let isSavedSelection = current.id == effectiveSavedVoiceID
+        let isDefaultForAll = current.id == defaultVoiceID && explicitVoiceID.isEmpty
         let supportsPreview = (activeCatalog?.supportsPreview == true) || activeRoute.simulatePreview
         let currentIndex = options.firstIndex(where: { $0.id == current.id }) ?? 0
 
@@ -403,7 +412,7 @@ struct AgentVoiceSettings: View {
                                             .foregroundStyle(ChatTheme.ink)
                                             .accessibilityIdentifier("voice-current-name")
                                         if option.id == effectiveSavedVoiceID {
-                                            Text(savedVoiceID.isEmpty ? "Default" : "Selected")
+                                            Text(explicitVoiceID.isEmpty ? (defaultVoiceID.isEmpty ? "Default" : "All agents") : "Selected")
                                                 .font(.caption2.weight(.semibold))
                                                 .foregroundStyle(accentColor)
                                                 .padding(.horizontal, 8)
@@ -471,10 +480,46 @@ struct AgentVoiceSettings: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("voice-select-button")
 
+                    Button {
+                        workspace.calls.setDefaultVoice(current.id, for: selectedHarness, clearingOverrides: true)
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isDefaultForAll {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(isDefaultForAll ? "Default for all agents" : "Use \(current.name) for all agents")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .foregroundStyle(isDefaultForAll ? ChatTheme.muted : ChatTheme.ink)
+                        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(ChatTheme.border, lineWidth: 1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDefaultForAll)
+                    .accessibilityIdentifier("voice-default-all-button")
+
                     HStack(spacing: 12) {
-                        if !savedVoiceID.isEmpty {
+                        if !explicitVoiceID.isEmpty && !defaultVoiceID.isEmpty {
+                            let defaultName = VoiceCatalog.option(for: defaultVoiceID, harness: selectedHarness).name
+                            Button("Use all-agent default (\(defaultName))") {
+                                workspace.calls.setVoice("", for: workspaceID, harness: selectedHarness)
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    focusedVoiceByHarness[selectedHarness] = defaultVoiceID
+                                }
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(ChatTheme.muted)
+                            .accessibilityIdentifier("voice-reset-default")
+                        } else if !savedVoiceID.isEmpty {
                             Button("Use host default") {
                                 workspace.calls.setVoice("", for: workspaceID, harness: selectedHarness)
+                                workspace.calls.setDefaultVoice("", for: selectedHarness, clearingOverrides: false)
                                 if let defaultOption = options.first(where: \.isDefault) ?? options.first {
                                     withAnimation(.easeInOut(duration: 0.2)) {
                                         focusedVoiceByHarness[selectedHarness] = defaultOption.id
@@ -617,10 +662,15 @@ struct AgentVoiceSettings: View {
                 .tracking(0.4)
             VStack(spacing: 0) {
                 ForEach(Array(routes.enumerated()), id: \.element.id) { index, route in
-                    let stored = workspace.calls.voice(for: workspaceID, harness: route.harness)
-                    let displayName = stored.isEmpty
-                        ? "Host default (\(VoiceCatalog.option(for: route.harness.defaultVoiceID, harness: route.harness).name))"
-                        : VoiceCatalog.option(for: stored, harness: route.harness).name
+                    let explicit = workspace.calls.explicitVoice(for: workspaceID, harness: route.harness)
+                    let globalDefault = workspace.calls.defaultVoice(for: route.harness)
+                    let displayName: String = if !explicit.isEmpty {
+                        VoiceCatalog.option(for: explicit, harness: route.harness).name
+                    } else if !globalDefault.isEmpty {
+                        "All agents (\(VoiceCatalog.option(for: globalDefault, harness: route.harness).name))"
+                    } else {
+                        "Host default (\(VoiceCatalog.option(for: route.harness.defaultVoiceID, harness: route.harness).name))"
+                    }
                     Button {
                         selectedHarness = route.harness
                     } label: {
@@ -663,9 +713,13 @@ struct AgentVoiceSettings: View {
             let catalog = try await loadCatalog()
             loadedCatalogs[harness] = catalog
             let options = VoiceCatalog.resolve(wireVoices: catalog.voices, for: harness)
-            let saved = workspace.calls.voice(for: workspaceID, harness: harness)
-            if !options.isEmpty, !saved.isEmpty, !options.contains(where: { $0.id == saved }) {
+            let savedExplicit = workspace.calls.explicitVoice(for: workspaceID, harness: harness)
+            if !options.isEmpty, !savedExplicit.isEmpty, !options.contains(where: { $0.id == savedExplicit }) {
                 workspace.calls.setVoice("", for: workspaceID, harness: harness)
+            }
+            let savedDefault = workspace.calls.defaultVoice(for: harness)
+            if !options.isEmpty, !savedDefault.isEmpty, !options.contains(where: { $0.id == savedDefault }) {
+                workspace.calls.setDefaultVoice("", for: harness, clearingOverrides: false)
             }
             if focusedVoiceByHarness[harness] == nil {
                 let effective = workspace.calls.voice(for: workspaceID, harness: harness)

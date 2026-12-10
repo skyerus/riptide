@@ -173,6 +173,19 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(cold.conversation_id)
         self.assertIn("ORION-9", cold.extra_context)
 
+        # Adjacent same-role turns and [screenshot] markers coalesce identically to antigravity_session.
+        coalesced_turns = [("user", "First line\nSecond line"), ("assistant", "Got it.")]
+        c_count, c_digest = fingerprint(coalesced_turns)
+        c_binding = SessionBinding("conv-coalesced", "/workspace", c_count, c_digest, ".riptide-antigravity")
+        c_messages = [
+            {"row_id": 1, "role": "user", "content": "First line\n[screenshot detail=high]"},
+            {"row_id": 2, "role": "user", "content": "Second line"},
+            {"row_id": 3, "role": "assistant", "content": "Got it."},
+        ]
+        coalesced_plan = plan_handoff(c_binding, "/workspace", c_messages)
+        self.assertEqual(coalesced_plan.conversation_id, "conv-coalesced")
+        self.assertIsNone(coalesced_plan.extra_context)
+
         # Path traversal IDs are rejected.
         self.assertIsNone(parse_session_binding({
             "value": "../escape", "options": {"workspace": "/workspace", "synced_count": "0", "synced_digest": digest},
@@ -318,6 +331,27 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(drained), SPEAKER_MAX_BUFFERED_FRAMES)
         self.assertEqual(drained[-2:], [speech_a, speech_b])
         self.assertEqual(buffer.dropped, 252 - SPEAKER_MAX_BUFFERED_FRAMES)
+
+    def test_live_speaker_buffer_preserves_speech_bursts_and_trims_silence(self):
+        buffer = SpeakerFrameBuffer()
+        for _ in range(10):
+            buffer.push(SILENCE_FRAME)
+        buffer.set_live(True)
+        # Leading pre-connect silence is trimmed to at most 2 frames on live transition.
+        speech_frames = [struct.pack("<h", 2000 + i) * (SPEAKER_FRAME_BYTES // 2) for i in range(15)]
+        for frame in speech_frames:
+            buffer.push(frame)
+        # Trailing silence beyond the low-water mark is dropped instead of bloating latency.
+        for _ in range(5):
+            buffer.push(SILENCE_FRAME)
+        buffer.mark_eof()
+
+        drained = []
+        while (frame := buffer.pop_or_silence()) is not None:
+            drained.append(frame)
+        voiced_out = [f for f in drained if pcm_peak(f) > 100]
+        self.assertEqual(voiced_out, speech_frames)
+        self.assertEqual(buffer.voiced_dropped, 0)
 
     def test_summarize_sdp_and_media_diag_avoid_ips_and_bound_log_size(self):
         sample_sdp = (

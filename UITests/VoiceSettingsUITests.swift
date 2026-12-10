@@ -85,6 +85,36 @@ final class VoiceSettingsUITests: XCTestCase {
         XCTAssertTrue(title.waitForLabel("Choose Codex’s Voice", timeout: 3))
         XCTAssertTrue(currentName.waitForLabel("Juniper", timeout: 3))
         XCTAssertTrue(selectButton.waitForLabel("Using Juniper", timeout: 3))
+
+        // 6. Set Antigravity voice as default for all agents and verify it carries over to another agent.
+        let agySegment = app.segmentedControls["voice-harness-picker"].buttons["Antigravity"]
+        XCTAssertTrue(agySegment.waitForExistence(timeout: 5))
+        agySegment.tap()
+        XCTAssertTrue(currentName.waitForLabel("Arlo", timeout: 3))
+        let defaultAllButton = app.buttons["voice-default-all-button"]
+        XCTAssertTrue(defaultAllButton.waitForExistence(timeout: 5))
+        defaultAllButton.tap()
+        XCTAssertTrue(defaultAllButton.waitForLabel("Default for all agents", timeout: 3))
+        capture(app, as: "05-antigravity-default-all-agents")
+        app.buttons["voice-settings-done"].tap()
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
+
+        // Navigate back to Home and open Hermes agent to verify Arlo landed there too.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.openAgentMainChat("hermes")
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        XCTAssertTrue(actions.waitForExistence(timeout: 5))
+        actions.tap()
+        XCTAssertTrue(voiceSettings.waitForExistence(timeout: 5))
+        voiceSettings.tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        let agySegmentOnHermes = app.segmentedControls["voice-harness-picker"].buttons["Antigravity"]
+        if agySegmentOnHermes.waitForExistence(timeout: 3) {
+            agySegmentOnHermes.tap()
+        }
+        XCTAssertTrue(currentName.waitForLabel("Arlo", timeout: 3))
+        XCTAssertTrue(defaultAllButton.waitForLabel("Default for all agents", timeout: 3))
+        capture(app, as: "06-hermes-inherits-default-voice")
         app.buttons["voice-settings-done"].tap()
     }
 
