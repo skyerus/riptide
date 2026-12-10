@@ -6,15 +6,30 @@ struct WorkspaceSidebar: View {
     @Environment(WorkspaceState.self) private var workspace
     @State private var editing = false
 
+    private var topWashColor: Color? {
+        let attentionItems = workspace.threadItems.filter { $0.shelf == .attention }
+        if !workspace.approvalIDs.isEmpty
+            || attentionItems.contains(where: {
+                $0.status == .approval || $0.status == .input
+                    || $0.attentionReason == .approval || $0.attentionReason == .input
+            }) {
+            return ChatTheme.attention
+        }
+        if !attentionItems.isEmpty {
+            return ChatTheme.sidebarAccent
+        }
+        return nil
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             ChatTheme.background.ignoresSafeArea()
 
-            // Subtle top ambient wash only when something requires user attention
-            if !workspace.approvalIDs.isEmpty {
+            // Subtle top ambient wash only when an approval or unread response is waiting
+            if let topWashColor {
                 RadialGradient(
                     stops: [
-                        .init(color: ChatTheme.attention.opacity(0.11), location: 0.0),
+                        .init(color: topWashColor.opacity(0.11), location: 0.0),
                         .init(color: Color.clear, location: 1.0),
                     ],
                     center: UnitPoint(x: 0.24, y: 0.06),

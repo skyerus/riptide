@@ -1969,10 +1969,15 @@ final class WorkspaceState {
     }
 
     private func recordReply(_ chat: WorkspaceChatID, title: String, date: Date, reply: String) -> WorkspaceAttention? {
+        #if DEBUG
+        let allowDemoReply = ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_REPLY_WAITING"] == "1"
+        #else
+        let allowDemoReply = false
+        #endif
         guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !isCodexArchived(chat),
-              let agent = agent(chat.workspace), agent.connector != "Demo",
-              !(sceneIsActive && visibleChat == chat && !showingSwitcher && !showingAlerts) else { return nil }
+              let agent = agent(chat.workspace), agent.connector != "Demo" || allowDemoReply,
+              !(sceneIsActive && visibleChat == chat && !showingSwitcher && !showingAlerts && !showingSettings) else { return nil }
         let entry = WorkspaceAttention(chat: chat, title: String(title.prefix(180)), reason: .reply, date: date,
                                        replyText: reply)
         if isSettledThread(chat) {

@@ -14,9 +14,18 @@ struct AgentGrid: View {
     @State private var forgetIssue: String?
 
     var body: some View {
-        let urgent = Set(workspace.approvalIDs.map(\.chat.workspace))
+        let items = workspace.threadItems
+        let urgent = Set(items.compactMap { item -> String? in
+            let needsApproval = item.status == .approval || item.status == .input
+                || item.attentionReason == .approval || item.attentionReason == .input
+            return needsApproval ? item.id.workspace : nil
+        }).union(workspace.approvalIDs.map(\.chat.workspace))
+        let replyWaiting = Set(items.compactMap { item -> String? in
+            let hasReply = item.hasUnread || item.attentionReason == .reply || item.attentionReason == .followUp
+            return (hasReply && !item.isSettled) ? item.id.workspace : nil
+        })
         let working = activeWorkingWorkspaces()
-        let agents = orderedAgents(from: workspace.rosterAgents(), urgent: urgent, working: working)
+        let agents = orderedAgents(from: workspace.rosterAgents(), urgent: urgent, replyWaiting: replyWaiting, working: working)
 
         VStack(alignment: .leading, spacing: 0) {
             if let forgetIssue {
@@ -39,6 +48,7 @@ struct AgentGrid: View {
                                 agent: agent,
                                 index: index,
                                 needsAttention: urgent.contains(agent.id),
+                                hasReplyWaiting: replyWaiting.contains(agent.id),
                                 isWorking: working.contains(agent.id)
                             )
                         }
@@ -95,6 +105,7 @@ struct AgentGrid: View {
         agent: WorkspaceAgent,
         index: Int,
         needsAttention: Bool,
+        hasReplyWaiting: Bool,
         isWorking: Bool
     ) -> some View {
         let isDemo = agent.connector == "Demo"
@@ -107,9 +118,27 @@ struct AgentGrid: View {
             if case .offline = status { return true }
             return false
         }()
-        let statusText = shortStatusLabel(isDemo: isDemo, status: status, needsAttention: needsAttention, isWorking: isWorking)
-        let statusColor = shortStatusColor(isDemo: isDemo, status: status, needsAttention: needsAttention, isWorking: isWorking)
-        let summary = accessibilitySummary(isDemo: isDemo, status: status, needsAttention: needsAttention, isWorking: isWorking)
+        let statusText = shortStatusLabel(
+            isDemo: isDemo,
+            status: status,
+            needsAttention: needsAttention,
+            hasReplyWaiting: hasReplyWaiting,
+            isWorking: isWorking
+        )
+        let statusColor = shortStatusColor(
+            isDemo: isDemo,
+            status: status,
+            needsAttention: needsAttention,
+            hasReplyWaiting: hasReplyWaiting,
+            isWorking: isWorking
+        )
+        let summary = accessibilitySummary(
+            isDemo: isDemo,
+            status: status,
+            needsAttention: needsAttention,
+            hasReplyWaiting: hasReplyWaiting,
+            isWorking: isWorking
+        )
 
         return Button {
             workspace.openMainChat(agent.id)
@@ -120,6 +149,7 @@ struct AgentGrid: View {
                     diameter: 50,
                     isWorking: isWorking,
                     needsAttention: needsAttention,
+                    hasReplyWaiting: hasReplyWaiting,
                     isOffline: isOffline,
                     isFocused: false,
                     phase: Double(index) * 1.45
@@ -308,11 +338,12 @@ struct AgentGrid: View {
     private func orderedAgents(
         from agents: [WorkspaceAgent],
         urgent: Set<String>,
+        replyWaiting: Set<String>,
         working: Set<String>
     ) -> [WorkspaceAgent] {
         agents.enumerated().sorted { lhs, rhs in
-            let lScore = priorityScore(lhs.element, urgent: urgent, working: working)
-            let rScore = priorityScore(rhs.element, urgent: urgent, working: working)
+            let lScore = priorityScore(lhs.element, urgent: urgent, replyWaiting: replyWaiting, working: working)
+            let rScore = priorityScore(rhs.element, urgent: urgent, replyWaiting: replyWaiting, working: working)
             if lScore != rScore { return lScore < rScore }
             return lhs.offset < rhs.offset
         }.map(\.element)
@@ -321,21 +352,25 @@ struct AgentGrid: View {
     private func priorityScore(
         _ agent: WorkspaceAgent,
         urgent: Set<String>,
+        replyWaiting: Set<String>,
         working: Set<String>
     ) -> Int {
         if urgent.contains(agent.id) { return 0 }
-        if working.contains(agent.id) { return 1 }
-        if workspace.favorites.contains(agent.id) { return 2 }
-        return 3
+        if replyWaiting.contains(agent.id) { return 1 }
+        if working.contains(agent.id) { return 2 }
+        if workspace.favorites.contains(agent.id) { return 3 }
+        return 4
     }
 
     private func shortStatusLabel(
         isDemo: Bool,
         status: HeaderConnectionStatus,
         needsAttention: Bool,
+        hasReplyWaiting: Bool,
         isWorking: Bool
     ) -> String {
         if needsAttention { return "Approval" }
+        if hasReplyWaiting { return "Reply" }
         if isWorking { return "Working" }
         if isDemo { return "Ready" }
         switch status {
@@ -350,10 +385,12 @@ struct AgentGrid: View {
         isDemo: Bool,
         status: HeaderConnectionStatus,
         needsAttention: Bool,
+        hasReplyWaiting: Bool,
         isWorking: Bool
     ) -> Color {
         if needsAttention { return ChatTheme.attention }
-        if isWorking { return ChatTheme.sidebarAccent }
+        if hasReplyWaiting { return ChatTheme.sidebarAccent }
+        if isWorking { return ChatTheme.sidebarAccent.opacity(0.82) }
         if isDemo { return ChatTheme.muted.opacity(0.68) }
         switch status {
         case .connected: return ChatTheme.muted.opacity(0.68)
@@ -366,10 +403,12 @@ struct AgentGrid: View {
         isDemo: Bool,
         status: HeaderConnectionStatus,
         needsAttention: Bool,
+        hasReplyWaiting: Bool,
         isWorking: Bool
     ) -> String {
         var parts: [String] = [isDemo ? "Demo" : status.statusLabel]
         if needsAttention { parts.append("Needs attention") }
+        else if hasReplyWaiting { parts.append("Reply waiting") }
         else if isWorking { parts.append("Working") }
         return parts.joined(separator: ", ")
     }

@@ -256,13 +256,14 @@ struct AgentAvatar: View {
 }
 
 /// Presence orb used in the Unified Home agent strip.
-/// Stays calm and matte when nothing is required of the user; radiates a soft warm-amber
-/// diffused backlight glow only when the agent needs the user's attention (approval or input).
+/// Stays calm and matte when nothing is required of the user; radiates a soft diffused
+/// backlight glow only when the agent has a response waiting (emerald) or requires approval/input (amber).
 struct AgentEtherealOrb: View {
     let agent: WorkspaceAgent
     let diameter: CGFloat
     let isWorking: Bool
     let needsAttention: Bool
+    var hasReplyWaiting: Bool = false
     let isOffline: Bool
     let isFocused: Bool
     let phase: Double
@@ -286,9 +287,15 @@ struct AgentEtherealOrb: View {
         }.joined().uppercased()
     }
 
+    private var glowColor: Color? {
+        if needsAttention { return ChatTheme.attention }
+        if hasReplyWaiting { return ChatTheme.sidebarAccent }
+        return nil
+    }
+
     var body: some View {
         Group {
-            if animated && !reduceMotion && needsAttention {
+            if animated && !reduceMotion && glowColor != nil {
                 TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
                     orbContent(t: timeline.date.timeIntervalSinceReferenceDate, animate: true)
                 }
@@ -305,18 +312,18 @@ struct AgentEtherealOrb: View {
         let auraRadius = diameter * 0.98
 
         return ZStack {
-            // 1. Optical diffusion glow — shown ONLY when something is required of the user
-            if needsAttention {
+            // 1. Soft optical backlight glow — shown ONLY when a response or approval is waiting
+            if let glowColor {
                 Circle()
                     .fill(
                         RadialGradient(
                             stops: [
-                                .init(color: ChatTheme.attention.opacity(0.46), location: 0.10),
-                                .init(color: ChatTheme.attention.opacity(0.18), location: 0.52),
-                                .init(color: ChatTheme.attention.opacity(0.0), location: 1.0),
+                                .init(color: glowColor.opacity(0.46), location: 0.14),
+                                .init(color: glowColor.opacity(0.18), location: 0.54),
+                                .init(color: glowColor.opacity(0.0), location: 1.0),
                             ],
                             center: .center,
-                            startRadius: diameter * 0.08,
+                            startRadius: diameter * 0.12,
                             endRadius: auraRadius
                         )
                     )
@@ -325,7 +332,7 @@ struct AgentEtherealOrb: View {
                     .allowsHitTesting(false)
             }
 
-            // 2. Core: assigned portrait OR calm matte obsidian monogram (luminous amber mist only when attention needed)
+            // 2. Core: assigned portrait OR calm mineral obsidian monogram circle
             if let photo {
                 Image(uiImage: photo)
                     .resizable()
@@ -349,9 +356,6 @@ struct AgentEtherealOrb: View {
                     .clipShape(Circle())
                     .opacity(isOffline ? 0.55 : 1.0)
                     .shadow(color: Color.black.opacity(0.5), radius: 8, y: 3)
-            } else if needsAttention {
-                etherealMistCloud(t: t, animate: animate)
-                    .frame(width: diameter, height: diameter)
             } else {
                 ZStack {
                     LinearGradient(
@@ -359,10 +363,25 @@ struct AgentEtherealOrb: View {
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
+                    if let glowColor {
+                        RadialGradient(
+                            stops: [
+                                .init(color: glowColor.opacity(0.22), location: 0.0),
+                                .init(color: Color.clear, location: 0.85),
+                            ],
+                            center: UnitPoint(x: 0.32, y: 0.28),
+                            startRadius: 0,
+                            endRadius: diameter * 0.65
+                        )
+                    }
                     Text(initials)
                         .font(.system(size: diameter * 0.32, weight: .medium))
                         .tracking(0.3)
-                        .foregroundStyle(palette.ink.opacity(isOffline ? 0.45 : 0.9))
+                        .foregroundStyle(
+                            glowColor != nil
+                                ? ChatTheme.ink
+                                : palette.ink.opacity(isOffline ? 0.45 : 0.9)
+                        )
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
                         .padding(.horizontal, diameter * 0.14)
@@ -371,60 +390,15 @@ struct AgentEtherealOrb: View {
                 .clipShape(Circle())
                 .overlay {
                     Circle()
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                        .strokeBorder(
+                            (glowColor ?? Color.white).opacity(glowColor != nil ? 0.24 : 0.08),
+                            lineWidth: 0.5
+                        )
                         .allowsHitTesting(false)
                 }
             }
         }
         .frame(width: diameter + 6, height: diameter + 6)
-    }
-
-    private func etherealMistCloud(t: Double, animate: Bool) -> some View {
-        let tint = ChatTheme.attention
-        let drift = animate ? t : 0.0
-
-        return Canvas { context, size in
-            let r = min(size.width, size.height) * 0.5
-            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-
-            let baseRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-            let bodyGrad = Gradient(stops: [
-                .init(color: Color.white.opacity(0.66), location: 0.0),
-                .init(color: tint.opacity(0.76), location: 0.42),
-                .init(color: tint.opacity(0.32), location: 0.74),
-                .init(color: tint.opacity(0.0), location: 1.0),
-            ])
-            context.fill(
-                Path(ellipseIn: baseRect),
-                with: .radialGradient(
-                    bodyGrad,
-                    center: CGPoint(x: center.x - r * 0.14, y: center.y - r * 0.16),
-                    startRadius: 0,
-                    endRadius: r
-                )
-            )
-
-            context.blendMode = .plusLighter
-            let lobes: [(spd: Double, rad: CGFloat, dist: CGFloat, col: Color, alpha: Double)] = [
-                (0.62, 0.56, 0.18, tint, 0.42),
-                (-0.48, 0.44, 0.20, Color.white, 0.26),
-            ]
-            for (k, lb) in lobes.enumerated() {
-                let ang = drift * lb.spd + phase + Double(k) * 2.3
-                let ox = center.x + CGFloat(cos(ang)) * r * lb.dist
-                let oy = center.y + CGFloat(sin(ang * 1.15)) * r * lb.dist
-                let lRad = r * lb.rad
-                let lRect = CGRect(x: ox - lRad, y: oy - lRad, width: lRad * 2, height: lRad * 2)
-                let lGrad = Gradient(stops: [
-                    .init(color: lb.col.opacity(lb.alpha), location: 0.0),
-                    .init(color: tint.opacity(0.0), location: 1.0),
-                ])
-                context.fill(
-                    Path(ellipseIn: lRect),
-                    with: .radialGradient(lGrad, center: CGPoint(x: ox, y: oy), startRadius: 0, endRadius: lRad)
-                )
-            }
-        }
     }
 }
 

@@ -776,8 +776,17 @@ private struct ThreadHomeRow: View {
     let agent: WorkspaceAgent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var isApprovalOrInput: Bool {
+        item.status == .approval || item.status == .input
+            || item.attentionReason == .approval || item.attentionReason == .input
+    }
+
     private var isUrgent: Bool {
         item.shelf == .attention
+    }
+
+    private var urgentTint: Color {
+        isApprovalOrInput ? ChatTheme.attention : ChatTheme.sidebarAccent
     }
 
     private var isWorking: Bool {
@@ -840,7 +849,7 @@ private struct ThreadHomeRow: View {
                     .fill(
                         LinearGradient(
                             colors: [
-                                ChatTheme.attention.opacity(0.075),
+                                urgentTint.opacity(0.075),
                                 Color.white.opacity(0.02),
                             ],
                             startPoint: .topLeading,
@@ -852,7 +861,7 @@ private struct ThreadHomeRow: View {
         .overlay {
             if isUrgent {
                 RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(ChatTheme.attention.opacity(0.22), lineWidth: 0.5)
+                    .strokeBorder(urgentTint.opacity(0.22), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
         }
@@ -873,8 +882,8 @@ private struct ThreadHomeRow: View {
                         .fill(
                             RadialGradient(
                                 stops: [
-                                    .init(color: ChatTheme.attention.opacity(0.42), location: 0.2),
-                                    .init(color: ChatTheme.attention.opacity(0.0), location: 1.0),
+                                    .init(color: urgentTint.opacity(0.42), location: 0.2),
+                                    .init(color: urgentTint.opacity(0.0), location: 1.0),
                                 ],
                                 center: .center,
                                 startRadius: Self.avatarSize * 0.25,

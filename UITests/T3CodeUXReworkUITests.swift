@@ -85,4 +85,45 @@ final class T3CodeUXReworkUITests: XCTestCase {
         saveScreenshot("05-settings.png", app: app)
         app.buttons["settings-done"].tap()
     }
+
+    @MainActor
+    func testResponseWaitingShowsEmeraldGlow() throws {
+        continueAfterFailure = false
+        let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_UX_CAPTURE_DIR"] ?? "/tmp/riptide-ux-captures"
+        try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_FIXTURE_ASSISTANT_PROGRESS"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_REPLY_WAITING"] = "1"
+        app.launch()
+
+        let hermes = app.buttons["sidebar-agent-hermes"]
+        XCTAssertTrue(hermes.waitForExistence(timeout: 10), app.debugDescription)
+        hermes.tap()
+
+        let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+        editor.tap()
+        editor.typeText("Summarize the latest deploy status")
+        app.buttons["send-message"].tap()
+
+        // Navigate back to Unified Home while Hermes is still generating so the reply arrives unread
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(hermes.waitForExistence(timeout: 8), app.debugDescription)
+
+        let replyReady = NSPredicate(format: "value CONTAINS %@", "Reply waiting")
+        let expectation = XCTNSPredicateExpectation(predicate: replyReady, object: hermes)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 14), .completed, app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+
+        let shot = app.screenshot()
+        let path = (captureDir as NSString).appendingPathComponent("06-response-waiting.png")
+        try? shot.pngRepresentation.write(to: URL(fileURLWithPath: path))
+        let attachment = XCTAttachment(screenshot: shot)
+        attachment.name = "06-response-waiting.png"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
 }
