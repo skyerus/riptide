@@ -17,6 +17,7 @@ struct SignetIntegrationSetupSheet: View {
     let model: AgentChatModel
     let initialInstanceID: String
     let initialScopes: String?
+    let redirectURI: String
     let onConnected: (SignetOAuthCompletion) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -38,12 +39,14 @@ struct SignetIntegrationSetupSheet: View {
         model: AgentChatModel,
         initialInstanceID: String = "personal",
         initialScopes: String? = nil,
+        redirectURI: String = SignetOAuthStart.defaultRedirectURI,
         onConnected: @escaping (SignetOAuthCompletion) -> Void
     ) {
         self.item = item
         self.model = model
         self.initialInstanceID = initialInstanceID
         self.initialScopes = initialScopes
+        self.redirectURI = redirectURI
         self.onConnected = onConnected
         _mode = State(initialValue: item.supportsOAuth ? .oauth : .token)
         _instanceID = State(initialValue: initialInstanceID)
@@ -220,7 +223,7 @@ struct SignetIntegrationSetupSheet: View {
 
                 Button {
                     #if canImport(UIKit)
-                    UIPasteboard.general.string = SignetOAuthStart.defaultRedirectURI
+                    UIPasteboard.general.string = redirectURI
                     #endif
                     copiedRedirect = true
                 } label: {
@@ -229,7 +232,7 @@ struct SignetIntegrationSetupSheet: View {
                             Text("Redirect URI")
                                 .font(.caption)
                                 .foregroundStyle(ChatTheme.muted)
-                            Text(SignetOAuthStart.defaultRedirectURI)
+                            Text(redirectURI)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(ChatTheme.ink)
                         }

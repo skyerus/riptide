@@ -98,7 +98,8 @@ struct SignetConnectCard: View {
                 item: catalogItem,
                 model: model,
                 initialInstanceID: block.instanceID,
-                initialScopes: block.scopes
+                initialScopes: block.scopes,
+                redirectURI: overview?.redirectURI ?? SignetOAuthStart.defaultRedirectURI
             ) { done in
                 completion = done
                 Task { await loadStatus() }
