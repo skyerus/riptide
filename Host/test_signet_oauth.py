@@ -146,6 +146,101 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         self.assertEqual(meta["riptide.app/purchase-approval"], 1)
         self.assertEqual(meta["riptide.app/signet-oauth"], 1)
 
+    def test_full_control_plane_rpc_dispatch(self) -> None:
+        import asyncio
+
+        class FullFakeHub(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/admin/api/mobile/overview":
+                    resp = {
+                        "ok": True,
+                        "health": {"status": "ok", "integrations": 2, "accounts": 1, "upstreams": 1, "agents": 1, "pending_escalations": 0},
+                        "catalog": [{"id": "elevenlabs", "name": "ElevenLabs", "description": "TTS", "category": "media", "supports_oauth": False, "supports_token": True, "token_label": "API Key", "auth_type": "api_key", "connected_instances": []}],
+                        "providers": [],
+                        "accounts": [],
+                        "upstreams": [],
+                        "agents": [{"id": "hermes", "name": "Hermes", "grants": [], "escalation_mode": "conversational_deny", "enforce_lease": True, "revoked": False}],
+                        "judge": {"judge": {"provider": "agy-cli", "model": "gemini-4-hydrogen-low"}, "available_providers": [{"id": "agy-cli", "name": "Antigravity CLI", "available": True}]},
+                        "escalations": [],
+                        "audit": [],
+                    }
+                    body = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/admin/api/oauth/clients":
+                    resp = {"ok": True, "client": {"integration_id": payload["integration_id"], "client_id": payload["client_id"], "has_client_secret": bool(payload.get("client_secret"))}}
+                elif self.path == "/admin/api/connections":
+                    resp = {"ok": True, "account_id": "elevenlabs-studio", "integration_id": "elevenlabs", "instance_id": "studio", "upstream_id": "elevenlabs/studio", "label": "ElevenLabs", "auth_type": "api_key", "granted_agents": ["hermes"]}
+                elif self.path == "/admin/api/connections/disconnect":
+                    resp = {"ok": True, "upstream_id": payload["upstream_id"], "deleted_upstream": True, "deleted_account": True}
+                elif self.path == "/admin/api/agents/hermes/grants":
+                    resp = {"agent": {"id": "hermes", "name": "Hermes", "grants": payload["grants"]}}
+                elif self.path == "/admin/api/judge":
+                    resp = {"judge": {"provider": payload["provider"], "model": payload["model"]}}
+                elif self.path == "/admin/api/judge/test":
+                    resp = {"latency_ms": 42, "verdict": {"decision": "allow", "confidence": 0.98, "plain_english_reason": "Aligned", "provider": "agy-cli", "model": "gemini-4-hydrogen-low"}}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        hub = HTTPServer(("127.0.0.1", 0), FullFakeHub)
+        port = hub.server_address[1]
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        try:
+            cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
+
+            async def run_all() -> None:
+                ov = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_OVERVIEW, {}, cfg)
+                self.assertTrue(ov["ok"])
+                self.assertEqual(ov["catalog"][0]["id"], "elevenlabs")
+
+                saved = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_OAUTH_CLIENT_SAVE, {"integrationId": "github", "clientId": "cid_1", "clientSecret": "sec_1"}, cfg)
+                self.assertTrue(saved["ok"])
+                self.assertTrue(saved["hasClientSecret"])
+
+                conn = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_CONNECT, {"integrationId": "elevenlabs", "instanceId": "studio", "token": "sk_test"}, cfg)
+                self.assertTrue(conn["ok"])
+                self.assertEqual(conn["upstreamId"], "elevenlabs/studio")
+
+                grants = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_AGENT_GRANTS, {"agentId": "hermes", "grants": [{"integration": "elevenlabs", "instance": "studio"}]}, cfg)
+                self.assertTrue(grants["ok"])
+                self.assertEqual(len(grants["agent"]["grants"]), 1)
+
+                judge = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_JUDGE_UPDATE, {"provider": "agy-cli", "model": "gemini-4-hydrogen-low"}, cfg)
+                self.assertTrue(judge["ok"])
+
+                jtest = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_JUDGE_TEST, {}, cfg)
+                self.assertTrue(jtest["ok"])
+                self.assertEqual(jtest["decision"], "allow")
+
+                disc = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_DISCONNECT, {"upstreamId": "elevenlabs/studio"}, cfg)
+                self.assertTrue(disc["ok"])
+
+            asyncio.run(run_all())
+        finally:
+            hub.shutdown()
+            hub.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

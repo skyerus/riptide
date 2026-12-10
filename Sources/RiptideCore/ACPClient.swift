@@ -736,6 +736,147 @@ public actor ACPClient {
         return completion
     }
 
+    private func callSignetRPC(_ method: String, params: JSON = [:]) async throws -> JSON {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/signet-oauth"] == .integer(1) else {
+            throw SignetOAuthError.unavailable
+        }
+        do {
+            return try await call(method, params)
+        } catch ACPError.methodUnavailable {
+            throw SignetOAuthError.unavailable
+        }
+    }
+
+    public func readSignetOverview() async throws -> SignetOverview {
+        let result = try await callSignetRPC("_riptide/signet/overview")
+        guard let overview = SignetOverview(wire: result) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not load Agent Signet overview.")
+        }
+        return overview
+    }
+
+    public func saveSignetOAuthClient(
+        integrationID: String,
+        clientID: String,
+        clientSecret: String = ""
+    ) async throws {
+        let result = try await callSignetRPC("_riptide/signet/oauth/client/save", params: [
+            "integrationId": .string(integrationID),
+            "clientId": .string(clientID),
+            "clientSecret": .string(clientSecret),
+        ])
+        guard result["ok"] == .boolean(true) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not save OAuth client credentials.")
+        }
+    }
+
+    public func connectSignetDirect(
+        integrationID: String,
+        instanceID: String = "personal",
+        label: String = "",
+        authType: String = "",
+        token: String = "",
+        url: String = "",
+        grantAgentID: String = "*"
+    ) async throws -> SignetOAuthCompletion {
+        let result = try await callSignetRPC("_riptide/signet/connect", params: [
+            "integrationId": .string(integrationID),
+            "instanceId": .string(instanceID),
+            "label": .string(label),
+            "authType": .string(authType),
+            "token": .string(token),
+            "url": .string(url),
+            "grantAgentId": .string(grantAgentID),
+        ])
+        guard let completion = SignetOAuthCompletion(wire: result) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not connect integration.")
+        }
+        return completion
+    }
+
+    public func disconnectSignet(upstreamID: String, deleteAccount: Bool = true) async throws {
+        let result = try await callSignetRPC("_riptide/signet/disconnect", params: [
+            "upstreamId": .string(upstreamID),
+            "deleteAccount": .boolean(deleteAccount),
+        ])
+        guard result["ok"] == .boolean(true) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not disconnect integration.")
+        }
+    }
+
+    public func updateSignetAgentGrants(
+        agentID: String,
+        grants: [SignetAgentGrant]
+    ) async throws -> SignetAgentRecord {
+        let result = try await callSignetRPC("_riptide/signet/agent/grants", params: [
+            "agentId": .string(agentID),
+            "grants": .array(grants.map(\.wireJSON)),
+        ])
+        guard result["ok"] == .boolean(true),
+              let agentJSON = result["agent"],
+              let agent = SignetAgentRecord(wire: agentJSON) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not update agent grants.")
+        }
+        return agent
+    }
+
+    public func createSignetAgent(
+        id: String,
+        name: String,
+        description: String = "",
+        grants: [SignetAgentGrant] = []
+    ) async throws -> SignetCreatedAgent {
+        let result = try await callSignetRPC("_riptide/signet/agent/create", params: [
+            "id": .string(id),
+            "name": .string(name),
+            "description": .string(description),
+            "grants": .array(grants.map(\.wireJSON)),
+        ])
+        guard let created = SignetCreatedAgent(wire: result) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not create agent.")
+        }
+        return created
+    }
+
+    public func updateSignetJudge(
+        provider: String,
+        model: String,
+        baseURL: String = ""
+    ) async throws {
+        let result = try await callSignetRPC("_riptide/signet/judge/update", params: [
+            "provider": .string(provider),
+            "model": .string(model),
+            "baseUrl": .string(baseURL),
+        ])
+        guard result["ok"] == .boolean(true) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not update Alignment Judge.")
+        }
+    }
+
+    public func testSignetJudge() async throws -> SignetJudgeTestResult {
+        let result = try await callSignetRPC("_riptide/signet/judge/test")
+        guard let verdict = SignetJudgeTestResult(wire: result) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Alignment Judge test failed.")
+        }
+        return verdict
+    }
+
+    public func resolveSignetEscalation(
+        escalationID: String,
+        approve: Bool,
+        note: String = ""
+    ) async throws {
+        let result = try await callSignetRPC("_riptide/signet/escalation/resolve", params: [
+            "escalationId": .string(escalationID),
+            "approve": .boolean(approve),
+            "note": .string(note),
+        ])
+        guard result["ok"] == .boolean(true) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not resolve escalation.")
+        }
+    }
+
     public func prompt(_ text: String, sessionID: String, attachments: [ChatAttachment] = []) async throws -> String {
         try await runPrompt(text, sessionID: sessionID, collectReply: false, attachments: attachments).reason
     }

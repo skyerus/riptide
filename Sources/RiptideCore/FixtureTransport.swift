@@ -44,9 +44,16 @@ public actor FixtureTransport: ACPTransport {
     private var startObservedTurn: Bool
     private var purchaseMandateStatus = "pending"
     private var signetPendingFlows: [String: (integrationID: String, instanceID: String, label: String, scopes: String)] = [:]
-    private var signetConnectedUpstreams: [(integrationID: String, instanceID: String, accountID: String, label: String)] = [
-        ("google-workspace", "sable-house", "google-workspace-sable-house", "Google Workspace (Sable House)")
+    private var signetSavedOAuthClients: Set<String> = ["github", "google-workspace", "google-gmail", "slack", "linear"]
+    private var signetConnectedUpstreams: [(integrationID: String, instanceID: String, accountID: String, label: String, authType: String, url: String)] = [
+        ("google-workspace", "sable-house", "google-workspace-sable-house", "Google Workspace (Sable House)", "oauth2", "")
     ]
+    private var signetAgents: [(id: String, name: String, grants: [(integration: String, instance: String)])] = [
+        ("hermes", "Hermes", [("google-workspace", "sable-house")]),
+        ("sable-socials", "Sable Socials", [("google-workspace", "sable-house")]),
+    ]
+    private var signetJudgeProvider = "agy-cli"
+    private var signetJudgeModel = "gemini-4-hydrogen-low"
     private static let observedAdmissionID = "fixture-observed-reply"
     private static let fixtureMandateID = "pm_fixture01aero"
     private static let fixtureMandateSHA256 = "7f4c29a1e8b304d6c21a9f5087e4d3b2a1c0f9e8d7c6b5a4938271605f4e3d2c"
@@ -222,6 +229,116 @@ public actor FixtureTransport: ACPTransport {
                 ]))
             case "_riptide/signet/status":
                 emit(.reply(id, result: fixtureSignetStatus()))
+            case "_riptide/signet/overview":
+                emit(.reply(id, result: fixtureSignetOverview()))
+            case "_riptide/signet/oauth/client/save":
+                let integrationID = (params["integrationId"]?.string ?? "").lowercased()
+                let clientID = params["clientId"]?.string ?? ""
+                guard !integrationID.isEmpty, !clientID.isEmpty else {
+                    emit(.reply(id, result: ["ok": .boolean(false), "error": .string("OAuth Client ID is required.")]))
+                    return
+                }
+                signetSavedOAuthClients.insert(integrationID)
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "integrationId": .string(integrationID),
+                    "clientId": .string(clientID),
+                    "hasClientSecret": .boolean(!(params["clientSecret"]?.string ?? "").isEmpty),
+                ]))
+            case "_riptide/signet/connect":
+                let integrationID = (params["integrationId"]?.string ?? "").lowercased()
+                let instanceID = (params["instanceId"]?.string ?? "personal").lowercased()
+                let label = params["label"]?.string?.isEmpty == false
+                    ? params["label"]!.string!
+                    : "\(Self.fixtureSignetProviderName(integrationID)) (\(instanceID))"
+                let authType = params["authType"]?.string ?? "api_key"
+                let url = params["url"]?.string ?? ""
+                guard !integrationID.isEmpty else {
+                    emit(.reply(id, result: ["ok": .boolean(false), "error": .string("Integration ID is required.")]))
+                    return
+                }
+                let accountID = authType == "none" ? "" : "\(integrationID)-\(instanceID)"
+                if !signetConnectedUpstreams.contains(where: { $0.integrationID == integrationID && $0.instanceID == instanceID }) {
+                    signetConnectedUpstreams.append((integrationID, instanceID, accountID, label, authType, url))
+                }
+                for idx in signetAgents.indices {
+                    if !signetAgents[idx].grants.contains(where: { $0.integration == integrationID && $0.instance == instanceID }) {
+                        signetAgents[idx].grants.append((integrationID, instanceID))
+                    }
+                }
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "accountId": .string(accountID),
+                    "integrationId": .string(integrationID),
+                    "instanceId": .string(instanceID),
+                    "upstreamId": .string("\(integrationID)/\(instanceID)"),
+                    "label": .string(label),
+                    "authType": .string(authType),
+                    "grantedAgents": .array(signetAgents.map { .string($0.id) }),
+                ]))
+            case "_riptide/signet/disconnect":
+                let upstreamID = params["upstreamId"]?.string ?? ""
+                signetConnectedUpstreams.removeAll { "\($0.integrationID)/\($0.instanceID)" == upstreamID }
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "upstreamId": .string(upstreamID),
+                    "deletedUpstream": .boolean(true),
+                    "deletedAccount": .boolean(true),
+                ]))
+            case "_riptide/signet/agent/grants":
+                let agentID = params["agentId"]?.string ?? ""
+                let rawGrants = params["grants"]?.array ?? []
+                let parsedGrants: [(integration: String, instance: String)] = rawGrants.compactMap { g in
+                    guard let integ = g["integration"]?.string, !integ.isEmpty else { return nil }
+                    return (integ, g["instance"]?.string ?? "*")
+                }
+                guard let idx = signetAgents.firstIndex(where: { $0.id == agentID }) else {
+                    emit(.reply(id, result: ["ok": .boolean(false), "error": .string("Agent not found.")]))
+                    return
+                }
+                signetAgents[idx].grants = parsedGrants
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "agent": fixtureSignetAgentJSON(signetAgents[idx]),
+                ]))
+            case "_riptide/signet/agent/create":
+                let aid = (params["id"]?.string ?? "").lowercased()
+                let name = params["name"]?.string?.isEmpty == false ? params["name"]!.string! : aid
+                guard !aid.isEmpty else {
+                    emit(.reply(id, result: ["ok": .boolean(false), "error": .string("Agent ID is required.")]))
+                    return
+                }
+                let entry: (id: String, name: String, grants: [(integration: String, instance: String)]) = (aid, name, [])
+                signetAgents.append(entry)
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "agent": fixtureSignetAgentJSON(entry),
+                    "token": .string("sig_fixture_\(aid)_token"),
+                ]))
+            case "_riptide/signet/judge/update":
+                signetJudgeProvider = params["provider"]?.string ?? signetJudgeProvider
+                signetJudgeModel = params["model"]?.string ?? signetJudgeModel
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "judge": [
+                        "provider": .string(signetJudgeProvider),
+                        "model": .string(signetJudgeModel),
+                        "baseUrl": .string(""),
+                        "timeoutSeconds": .number(15),
+                    ],
+                ]))
+            case "_riptide/signet/judge/test":
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "latencyMs": .integer(38),
+                    "decision": .string("allow"),
+                    "confidence": .number(0.97),
+                    "reason": .string("Tool call matches the user's explicit request."),
+                    "provider": .string(signetJudgeProvider),
+                    "model": .string(signetJudgeModel),
+                ]))
+            case "_riptide/signet/escalation/resolve":
+                emit(.reply(id, result: ["ok": .boolean(true)]))
             case "_riptide/signet/oauth/start":
                 let integrationID = (params["integrationId"]?.string ?? "github").lowercased()
                 let instanceID = (params["instanceId"]?.string ?? "personal").lowercased()
@@ -253,7 +370,12 @@ public actor FixtureTransport: ACPTransport {
                 }
                 let accountID = "\(flow.integrationID)-\(flow.instanceID)"
                 if !signetConnectedUpstreams.contains(where: { $0.integrationID == flow.integrationID && $0.instanceID == flow.instanceID }) {
-                    signetConnectedUpstreams.append((flow.integrationID, flow.instanceID, accountID, flow.label))
+                    signetConnectedUpstreams.append((flow.integrationID, flow.instanceID, accountID, flow.label, "oauth2", ""))
+                }
+                for idx in signetAgents.indices {
+                    if !signetAgents[idx].grants.contains(where: { $0.integration == flow.integrationID && $0.instance == flow.instanceID }) {
+                        signetAgents[idx].grants.append((flow.integrationID, flow.instanceID))
+                    }
                 }
                 emit(.reply(id, result: [
                     "ok": .boolean(true),
@@ -263,7 +385,7 @@ public actor FixtureTransport: ACPTransport {
                     "upstreamId": .string("\(flow.integrationID)/\(flow.instanceID)"),
                     "label": .string(flow.label),
                     "scopes": .string(flow.scopes),
-                    "grantedAgents": .array([.string("hermes"), .string("openclaw")])
+                    "grantedAgents": .array(signetAgents.map { .string($0.id) })
                 ]))
             case "_riptide/usage/read":
                 let runtime = params["runtime"]?.string
@@ -517,6 +639,12 @@ public actor FixtureTransport: ACPTransport {
                 "Confirmed **\(submission.actionLabel)** for `\(submission.cardID)`. Everything is queued."
             ]
         }
+        if text.localizedCaseInsensitiveContains("Agent Signet MCP") {
+            return [
+                "Connected to **github/personal** via Agent Signet MCP. ",
+                "I inspected the failed deploy webhook on `skyerus/riptide` and re-enabled it — latest delivery returned **200 OK**."
+            ]
+        }
         if text.localizedCaseInsensitiveContains("streaming demo") { return longStreamChunks }
         if text.localizedCaseInsensitiveContains("tables demo") { return tableChunks }
         if text.localizedCaseInsensitiveContains("formatting demo") { return richContentChunks }
@@ -630,16 +758,29 @@ public actor FixtureTransport: ACPTransport {
         }
     }
 
+    private func fixtureSignetAgentJSON(_ agent: (id: String, name: String, grants: [(integration: String, instance: String)])) -> JSON {
+        [
+            "id": .string(agent.id),
+            "name": .string(agent.name),
+            "description": .string(""),
+            "grants": .array(agent.grants.map { ["integration": .string($0.integration), "instance": .string($0.instance)] }),
+            "escalationMode": .string("conversational_deny"),
+            "enforceLease": .boolean(true),
+            "revoked": .boolean(false),
+        ]
+    }
+
     private func fixtureSignetStatus() -> JSON {
-        let catalog: [(id: String, name: String, desc: String, scopes: String, configured: Bool)] = [
-            ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", "repo read:user", true),
-            ("google-workspace", "Google Workspace", "Drive, Docs, Sheets, Calendar, and Tasks via Agent Signet MCP.", "drive docs sheets calendar tasks", true),
-            ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", "gmail.modify gmail.send", true),
-            ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", "channels:read chat:write users:read", true),
-            ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", "read write", true),
-            ("freeagent", "FreeAgent", "Invoices, bills, and bank transactions via MCP.", "", false),
+        let catalog: [(id: String, name: String, desc: String, scopes: String)] = [
+            ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", "repo read:user"),
+            ("google-workspace", "Google Workspace", "Drive, Docs, Sheets, Calendar, and Tasks via Agent Signet MCP.", "drive docs sheets calendar tasks"),
+            ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", "gmail.modify gmail.send"),
+            ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", "channels:read chat:write users:read"),
+            ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", "read write"),
+            ("freeagent", "FreeAgent", "Invoices, bills, and bank transactions via MCP.", ""),
         ]
         let providersJSON: [JSON] = catalog.map { item in
+            let configured = signetSavedOAuthClients.contains(item.id)
             let connected: [JSON] = signetConnectedUpstreams
                 .filter { $0.integrationID == item.id }
                 .map { inst in
@@ -649,7 +790,9 @@ public actor FixtureTransport: ACPTransport {
                         "instanceId": .string(inst.instanceID),
                         "accountId": .string(inst.accountID),
                         "label": .string(inst.label),
-                        "transport": .string("http")
+                        "transport": .string("http"),
+                        "url": .string(inst.url),
+                        "authType": .string(inst.authType),
                     ]
                 }
             return [
@@ -657,8 +800,8 @@ public actor FixtureTransport: ACPTransport {
                 "name": .string(item.name),
                 "description": .string(item.desc),
                 "defaultScopes": .string(item.scopes),
-                "configured": .boolean(item.configured),
-                "credentialSource": .string(item.configured ? "saved_client" : ""),
+                "configured": .boolean(configured),
+                "credentialSource": .string(configured ? "saved_client" : ""),
                 "connectedInstances": .array(connected)
             ]
         }
@@ -667,7 +810,7 @@ public actor FixtureTransport: ACPTransport {
                 "accountId": .string(inst.accountID),
                 "provider": .string(inst.integrationID),
                 "label": .string(inst.label),
-                "authType": .string("oauth2"),
+                "authType": .string(inst.authType),
                 "upstreams": .array([.string("\(inst.integrationID)/\(inst.instanceID)")])
             ]
         }
@@ -676,6 +819,106 @@ public actor FixtureTransport: ACPTransport {
             "hubOnline": .boolean(true),
             "providers": .array(providersJSON),
             "accounts": .array(accountsJSON)
+        ]
+    }
+
+    private func fixtureSignetOverview() -> JSON {
+        let status = fixtureSignetStatus()
+        let fullCatalog: [(id: String, name: String, desc: String, cat: String, oauth: Bool, token: Bool, tokenLabel: String, authType: String, scopes: String)] = [
+            ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", "developer", true, true, "Personal Access Token", "bearer", "repo read:user"),
+            ("google-workspace", "Google Workspace", "Drive, Docs, Sheets, Calendar, and Tasks via Agent Signet MCP.", "productivity", true, false, "Access Token", "oauth2", "drive docs sheets calendar tasks"),
+            ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", "communication", true, false, "Access Token", "oauth2", "gmail.modify gmail.send"),
+            ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", "communication", true, true, "Bot Token", "oauth2", "channels:read chat:write"),
+            ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", "developer", true, true, "API Key", "oauth2", "read write"),
+            ("freeagent", "FreeAgent", "Invoices, bills, and bank transactions via MCP.", "finance", true, false, "Access Token", "oauth2", ""),
+            ("elevenlabs", "ElevenLabs", "Studio text-to-speech voiceovers and voice catalog via MCP.", "media", false, true, "API Key", "api_key", ""),
+            ("netlify", "Netlify", "Sites, deploys, forms, and environment variables via MCP.", "hosting", false, true, "Personal Access Token", "bearer", ""),
+            ("supabase", "Supabase", "Postgres databases, migrations, and edge functions via MCP.", "databases", false, true, "Access Token", "bearer", ""),
+        ]
+        let catalogJSON: [JSON] = fullCatalog.map { item in
+            let configured = item.oauth && signetSavedOAuthClients.contains(item.id)
+            let connected: [JSON] = signetConnectedUpstreams
+                .filter { $0.integrationID == item.id }
+                .map { inst in
+                    [
+                        "upstreamId": .string("\(inst.integrationID)/\(inst.instanceID)"),
+                        "integrationId": .string(inst.integrationID),
+                        "instanceId": .string(inst.instanceID),
+                        "accountId": .string(inst.accountID),
+                        "label": .string(inst.label),
+                        "transport": .string("http"),
+                        "url": .string(inst.url),
+                        "authType": .string(inst.authType),
+                    ]
+                }
+            return [
+                "id": .string(item.id),
+                "name": .string(item.name),
+                "description": .string(item.desc),
+                "category": .string(item.cat),
+                "supportsOAuth": .boolean(item.oauth),
+                "oauthConfigured": .boolean(configured),
+                "oauthCredentialSource": .string(configured ? "saved_client" : ""),
+                "defaultScopes": .string(item.scopes),
+                "supportsToken": .boolean(item.token),
+                "tokenLabel": .string(item.tokenLabel),
+                "authType": .string(item.authType),
+                "defaultTransport": .string("http"),
+                "defaultUrl": .string(""),
+                "connectedInstances": .array(connected),
+            ]
+        }
+        let upstreamsJSON: [JSON] = signetConnectedUpstreams.map { inst in
+            [
+                "upstreamId": .string("\(inst.integrationID)/\(inst.instanceID)"),
+                "integrationId": .string(inst.integrationID),
+                "instanceId": .string(inst.instanceID),
+                "accountId": .string(inst.accountID),
+                "label": .string(inst.label),
+                "transport": .string("http"),
+                "url": .string(inst.url),
+                "authType": .string(inst.authType),
+            ]
+        }
+        return [
+            "ok": .boolean(true),
+            "hubOnline": .boolean(true),
+            "health": [
+                "status": .string("ok"),
+                "integrations": .integer(fullCatalog.count),
+                "accounts": .integer(signetConnectedUpstreams.count),
+                "upstreams": .integer(signetConnectedUpstreams.count),
+                "agents": .integer(signetAgents.count),
+                "pendingEscalations": .integer(0),
+            ],
+            "catalog": .array(catalogJSON),
+            "providers": status["providers"] ?? .array([]),
+            "accounts": status["accounts"] ?? .array([]),
+            "upstreams": .array(upstreamsJSON),
+            "agents": .array(signetAgents.map(fixtureSignetAgentJSON)),
+            "judge": [
+                "provider": .string(signetJudgeProvider),
+                "model": .string(signetJudgeModel),
+                "baseUrl": .string(""),
+                "timeoutSeconds": .number(15),
+                "availableProviders": .array([
+                    ["id": .string("agy-cli"), "name": .string("Antigravity CLI"), "available": .boolean(true), "defaultModel": .string("gemini-4-hydrogen-low")],
+                    ["id": .string("openai"), "name": .string("OpenAI"), "available": .boolean(true), "defaultModel": .string("gpt-5-mini")],
+                    ["id": .string("heuristic"), "name": .string("Local Heuristic"), "available": .boolean(true), "defaultModel": .string("rules-v1")],
+                ]),
+            ],
+            "escalations": .array([]),
+            "audit": .array([
+                [
+                    "id": .string("aud-1"),
+                    "agentId": .string("hermes"),
+                    "action": .string("tool_call"),
+                    "target": .string("google-workspace/sable-house:drive_search"),
+                    "decision": .string("allow"),
+                    "reason": .string("Read-only Drive search aligned with user request"),
+                    "createdAt": .number(Date.now.timeIntervalSince1970 - 90),
+                ]
+            ]),
         ]
     }
 

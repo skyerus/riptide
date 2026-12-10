@@ -2,7 +2,7 @@ import XCTest
 
 final class SignetOAuthUITests: XCTestCase {
     @MainActor
-    func testInlineSignetOAuthConnectAndSettingsVaultView() throws {
+    func testInlineSignetOAuthConnectAndFullControlPlane() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_DEMO"] = "1"
@@ -16,21 +16,16 @@ final class SignetOAuthUITests: XCTestCase {
 
         let connectButton = app.buttons["signet-connect-button-github"]
         XCTAssertTrue(connectButton.waitForExistence(timeout: 10), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
-        capture(app, as: "01-signet-connect-inline")
-
-        // 2. Tap "Sign in with GitHub" -> completes OAuth PKCE roundtrip -> transitions live to Connected + github/personal · Signet Vault
         connectButton.tap()
+
         let connectedBadge = app.otherElements["signet-connect-connected-github"]
         let connectedText = app.staticTexts["github/personal · Signet Vault"]
         XCTAssertTrue(
             connectedText.waitForExistence(timeout: 10) || connectedBadge.waitForExistence(timeout: 2),
             app.debugDescription
         )
-        Thread.sleep(forTimeInterval: 0.6)
-        capture(app, as: "02-signet-connected-inline")
 
-        // 3. Navigate back to Home -> Settings -> Agent Signet MCP to verify GitHub + Google Workspace connected & other OAuth providers available
+        // 2. Navigate back to Home -> Settings -> Agent Signet (Connections tab)
         let backButton = app.navigationBars.buttons.firstMatch
         if backButton.waitForExistence(timeout: 4) {
             backButton.tap()
@@ -50,10 +45,50 @@ final class SignetOAuthUITests: XCTestCase {
             app.debugDescription
         )
         XCTAssertTrue(app.staticTexts["github/personal"].waitForExistence(timeout: 8), app.debugDescription)
-        XCTAssertTrue(app.staticTexts["google-workspace/sable-house"].waitForExistence(timeout: 6), app.debugDescription)
-        XCTAssertTrue(app.buttons["signet-settings-connect-google-gmail"].waitForExistence(timeout: 6), app.debugDescription)
+        // Verify ZERO "Host setup" dead ends exist anywhere!
+        XCTAssertFalse(app.staticTexts["Host setup"].exists)
         Thread.sleep(forTimeInterval: 0.4)
-        capture(app, as: "03-signet-accounts-settings")
+        capture(app, as: "01-signet-connections")
+
+        // 3. Tap "Set up" on FreeAgent (unconfigured OAuth provider) -> opens full in-app OAuth setup sheet!
+        let setupFreeAgent = app.buttons["signet-settings-setup-freeagent"]
+        if !setupFreeAgent.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(setupFreeAgent.waitForExistence(timeout: 6), app.debugDescription)
+        setupFreeAgent.tap()
+
+        let clientIDField = app.textFields["signet-setup-client-id"]
+        XCTAssertTrue(clientIDField.waitForExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "02-signet-oauth-setup-sheet")
+
+        clientIDField.tap()
+        clientIDField.typeText("fa_mobile_client_123")
+        app.buttons["signet-setup-submit"].tap()
+
+        // Scroll back to top of Connections list to confirm freeagent/personal appears in Connected section
+        Thread.sleep(forTimeInterval: 0.6)
+        app.swipeDown()
+        app.swipeDown()
+        XCTAssertTrue(app.staticTexts["freeagent/personal"].waitForExistence(timeout: 8), app.debugDescription)
+
+        // 4. Switch to Agents tab -> verify Hermes + grants
+        let picker = app.segmentedControls["signet-section-picker"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 6), app.debugDescription)
+        picker.buttons["Agents"].tap()
+        XCTAssertTrue(app.buttons["signet-agent-hermes"].waitForExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "03-signet-agents")
+
+        // 5. Switch to Judge tab -> Run Live Test
+        picker.buttons["Judge"].tap()
+        let testJudgeBtn = app.buttons["signet-test-judge"]
+        XCTAssertTrue(testJudgeBtn.waitForExistence(timeout: 6), app.debugDescription)
+        testJudgeBtn.tap()
+        XCTAssertTrue(app.staticTexts["Verdict: ALLOW"].waitForExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "04-signet-judge")
     }
 
     private func capture(_ app: XCUIApplication, as name: String) {

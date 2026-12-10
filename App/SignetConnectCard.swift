@@ -9,10 +9,29 @@ struct SignetConnectCard: View {
     var onConnected: ((SignetOAuthCompletion) -> Void)? = nil
 
     @State private var status: SignetOAuthStatus?
+    @State private var overview: SignetOverview?
     @State private var completion: SignetOAuthCompletion?
     @State private var loadingStatus = true
     @State private var authorizing = false
+    @State private var showingSetupSheet = false
     @State private var errorMessage: String?
+
+    private var catalogItem: SignetCatalogItem {
+        if let found = overview?.catalogItem(id: block.integrationID) {
+            return found
+        }
+        return SignetCatalogItem(
+            id: block.integrationID,
+            name: displayName,
+            description: block.reason ?? "",
+            supportsOAuth: provider != nil,
+            oauthConfigured: provider?.configured ?? false,
+            defaultScopes: provider?.defaultScopes ?? "",
+            supportsToken: true,
+            tokenLabel: block.integrationID == "github" ? "Personal Access Token" : "API Key",
+            authType: provider != nil ? "oauth2" : "api_key"
+        )
+    }
 
     private var provider: SignetOAuthProvider? {
         status?.provider(id: block.integrationID)
@@ -73,6 +92,18 @@ struct SignetConnectCard: View {
         .accessibilityIdentifier("signet-connect-card-\(block.integrationID)")
         .task(id: block.id) {
             await loadStatus()
+        }
+        .sheet(isPresented: $showingSetupSheet) {
+            SignetIntegrationSetupSheet(
+                item: catalogItem,
+                model: model,
+                initialInstanceID: block.instanceID,
+                initialScopes: block.scopes
+            ) { done in
+                completion = done
+                Task { await loadStatus() }
+                onConnected?(done)
+            }
         }
     }
 
@@ -188,21 +219,25 @@ struct SignetConnectCard: View {
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.vertical, 8)
         } else if provider?.configured == false {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("OAuth client not configured on this host yet.")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(ChatTheme.muted)
-                Text("Save a \(displayName) OAuth Client ID in Agent Signet once to enable 1-tap sign-in from iPhone.")
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.muted.opacity(0.85))
+            Button {
+                showingSetupSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Set up & Sign in with \(displayName)")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(Color.black)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(ChatTheme.sidebarAccent)
+                )
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(ChatTheme.background.opacity(0.6))
-            )
-            .accessibilityIdentifier("signet-connect-unconfigured-\(block.integrationID)")
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("signet-connect-setup-\(block.integrationID)")
         } else {
             Button {
                 Task { await connect() }
@@ -238,6 +273,7 @@ struct SignetConnectCard: View {
         defer { loadingStatus = false }
         do {
             status = try await model.readSignetOAuthStatus()
+            overview = try? await model.readSignetOverview()
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -274,9 +310,15 @@ struct SignetConnectCard: View {
         case "google-workspace", "google-drive": "folder.badge.person.crop"
         case "google-gmail": "envelope.badge.shield.half.filled"
         case "google-calendar": "calendar"
+        case "google-veo": "film"
         case "slack": "number.square"
         case "linear": "checklist"
         case "freeagent": "sterlingsign.circle"
+        case "elevenlabs": "waveform"
+        case "netlify": "globe"
+        case "supabase": "cylinder.split.1x2"
+        case "sentry": "exclamationmark.shield"
+        case "porkbun": "network"
         default: "key.shield"
         }
     }

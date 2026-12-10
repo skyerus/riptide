@@ -68,6 +68,8 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
     public let accountID: String
     public let label: String
     public let transport: String
+    public let url: String
+    public let authType: String
 
     public var id: String { upstreamID.isEmpty ? "\(integrationID)/\(instanceID)" : upstreamID }
 
@@ -77,7 +79,9 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
         instanceID: String,
         accountID: String,
         label: String,
-        transport: String = "http"
+        transport: String = "http",
+        url: String = "",
+        authType: String = ""
     ) {
         self.upstreamID = upstreamID
         self.integrationID = integrationID
@@ -85,6 +89,8 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
         self.accountID = accountID
         self.label = label
         self.transport = transport
+        self.url = url
+        self.authType = authType
     }
 
     init?(wire: JSON) {
@@ -99,7 +105,9 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
             instanceID: instanceID,
             accountID: wire["accountId"]?.string ?? "",
             label: wire["label"]?.string ?? upstreamID,
-            transport: wire["transport"]?.string ?? "http"
+            transport: wire["transport"]?.string ?? "http",
+            url: wire["url"]?.string ?? "",
+            authType: wire["authType"]?.string ?? ""
         )
     }
 }
@@ -297,21 +305,365 @@ public struct SignetOAuthCompletion: Equatable, Sendable {
     }
 
     init?(wire: JSON) {
-        guard wire["ok"] == .boolean(true),
-              let accountID = wire["accountId"]?.string, !accountID.isEmpty else {
+        guard wire["ok"] == .boolean(true) else {
             return nil
         }
         let integrationID = wire["integrationId"]?.string ?? ""
         let instanceID = wire["instanceId"]?.string ?? "personal"
+        let upstreamID = wire["upstreamId"]?.string ?? "\(integrationID)/\(instanceID)"
+        guard !upstreamID.isEmpty else { return nil }
+        let accountID = wire["accountId"]?.string ?? ""
         self.init(
             accountID: accountID,
             integrationID: integrationID,
             instanceID: instanceID,
-            upstreamID: wire["upstreamId"]?.string ?? "\(integrationID)/\(instanceID)",
-            label: wire["label"]?.string ?? accountID,
+            upstreamID: upstreamID,
+            label: wire["label"]?.string ?? upstreamID,
             scopes: wire["scopes"]?.string ?? "",
             grantedAgents: (wire["grantedAgents"]?.array ?? []).compactMap(\.string)
         )
+    }
+}
+
+public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let description: String
+    public let category: String
+    public let supportsOAuth: Bool
+    public let oauthConfigured: Bool
+    public let oauthCredentialSource: String
+    public let defaultScopes: String
+    public let supportsToken: Bool
+    public let tokenLabel: String
+    public let authType: String
+    public let defaultTransport: String
+    public let defaultURL: String
+    public let connectedInstances: [SignetConnectedInstance]
+
+    public var isConnected: Bool { !connectedInstances.isEmpty }
+
+    public init(
+        id: String,
+        name: String,
+        description: String,
+        category: String = "integrations",
+        supportsOAuth: Bool = false,
+        oauthConfigured: Bool = false,
+        oauthCredentialSource: String = "",
+        defaultScopes: String = "",
+        supportsToken: Bool = true,
+        tokenLabel: String = "API Key",
+        authType: String = "api_key",
+        defaultTransport: String = "http",
+        defaultURL: String = "",
+        connectedInstances: [SignetConnectedInstance] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.category = category
+        self.supportsOAuth = supportsOAuth
+        self.oauthConfigured = oauthConfigured
+        self.oauthCredentialSource = oauthCredentialSource
+        self.defaultScopes = defaultScopes
+        self.supportsToken = supportsToken
+        self.tokenLabel = tokenLabel
+        self.authType = authType
+        self.defaultTransport = defaultTransport
+        self.defaultURL = defaultURL
+        self.connectedInstances = connectedInstances
+    }
+
+    init?(wire: JSON) {
+        guard let id = wire["id"]?.string, !id.isEmpty,
+              let name = wire["name"]?.string, !name.isEmpty else { return nil }
+        let instances = (wire["connectedInstances"]?.array ?? []).compactMap(SignetConnectedInstance.init(wire:))
+        self.init(
+            id: id,
+            name: name,
+            description: wire["description"]?.string ?? "",
+            category: wire["category"]?.string ?? "integrations",
+            supportsOAuth: wire["supportsOAuth"] == .boolean(true),
+            oauthConfigured: wire["oauthConfigured"] == .boolean(true),
+            oauthCredentialSource: wire["oauthCredentialSource"]?.string ?? "",
+            defaultScopes: wire["defaultScopes"]?.string ?? "",
+            supportsToken: wire["supportsToken"] == .boolean(true),
+            tokenLabel: wire["tokenLabel"]?.string ?? "API Key",
+            authType: wire["authType"]?.string ?? "api_key",
+            defaultTransport: wire["defaultTransport"]?.string ?? "http",
+            defaultURL: wire["defaultUrl"]?.string ?? "",
+            connectedInstances: instances
+        )
+    }
+}
+
+public struct SignetAgentGrant: Equatable, Hashable, Sendable {
+    public let integration: String
+    public let instance: String
+
+    public var upstreamID: String { "\(integration)/\(instance)" }
+
+    public init(integration: String, instance: String = "*") {
+        self.integration = integration
+        self.instance = instance
+    }
+
+    init?(wire: JSON) {
+        guard let integ = wire["integration"]?.string, !integ.isEmpty else { return nil }
+        self.init(integration: integ, instance: wire["instance"]?.string ?? "*")
+    }
+
+    var wireJSON: JSON {
+        ["integration": .string(integration), "instance": .string(instance)]
+    }
+}
+
+public struct SignetAgentRecord: Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let description: String
+    public let grants: [SignetAgentGrant]
+    public let escalationMode: String
+    public let enforceLease: Bool
+    public let revoked: Bool
+
+    public init(
+        id: String,
+        name: String,
+        description: String = "",
+        grants: [SignetAgentGrant] = [],
+        escalationMode: String = "conversational_deny",
+        enforceLease: Bool = true,
+        revoked: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.grants = grants
+        self.escalationMode = escalationMode
+        self.enforceLease = enforceLease
+        self.revoked = revoked
+    }
+
+    public func hasGrant(integration: String, instance: String) -> Bool {
+        grants.contains { g in
+            (g.integration == "*" || g.integration == integration) &&
+                (g.instance == "*" || g.instance == instance)
+        }
+    }
+
+    public var hasWildcardAll: Bool {
+        grants.contains { $0.integration == "*" && $0.instance == "*" }
+    }
+
+    init?(wire: JSON) {
+        guard let id = wire["id"]?.string, !id.isEmpty else { return nil }
+        let grants = (wire["grants"]?.array ?? []).compactMap(SignetAgentGrant.init(wire:))
+        self.init(
+            id: id,
+            name: wire["name"]?.string ?? id,
+            description: wire["description"]?.string ?? "",
+            grants: grants,
+            escalationMode: wire["escalationMode"]?.string ?? "conversational_deny",
+            enforceLease: wire["enforceLease"] != .boolean(false),
+            revoked: wire["revoked"] == .boolean(true)
+        )
+    }
+}
+
+public struct SignetCreatedAgent: Equatable, Sendable {
+    public let agent: SignetAgentRecord
+    public let token: String
+
+    init?(wire: JSON) {
+        guard wire["ok"] == .boolean(true),
+              let agentJSON = wire["agent"],
+              let agent = SignetAgentRecord(wire: agentJSON) else { return nil }
+        self.agent = agent
+        self.token = wire["token"]?.string ?? ""
+    }
+}
+
+public struct SignetJudgeProviderOption: Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let available: Bool
+    public let defaultModel: String
+
+    public init(id: String, name: String, available: Bool = true, defaultModel: String = "") {
+        self.id = id
+        self.name = name
+        self.available = available
+        self.defaultModel = defaultModel
+    }
+
+    init?(wire: JSON) {
+        guard let id = wire["id"]?.string, !id.isEmpty else { return nil }
+        self.init(
+            id: id,
+            name: wire["name"]?.string ?? id,
+            available: wire["available"] != .boolean(false),
+            defaultModel: wire["defaultModel"]?.string ?? ""
+        )
+    }
+}
+
+public struct SignetJudgeConfig: Equatable, Sendable {
+    public let provider: String
+    public let model: String
+    public let baseURL: String
+    public let timeoutSeconds: Double
+    public let availableProviders: [SignetJudgeProviderOption]
+
+    public init(
+        provider: String,
+        model: String,
+        baseURL: String = "",
+        timeoutSeconds: Double = 15,
+        availableProviders: [SignetJudgeProviderOption] = []
+    ) {
+        self.provider = provider
+        self.model = model
+        self.baseURL = baseURL
+        self.timeoutSeconds = timeoutSeconds
+        self.availableProviders = availableProviders
+    }
+
+    private static func doubleValue(_ value: JSON?) -> Double? {
+        guard let value else { return nil }
+        switch value {
+        case .number(let n): return n
+        case .integer(let i): return Double(i)
+        default: return nil
+        }
+    }
+
+    init(wire: JSON) {
+        let providers = (wire["availableProviders"]?.array ?? []).compactMap(SignetJudgeProviderOption.init(wire:))
+        self.init(
+            provider: wire["provider"]?.string ?? "",
+            model: wire["model"]?.string ?? "",
+            baseURL: wire["baseUrl"]?.string ?? "",
+            timeoutSeconds: Self.doubleValue(wire["timeoutSeconds"]) ?? 15,
+            availableProviders: providers
+        )
+    }
+}
+
+public struct SignetJudgeTestResult: Equatable, Sendable {
+    public let latencyMs: Int
+    public let decision: String
+    public let confidence: Double
+    public let reason: String
+    public let provider: String
+    public let model: String
+
+    init?(wire: JSON) {
+        guard wire["ok"] == .boolean(true) else { return nil }
+        self.latencyMs = wire["latencyMs"]?.integer ?? 0
+        self.decision = wire["decision"]?.string ?? ""
+        if case .number(let n) = wire["confidence"] {
+            self.confidence = n
+        } else if case .integer(let i) = wire["confidence"] {
+            self.confidence = Double(i)
+        } else {
+            self.confidence = 0
+        }
+        self.reason = wire["reason"]?.string ?? ""
+        self.provider = wire["provider"]?.string ?? ""
+        self.model = wire["model"]?.string ?? ""
+    }
+}
+
+public struct SignetEscalationRecord: Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let agentID: String
+    public let toolURI: String
+    public let reason: String
+    public let status: String
+    public let createdAt: Double
+
+    init?(wire: JSON) {
+        guard let id = wire["id"]?.string, !id.isEmpty else { return nil }
+        self.id = id
+        self.agentID = wire["agentId"]?.string ?? ""
+        self.toolURI = wire["toolUri"]?.string ?? ""
+        self.reason = wire["reason"]?.string ?? ""
+        self.status = wire["status"]?.string ?? "pending"
+        if case .number(let n) = wire["createdAt"] {
+            self.createdAt = n
+        } else if case .integer(let i) = wire["createdAt"] {
+            self.createdAt = Double(i)
+        } else {
+            self.createdAt = 0
+        }
+    }
+}
+
+public struct SignetAuditRecord: Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let agentID: String
+    public let action: String
+    public let target: String
+    public let decision: String
+    public let reason: String
+    public let createdAt: Double
+
+    init?(wire: JSON) {
+        let rawID = wire["id"]?.string ?? ""
+        let target = wire["target"]?.string ?? ""
+        let createdAt: Double
+        if case .number(let n) = wire["createdAt"] {
+            createdAt = n
+        } else if case .integer(let i) = wire["createdAt"] {
+            createdAt = Double(i)
+        } else {
+            createdAt = 0
+        }
+        self.id = rawID.isEmpty ? "\(target)-\(createdAt)" : rawID
+        self.agentID = wire["agentId"]?.string ?? ""
+        self.action = wire["action"]?.string ?? ""
+        self.target = target
+        self.decision = wire["decision"]?.string ?? ""
+        self.reason = wire["reason"]?.string ?? ""
+        self.createdAt = createdAt
+    }
+}
+
+public struct SignetOverview: Equatable, Sendable {
+    public let hubOnline: Bool
+    public let catalog: [SignetCatalogItem]
+    public let providers: [SignetOAuthProvider]
+    public let accounts: [SignetConnectedAccount]
+    public let upstreams: [SignetConnectedInstance]
+    public let agents: [SignetAgentRecord]
+    public let judge: SignetJudgeConfig
+    public let escalations: [SignetEscalationRecord]
+    public let audit: [SignetAuditRecord]
+
+    public func catalogItem(id: String) -> SignetCatalogItem? {
+        catalog.first { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+    }
+
+    public func connectedInstance(integrationID: String, instanceID: String) -> SignetConnectedInstance? {
+        upstreams.first {
+            $0.integrationID.caseInsensitiveCompare(integrationID) == .orderedSame &&
+                $0.instanceID.caseInsensitiveCompare(instanceID) == .orderedSame
+        }
+    }
+
+    init?(wire: JSON) {
+        guard wire["ok"] == .boolean(true) else { return nil }
+        self.hubOnline = wire["hubOnline"] != .boolean(false)
+        self.catalog = (wire["catalog"]?.array ?? []).compactMap(SignetCatalogItem.init(wire:))
+        self.providers = (wire["providers"]?.array ?? []).compactMap(SignetOAuthProvider.init(wire:))
+        self.accounts = (wire["accounts"]?.array ?? []).compactMap(SignetConnectedAccount.init(wire:))
+        self.upstreams = (wire["upstreams"]?.array ?? []).compactMap(SignetConnectedInstance.init(wire:))
+        self.agents = (wire["agents"]?.array ?? []).compactMap(SignetAgentRecord.init(wire:))
+        self.judge = wire["judge"].map(SignetJudgeConfig.init(wire:)) ?? SignetJudgeConfig(provider: "", model: "")
+        self.escalations = (wire["escalations"]?.array ?? []).compactMap(SignetEscalationRecord.init(wire:))
+        self.audit = (wire["audit"]?.array ?? []).compactMap(SignetAuditRecord.init(wire:))
     }
 }
 
