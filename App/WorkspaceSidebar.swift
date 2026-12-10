@@ -10,19 +10,20 @@ struct WorkspaceSidebar: View {
         ZStack(alignment: .top) {
             ChatTheme.background.ignoresSafeArea()
 
-            // Whisper-soft ambient emerald light bleeding subtly from the top strip
-            RadialGradient(
-                stops: [
-                    .init(color: ChatTheme.sidebarAccent.opacity(0.11), location: 0.0),
-                    .init(color: ChatTheme.attention.opacity(0.035), location: 0.48),
-                    .init(color: Color.clear, location: 1.0),
-                ],
-                center: UnitPoint(x: 0.22, y: 0.06),
-                startRadius: 12,
-                endRadius: 240
-            )
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+            // Subtle top ambient wash only when something requires user attention
+            if !workspace.approvalIDs.isEmpty {
+                RadialGradient(
+                    stops: [
+                        .init(color: ChatTheme.attention.opacity(0.11), location: 0.0),
+                        .init(color: Color.clear, location: 1.0),
+                    ],
+                    center: UnitPoint(x: 0.24, y: 0.06),
+                    startRadius: 12,
+                    endRadius: 230
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
 
             VStack(spacing: 0) {
                 header

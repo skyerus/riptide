@@ -255,9 +255,9 @@ struct AgentAvatar: View {
     }
 }
 
-/// Ringless diffused-light presence orb used in the Unified Home agent strip.
-/// Encapsulates an agent's assigned profile picture with a feathered edge and color-matched
-/// atmospheric glow, or renders a pure luminous mist cloud when no custom photo is set.
+/// Presence orb used in the Unified Home agent strip.
+/// Stays calm and matte when nothing is required of the user; radiates a soft warm-amber
+/// diffused backlight glow only when the agent needs the user's attention (approval or input).
 struct AgentEtherealOrb: View {
     let agent: WorkspaceAgent
     let diameter: CGFloat
@@ -275,25 +275,20 @@ struct AgentEtherealOrb: View {
         workspace.avatars.image(for: agent.id)
     }
 
-    private var baseAura: Color {
-        if needsAttention { return ChatTheme.attention }
-        if isWorking { return ChatTheme.sidebarAccent }
-        if let sampled = workspace.avatars.auraColor(for: agent.id) {
-            return sampled
-        }
-        return AgentAvatar.mineralPalette(for: agent.id).ink
+    private var palette: (top: Color, bottom: Color, ink: Color) {
+        AgentAvatar.mineralPalette(for: agent.id)
     }
 
-    private var auraStrength: Double {
-        if isOffline { return 0.14 }
-        if needsAttention || isWorking { return 0.46 }
-        if photo == nil { return 0.36 }
-        return 0.28
+    private var initials: String {
+        let words = agent.name.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
+        return words.prefix(2).map { word in
+            String(word.prefix(word.allSatisfy(\.isNumber) ? 2 : 1))
+        }.joined().uppercased()
     }
 
     var body: some View {
         Group {
-            if animated && !reduceMotion && (isWorking || needsAttention || photo == nil) {
+            if animated && !reduceMotion && needsAttention {
                 TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
                     orbContent(t: timeline.date.timeIntervalSinceReferenceDate, animate: true)
                 }
@@ -306,41 +301,42 @@ struct AgentEtherealOrb: View {
     }
 
     private func orbContent(t: Double, animate: Bool) -> some View {
-        let breathe = animate ? (1.0 + 0.05 * sin(t * (isWorking ? 1.85 : 1.05) + phase)) : 1.0
-        let auraRadius = diameter * (isWorking || needsAttention ? 0.98 : 0.86)
+        let breathe = animate ? (1.0 + 0.055 * sin(t * 1.45 + phase)) : 1.0
+        let auraRadius = diameter * 0.98
 
         return ZStack {
-            // 1. Wide optical diffusion backlight — zero hard rings or strokes
-            Circle()
-                .fill(
-                    RadialGradient(
-                        stops: [
-                            .init(color: baseAura.opacity(auraStrength), location: 0.10),
-                            .init(color: baseAura.opacity(auraStrength * 0.36), location: 0.52),
-                            .init(color: baseAura.opacity(0.0), location: 1.0),
-                        ],
-                        center: .center,
-                        startRadius: diameter * 0.08,
-                        endRadius: auraRadius
+            // 1. Optical diffusion glow — shown ONLY when something is required of the user
+            if needsAttention {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: ChatTheme.attention.opacity(0.46), location: 0.10),
+                                .init(color: ChatTheme.attention.opacity(0.18), location: 0.52),
+                                .init(color: ChatTheme.attention.opacity(0.0), location: 1.0),
+                            ],
+                            center: .center,
+                            startRadius: diameter * 0.08,
+                            endRadius: auraRadius
+                        )
                     )
-                )
-                .frame(width: auraRadius * 2, height: auraRadius * 2)
-                .scaleEffect(breathe)
-                .allowsHitTesting(false)
+                    .frame(width: auraRadius * 2, height: auraRadius * 2)
+                    .scaleEffect(breathe)
+                    .allowsHitTesting(false)
+            }
 
-            // 2. Core: feathered portrait OR pure volumetric mist cloud (zero border)
+            // 2. Core: assigned portrait OR calm matte obsidian monogram (luminous amber mist only when attention needed)
             if let photo {
                 Image(uiImage: photo)
                     .resizable()
                     .scaledToFill()
                     .frame(width: diameter, height: diameter)
                     .overlay {
-                        // Subtle chiaroscuro top-left optical sheen
                         Circle()
                             .fill(
                                 RadialGradient(
                                     stops: [
-                                        .init(color: Color.white.opacity(0.20), location: 0.0),
+                                        .init(color: Color.white.opacity(0.18), location: 0.0),
                                         .init(color: Color.clear, location: 0.45),
                                         .init(color: Color.black.opacity(0.28), location: 1.0),
                                     ],
@@ -350,39 +346,47 @@ struct AgentEtherealOrb: View {
                                 )
                             )
                     }
-                    .mask {
-                        // Soft rim feather so portrait melts into ambient light without a sticker outline
-                        RadialGradient(
-                            stops: [
-                                .init(color: .black, location: 0.0),
-                                .init(color: .black, location: 0.74),
-                                .init(color: .black.opacity(0.86), location: 0.90),
-                                .init(color: .clear, location: 1.0),
-                            ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: diameter * 0.5
-                        )
-                    }
-                    .shadow(color: Color.black.opacity(0.55), radius: 10, y: 4)
-            } else {
+                    .clipShape(Circle())
+                    .opacity(isOffline ? 0.55 : 1.0)
+                    .shadow(color: Color.black.opacity(0.5), radius: 8, y: 3)
+            } else if needsAttention {
                 etherealMistCloud(t: t, animate: animate)
                     .frame(width: diameter, height: diameter)
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [palette.top, palette.bottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Text(initials)
+                        .font(.system(size: diameter * 0.32, weight: .medium))
+                        .tracking(0.3)
+                        .foregroundStyle(palette.ink.opacity(isOffline ? 0.45 : 0.9))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .padding(.horizontal, diameter * 0.14)
+                }
+                .frame(width: diameter, height: diameter)
+                .clipShape(Circle())
+                .overlay {
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
             }
         }
         .frame(width: diameter + 6, height: diameter + 6)
     }
 
     private func etherealMistCloud(t: Double, animate: Bool) -> some View {
-        let palette = AgentAvatar.mineralPalette(for: agent.id)
-        let tint = (isWorking || needsAttention) ? baseAura : palette.ink
+        let tint = ChatTheme.attention
         let drift = animate ? t : 0.0
 
         return Canvas { context, size in
             let r = min(size.width, size.height) * 0.5
             let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
 
-            // Soft translucent mist body fading organically into obsidian — no hard outer stroke
             let baseRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
             let bodyGrad = Gradient(stops: [
                 .init(color: Color.white.opacity(0.66), location: 0.0),
@@ -400,11 +404,10 @@ struct AgentEtherealOrb: View {
                 )
             )
 
-            // Subtle internal drifting luminosity
             context.blendMode = .plusLighter
             let lobes: [(spd: Double, rad: CGFloat, dist: CGFloat, col: Color, alpha: Double)] = [
                 (0.62, 0.56, 0.18, tint, 0.42),
-                (-0.48, 0.44, 0.20, Color.white, 0.28),
+                (-0.48, 0.44, 0.20, Color.white, 0.26),
             ]
             for (k, lb) in lobes.enumerated() {
                 let ang = drift * lb.spd + phase + Double(k) * 2.3

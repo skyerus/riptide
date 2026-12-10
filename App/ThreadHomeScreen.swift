@@ -884,28 +884,6 @@ private struct ThreadHomeRow: View {
                         .frame(width: Self.avatarSize * 1.65, height: Self.avatarSize * 1.65)
                         .accessibilityHidden(true)
                 }
-        } else if isWorking {
-            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { timeline in
-                let t = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
-                let pulse = reduceMotion ? 0.42 : (0.28 + 0.22 * (0.5 + 0.5 * sin(t * 2.2)))
-                avatar
-                    .background {
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    stops: [
-                                        .init(color: ChatTheme.sidebarAccent.opacity(pulse), location: 0.2),
-                                        .init(color: ChatTheme.sidebarAccent.opacity(0.0), location: 1.0),
-                                    ],
-                                    center: .center,
-                                    startRadius: Self.avatarSize * 0.25,
-                                    endRadius: Self.avatarSize * 0.82
-                                )
-                            )
-                            .frame(width: Self.avatarSize * 1.65, height: Self.avatarSize * 1.65)
-                            .accessibilityHidden(true)
-                    }
-            }
         } else {
             avatar
         }
