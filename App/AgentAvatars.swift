@@ -17,6 +17,7 @@ final class AgentAvatarStore {
     @ObservationIgnored private var loaded = Set<String>()
     @ObservationIgnored private var agentRevisions: [String: UUID] = [:]
     private var images: [String: UIImage] = [:]
+    private var auraColors: [String: Color] = [:]
 
     init(namespace: UUID?) {
         let folder = URL.applicationSupportDirectory.appending(path: "RiptideAgentAvatars", directoryHint: .isDirectory)
@@ -25,17 +26,29 @@ final class AgentAvatarStore {
 
     func image(for id: String) -> UIImage? { images[id] }
 
+    func auraColor(for id: String) -> Color? {
+        if let cached = auraColors[id] { return cached }
+        guard let image = images[id] else { return nil }
+        let sampled = Self.sampleAuraColor(from: image)
+        auraColors[id] = sampled
+        return sampled
+    }
+
     func load(_ id: String) {
         guard !loaded.contains(id) else { return }
         do {
             let data = try Data(contentsOf: file(for: id, extension: "avatar"))
             let record = try PropertyListDecoder().decode(Record.self, from: data)
-            images[id] = record.jpeg.flatMap(UIImage.init(data:))
+            let img = record.jpeg.flatMap(UIImage.init(data:))
+            images[id] = img
+            auraColors[id] = img.map(Self.sampleAuraColor(from:))
             agentRevisions[id] = record.agentRevision
             loaded.insert(id)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             do {
-                images[id] = UIImage(data: try Data(contentsOf: file(for: id, extension: "jpg")))
+                let img = UIImage(data: try Data(contentsOf: file(for: id, extension: "jpg")))
+                images[id] = img
+                auraColors[id] = img.map(Self.sampleAuraColor(from:))
                 loaded.insert(id)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
                 loaded.insert(id)
@@ -80,6 +93,63 @@ final class AgentAvatarStore {
         loaded.insert(id)
         agentRevisions[id] = record.agentRevision
         images[id] = image
+        auraColors[id] = image.map(Self.sampleAuraColor(from:))
+    }
+
+    /// Extracts a restrained, obsidian-compatible dominant hue from an agent's profile photo
+    /// so its floating orb halo harmonizes naturally with the image.
+    private static func sampleAuraColor(from image: UIImage) -> Color {
+        guard let cg = image.cgImage else { return ChatTheme.sidebarAccent }
+        let dim = 8
+        var pixels = [UInt8](repeating: 0, count: dim * dim * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: dim * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return ChatTheme.sidebarAccent
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: dim, height: dim))
+
+        var bestR: CGFloat = 0.22, bestG: CGFloat = 0.94, bestB: CGFloat = 0.70
+        var sumR: CGFloat = 0, sumG: CGFloat = 0, sumB: CGFloat = 0, sumWeight: CGFloat = 0
+
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let a = CGFloat(pixels[i + 3]) / 255.0
+            guard a > 0.25 else { continue }
+            let r = CGFloat(pixels[i]) / 255.0
+            let g = CGFloat(pixels[i + 1]) / 255.0
+            let b = CGFloat(pixels[i + 2]) / 255.0
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b
+            guard luma > 0.09 else { continue }
+            let sat = maxC > 0 ? (maxC - minC) / maxC : 0
+            let weight = (0.25 + sat * 1.6) * (0.4 + luma * 0.6) * a
+            sumR += r * weight
+            sumG += g * weight
+            sumB += b * weight
+            sumWeight += weight
+        }
+
+        if sumWeight > 0.01 {
+            bestR = sumR / sumWeight
+            bestG = sumG / sumWeight
+            bestB = sumB / sumWeight
+        }
+
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0, al: CGFloat = 1
+        UIColor(red: bestR, green: bestG, blue: bestB, alpha: 1).getHue(&h, saturation: &s, brightness: &v, alpha: &al)
+        // Lift luminance softly so dark avatars still cast a crisp, tasteful ethereal halo
+        let tunedS = min(max(s, 0.14), 0.72)
+        let tunedV = min(max(v * 1.25, 0.74), 0.96)
+        return Color(UIColor(hue: h, saturation: tunedS, brightness: tunedV, alpha: 1))
     }
 
     private func file(for id: String, extension pathExtension: String) -> URL {
@@ -137,10 +207,14 @@ struct AgentAvatar: View {
         (Color(red: 36 / 255, green: 28 / 255, blue: 31 / 255), Color(red: 21 / 255, green: 16 / 255, blue: 18 / 255), Color(red: 226 / 255, green: 188 / 255, blue: 196 / 255)),
     ]
 
+    static func mineralPalette(for id: String) -> (top: Color, bottom: Color, ink: Color) {
+        let seed = Array(SHA256.hash(data: Data(id.utf8)).prefix(2))
+        let index = Int(seed[0]) % mineralPalettes.count
+        return mineralPalettes[index]
+    }
+
     private var palette: (top: Color, bottom: Color, ink: Color) {
-        let seed = Array(SHA256.hash(data: Data(agent.id.utf8)).prefix(2))
-        let index = Int(seed[0]) % Self.mineralPalettes.count
-        return Self.mineralPalettes[index]
+        Self.mineralPalette(for: agent.id)
     }
 
     private var gradient: LinearGradient {
@@ -181,6 +255,153 @@ struct AgentAvatar: View {
     }
 }
 
+/// Presence orb used in the Unified Home agent strip.
+/// Stays calm and matte when nothing is required of the user; radiates a soft diffused
+/// backlight glow only when the agent has a response waiting (emerald) or requires approval/input (amber).
+struct AgentEtherealOrb: View {
+    let agent: WorkspaceAgent
+    let diameter: CGFloat
+    let isWorking: Bool
+    let needsAttention: Bool
+    var hasReplyWaiting: Bool = false
+    let isOffline: Bool
+    let isFocused: Bool
+    let phase: Double
+    var animated: Bool = true
+
+    @Environment(WorkspaceState.self) private var workspace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var photo: UIImage? {
+        workspace.avatars.image(for: agent.id)
+    }
+
+    private var palette: (top: Color, bottom: Color, ink: Color) {
+        AgentAvatar.mineralPalette(for: agent.id)
+    }
+
+    private var initials: String {
+        let words = agent.name.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
+        return words.prefix(2).map { word in
+            String(word.prefix(word.allSatisfy(\.isNumber) ? 2 : 1))
+        }.joined().uppercased()
+    }
+
+    private var glowColor: Color? {
+        if needsAttention { return ChatTheme.attention }
+        if hasReplyWaiting { return ChatTheme.sidebarAccent }
+        return nil
+    }
+
+    var body: some View {
+        Group {
+            if animated && !reduceMotion && glowColor != nil {
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+                    orbContent(t: timeline.date.timeIntervalSinceReferenceDate, animate: true)
+                }
+            } else {
+                orbContent(t: 0, animate: false)
+            }
+        }
+        .task(id: agent.id) { workspace.avatars.load(agent.id) }
+        .accessibilityHidden(true)
+    }
+
+    private func orbContent(t: Double, animate: Bool) -> some View {
+        let breathe = animate ? (1.0 + 0.055 * sin(t * 1.45 + phase)) : 1.0
+        let auraRadius = diameter * 0.98
+
+        return ZStack {
+            // 1. Soft optical backlight glow — shown ONLY when a response or approval is waiting
+            if let glowColor {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: glowColor.opacity(0.46), location: 0.14),
+                                .init(color: glowColor.opacity(0.18), location: 0.54),
+                                .init(color: glowColor.opacity(0.0), location: 1.0),
+                            ],
+                            center: .center,
+                            startRadius: diameter * 0.12,
+                            endRadius: auraRadius
+                        )
+                    )
+                    .frame(width: auraRadius * 2, height: auraRadius * 2)
+                    .scaleEffect(breathe)
+                    .allowsHitTesting(false)
+            }
+
+            // 2. Core: assigned portrait OR calm mineral obsidian monogram circle
+            if let photo {
+                Image(uiImage: photo)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: diameter, height: diameter)
+                    .overlay {
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    stops: [
+                                        .init(color: Color.white.opacity(0.18), location: 0.0),
+                                        .init(color: Color.clear, location: 0.45),
+                                        .init(color: Color.black.opacity(0.28), location: 1.0),
+                                    ],
+                                    center: UnitPoint(x: 0.30, y: 0.24),
+                                    startRadius: 1,
+                                    endRadius: diameter * 0.68
+                                )
+                            )
+                    }
+                    .clipShape(Circle())
+                    .opacity(isOffline ? 0.55 : 1.0)
+                    .shadow(color: Color.black.opacity(0.5), radius: 8, y: 3)
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [palette.top, palette.bottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    if let glowColor {
+                        RadialGradient(
+                            stops: [
+                                .init(color: glowColor.opacity(0.22), location: 0.0),
+                                .init(color: Color.clear, location: 0.85),
+                            ],
+                            center: UnitPoint(x: 0.32, y: 0.28),
+                            startRadius: 0,
+                            endRadius: diameter * 0.65
+                        )
+                    }
+                    Text(initials)
+                        .font(.system(size: diameter * 0.32, weight: .medium))
+                        .tracking(0.3)
+                        .foregroundStyle(
+                            glowColor != nil
+                                ? ChatTheme.ink
+                                : palette.ink.opacity(isOffline ? 0.45 : 0.9)
+                        )
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .padding(.horizontal, diameter * 0.14)
+                }
+                .frame(width: diameter, height: diameter)
+                .clipShape(Circle())
+                .overlay {
+                    Circle()
+                        .strokeBorder(
+                            (glowColor ?? Color.white).opacity(glowColor != nil ? 0.24 : 0.08),
+                            lineWidth: 0.5
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .frame(width: diameter + 6, height: diameter + 6)
+    }
+}
+
 struct AgentAvatarEditor: View {
     let agent: WorkspaceAgent
     @Environment(WorkspaceState.self) private var workspace
@@ -194,8 +415,17 @@ struct AgentAvatarEditor: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    VStack(spacing: 10) {
-                        AgentAvatar(agent: agent, size: 76)
+                    VStack(spacing: 12) {
+                        AgentEtherealOrb(
+                            agent: agent,
+                            diameter: 86,
+                            isWorking: false,
+                            needsAttention: false,
+                            isOffline: false,
+                            isFocused: false,
+                            phase: 0,
+                            animated: false
+                        )
                         Text(agent.name)
                             .font(.headline)
                             .multilineTextAlignment(.center)

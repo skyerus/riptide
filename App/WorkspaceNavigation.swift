@@ -91,6 +91,33 @@ struct WorkspaceNavigation: View {
             }
             .environment(workspace)
         }
+        .sheet(isPresented: $workspace.showingSettings) {
+            NavigationStack {
+                SettingsScreen()
+                    .navigationTitle("Settings")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        if !workspace.connectionStatus.isConnected {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("Reconnect") {
+                                    workspace.reconnectAllWorkspaces()
+                                }
+                                .accessibilityIdentifier("settings-reconnect")
+                            }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") {
+                                workspace.showingSettings = false
+                            }
+                            .accessibilityIdentifier("settings-done")
+                        }
+                    }
+            }
+            .environment(workspace)
+            .environment(alerts)
+            .preferredColorScheme(.dark)
+            .tint(ChatTheme.accent)
+        }
         .sheet(isPresented: $workspace.showingAlerts) { WorkspaceAlertSettings().environment(alerts) }
         .onChange(of: workspace.approvalIDs) {
             notify(workspace.newApprovals())
@@ -219,8 +246,7 @@ struct WorkspaceSwitcherButton: View {
                 }
                 Button("New thread", systemImage: "square.and.pencil") { workspace.presentNewThread() }
                 Divider()
-                Button("Open Threads", systemImage: "bubble.left.and.text.bubble.right") { workspace.showSidebar(.threads) }
-                Button("Open Agents", systemImage: "person.crop.circle") { workspace.showSidebar(.agents) }
+                Button("Open Home", systemImage: "bubble.left.and.text.bubble.right") { workspace.showSidebar(.threads) }
                 Button("Open Settings", systemImage: "gearshape") { workspace.showSidebar(.settings) }
             }
     }

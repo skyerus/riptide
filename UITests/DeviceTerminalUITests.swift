@@ -34,19 +34,23 @@ final class DeviceTerminalUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launch()
 
-        // 1. Open Agents tab and verify one-tap Terminal button on device card
-        let agentsTab = app.buttons["sidebar-agents"]
-        XCTAssertTrue(agentsTab.waitForExistence(timeout: 10), app.debugDescription)
-        agentsTab.tap()
-
-        let hermesTerminalBtn = app.buttons["agent-open-terminal-hermes"]
-        XCTAssertTrue(hermesTerminalBtn.waitForExistence(timeout: 8), app.debugDescription)
+        // 1. Verify Unified Home with calm agent strip, then long-press Hermes to verify Terminal in context menu
+        let hermesCard = app.buttons["sidebar-agent-hermes"]
+        XCTAssertTrue(hermesCard.waitForExistence(timeout: 10), app.debugDescription)
         Thread.sleep(forTimeInterval: 0.4)
-        saveScreenshot("01-agents-terminal-button.png", app: app)
+        saveScreenshot("01-unified-home-calm.png", app: app)
+
+        hermesCard.press(forDuration: 1.0)
+        let contextTerminalBtn = app.buttons["agent-context-open-terminal-hermes"]
+        XCTAssertTrue(contextTerminalBtn.waitForExistence(timeout: 5), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.3)
+        saveScreenshot("01b-agent-longpress-menu.png", app: app)
+
+        // Dismiss context menu by tapping outside and open Hermes chat
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.9)).tap()
+        XCTAssertTrue(hermesCard.waitForExistence(timeout: 5))
 
         // 2. Open Hermes chat and verify terminal lives in the ellipsis menu (keeping header clean for Call)
-        let hermesCard = app.buttons["sidebar-agent-hermes"]
-        XCTAssertTrue(hermesCard.waitForExistence(timeout: 8), app.debugDescription)
         hermesCard.tap()
 
         let chatActionsBtn = app.buttons["chat-actions"]

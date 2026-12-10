@@ -127,6 +127,7 @@ final class WorkspaceState {
     private(set) var inboxReset = 0
     var showingSwitcher = false
     var showingAlerts = false
+    var showingSettings = false
     var showingNewThread = false
     var newThreadInitialWorkspaceID: String? = nil
     var terminalPresentation: TerminalPresentation? = nil
@@ -1572,10 +1573,15 @@ final class WorkspaceState {
     }
 
     func showSidebar(_ tab: WorkspaceTab) {
-        sidebarTab = tab
+        showingSwitcher = false
+        if tab == .settings {
+            showingSettings = true
+            return
+        }
+        showingSettings = false
+        sidebarTab = .threads
         if tab == .inbox { inboxReset += 1 }
         visibleChat = nil
-        showingSwitcher = false
         if !path.isEmpty { path = [] }
     }
 
@@ -1963,10 +1969,15 @@ final class WorkspaceState {
     }
 
     private func recordReply(_ chat: WorkspaceChatID, title: String, date: Date, reply: String) -> WorkspaceAttention? {
+        #if DEBUG
+        let allowDemoReply = ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_REPLY_WAITING"] == "1"
+        #else
+        let allowDemoReply = false
+        #endif
         guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !isCodexArchived(chat),
-              let agent = agent(chat.workspace), agent.connector != "Demo",
-              !(sceneIsActive && visibleChat == chat && !showingSwitcher && !showingAlerts) else { return nil }
+              let agent = agent(chat.workspace), agent.connector != "Demo" || allowDemoReply,
+              !(sceneIsActive && visibleChat == chat && !showingSwitcher && !showingAlerts && !showingSettings) else { return nil }
         let entry = WorkspaceAttention(chat: chat, title: String(title.prefix(180)), reason: .reply, date: date,
                                        replyText: reply)
         if isSettledThread(chat) {

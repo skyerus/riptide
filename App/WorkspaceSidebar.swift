@@ -6,65 +6,63 @@ struct WorkspaceSidebar: View {
     @Environment(WorkspaceState.self) private var workspace
     @State private var editing = false
 
-    private var headerTitle: String {
-        switch workspace.sidebarTab {
-        case .threads: "Threads"
-        case .agents: "Agents"
-        case .settings: "Settings"
+    private var topWashColor: Color? {
+        let attentionItems = workspace.threadItems.filter { $0.shelf == .attention }
+        if !workspace.approvalIDs.isEmpty
+            || attentionItems.contains(where: {
+                $0.status == .approval || $0.status == .input
+                    || $0.attentionReason == .approval || $0.attentionReason == .input
+            }) {
+            return ChatTheme.attention
         }
+        if !attentionItems.isEmpty {
+            return ChatTheme.sidebarAccent
+        }
+        return nil
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            content
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    WorkspaceTabBar(selected: workspace.sidebarTab)
-                }
+        ZStack(alignment: .top) {
+            ChatTheme.background.ignoresSafeArea()
+
+            // Subtle top ambient wash only when an approval or unread response is waiting
+            if let topWashColor {
+                RadialGradient(
+                    stops: [
+                        .init(color: topWashColor.opacity(0.11), location: 0.0),
+                        .init(color: Color.clear, location: 1.0),
+                    ],
+                    center: UnitPoint(x: 0.24, y: 0.06),
+                    startRadius: 12,
+                    endRadius: 230
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
+            VStack(spacing: 0) {
+                header
+                AgentGrid()
+                    .zIndex(2)
+                ThreadHomeScreen().id(workspace.inboxReset)
+                    .zIndex(1)
+            }
+            .frame(maxWidth: ChatTheme.readingWidth)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: ChatTheme.readingWidth)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(ChatTheme.background.ignoresSafeArea())
-        .navigationTitle("Workspaces")
+        .navigationTitle("Riptide")
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $editing) { WorkspaceEditor().environment(workspace) }
     }
 
-    @ViewBuilder
-    private var content: some View {
-        switch workspace.sidebarTab {
-        case .threads:
-            ThreadHomeScreen().id(workspace.inboxReset)
-        case .agents:
-            AgentGrid()
-        case .settings:
-            SettingsScreen()
-        }
-    }
-
     private var header: some View {
         HStack(alignment: .center, spacing: 4) {
-            if workspace.sidebarTab == .settings {
-                HStack(spacing: 9) {
-                    RiptideBrandMark(size: 16, color: ChatTheme.sidebarAccent)
-                    Text(headerTitle)
-                        .font(.title3.weight(.medium))
-                        .tracking(-0.3)
-                        .foregroundStyle(ChatTheme.ink)
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(headerTitle)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("sidebar-heading")
-            } else {
-                WorkspaceConnectionHeader(
-                    title: headerTitle,
-                    subtitle: nil,
-                    status: workspace.connectionStatus,
-                    onTapStatus: { workspace.showSidebar(.settings) }
-                )
-            }
+            WorkspaceConnectionHeader(
+                title: "Riptide",
+                subtitle: nil,
+                status: workspace.connectionStatus,
+                onTapStatus: { workspace.showingSettings = true }
+            )
             Spacer(minLength: 6)
             trailingActions
         }
@@ -73,57 +71,19 @@ struct WorkspaceSidebar: View {
         .padding(.leading, ChatTheme.gutter)
         .padding(.trailing, ChatTheme.gutter - 4)
         .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.bottom, 6)
     }
 
     @ViewBuilder
     private var trailingActions: some View {
-        switch workspace.sidebarTab {
-        case .threads:
-            sidebarAction("Notification settings", glyph: .bell) {
-                workspace.showingAlerts = true
-            }
-            .accessibilityIdentifier("inbox-notifications")
-            sidebarAction("New thread", glyph: .compose, accent: true) {
-                workspace.presentNewThread()
-            }
-            .accessibilityIdentifier("new-thread-button")
-        case .agents:
-            sidebarAction("New thread", glyph: .compose) {
-                workspace.presentNewThread()
-            }
-            .accessibilityIdentifier("new-thread-button")
-            sidebarAction("Manage agents", glyph: .plus) {
-                editing = true
-            }
-            .accessibilityIdentifier("edit-roster")
-        case .settings:
-            if !workspace.connectionStatus.isConnected {
-                Button {
-                    workspace.reconnectAllWorkspaces()
-                } label: {
-                    HStack(spacing: 6) {
-                        RiptideIcon(glyph: .reconnect, size: 14, weight: 1.65)
-                        Text("Reconnect")
-                            .font(.footnote.weight(.medium))
-                    }
-                    .foregroundStyle(ChatTheme.sidebarAccent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .frame(minHeight: 34)
-                    .background(ChatTheme.sidebarAccent.opacity(0.11), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(ChatTheme.sidebarAccent.opacity(0.28), lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Reconnect all workspaces")
-                .accessibilityIdentifier("settings-reconnect")
-            }
+        sidebarAction("Settings", glyph: .settings) {
+            workspace.showingSettings = true
         }
+        .accessibilityIdentifier("sidebar-settings")
+        sidebarAction("New thread", glyph: .compose, accent: true) {
+            workspace.presentNewThread()
+        }
+        .accessibilityIdentifier("new-thread-button")
     }
 
     private func sidebarAction(

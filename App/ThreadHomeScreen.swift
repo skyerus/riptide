@@ -88,9 +88,17 @@ struct ThreadHomeScreen: View {
         let visibleSettled = showsSettledRows ? Array(settledItems.prefix(settledVisibleCount)) : []
         let remainingSettled = max(0, settledItems.count - visibleSettled.count)
 
+        let agentScopedItems = allItems.filter { item in
+            guard let selectedAgentID else { return true }
+            return item.id.workspace == selectedAgentID
+        }
+        let needsCount = agentScopedItems.count { isNeedsYou($0) }
+        let workingCount = agentScopedItems.count { isWorking($0) }
+        let pinnedCount = agentScopedItems.count { $0.isPinned || $0.shelf == .pinned }
+
         List {
             searchBarRow
-            filterBarRow
+            filterBarRow(needsCount: needsCount, workingCount: workingCount, pinnedCount: pinnedCount)
 
             if allItems.isEmpty {
                 noThreadsEmptyState
@@ -158,20 +166,28 @@ struct ThreadHomeScreen: View {
         }
     }
 
+    private func isNeedsYou(_ item: WorkspaceThreadItem) -> Bool {
+        item.shelf == .attention
+            || item.attentionReason == .approval
+            || item.attentionReason == .input
+            || item.status == .approval
+            || item.status == .input
+    }
+
+    private func isWorking(_ item: WorkspaceThreadItem) -> Bool {
+        if item.shelf == .working { return true }
+        if let status = item.status, case .working = status { return true }
+        return false
+    }
+
     private func matchesStatus(_ item: WorkspaceThreadItem) -> Bool {
         switch statusFilter {
         case .all:
             return true
         case .needsYou:
-            return item.shelf == .attention
-                || item.attentionReason == .approval
-                || item.attentionReason == .input
-                || item.status == .approval
-                || item.status == .input
+            return isNeedsYou(item)
         case .working:
-            if item.shelf == .working { return true }
-            if let status = item.status, case .working = status { return true }
-            return false
+            return isWorking(item)
         case .pinned:
             return item.isPinned || item.shelf == .pinned
         }
@@ -220,12 +236,15 @@ struct ThreadHomeScreen: View {
         .listRowSeparator(.hidden)
     }
 
-    private var filterBarRow: some View {
+    private func filterBarRow(needsCount: Int, workingCount: Int, pinnedCount: Int) -> some View {
         ThreadListFilters(
             agents: filterAgents,
             selectedAgentID: selectedAgentID,
             selectedAgentName: selectedAgentName,
             statusFilter: statusFilter,
+            needsCount: needsCount,
+            workingCount: workingCount,
+            pinnedCount: pinnedCount,
             hasActiveFilters: hasActiveFilters,
             onSelectAgent: { selectedAgentID = $0 },
             onSelectStatus: { statusFilter = $0 },
@@ -305,19 +324,29 @@ struct ThreadHomeScreen: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Text("Settled · \(totalCount)")
+                    Text("Settled threads · \(totalCount)")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(ChatTheme.muted)
                         .monospacedDigit()
-                    Rectangle()
-                        .fill(ChatTheme.sidebarDivider)
-                        .frame(height: 0.5)
-                        .accessibilityHidden(true)
-                    RiptideIcon(glyph: .chevronRight, size: 12, weight: 1.55)
-                        .foregroundStyle(ChatTheme.muted)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Spacer(minLength: 0)
+                    HStack(spacing: 5) {
+                        Text(expanded ? "Hide" : "Show")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ChatTheme.muted)
+                        RiptideIcon(glyph: .chevronRight, size: 11, weight: 1.6)
+                            .foregroundStyle(ChatTheme.muted)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                    }
                 }
-                .padding(.vertical, 6)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .background(ChatTheme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .padding(.top, 6)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -338,6 +367,7 @@ struct ThreadHomeScreen: View {
             connector: item.agentConnector,
             symbol: item.agentSymbol
         )
+        let isUrgent = item.shelf == .attention
         return Button {
             workspace.open(item.id.workspace, chat: item.id.chat)
         } label: {
@@ -345,10 +375,15 @@ struct ThreadHomeScreen: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("thread-row-\(item.id.workspace)-\(item.id.chat)")
-        .listRowInsets(EdgeInsets(top: 8, leading: ChatTheme.gutter, bottom: 8, trailing: ChatTheme.gutter))
+        .listRowInsets(EdgeInsets(
+            top: isUrgent ? 4 : 7,
+            leading: ChatTheme.gutter,
+            bottom: isUrgent ? 4 : 7,
+            trailing: ChatTheme.gutter
+        ))
         .listRowBackground(ChatTheme.background)
         .listRowSeparator(.hidden, edges: .top)
-        .listRowSeparator(showDivider ? .visible : .hidden, edges: .bottom)
+        .listRowSeparator((showDivider && !isUrgent) ? .visible : .hidden, edges: .bottom)
         .listRowSeparatorTint(ChatTheme.sidebarDivider, edges: .bottom)
         .alignmentGuide(.listRowSeparatorLeading) { _ in ThreadHomeRow.textInset }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
@@ -491,6 +526,9 @@ private struct ThreadListFilters: View {
     let selectedAgentID: String?
     let selectedAgentName: String?
     let statusFilter: ThreadHomeScreen.StatusFilter
+    let needsCount: Int
+    let workingCount: Int
+    let pinnedCount: Int
     let hasActiveFilters: Bool
     let onSelectAgent: (String?) -> Void
     let onSelectStatus: (ThreadHomeScreen.StatusFilter) -> Void
@@ -498,7 +536,49 @@ private struct ThreadListFilters: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                StatusChipButton(
+                    title: "All",
+                    dotColor: nil,
+                    active: statusFilter == .all,
+                    tint: ChatTheme.ink
+                ) {
+                    onSelectStatus(.all)
+                }
+                .accessibilityIdentifier("thread-filter-status-all")
+
+                StatusChipButton(
+                    title: needsCount > 0 ? "Needs you · \(needsCount)" : "Needs you",
+                    dotColor: ChatTheme.attention,
+                    active: statusFilter == .needsYou,
+                    tint: ChatTheme.attention
+                ) {
+                    onSelectStatus(statusFilter == .needsYou ? .all : .needsYou)
+                }
+                .accessibilityIdentifier("thread-filter-status-needs")
+
+                StatusChipButton(
+                    title: workingCount > 0 ? "Working · \(workingCount)" : "Working",
+                    dotColor: ChatTheme.sidebarAccent,
+                    active: statusFilter == .working,
+                    tint: ChatTheme.sidebarAccent
+                ) {
+                    onSelectStatus(statusFilter == .working ? .all : .working)
+                }
+                .accessibilityIdentifier("thread-filter-status-working")
+
+                if pinnedCount > 0 || statusFilter == .pinned {
+                    StatusChipButton(
+                        title: pinnedCount > 0 ? "Pinned · \(pinnedCount)" : "Pinned",
+                        dotColor: nil,
+                        active: statusFilter == .pinned,
+                        tint: ChatTheme.attention
+                    ) {
+                        onSelectStatus(statusFilter == .pinned ? .all : .pinned)
+                    }
+                    .accessibilityIdentifier("thread-filter-status-pinned")
+                }
+
                 Menu {
                     Button {
                         onSelectAgent(nil)
@@ -525,7 +605,7 @@ private struct ThreadListFilters: View {
                     }
                 } label: {
                     FilterPillLabel(
-                        title: selectedAgentName ?? "All agents",
+                        title: selectedAgentName ?? "Agent",
                         active: selectedAgentID != nil
                     )
                 }
@@ -533,31 +613,9 @@ private struct ThreadListFilters: View {
                 .accessibilityValue(selectedAgentName ?? "All agents")
                 .accessibilityIdentifier("thread-filter-agent")
 
-                Menu {
-                    ForEach(ThreadHomeScreen.StatusFilter.allCases) { option in
-                        Button {
-                            onSelectStatus(option)
-                        } label: {
-                            if statusFilter == option {
-                                Label(option.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(option.rawValue)
-                            }
-                        }
-                    }
-                } label: {
-                    FilterPillLabel(
-                        title: statusFilter.rawValue,
-                        active: statusFilter != .all
-                    )
-                }
-                .accessibilityLabel("Filter threads by status")
-                .accessibilityValue(statusFilter.rawValue)
-                .accessibilityIdentifier("thread-filter-status")
-
                 if hasActiveFilters {
                     Button(action: onReset) {
-                        RiptideIcon(glyph: .close, size: 13, weight: 1.65)
+                        RiptideIcon(glyph: .close, size: 12, weight: 1.7)
                             .foregroundStyle(ChatTheme.muted)
                             .frame(width: 30, height: 30)
                             .background(ChatTheme.surface, in: Circle())
@@ -576,6 +634,49 @@ private struct ThreadListFilters: View {
             .padding(.horizontal, ChatTheme.gutter)
             .padding(.vertical, 2)
         }
+    }
+}
+
+private struct StatusChipButton: View {
+    let title: String
+    let dotColor: Color?
+    let active: Bool
+    let tint: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 5.5, height: 5.5)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(.footnote.weight(.medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? tint : ChatTheme.muted)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(minHeight: 32)
+            .background(
+                active ? tint.opacity(0.13) : ChatTheme.surface,
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        active ? tint.opacity(0.42) : ChatTheme.border,
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -673,6 +774,26 @@ private struct ThreadHomeRow: View {
 
     let item: WorkspaceThreadItem
     let agent: WorkspaceAgent
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isApprovalOrInput: Bool {
+        item.status == .approval || item.status == .input
+            || item.attentionReason == .approval || item.attentionReason == .input
+    }
+
+    private var isUrgent: Bool {
+        item.shelf == .attention
+    }
+
+    private var urgentTint: Color {
+        isApprovalOrInput ? ChatTheme.attention : ChatTheme.sidebarAccent
+    }
+
+    private var isWorking: Bool {
+        if item.shelf == .working { return true }
+        if let status = item.status, case .working = status { return true }
+        return false
+    }
 
     private var primaryTitle: String {
         item.isMainChat ? item.agentName : item.title
@@ -688,10 +809,7 @@ private struct ThreadHomeRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: Self.spacing) {
-            AgentAvatar(agent: agent, size: Self.avatarSize)
-                .overlay(alignment: .bottomTrailing) {
-                    avatarBadge
-                }
+            avatarWithHalo
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -716,14 +834,61 @@ private struct ThreadHomeRow: View {
                 if let lastActivityAt = item.lastActivityAt {
                     RelativeActivityLabel(date: lastActivityAt)
                 }
-                if let status = item.status {
+                if let status = item.status, status != .done {
                     ThreadStatusPill(kind: status)
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(minHeight: 52)
+        .padding(.horizontal, isUrgent ? 12 : 0)
+        .padding(.vertical, isUrgent ? 10 : 0)
+        .frame(minHeight: isUrgent ? 62 : 52)
+        .background {
+            if isUrgent {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                urgentTint.opacity(0.08),
+                                Color.white.opacity(0.015),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+        }
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var avatarWithHalo: some View {
+        let avatar = AgentAvatar(agent: agent, size: Self.avatarSize)
+            .overlay(alignment: .bottomTrailing) {
+                avatarBadge
+            }
+
+        if isUrgent {
+            avatar
+                .background {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                stops: [
+                                    .init(color: urgentTint.opacity(0.42), location: 0.2),
+                                    .init(color: urgentTint.opacity(0.0), location: 1.0),
+                                ],
+                                center: .center,
+                                startRadius: Self.avatarSize * 0.25,
+                                endRadius: Self.avatarSize * 0.82
+                            )
+                        )
+                        .frame(width: Self.avatarSize * 1.65, height: Self.avatarSize * 1.65)
+                        .accessibilityHidden(true)
+                }
+        } else {
+            avatar
+        }
     }
 
     @ViewBuilder
