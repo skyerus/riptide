@@ -1,0 +1,39 @@
+diff --git a/tui_gateway/contracts/canonical_projections.py b/tui_gateway/contracts/canonical_projections.py
+index e488058..1595498 100644
+--- a/tui_gateway/contracts/canonical_projections.py
++++ b/tui_gateway/contracts/canonical_projections.py
+@@ -4,7 +4,7 @@ from typing import Literal
+ from .base import JsonValue, Params, Result
+ from .common import ProfileParams
+ from .canonical_sessions import CanonicalSessionParams
+-from .config_free_tier_control import ConfigGetParams, ConfigGetResult, ConfigSetResult
++from .config_free_tier_control import ConfigGetParams, ConfigGetResult, ConfigSetResult as _ConfigSetResult
+ from .groups_bot_relay import (
+     BotRelayDeliverResult, GroupsApproveResult, GroupsCreateResult, GroupsRetryResult, RoomMemberInput, RoomParams,
+ )
+@@ -13,10 +13,24 @@ from .profiles_vault_complete_foreign_subagents import ProfileCanonicalSession,
+ from .registry import canonical_method
+ 
+ 
++_CanonicalConfigOptions = (
++    list[Literal['normal', 'fast', 'auto', 'cold', 'ultrafast'] | dict[str, JsonValue]]
++    | dict[str, str]
++)
++
++
+ class CanonicalConfigGetResult(ConfigGetResult):
+     key: str | None = None
+     scope: str | None = None
+-    options: list[Literal['normal', 'fast', 'auto', 'cold', 'ultrafast']] | None = None
++    options: _CanonicalConfigOptions | None = None
++
++
++class CanonicalConfigSetResult(_ConfigSetResult):
++    key: str | None = None
++    options: _CanonicalConfigOptions | None = None
++
++
++ConfigSetResult = CanonicalConfigSetResult
+ 
+ 
+ class CanonicalConfigSetParams(ProfileParams):
