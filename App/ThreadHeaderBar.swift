@@ -35,7 +35,8 @@ struct ThreadHeaderBar: View {
     var body: some View {
         let content = VStack(alignment: .center, spacing: 1) {
             Text(title)
-                .font(.subheadline.weight(.semibold))
+                .font(.subheadline.weight(.medium))
+                .tracking(-0.2)
                 .foregroundStyle(ChatTheme.ink)
                 .lineLimit(1)
                 .truncationMode(.tail)

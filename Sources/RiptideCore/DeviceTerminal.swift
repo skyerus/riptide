@@ -146,8 +146,8 @@ public struct TerminalThemeSpec: Equatable, Sendable {
         background: "#0a0a0a",
         foreground: "#e4e4e7",
         mutedForeground: "#8E8E95",
-        border: "#2e2e30",
-        cursorForeground: "#009fff",
+        border: "#222626",
+        cursorForeground: "#37efb3",
         cursorBackground: "#0a0a0a",
         palette: [
             "#141415", "#ff2e3f", "#0dbe4e", "#ffca00",

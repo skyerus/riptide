@@ -932,16 +932,13 @@ struct ThreadStatusPill: View {
     private var icon: some View {
         switch kind {
         case .approval:
-            Image(systemName: "lock.shield.fill")
-                .accessibilityHidden(true)
+            RiptideIcon(glyph: .shield, size: 11, weight: 1.7)
         case .input:
-            Image(systemName: "text.bubble.fill")
-                .accessibilityHidden(true)
+            RiptideIcon(glyph: .compose, size: 11, weight: 1.7)
         case .working:
             workingDot
         case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .accessibilityHidden(true)
+            RiptideIcon(glyph: .check, size: 11, weight: 1.8)
         case .queued:
             Image(systemName: "text.append")
                 .foregroundStyle(ChatTheme.sidebarAccent)

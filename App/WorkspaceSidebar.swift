@@ -5,13 +5,11 @@ import UIKit
 struct WorkspaceSidebar: View {
     @Environment(WorkspaceState.self) private var workspace
     @State private var editing = false
-    @State private var creatingGroup = false
 
     private var headerTitle: String {
         switch workspace.sidebarTab {
         case .threads: "Threads"
         case .agents: "Agents"
-        case .groups: "Group chats"
         case .settings: "Settings"
         }
     }
@@ -39,8 +37,6 @@ struct WorkspaceSidebar: View {
             ThreadHomeScreen().id(workspace.inboxReset)
         case .agents:
             AgentGrid()
-        case .groups:
-            HermesGroupCatalog(sources: workspace.hermesGroupSources, creating: $creatingGroup)
         case .settings:
             SettingsScreen()
         }
@@ -49,12 +45,18 @@ struct WorkspaceSidebar: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 4) {
             if workspace.sidebarTab == .settings {
-                Text(headerTitle)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(ChatTheme.ink)
-                    .lineLimit(1)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("sidebar-heading")
+                HStack(spacing: 9) {
+                    RiptideBrandMark(size: 16, color: ChatTheme.sidebarAccent)
+                    Text(headerTitle)
+                        .font(.title3.weight(.medium))
+                        .tracking(-0.3)
+                        .foregroundStyle(ChatTheme.ink)
+                        .lineLimit(1)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(headerTitle)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("sidebar-heading")
             } else {
                 WorkspaceConnectionHeader(
                     title: headerTitle,
@@ -66,60 +68,56 @@ struct WorkspaceSidebar: View {
             Spacer(minLength: 6)
             trailingActions
         }
-        .frame(minHeight: 44)
+        .frame(minHeight: 46)
         .foregroundStyle(ChatTheme.ink)
         .padding(.leading, ChatTheme.gutter)
         .padding(.trailing, ChatTheme.gutter - 4)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder
     private var trailingActions: some View {
         switch workspace.sidebarTab {
         case .threads:
-            sidebarAction("Notification settings", symbol: "bell") {
+            sidebarAction("Notification settings", glyph: .bell) {
                 workspace.showingAlerts = true
             }
             .accessibilityIdentifier("inbox-notifications")
-            sidebarAction("New thread", symbol: "square.and.pencil", accent: true) {
+            sidebarAction("New thread", glyph: .compose, accent: true) {
                 workspace.presentNewThread()
             }
             .accessibilityIdentifier("new-thread-button")
         case .agents:
-            sidebarAction("New thread", symbol: "square.and.pencil") {
+            sidebarAction("New thread", glyph: .compose) {
                 workspace.presentNewThread()
             }
             .accessibilityIdentifier("new-thread-button")
-            sidebarAction("Manage agents", symbol: "plus") {
+            sidebarAction("Manage agents", glyph: .plus) {
                 editing = true
             }
             .accessibilityIdentifier("edit-roster")
-        case .groups:
-            if !workspace.hermesGroupSources.isEmpty {
-                sidebarAction("New group chat", symbol: "plus") {
-                    creatingGroup = true
-                }
-                .accessibilityIdentifier("new-hermes-group")
-            }
         case .settings:
             if !workspace.connectionStatus.isConnected {
                 Button {
                     workspace.reconnectAllWorkspaces()
                 } label: {
-                    Label("Reconnect", systemImage: "arrow.clockwise")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(ChatTheme.sidebarAccent)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .frame(minHeight: 34)
-                        .background(ChatTheme.sidebarAccent.opacity(0.14), in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.35), lineWidth: 0.5)
-                                .allowsHitTesting(false)
-                        }
-                        .contentShape(Capsule())
+                    HStack(spacing: 6) {
+                        RiptideIcon(glyph: .reconnect, size: 14, weight: 1.65)
+                        Text("Reconnect")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 34)
+                    .background(ChatTheme.sidebarAccent.opacity(0.11), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(ChatTheme.sidebarAccent.opacity(0.28), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Reconnect all workspaces")
@@ -130,23 +128,22 @@ struct WorkspaceSidebar: View {
 
     private func sidebarAction(
         _ title: String,
-        symbol: String,
+        glyph: RiptideGlyph,
         accent: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(accent ? ChatTheme.sidebarAccent : ChatTheme.ink)
-                .frame(width: 34, height: 34)
+            RiptideIcon(glyph: glyph, size: 17, weight: accent ? 1.7 : 1.55)
+                .foregroundStyle(accent ? ChatTheme.sidebarAccent : ChatTheme.ink.opacity(0.84))
+                .frame(width: 36, height: 36)
                 .background(
-                    accent ? ChatTheme.sidebarAccent.opacity(0.14) : ChatTheme.surface,
+                    accent ? ChatTheme.sidebarAccent.opacity(0.12) : ChatTheme.surface,
                     in: Circle()
                 )
                 .overlay {
                     Circle()
                         .strokeBorder(
-                            accent ? ChatTheme.sidebarAccent.opacity(0.35) : ChatTheme.border,
+                            accent ? ChatTheme.sidebarAccent.opacity(0.32) : ChatTheme.border,
                             lineWidth: 0.5
                         )
                         .allowsHitTesting(false)

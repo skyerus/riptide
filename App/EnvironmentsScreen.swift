@@ -34,12 +34,10 @@ struct EnvironmentsScreen: View {
             if pairedProfiles.isEmpty {
                 Section {
                     VStack(spacing: 12) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 30, weight: .light))
+                        RiptideIcon(glyph: .environments, size: 28, weight: 1.4)
                             .foregroundStyle(ChatTheme.muted)
-                            .accessibilityHidden(true)
                         Text("No paired environments")
-                            .font(.headline)
+                            .font(.headline.weight(.medium))
                             .foregroundStyle(ChatTheme.ink)
                         Text("Pair a Hermes, OpenClaw, or ACP-compatible host to connect from this device.")
                             .font(.subheadline)
@@ -47,7 +45,7 @@ struct EnvironmentsScreen: View {
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 20)
+                    .padding(.vertical, 24)
                     .listRowBackground(ChatTheme.surface)
                 }
             } else {
@@ -72,8 +70,13 @@ struct EnvironmentsScreen: View {
                 Button {
                     pairing = true
                 } label: {
-                    Label("Pair remote", systemImage: "plus")
-                        .foregroundStyle(ChatTheme.ink)
+                    HStack(spacing: 13) {
+                        RiptideIcon(glyph: .plus, size: 17, weight: 1.55)
+                            .foregroundStyle(ChatTheme.ink.opacity(0.86))
+                            .frame(width: 22, height: 22)
+                        Text("Pair remote")
+                            .foregroundStyle(ChatTheme.ink)
+                    }
                 }
                 .accessibilityIdentifier("environments-pair-remote")
                 .listRowBackground(ChatTheme.surface)
@@ -82,14 +85,22 @@ struct EnvironmentsScreen: View {
                     Button {
                         workspace.reconnectAllWorkspaces()
                     } label: {
-                        Label("Reconnect all", systemImage: "arrow.clockwise")
-                            .foregroundStyle(ChatTheme.ink)
+                        HStack(spacing: 13) {
+                            RiptideIcon(glyph: .reconnect, size: 17, weight: 1.55)
+                                .foregroundStyle(ChatTheme.ink.opacity(0.86))
+                                .frame(width: 22, height: 22)
+                            Text("Reconnect all")
+                                .foregroundStyle(ChatTheme.ink)
+                        }
                     }
                     .accessibilityIdentifier("environments-reconnect-all")
                     .listRowBackground(ChatTheme.surface)
                 }
             } header: {
                 Text("Actions")
+                    .textCase(nil)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChatTheme.muted)
             } footer: {
                 if !pairedProfiles.isEmpty {
                     Text("Riptide keeps paired connections warm in the foreground and automatically reconnects when your network changes.")
@@ -246,8 +257,7 @@ struct EnvironmentsScreen: View {
                     forgetting = profile
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.body)
+                RiptideIcon(glyph: .ellipsis, size: 17, weight: 1.6)
                     .foregroundStyle(ChatTheme.muted)
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())

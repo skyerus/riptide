@@ -168,7 +168,7 @@ private struct WorkspaceDestination: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if route.hermesGroup == nil, !route.opensMainChat, route.chat != nil || route.startsNewChat,
+            if !route.opensMainChat, route.chat != nil || route.startsNewChat,
                let agent = workspace.agent(route.workspace) {
                 HStack {
                     Button("Main Chat", systemImage: "arrow.uturn.backward") { workspace.openMainChat(agent.id) }
@@ -190,18 +190,7 @@ private struct WorkspaceDestination: View {
 
     @ViewBuilder
     private var destination: some View {
-        if let id = route.hermesGroup {
-            if let session = workspace.hermesGroupSession(roomID: id, workspaceID: route.workspace) {
-                HermesGroupScreen(workspaceName: workspace.agent(route.workspace)?.name ?? "Hermes",
-                                  privateFileTransfer: workspace.privateFileTransfer(for: route.workspace), session: session)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) { WorkspaceSwitcherButton() }
-                    }
-            } else {
-                ContentUnavailableView("Group chat unavailable", systemImage: "lock",
-                                       description: Text("Unlock this device or pair the remote again."))
-            }
-        } else if let model = workspace.roster.first(where: { $0.target.id == route.workspace }) {
+        if let model = workspace.roster.first(where: { $0.target.id == route.workspace }) {
             ChatScreen(model: model, initialChatID: route.chat, showSideChats: showMainSideChats)
         } else if let profile = workspace.profile(route.workspace), profile.kind.chatProtocol == .acpV1,
                   workspace.remotes.bearer(for: profile) != nil,
@@ -232,7 +221,6 @@ struct WorkspaceSwitcherButton: View {
                 Divider()
                 Button("Open Threads", systemImage: "bubble.left.and.text.bubble.right") { workspace.showSidebar(.threads) }
                 Button("Open Agents", systemImage: "person.crop.circle") { workspace.showSidebar(.agents) }
-                Button("Open Group chats", systemImage: "person.2") { workspace.showSidebar(.groups) }
                 Button("Open Settings", systemImage: "gearshape") { workspace.showSidebar(.settings) }
             }
     }
@@ -315,32 +303,28 @@ struct WorkspaceTabBar: View {
 
     private func tabs(expand: Bool) -> some View {
         let waiting = workspace.needsAttentionCount
-        return HStack(spacing: 2) {
-            tab(.threads, title: "Threads", symbol: "bubble.left.and.text.bubble.right",
-                selectedSymbol: "bubble.left.and.text.bubble.right.fill",
+        return HStack(spacing: 4) {
+            tab(.threads, title: "Threads", glyph: .threads,
                 identifier: "sidebar-inbox", expand: expand, waiting: waiting)
-            tab(.agents, title: "Agents", symbol: "person.crop.circle", selectedSymbol: "person.crop.circle.fill",
+            tab(.agents, title: "Agents", glyph: .agents,
                 identifier: "sidebar-agents", expand: expand)
-            tab(.groups, title: "Groups", symbol: "person.2", selectedSymbol: "person.2.fill",
-                identifier: "sidebar-group-chats", expand: expand)
-            tab(.settings, title: "Settings", symbol: "gearshape", selectedSymbol: "gearshape.fill",
+            tab(.settings, title: "Settings", glyph: .settings,
                 identifier: "sidebar-settings", expand: expand)
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: selected)
     }
 
     private func tab(
-        _ target: WorkspaceTab, title: String, symbol: String, selectedSymbol: String,
+        _ target: WorkspaceTab, title: String, glyph: RiptideGlyph,
         identifier: String, expand: Bool, waiting: Int? = nil
     ) -> some View {
         let isSelected = selected == target
         return Button {
             if !isSelected { workspace.showSidebar(target) }
         } label: {
-            VStack(spacing: 3) {
-                Image(systemName: isSelected ? selectedSymbol : symbol)
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(isSelected ? ChatTheme.sidebarAccent : ChatTheme.ink.opacity(0.76))
+            VStack(spacing: 4) {
+                RiptideIcon(glyph: glyph, size: 19, weight: isSelected ? 1.75 : 1.45, filled: isSelected)
+                    .foregroundStyle(isSelected ? ChatTheme.sidebarAccent : ChatTheme.ink.opacity(0.56))
                     .frame(width: 28, height: 22)
                     .overlay(alignment: .trailing) {
                         if let waiting, waiting > 0 {
@@ -355,20 +339,20 @@ struct WorkspaceTabBar: View {
                     }
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.ink.opacity(0.76))
+                    .font(.system(size: 11, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.muted)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(minWidth: 44, maxWidth: expand ? .infinity : nil, minHeight: 49)
             .background {
                 if isSelected {
                     Capsule()
-                        .fill(.black.opacity(0.54))
+                        .fill(Color.white.opacity(0.06))
                         .overlay {
                             Capsule()
-                                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.24), lineWidth: 0.5)
+                                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.28), lineWidth: 0.5)
                                 .allowsHitTesting(false)
                         }
                         .matchedGeometryEffect(id: "selected-workspace-tab", in: selection)
@@ -470,13 +454,6 @@ private struct WorkspaceSwitcher: View {
                         Label("Agents", systemImage: "person.crop.circle")
                     }
                     .accessibilityIdentifier("switcher-agents")
-                    Button {
-                        workspace.sidebarRequested = .groups
-                        dismiss()
-                    } label: {
-                        Label("Group chats", systemImage: "person.2")
-                    }
-                    .accessibilityIdentifier("switcher-group-chats")
                     Button {
                         workspace.sidebarRequested = .settings
                         dismiss()

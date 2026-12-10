@@ -7,36 +7,56 @@ struct FirstAgentOnboarding: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Image(systemName: "link")
-                        .font(.title2.weight(.medium))
-                        .foregroundStyle(ChatTheme.sidebarAccent)
-                        .frame(width: 48, height: 48)
-                        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 14))
-                        .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 28) {
+                VStack(alignment: .leading, spacing: 12) {
+                    RiptideBrandMark(size: 32, color: ChatTheme.sidebarAccent)
                         .padding(.bottom, 10)
                     Text("Connect your first agent")
-                        .font(.largeTitle.weight(.semibold))
+                        .font(.system(size: 32, weight: .medium))
+                        .tracking(-0.6)
+                        .lineSpacing(2)
                         .accessibilityAddTraits(.isHeader)
-                    Text("Choose an agent you already run. Once it’s connected, its chats and Inbox will be here.")
-                        .font(.body)
+                    Text("Choose an agent you already run. Once paired, its threads and inbox live here.")
+                        .font(.subheadline)
+                        .lineSpacing(3)
                         .foregroundStyle(ChatTheme.muted)
                 }
-                VStack(spacing: 4) {
-                    ForEach(RemoteKind.allCases) { connectorRow($0) }
+
+                VStack(spacing: 0) {
+                    let kinds = RemoteKind.allCases
+                    ForEach(Array(kinds.enumerated()), id: \.element.id) { index, kind in
+                        connectorRow(kind)
+                        if index < kinds.count - 1 {
+                            Rectangle()
+                                .fill(ChatTheme.sidebarDivider)
+                                .frame(height: 0.5)
+                                .padding(.leading, 52)
+                                .accessibilityHidden(true)
+                        }
+                    }
                 }
+                .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+
                 Link(destination: URL(string: "https://github.com/skyerus/riptide#pair-private-remotes")!) {
-                    Label("Host setup guide", systemImage: "arrow.up.right")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(ChatTheme.muted)
-                        .frame(minHeight: 44)
+                    HStack(spacing: 7) {
+                        Text("Host setup guide")
+                            .font(.subheadline.weight(.medium))
+                        RiptideIcon(glyph: .arrowUpRight, size: 14, weight: 1.6)
+                    }
+                    .foregroundStyle(ChatTheme.muted)
+                    .frame(minHeight: 44)
                 }
             }
             .foregroundStyle(ChatTheme.ink)
             .frame(maxWidth: 440, alignment: .leading)
             .padding(.horizontal, ChatTheme.gutter + 4)
-            .padding(.vertical, 36)
+            .padding(.top, 44)
+            .padding(.bottom, 36)
             .frame(maxWidth: .infinity)
         }
         .background(ChatTheme.background.ignoresSafeArea())
@@ -50,26 +70,25 @@ struct FirstAgentOnboarding: View {
             selection = kind
         } label: {
             HStack(spacing: 14) {
-                Image(systemName: kind.connectorSymbol)
-                    .font(.title3)
-                    .frame(width: 30)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(kind.name).font(.headline)
+                RiptideIcon(glyph: kind.connectorGlyph, size: 19, weight: 1.5)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.86))
+                    .frame(width: 24, height: 24)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(kind.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(ChatTheme.ink)
                     Text(kind.connectionDescription)
                         .font(.footnote)
                         .foregroundStyle(ChatTheme.muted)
                 }
                 Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(ChatTheme.muted)
-                    .accessibilityHidden(true)
+                RiptideIcon(glyph: .chevronRight, size: 14, weight: 1.5)
+                    .foregroundStyle(ChatTheme.muted.opacity(0.75))
             }
-            .frame(minHeight: 42)
-            .padding(.vertical, 10)
-            .padding(.horizontal, 14)
-            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+            .frame(minHeight: 48)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 16)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(kind.name)
@@ -79,6 +98,17 @@ struct FirstAgentOnboarding: View {
 }
 
 extension RemoteKind {
+    var connectorGlyph: RiptideGlyph {
+        switch self {
+        case .hermes: .waveform
+        case .openClaw: .terminal
+        case .retiredCodex: .terminal
+        case .devinCLI: .host
+        case .grokBuild: .wrench
+        case .acp: .link
+        }
+    }
+
     var connectorSymbol: String {
         switch self {
         case .hermes: "waveform"
