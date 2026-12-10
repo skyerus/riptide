@@ -25,6 +25,7 @@ EXECUTION_STEERING_PATCH = HOST / "compat" / "hermes-acp-execution-steering.patc
 TOOL_PROGRESS_RESUME_PATCH = HOST / "compat" / "hermes-acp-tool-progress-resume.patch"
 GENERATED_IMAGES_PATCH = HOST / "compat" / "hermes-codex-generated-images.patch"
 STREAMED_REPLY_RESUME_PATCH = HOST / "compat" / "hermes-acp-streamed-reply-resume.patch"
+EXECUTION_CONFIG_CONTRACT_PATCH = HOST / "compat" / "hermes-execution-runtime-config-contract.patch"
 VOICE_PATCH = HOST / "compat" / "hermes-owned-codex-call.patch"
 MODULES = HOST / "hermes-runtime"
 
@@ -166,6 +167,7 @@ def install(source, releases, owned_codex_voice=False):
         TOOL_PROGRESS_RESUME_PATCH,
         GENERATED_IMAGES_PATCH,
         STREAMED_REPLY_RESUME_PATCH,
+        EXECUTION_CONFIG_CONTRACT_PATCH,
     )
     patches = (*base_patches, VOICE_PATCH) if owned_codex_voice else base_patches
     staged_patches = []
