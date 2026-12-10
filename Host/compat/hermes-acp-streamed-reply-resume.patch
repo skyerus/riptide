@@ -1,5 +1,5 @@
 diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
-index 0000001..0000002 100644
+index 7c39794d8a..11c46d9f10 100644
 --- a/acp_adapter/gateway_server.py
 +++ b/acp_adapter/gateway_server.py
 @@ -116,6 +116,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
@@ -10,7 +10,7 @@ index 0000001..0000002 100644
          self._event_task = None
          self._terminals = {}
          self._streamed = {}
-@@ -618,57 +619,112 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -618,58 +619,113 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
              if "acp-session-mcp-v1" not in descriptor.get("capabilities", []):
                  raise GatewayClientError("acp_mcp_policy_unavailable")
              resume_params['editor'] = {'mcp_servers': [s.model_dump(by_alias=True) for s in mcp_servers]}
@@ -67,7 +67,6 @@ index 0000001..0000002 100644
 -            self._permission(session_id, pending)
 -        await self._notify_unknown(session_id)
 -        await self._request_live_reasoning(client, session_id)
--        return {**await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id), **history}
 +            except GatewayRPCError as exc:
 +                if str(exc) != "acp_mcp_policy_conflict":
 +                    raise
@@ -124,8 +123,8 @@ index 0000001..0000002 100644
 +                    self._resuming_events[session_id] = previous_queue
 +                else:
 +                    self._resuming_events.pop(session_id, None)
-+        return {**await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id), **history}
-+
+         return {**await self._session_fields(session_id, {**info, **(snapshot.get("info") or {})}, held_id), **history}
+ 
 +    async def _drain_resuming_events(self, sid, resume_queue):
 +        while resume_queue:
 +            batch = list(resume_queue)
@@ -168,10 +167,11 @@ index 0000001..0000002 100644
 +        if streamed.get("truncated") is True:
 +            self._cut[active] = text
 +        await self._conn.session_update(session_id=editor_id, update=update)
- 
++
      async def _restore_tool_progress(self, sid, editor_id, snapshot):
          items = snapshot.get("tool_progress")
-@@ -1281,6 +1331,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         if not items or not self._conn or self._snapshots.get(sid) is not snapshot:
+@@ -1280,6 +1336,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                      continue
                  event = frame.get("params", {})
                  sid = event.get("session_id")
@@ -182,24 +182,24 @@ index 0000001..0000002 100644
                  if snapshot is None:
                      continue
 diff --git a/gateway/session_authority.py b/gateway/session_authority.py
-index 0000001..0000002 100644
+index a2e10051a9..9f06751e6f 100644
 --- a/gateway/session_authority.py
 +++ b/gateway/session_authority.py
-@@ -419,7 +419,8 @@ class SessionAuthority:
-                                         context_compaction=live.event_stream.compaction_for(active_generation),
-                                         assistant_progress=live.event_stream.assistant_progress_for(active_generation),
-                                         turn_started_at=live.event_stream.turn_started_at_for(active_generation),
--                                        tool_progress=tuple(live.event_stream.tool_progress_for(active_generation)))
-+                                        tool_progress=tuple(live.event_stream.tool_progress_for(active_generation)),
-+                                        streamed_reply=live.event_stream.streamed_reply_for(active_generation))
-         from gateway.session_viewer_close import cancel_persisted_close
-         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
-         from gateway.session_deferred_pick import reask_on_attach
+@@ -485,7 +485,8 @@ class SessionAuthority:
+                                     context_compaction=live.event_stream.compaction_for(active_generation),
+                                     assistant_progress=live.event_stream.assistant_progress_for(active_generation),
+                                     turn_started_at=live.event_stream.turn_started_at_for(active_generation),
+-                                    tool_progress=tuple(live.event_stream.tool_progress_for(active_generation)))
++                                    tool_progress=tuple(live.event_stream.tool_progress_for(active_generation)),
++                                    streamed_reply=live.event_stream.streamed_reply_for(active_generation))
+ 
+     def _retire_overflowed(self, session_id, transport):
+         """The fanout dropped this peer's backlog: its subscription is over even though the
 diff --git a/gateway/session_contract.py b/gateway/session_contract.py
-index 0000001..0000002 100644
+index 028aa22159..ec289a8e4f 100644
 --- a/gateway/session_contract.py
 +++ b/gateway/session_contract.py
-@@ -86,6 +86,7 @@ class SubscriptionSnapshot:
+@@ -95,6 +95,7 @@ class SubscriptionSnapshot:
      assistant_progress: JsonObject | None = None
      turn_started_at: float | None = None
      tool_progress: tuple[JsonObject, ...] = ()
@@ -208,10 +208,10 @@ index 0000001..0000002 100644
  
  class SessionAuthority(Protocol):
 diff --git a/gateway/session_controls.py b/gateway/session_controls.py
-index 0000001..0000002 100644
+index 4f9781a128..fd09ae07c7 100644
 --- a/gateway/session_controls.py
 +++ b/gateway/session_controls.py
-@@ -782,6 +782,7 @@ class AuthorityConnection:
+@@ -833,6 +833,7 @@ class AuthorityConnection:
                  **({'assistant_progress': snapshot.assistant_progress} if snapshot.assistant_progress else {}),
                  **({'turn_started_at': snapshot.turn_started_at} if snapshot.turn_started_at is not None else {}),
                  **({'tool_progress': list(snapshot.tool_progress)} if snapshot.tool_progress else {}),
@@ -220,21 +220,21 @@ index 0000001..0000002 100644
                  # Still-waiting server→client requests: the event ring cannot say "still open".
                  'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
 diff --git a/gateway/session_events.py b/gateway/session_events.py
-index 0000001..0000002 100644
+index 7c998fcedc..51131d8bd3 100644
 --- a/gateway/session_events.py
 +++ b/gateway/session_events.py
-@@ -10,6 +10,8 @@ from tui_gateway import event_replay
- from tui_gateway.transport import FanoutTransport
+@@ -25,6 +25,8 @@ class Overtaken(Exception):
+     """Durable frames kept landing during every ``read_then_lock`` read."""
  
  
 +_STREAMED_REPLY_LIMIT = 512 * 1024
 +
  class SessionEvents:
      def __init__(self):
-         self.lock = threading.RLock()
-@@ -34,16 +36,27 @@ class SessionEvents:
+         self.lock = MemoryLock('session_events', threading.RLock())  # in-memory only: the loop takes it
+@@ -55,17 +57,28 @@ class SessionEvents:
          # poll reports them so the room shows which tool a member is in (``progress_for``).
-         self._progress = None
+         self._progress: dict[str, Any] | None = None
  
 +    @staticmethod
 +    def _reset_streamed_reply(progress):
@@ -245,23 +245,24 @@ index 0000001..0000002 100644
 +
      def note_progress(self, generation, event_type, payload):
          """Record one execution frame (the caller holds ``lock`` and passed the generation fence)."""
-         progress = self._progress
+         progress: dict[str, Any] | None = self._progress
          if progress is None or progress['generation'] != generation:
--            progress = self._progress = {'generation': generation, 'tools': {}, 'tool_history': []}
+-            progress = self._progress = {'generation': generation, 'tools': {}, 'started': {}, 'done': [], 'tool_history': []}
 +            progress = self._progress = {
-+                'generation': generation, 'tools': {}, 'tool_history': [],
++                'generation': generation, 'tools': {}, 'started': {}, 'done': [], 'tool_history': [],
 +                'streamed_chunks': [], 'streamed_len': 0, 'streamed_item_id': None, 'streamed_truncated': False,
 +            }
          payload = payload if isinstance(payload, dict) else {}
          tool_id = str(payload.get('tool_call_id') or payload.get('tool_id') or '')
          tool_name = str(payload.get('tool_name') or payload.get('name') or '') or 'tool'
          history = progress.setdefault('tool_history', [])
+         now = time.time()
          if event_type == 'tool.start':
 +            self._reset_streamed_reply(progress)
              progress['tools'][tool_id] = tool_name
+             progress.setdefault('started', {})[tool_id] = now
              if tool_id:
-                 raw_args = payload.get('args')
-@@ -88,9 +101,31 @@ class SessionEvents:
+@@ -121,9 +134,31 @@ class SessionEvents:
              elif (progress.get('context_compaction') or {}).get('id') == payload.get('id'):
                  progress.pop('context_compaction', None)
          elif event_type == 'message.interim':
@@ -290,10 +291,10 @@ index 0000001..0000002 100644
 +                            progress.setdefault('streamed_chunks', []).append(text[:remaining])
 +                            progress['streamed_len'] = _STREAMED_REPLY_LIMIT
 +                        progress['streamed_truncated'] = True
-         progress['at'] = time.time()
+         progress['at'] = now
  
      def assistant_progress_for(self, generation):
-@@ -108,6 +142,24 @@ class SessionEvents:
+@@ -140,6 +175,24 @@ class SessionEvents:
                  return []
              return [dict(item) for item in progress.get('tool_history') or ()]
  
@@ -319,10 +320,10 @@ index 0000001..0000002 100644
          with self.lock:
              progress = self._progress
 diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
-index 0000001..0000002 100644
+index 04cdf21b2f..43c414d526 100644
 --- a/tui_gateway/contracts/canonical_sessions.py
 +++ b/tui_gateway/contracts/canonical_sessions.py
-@@ -162,6 +162,12 @@ class CanonicalToolProgress(Result):
+@@ -171,6 +171,12 @@ class CanonicalToolProgress(Result):
      is_error: bool = False
  
  
@@ -335,7 +336,7 @@ index 0000001..0000002 100644
  class CanonicalSnapshot(Result):
      session_id: str
      stored_session_id: str
-@@ -186,6 +192,7 @@ class CanonicalSnapshot(Result):
+@@ -198,6 +204,7 @@ class CanonicalSnapshot(Result):
      assistant_progress: CanonicalAssistantProgress | None = None
      turn_started_at: float | None = None
      tool_progress: list[CanonicalToolProgress] | None = None

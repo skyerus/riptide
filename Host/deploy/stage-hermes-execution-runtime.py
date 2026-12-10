@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 
 HOST = Path(__file__).resolve().parents[1]
-PIN = "8fc0374447313e276f6b9a2764bfc750190c966a"
+PIN = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
+V1_BASE_PATCH = HOST / "compat" / "hermes-v1-base.patch"
 PATCH = HOST / "compat" / "hermes-execution-runtime-acp.patch"
 CODEX_MCP_PATCH = HOST / "compat" / "hermes-codex-profile-mcp.patch"
 CRON_RUNTIME_PATCH = HOST / "compat" / "hermes-cron-execution-runtime.patch"
@@ -152,6 +153,7 @@ def install(source, releases, owned_codex_voice=False):
             raise ValueError("The staged release has different module contents.")
         out.write_bytes(data)
     base_patches = (
+        V1_BASE_PATCH,
         PATCH,
         CODEX_MCP_PATCH,
         CRON_RUNTIME_PATCH,

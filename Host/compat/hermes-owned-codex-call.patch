@@ -1,18 +1,22 @@
+diff --git a/agent/transports/codex_app_server.py b/agent/transports/codex_app_server.py
+index 4784cef100..c98a5f3953 100644
 --- a/agent/transports/codex_app_server.py
 +++ b/agent/transports/codex_app_server.py
-@@ -275,6 +275,9 @@
+@@ -275,6 +275,9 @@ class CodexAppServerClient:
          """Pop the next streaming notification, or None on timeout (0 = non-blocking)."""
          return self._take(self._notifications, timeout)
-
+ 
 +    def has_server_requests(self) -> bool:
 +        return not self._server_requests.empty()
 +
      def take_server_request(self, timeout: float = 0.0) -> Optional[dict]:
          """Pop the next server-initiated request (e.g. exec/applyPatch approval)."""
          return self._take(self._server_requests, timeout)
+diff --git a/agent/transports/codex_app_server_session.py b/agent/transports/codex_app_server_session.py
+index 204da9d522..7037fd7d14 100644
 --- a/agent/transports/codex_app_server_session.py
 +++ b/agent/transports/codex_app_server_session.py
-@@ -266,7 +266,8 @@
+@@ -269,7 +269,8 @@ class CodexAppServerSession:
              return self._thread_id
          if self._client is None:
              self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home)
@@ -22,9 +26,11 @@
          # Permissions are NOT sent on thread/start: codex gates ``thread/start.permissions``
          # behind experimentalApi + a matching ``[permissions]`` table in ~/.codex/config.toml.
          # Hermes supplies the agent identity through its own system prompt; ``personality: "none"`` strips
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index fd09ae07c7..0037dd242d 100644
 --- a/gateway/session_controls.py
 +++ b/gateway/session_controls.py
-@@ -268,6 +268,8 @@
+@@ -300,6 +300,8 @@ class AuthorityConnection:
                      'prompt.resolve_unknown': self.resolve_unknown,
                      'session.interrupt': self.interrupt, 'session.events.since': self.events_since,
                      'approval.respond': self.respond, 'clarify.respond': self.respond_clarify}
@@ -33,7 +39,7 @@
          from gateway.session_busy_controls import handlers as busy_handlers
          handlers.update(busy_handlers(self))
          from gateway.session_queued_controls import handlers as queued_handlers
-@@ -807,6 +809,8 @@
+@@ -865,6 +867,8 @@ class AuthorityConnection:
                    'detached': False}
          if self.subscriptions.get(session_id) != subscription_id:
              return result
@@ -42,21 +48,23 @@
          await self.authority.detach(self.actor, subscription_id, end_reason=end_reason)
          if self.subscriptions.get(session_id) == subscription_id:
              del self.subscriptions[session_id]
-@@ -1025,6 +1029,8 @@
+@@ -1130,6 +1134,8 @@ class AuthorityConnection:
              params["prompt_id"], {"answer": params["answer"]}, kind="clarify")
-
+ 
      async def close(self):
 +        from agent.riptide_execution.codex_call import close as close_owned_voice
 +        await close_owned_voice(self)
-         for sibling in self._siblings.values():
-             await sibling.close()
-         self._siblings.clear()
+         from gateway.session_llm_oneshot import forget
+         forget(self)  # nobody is left to read its one-shot replies: cancel them before any await
+         if not (self._siblings or self.subscriptions or self.handed_back):
+diff --git a/tui_gateway/contracts/canonical_projections.py b/tui_gateway/contracts/canonical_projections.py
+index e4880580ae..ca49e80b89 100644
 --- a/tui_gateway/contracts/canonical_projections.py
 +++ b/tui_gateway/contracts/canonical_projections.py
-@@ -117,6 +117,25 @@
+@@ -91,6 +91,25 @@ class CanonicalBotCancelResult(Result):
      receipt_status: str
-
-
+ 
+ 
 +class OwnedCodexVoiceParams(Params):
 +    operation: Literal["status", "start", "preview", "events", "stop"]
 +    session_id: str | None = None

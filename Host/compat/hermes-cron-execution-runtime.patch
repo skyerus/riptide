@@ -1,6 +1,8 @@
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index b4d1cd08d5..203eaa70fc 100644
 --- a/cron/scheduler.py
 +++ b/cron/scheduler.py
-@@ -1943,7 +1943,9 @@ def _run_agent_with_watchdog(
+@@ -1901,7 +1901,9 @@ def _run_agent_with_watchdog(
      _awake_idle = AwakeIdleMeter()
      _cron_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
      # Carry scheduler-scoped ContextVar state (e.g. env passthrough) into the worker thread.
