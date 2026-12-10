@@ -1,4 +1,4 @@
-"""Bridge the existing iPhone WebRTC call to private Linux audio devices."""
+"""Bridge the existing iPhone WebRTC call directly to Antigravity's voice CLI audio streams."""
 
 import asyncio
 from collections import Counter, deque
@@ -7,26 +7,104 @@ from fractions import Fraction
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import struct
 import time
 
-from antigravity_dictation import RUNUSER, stop_process
+from antigravity_dictation import PYTHON, RUNUSER, stop_process
 
 
-PULSE = "/usr/bin/pulseaudio"
-PACAT = "/usr/bin/pacat"
-PACTL = "/usr/bin/pactl"
-MIC = "riptide_microphone"
-SPEAKER = "riptide_speaker"
+SPEAKER_RATE = 48000
 SPEAKER_FRAME_SAMPLES = 960
 SPEAKER_FRAME_BYTES = SPEAKER_FRAME_SAMPLES * 2
-SPEAKER_MAX_BUFFERED_FRAMES = 6  # Cap pre-connect / silence backlog at 120 ms (6 x 20 ms frames).
-SPEAKER_LIVE_MAX_BUFFERED_FRAMES = 25  # Allow 500 ms of voiced jitter headroom during live calls.
+SPEAKER_MAX_BUFFERED_FRAMES = 6  # Cap pre-connect / live speaker headroom at 120 ms (6 x 20 ms frames).
+SPEAKER_LIVE_MAX_BUFFERED_FRAMES = 6
 SPEAKER_SILENCE_PEAK = 100
 SILENCE_FRAME = b"\0" * SPEAKER_FRAME_BYTES
+MIC_DEFAULT_RATE = 16000
+MIC_MAX_BUFFERED_FRAMES = 8  # Cap mic queue at 160 ms so latency never backs up.
+MIC_STARTUP_MUTE_FRAMES = 6  # 120 ms mute to swallow CallKit/AudioUnit activation pops.
+MIC_STARTUP_FADE_FRAMES = 2  # 40 ms linear ramp after startup mute.
+SUPPORTED_AUDIO_RATES = frozenset((8000, 16000, 22050, 24000, 32000, 44100, 48000))
+SUPPORTED_CHANNELS = frozenset((1, 2))
+MAX_SHIM_CHUNK_BYTES = 65536
 DIAG_LOG = Path("/var/lib/riptide-hermes-voice/antigravity-call-media.log")
 DIAG_MAX_BYTES = 128 * 1024
+
+PAREC_SHIM = """#!{python} -IB
+import socket, struct, sys
+
+rate, channels = 16000, 1
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg.startswith("--rate="):
+        rate = int(arg.split("=", 1)[1])
+    elif arg == "--rate" and i + 1 < len(args):
+        rate = int(args[i + 1]); i += 1
+    elif arg.startswith("--channels="):
+        channels = int(arg.split("=", 1)[1])
+    elif arg == "--channels" and i + 1 < len(args):
+        channels = int(args[i + 1]); i += 1
+    i += 1
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    sock.connect({socket_path!r})
+    sock.sendall(struct.pack("<II", rate, channels))
+    out = sys.stdout.buffer
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        out.write(chunk)
+        out.flush()
+except (BrokenPipeError, ConnectionError, OSError):
+    pass
+finally:
+    sock.close()
+"""
+
+PAPLAY_SHIM = """#!{python} -IB
+import socket, struct, sys
+
+rate, channels = 24000, 1
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg.startswith("--rate="):
+        rate = int(arg.split("=", 1)[1])
+    elif arg == "--rate" and i + 1 < len(args):
+        rate = int(args[i + 1]); i += 1
+    elif arg.startswith("--channels="):
+        channels = int(arg.split("=", 1)[1])
+    elif arg == "--channels" and i + 1 < len(args):
+        channels = int(args[i + 1]); i += 1
+    i += 1
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    sock.connect({socket_path!r})
+    sock.sendall(struct.pack("<II", rate, channels))
+    inp = sys.stdin.buffer
+    chunk_bytes = max(320, (rate // 50) * channels * 2)
+    while True:
+        chunk = inp.read(chunk_bytes)
+        if not chunk:
+            sock.sendall(struct.pack("<I", 0))
+            sock.recv(1)
+            break
+        sock.sendall(struct.pack("<I", len(chunk)) + chunk)
+        if not sock.recv(1):
+            break
+except (BrokenPipeError, ConnectionError, OSError):
+    pass
+finally:
+    sock.close()
+"""
 
 
 def pcm_peak(raw):
@@ -36,6 +114,20 @@ def pcm_peak(raw):
         return 0
     samples = memoryview(raw)[:length].cast("h")
     return max(-min(samples), max(samples))
+
+
+def scale_pcm(raw, gain):
+    """Scale 16-bit little-endian PCM by gain in [0.0, 1.0]."""
+    if gain <= 0.0:
+        return b"\0" * len(raw)
+    if gain >= 1.0:
+        return raw
+    length = len(raw) - (len(raw) % 2)
+    if length <= 0:
+        return raw
+    samples = memoryview(raw)[:length].cast("h")
+    scaled = struct.pack(f"<{len(samples)}h", *(int(sample * gain) for sample in samples))
+    return scaled if length == len(raw) else scaled + raw[length:]
 
 
 def summarize_sdp(sdp_text):
@@ -84,8 +176,19 @@ def append_media_diag(event, *, log_path=DIAG_LOG, **fields):
         pass
 
 
+def peer_uid(writer):
+    """Return the kernel peer UID on Linux Unix sockets, or None where unavailable."""
+    if not hasattr(socket, "SO_PEERCRED"):
+        return None
+    peer = writer.get_extra_info("socket")
+    if peer is None:
+        return None
+    _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return uid
+
+
 class SpeakerFrameBuffer:
-    """Real-time PCM jitter buffer that trims silence aggressively while protecting live speech."""
+    """Bounded real-time PCM buffer with async backpressure during live calls and instant barge-in flush."""
 
     def __init__(self, max_frames=SPEAKER_MAX_BUFFERED_FRAMES, *, live_max_frames=SPEAKER_LIVE_MAX_BUFFERED_FRAMES):
         self._max_frames = max_frames
@@ -93,8 +196,17 @@ class SpeakerFrameBuffer:
         self._frames = deque()
         self._live = False
         self._eof = False
+        self._space = asyncio.Event()
+        self._space.set()
         self.dropped = 0
         self.voiced_dropped = 0
+
+    def _update_space(self):
+        limit = self._live_max_frames if self._live else self._max_frames
+        if self._eof or not self._live or len(self._frames) < limit:
+            self._space.set()
+        else:
+            self._space.clear()
 
     def set_live(self, live=True):
         self._live = bool(live)
@@ -102,8 +214,10 @@ class SpeakerFrameBuffer:
             while len(self._frames) > 2 and pcm_peak(self._frames[0]) <= SPEAKER_SILENCE_PEAK:
                 self._frames.popleft()
                 self.dropped += 1
+        self._update_space()
 
     def push(self, frame):
+        """Non-blocking push used before live streaming or in synchronous callers."""
         if not self._live:
             if len(self._frames) >= self._max_frames:
                 evicted = self._frames.popleft()
@@ -111,35 +225,54 @@ class SpeakerFrameBuffer:
                 if pcm_peak(evicted) > SPEAKER_SILENCE_PEAK:
                     self.voiced_dropped += 1
             self._frames.append(frame)
+            self._update_space()
             return
 
-        if len(self._frames) >= self._max_frames:
-            if pcm_peak(frame) <= SPEAKER_SILENCE_PEAK:
-                self.dropped += 1
-                return
-            if pcm_peak(self._frames[0]) <= SPEAKER_SILENCE_PEAK:
-                self._frames.popleft()
-                self.dropped += 1
         if len(self._frames) >= self._live_max_frames:
             evicted = self._frames.popleft()
             self.dropped += 1
             if pcm_peak(evicted) > SPEAKER_SILENCE_PEAK:
                 self.voiced_dropped += 1
         self._frames.append(frame)
+        self._update_space()
+
+    async def put(self, frame):
+        """Backpressured push during live calls so speech frames are paced rather than dropped."""
+        if self._eof:
+            return
+        if not self._live:
+            self.push(frame)
+            return
+        while self._live and not self._eof and len(self._frames) >= self._live_max_frames:
+            self._space.clear()
+            await self._space.wait()
+        if self._eof:
+            return
+        self._frames.append(frame)
+        self._update_space()
+
+    def clear(self):
+        """Drop queued frames immediately (e.g. on barge-in when paplay is terminated)."""
+        if self._frames:
+            self._frames.clear()
+        self._update_space()
 
     def mark_eof(self):
         self._eof = True
+        self._space.set()
 
     def pop_or_silence(self):
         if self._frames:
-            return self._frames.popleft()
+            frame = self._frames.popleft()
+            self._update_space()
+            return frame
         if self._eof:
             return None
         return SILENCE_FRAME
 
 
 async def pump_speaker(stream, buffer, frame_bytes=SPEAKER_FRAME_BYTES):
-    """Continuously drain pacat --record so pre-connect silence never queues behind real speech."""
+    """Continuously drain a raw PCM stream into SpeakerFrameBuffer."""
     try:
         while True:
             buffer.push(await stream.readexactly(frame_bytes))
@@ -148,7 +281,7 @@ async def pump_speaker(stream, buffer, frame_bytes=SPEAKER_FRAME_BYTES):
 
 
 def available():
-    return all(os.access(path, os.X_OK) for path in (PULSE, PACAT, PACTL, "/usr/bin/arecord", "/usr/bin/aplay"))
+    return os.access(PYTHON, os.X_OK)
 
 
 async def stop_media_process(process):
@@ -158,7 +291,7 @@ async def stop_media_process(process):
 
 class CallMedia:
     def __init__(self, directory, uid, gid, *, call_id=None, diag_log=DIAG_LOG):
-        self.directory = directory
+        self.directory = Path(directory)
         self.uid, self.gid = uid, gid
         self.call_id = call_id or ""
         self.diag_log = diag_log
@@ -168,14 +301,30 @@ class CallMedia:
         self.closed = False
         self.environment = None
         self._audio_ready = False
-        self._playback = None
         self._speaker_buffer = None
         self._peer = None
         self._started_at = None
         self._stats = None
+        self._mic_connected = asyncio.Event()
+        self._mic_ready = asyncio.Event()
+        self._mic_queue = deque(maxlen=MIC_MAX_BUFFERED_FRAMES)
+        self._mic_rate = MIC_DEFAULT_RATE
+        self._mic_channels = 1
+        self._mic_live = False
+        self._mic_generation = 0
+        self._spk_generation = 0
+        self._spk_aborts = 0
+        self._spk_in_frames = 0
+        self._mic_dropped = 0
 
     def _diag(self, event, **fields):
         append_media_diag(event, log_path=self.diag_log, call=self.call_id[:8], **fields)
+
+    def _track_task(self, coro):
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
 
     async def process(self, *args, **streams):
         streams.setdefault("stderr", asyncio.subprocess.DEVNULL)
@@ -186,64 +335,191 @@ class CallMedia:
         self.stack.push_async_callback(stop_media_process, process)
         return process
 
-    async def pulse_command(self, *args):
-        proc = await asyncio.create_subprocess_exec(*RUNUSER, PACTL, *args, cwd=self.directory, env=self.environment,
-                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                                                   start_new_session=True)
+    def _write_shim(self, path, content):
+        path.write_text(content, encoding="ascii")
+        os.chown(path, -1, self.gid)
+        path.chmod(0o750)
+
+    def _check_peer(self, writer):
+        uid = peer_uid(writer)
+        return uid is None or uid == self.uid
+
+    async def _accept_mic(self, reader, writer):
         try:
-            output, _ = await asyncio.wait_for(proc.communicate(), 2)
-            if proc.returncode:
-                raise OSError("Private PulseAudio server could not be reached")
-            return output
+            if self.closed or not self._check_peer(writer):
+                return
+            header = await asyncio.wait_for(reader.readexactly(8), 2)
+            rate, channels = struct.unpack("<II", header)
+            if rate not in SUPPORTED_AUDIO_RATES or channels not in SUPPORTED_CHANNELS:
+                return
+            self._mic_generation += 1
+            generation = self._mic_generation
+            self._mic_rate = rate
+            self._mic_channels = channels
+            self._mic_queue.clear()
+            self._mic_connected.set()
+
+            frame_bytes = (rate // 50) * channels * 2
+            silence = b"\0" * frame_bytes
+            loop = asyncio.get_running_loop()
+            idle_start = loop.time()
+            idle_ticks = 0
+            while not self.closed and generation == self._mic_generation:
+                if self._mic_queue:
+                    chunk = self._mic_queue.popleft()
+                    writer.write(chunk)
+                    await writer.drain()
+                    continue
+                if not self._mic_live:
+                    writer.write(silence)
+                    await writer.drain()
+                    idle_ticks += 1
+                    target = idle_start + idle_ticks * 0.02
+                    now = loop.time()
+                    if target > now:
+                        self._mic_ready.clear()
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(self._mic_ready.wait(), target - now)
+                    elif now - target > 0.5:
+                        idle_start = now - idle_ticks * 0.02
+                    continue
+                self._mic_ready.clear()
+                try:
+                    await asyncio.wait_for(self._mic_ready.wait(), 0.06)
+                except TimeoutError:
+                    writer.write(silence)
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, TimeoutError):
+            pass
         finally:
-            await stop_process(proc)
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    async def _accept_spk(self, reader, writer):
+        from av import AudioFrame, AudioResampler
+
+        generation = None
+        graceful = False
+        try:
+            if self.closed or not self._check_peer(writer):
+                return
+            header = await asyncio.wait_for(reader.readexactly(8), 2)
+            rate, channels = struct.unpack("<II", header)
+            if rate not in SUPPORTED_AUDIO_RATES or channels not in SUPPORTED_CHANNELS:
+                return
+            self._spk_generation += 1
+            generation = self._spk_generation
+            in_samples = rate // 50
+            in_bytes = in_samples * channels * 2
+            layout = "mono" if channels == 1 else "stereo"
+            resampler = (
+                None if rate == SPEAKER_RATE and channels == 1
+                else AudioResampler(format="s16", layout="mono", rate=SPEAKER_RATE, frame_size=SPEAKER_FRAME_SAMPLES)
+            )
+            pts = 0
+            pcm_buf = bytearray()
+            while not self.closed and generation == self._spk_generation:
+                (chunk_len,) = struct.unpack("<I", await reader.readexactly(4))
+                if chunk_len == 0:
+                    graceful = True
+                    if resampler is not None:
+                        if pcm_buf:
+                            pad = in_bytes - len(pcm_buf)
+                            pcm_buf.extend(b"\0" * pad)
+                            frame = AudioFrame(format="s16", layout=layout, samples=in_samples)
+                            frame.planes[0].update(bytes(pcm_buf))
+                            frame.pts, frame.time_base, frame.sample_rate = pts, Fraction(1, rate), rate
+                            pts += in_samples
+                            pcm_buf.clear()
+                            for out in resampler.resample(frame):
+                                raw = bytes(out.planes[0])[:out.samples * 2]
+                                if len(raw) == SPEAKER_FRAME_BYTES:
+                                    await self._speaker_buffer.put(raw)
+                                    self._spk_in_frames += 1
+                        for out in resampler.resample(None):
+                            raw = bytes(out.planes[0])[:out.samples * 2]
+                            if raw:
+                                if len(raw) < SPEAKER_FRAME_BYTES:
+                                    raw += b"\0" * (SPEAKER_FRAME_BYTES - len(raw))
+                                await self._speaker_buffer.put(raw[:SPEAKER_FRAME_BYTES])
+                                self._spk_in_frames += 1
+                    elif pcm_buf:
+                        pcm_buf.extend(b"\0" * (SPEAKER_FRAME_BYTES - len(pcm_buf)))
+                        await self._speaker_buffer.put(bytes(pcm_buf[:SPEAKER_FRAME_BYTES]))
+                        self._spk_in_frames += 1
+                    writer.write(b"\x01")
+                    await writer.drain()
+                    break
+                if chunk_len > MAX_SHIM_CHUNK_BYTES:
+                    break
+                chunk = await reader.readexactly(chunk_len)
+                pcm_buf.extend(chunk)
+                while len(pcm_buf) >= in_bytes and not self.closed and generation == self._spk_generation:
+                    piece = bytes(pcm_buf[:in_bytes])
+                    del pcm_buf[:in_bytes]
+                    if resampler is None:
+                        await self._speaker_buffer.put(piece)
+                        self._spk_in_frames += 1
+                    else:
+                        frame = AudioFrame(format="s16", layout=layout, samples=in_samples)
+                        frame.planes[0].update(piece)
+                        frame.pts, frame.time_base, frame.sample_rate = pts, Fraction(1, rate), rate
+                        pts += in_samples
+                        for out in resampler.resample(frame):
+                            raw = bytes(out.planes[0])[:out.samples * 2]
+                            if len(raw) == SPEAKER_FRAME_BYTES:
+                                await self._speaker_buffer.put(raw)
+                                self._spk_in_frames += 1
+                if self.closed or generation != self._spk_generation:
+                    break
+                writer.write(b"\x01")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, TimeoutError, ValueError):
+            pass
+        finally:
+            if generation is not None and not graceful and generation == self._spk_generation and not self.closed:
+                # paplay exited without graceful EOF (e.g. barge-in SIGTERM); flush stale speech immediately.
+                self._spk_aborts += 1
+                if self._speaker_buffer is not None:
+                    self._speaker_buffer.clear()
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
 
     async def prepare_audio(self):
         if self._audio_ready:
             return
-        pulse = self.directory / "audio"
-        pulse.mkdir(mode=0o700)
-        os.chown(pulse, self.uid, self.gid)
-        address = pulse / "native"
-        alsa = self.directory / "alsa.conf"
-        alsa.write_text(f'''pcm.!default {{
-    type pulse
-    server "unix:{address}"
-}}
-''')
-        self.environment = {
-            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "xterm-256color",
-            "ALSA_CONFIG_PATH": str(alsa), "PULSE_RUNTIME_PATH": str(pulse), "PULSE_SERVER": f"unix:{address}",
-            "PULSE_SINK": SPEAKER, "PULSE_SOURCE": f"{MIC}.monitor",
-        }
-        daemon = await self.process(
-            PULSE, "-n", "--daemonize=no", "--use-pid-file=no", "--exit-idle-time=-1", "--disable-shm=yes",
-            "-L", f"module-native-protocol-unix socket={address} auth-cookie-enabled=false",
-            "-L", f"module-null-sink sink_name={MIC} rate=16000 channels=1",
-            "-L", f"module-null-sink sink_name={SPEAKER} rate=48000 channels=1",
-            stdout=asyncio.subprocess.DEVNULL,
-        )
-        async with asyncio.timeout(5):
-            while not address.is_socket():
-                if daemon.returncode is not None:
-                    raise OSError("Private PulseAudio server exited")
-                await asyncio.sleep(0.05)
-        await self.pulse_command("set-default-source", f"{MIC}.monitor")
-        await self.pulse_command("set-default-sink", SPEAKER)
-        self._playback = await self.process(
-            PACAT, "--playback", "--raw", "--format=s16le", "--channels=1", "--rate=16000",
-            "--latency-msec=20", f"--device={MIC}", stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-        )
-        speaker = await self.process(
-            PACAT, "--record", "--raw", "--format=s16le", "--channels=1", "--rate=48000",
-            "--latency-msec=20", "--process-time-msec=10", f"--device={SPEAKER}.monitor",
-            stdout=asyncio.subprocess.PIPE,
-        )
+        audio = self.directory / "audio"
+        audio.mkdir(mode=0o750)
+        os.chown(audio, -1, self.gid)
+        bin_dir = self.directory / "bin"
+        bin_dir.mkdir(mode=0o750)
+        os.chown(bin_dir, -1, self.gid)
+
+        mic_socket = audio / "mic.sock"
+        spk_socket = audio / "spk.sock"
         self._speaker_buffer = SpeakerFrameBuffer()
-        speaker_pump = asyncio.create_task(pump_speaker(speaker.stdout, self._speaker_buffer))
-        self.tasks.add(speaker_pump)
-        speaker_pump.add_done_callback(self.tasks.discard)
+
+        mic_server = await asyncio.start_unix_server(self._accept_mic, path=mic_socket)
+        await self.stack.enter_async_context(mic_server)
+        os.chown(mic_socket, -1, self.gid)
+        mic_socket.chmod(0o660)
+
+        spk_server = await asyncio.start_unix_server(self._accept_spk, path=spk_socket)
+        await self.stack.enter_async_context(spk_server)
+        os.chown(spk_socket, -1, self.gid)
+        spk_socket.chmod(0o660)
+
+        self._write_shim(bin_dir / "parec", PAREC_SHIM.format(python=PYTHON, socket_path=str(mic_socket)))
+        self._write_shim(bin_dir / "paplay", PAPLAY_SHIM.format(python=PYTHON, socket_path=str(spk_socket)))
+
+        self.environment = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "TERM": "xterm-256color",
+            "PULSE_SERVER": f"unix:{audio / 'pulse-disabled'}",
+        }
         self._audio_ready = True
 
     async def negotiate(self, offer):
@@ -252,7 +528,6 @@ class CallMedia:
         from av import AudioFrame, AudioResampler
 
         await self.prepare_audio()
-        playback = self._playback
         speaker_buffer = self._speaker_buffer
         media = self
         started_at = time.monotonic()
@@ -282,7 +557,7 @@ class CallMedia:
                     stats["spk_voiced"] += 1
                 frame = AudioFrame(format="s16", layout="mono", samples=SPEAKER_FRAME_SAMPLES)
                 frame.planes[0].update(samples)
-                frame.pts, frame.time_base, frame.sample_rate = pts, time_base, 48000
+                frame.pts, frame.time_base, frame.sample_rate = pts, time_base, SPEAKER_RATE
                 return frame
 
             async def next_timestamp(self):
@@ -293,26 +568,41 @@ class CallMedia:
                     self._start = now
                 else:
                     self._cursor += SPEAKER_FRAME_SAMPLES
-                    target = self._start + self._cursor / 48000
-                    if now - target > 0.1:
-                        # Re-anchor after an event-loop stall instead of firing synthetic silence bursts.
-                        self._start = now - self._cursor / 48000
+                    target = self._start + self._cursor / SPEAKER_RATE
+                    if now - target > 1.0:
+                        # Only re-anchor after a long freeze; allow short scheduling jitter to catch up to 50 fps.
+                        self._start = now - self._cursor / SPEAKER_RATE
                     elif target > now:
                         await asyncio.sleep(target - now)
-                return self._cursor, Fraction(1, 48000)
+                return self._cursor, Fraction(1, SPEAKER_RATE)
 
         peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self._peer = peer
         self.stack.push_async_callback(peer.close)
 
         async def microphone(track):
-            resample = AudioResampler(format="s16", layout="mono", rate=16000)
+            target_rate = self._mic_rate
+            target_channels = self._mic_channels
+            target_layout = "mono" if target_channels == 1 else "stereo"
+            resample = AudioResampler(
+                format="s16", layout=target_layout, rate=target_rate, frame_size=target_rate // 50,
+            )
             first = True
+            startup_index = 0
             try:
                 while not self.closed:
                     incoming = await track.recv()
+                    if self._mic_rate != target_rate or self._mic_channels != target_channels:
+                        target_rate = self._mic_rate
+                        target_channels = self._mic_channels
+                        target_layout = "mono" if target_channels == 1 else "stereo"
+                        resample = AudioResampler(
+                            format="s16", layout=target_layout, rate=target_rate, frame_size=target_rate // 50,
+                        )
+                    valid_in_bytes = incoming.samples * incoming.layout.nb_channels * 2
                     if first:
                         first = False
+                        self._mic_live = True
                         self._diag(
                             "mic_first",
                             t_ms=round((time.monotonic() - started_at) * 1000),
@@ -322,22 +612,29 @@ class CallMedia:
                             samples=incoming.samples,
                             pts=incoming.pts,
                         )
-                    in_peak = pcm_peak(bytes(incoming.planes[0]))
+                    in_peak = pcm_peak(bytes(incoming.planes[0])[:valid_in_bytes])
                     if in_peak > stats["mic_peak_in"]:
                         stats["mic_peak_in"] = in_peak
                     for frame in resample.resample(incoming):
-                        raw = bytes(frame.planes[0])[:frame.samples * 2]
+                        raw = bytes(frame.planes[0])[:frame.samples * target_channels * 2]
+                        if startup_index < MIC_STARTUP_MUTE_FRAMES:
+                            raw = b"\0" * len(raw)
+                        elif startup_index < MIC_STARTUP_MUTE_FRAMES + MIC_STARTUP_FADE_FRAMES:
+                            step = startup_index - MIC_STARTUP_MUTE_FRAMES + 1
+                            raw = scale_pcm(raw, step / (MIC_STARTUP_FADE_FRAMES + 1))
+                        startup_index += 1
                         stats["mic_frames"] += 1
                         out_peak = pcm_peak(raw)
                         if out_peak > stats["mic_peak_out"]:
                             stats["mic_peak_out"] = out_peak
                         if out_peak > 300:
                             stats["mic_voiced"] += 1
-                        playback.stdin.write(raw)
-                    await playback.stdin.drain()
+                        if len(self._mic_queue) == self._mic_queue.maxlen:
+                            self._mic_dropped += 1
+                        self._mic_queue.append(raw)
+                        self._mic_ready.set()
             except (MediaStreamError, OSError, ValueError) as exc:
                 stats["mic_err"] = f"{type(exc).__name__}:{exc}"[:160]
-                # WebRTC tears down the inbound track on hangup.
                 if peer.connectionState == "connected" and not self.closed:
                     self.connected = False
             except Exception as exc:
@@ -356,9 +653,11 @@ class CallMedia:
                         t_ms=round((time.monotonic() - started_at) * 1000),
                         conn=peer.connectionState,
                         ice=peer.iceConnectionState,
-                        playback_rc=playback.returncode,
+                        mic_dropped=self._mic_dropped,
+                        spk_in_frames=self._spk_in_frames,
                         spk_dropped=speaker_buffer.dropped,
                         spk_voiced_dropped=speaker_buffer.voiced_dropped,
+                        spk_aborts=self._spk_aborts,
                         **stats,
                     )
             except asyncio.CancelledError:
@@ -367,9 +666,7 @@ class CallMedia:
         @peer.on("track")
         def receive(track):
             if track.kind == "audio":
-                task = asyncio.create_task(microphone(track))
-                self.tasks.add(task)
-                task.add_done_callback(self.tasks.discard)
+                self._track_task(microphone(track))
 
         @peer.on("connectionstatechange")
         def changed():
@@ -395,9 +692,7 @@ class CallMedia:
         await peer.setLocalDescription(await peer.createAnswer())
         answer = peer.localDescription.sdp
         self._diag("negotiate", offer=summarize_sdp(offer), answer=summarize_sdp(answer))
-        reporter = asyncio.create_task(report_stats())
-        self.tasks.add(reporter)
-        reporter.add_done_callback(self.tasks.discard)
+        self._track_task(report_stats())
         return answer
 
     async def start(self, offer):
@@ -405,35 +700,41 @@ class CallMedia:
         return await self.negotiate(offer)
 
     async def wait_for_voice_input(self, cli, *, retry=None, retry_interval=0.6):
-        sources = json.loads(await self.pulse_command("--format=json", "list", "sources"))
-        microphone = next(source["index"] for source in sources if source.get("name") == f"{MIC}.monitor")
         loop = asyncio.get_running_loop()
         last_retry = loop.time()
         async with asyncio.timeout(12):
             while cli.returncode is None:
-                inputs = json.loads(await self.pulse_command("--format=json", "list", "source-outputs"))
-                if any(stream.get("source") == microphone and stream.get("corked") is False for stream in inputs):
+                if self._mic_connected.is_set():
+                    return
+                remaining = retry_interval - (loop.time() - last_retry) if retry is not None else 0.2
+                wait_for = max(0.02, min(0.2, remaining))
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._mic_connected.wait(), wait_for)
                     return
                 if retry is not None and loop.time() - last_retry >= retry_interval:
                     await retry()
                     last_retry = loop.time()
-                await asyncio.sleep(0.2)
         raise OSError("Antigravity did not start voice mode")
 
     async def close(self):
         self.closed = True
+        self._mic_ready.set()
+        if self._speaker_buffer is not None:
+            self._speaker_buffer.mark_eof()
         if self._stats is not None and self._started_at is not None:
             self._diag(
                 "close",
                 t_ms=round((time.monotonic() - self._started_at) * 1000),
                 conn=self._peer.connectionState if self._peer else None,
                 ice=self._peer.iceConnectionState if self._peer else None,
-                playback_rc=self._playback.returncode if self._playback else None,
+                mic_dropped=self._mic_dropped,
+                spk_in_frames=self._spk_in_frames,
                 spk_dropped=self._speaker_buffer.dropped if self._speaker_buffer else 0,
                 spk_voiced_dropped=self._speaker_buffer.voiced_dropped if self._speaker_buffer else 0,
+                spk_aborts=self._spk_aborts,
                 **self._stats,
             )
-        for task in self.tasks:
+        for task in list(self.tasks):
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await self.stack.aclose()
