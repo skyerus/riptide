@@ -32,7 +32,9 @@ final class T3CodeUXReworkUITests: XCTestCase {
         XCTAssertTrue(app.buttons["sidebar-settings"].exists)
         XCTAssertTrue(app.buttons["new-thread-button"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["thread-filter-agent"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["thread-filter-status"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["thread-filter-status-all"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["thread-filter-status-needs"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["thread-filter-status-working"].waitForExistence(timeout: 5))
         // Let busy approvals finish seeding
         let approvalRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "thread-row-")).firstMatch
         XCTAssertTrue(approvalRow.waitForExistence(timeout: 8))
