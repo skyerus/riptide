@@ -30,10 +30,25 @@ PURCHASE_APPROVAL_FIELDS = {
 }
 INPUT_ACTIONS = {"click", "scroll", "type", "key"}
 INPUT_FIELDS = {"action", "element", "element_token", "coordinate", "direction", "amount", "text", "keys"}
-CUA_OBSERVE_TARGETS = {"status": None, "window": "get_window_state", "browser": "get_browser_state",
-                       "desktop": "get_desktop_state", "windows": "list_windows", "apps": "list_apps"}
-CUA_OBSERVE_FIELDS = {"target", "pid", "window_id", "target_id", "tab_id", "query",
-                      "include_screenshot", "max_elements", "format"}
+CUA_OBSERVE_TARGETS = {
+    "status": None,
+    "window": "get_window_state",
+    "browser": "get_browser_state",
+    "page": "page",
+    "extract": None,
+    "desktop": "get_desktop_state",
+    "windows": "list_windows",
+    "apps": "list_apps",
+}
+CUA_OBSERVE_FIELDS = {
+    "target", "pid", "window_id", "target_id", "tab_id", "query",
+    "include_screenshot", "include_snapshot", "max_elements", "format",
+    "snapshot_format", "scope_ref", "continuation", "max_image_dimension",
+    "screenshot_clip", "screenshot_format", "screenshot_quality", "session",
+    "page_action", "css_selector", "attributes",
+    "queries", "include_text", "max_text_chars", "include_browser_state",
+}
+CUA_EXTRACT_MAX_QUERIES = 12
 CUA_BROWSER_ACTIONS = {
     "prepare": "browser_prepare",
     "navigate": "browser_navigate",
@@ -42,12 +57,27 @@ CUA_BROWSER_ACTIONS = {
     "select": "browser_select",
     "pointer": "browser_pointer",
     "dialog": "browser_dialog",
+    "batch": None,
 }
 CUA_BROWSER_FIELDS = {
     "action", "pid", "window_id", "target_id", "tab_id", "url", "ref", "x", "y",
     "from_x", "from_y", "to_x", "to_y", "text", "replace", "mode", "label", "value",
     "button", "delivery_mode", "input_route", "strategy", "dialog_id", "accept",
     "prompt_text", "pointer_action", "direction", "amount", "session",
+    "steps", "delay_ms", "observe_after",
+}
+CUA_BATCH_MAX_STEPS = 12
+CUA_BATCH_STEP_ACTIONS = {
+    "click": "browser_click",
+    "type": "browser_type",
+    "select": "browser_select",
+    "pointer": "browser_pointer",
+    "wait": None,
+}
+CUA_BATCH_POINTER_ACTIONS = {"scroll", "hover"}
+CUA_BATCH_STEP_FIELDS = {
+    "action", "ref", "text", "replace", "mode", "label", "value",
+    "button", "pointer_action", "direction", "amount", "ms",
 }
 CUA_DESKTOP_ACTIONS = {
     "click", "double_click", "right_click", "type_text", "set_value",
@@ -348,7 +378,9 @@ def tool_definitions(schema, *, cua_available=False):
          "description": mcp_first
          + "Read-only desktop or browser observation via cua-driver. "
          "Use target='status' before sign-in to check whether shared Chrome is configured without opening Chrome, "
-         "target='browser' for semantic DOM refs via CDP (preferred for web pages), "
+         "target='browser' for semantic DOM refs via CDP (supports snapshot_format='semantic_v2', scope_ref, query, continuation), "
+         "target='page' for read-only page text or a single CSS DOM query (page_action='get_text'|'query_dom'), "
+         "target='extract' to batch up to 12 read-only CSS DOM queries + page text (+ optional semantic_v2 browser state) in ONE call, "
          "target='window' for accessibility tree + element_token + screenshot, "
          "or target='desktop', 'windows', 'apps'. "
          "Pushes fresh trusted observations to Agent Signet before cua_browser / cua_desktop actions.",
@@ -360,13 +392,46 @@ def tool_definitions(schema, *, cua_available=False):
              "tab_id": {"type": "string"},
              "query": {"type": "string"},
              "include_screenshot": {"type": "boolean", "default": True},
+             "include_snapshot": {"type": "boolean"},
              "max_elements": {"type": "integer"},
              "format": {"type": "string"},
+             "snapshot_format": {"type": "string", "enum": ["dom_refs_v1", "semantic_v2"]},
+             "scope_ref": {"type": "string"},
+             "continuation": {"type": "string"},
+             "max_image_dimension": {"type": "integer"},
+             "screenshot_clip": {"type": "object"},
+             "screenshot_format": {"type": "string", "enum": ["png", "jpeg"]},
+             "screenshot_quality": {"type": "integer"},
+             "session": {"type": "string"},
+             "page_action": {"type": "string", "enum": ["get_text", "query_dom"]},
+             "css_selector": {"type": "string"},
+             "attributes": {"type": "array", "items": {"type": "string"}},
+             "queries": {
+                 "type": "array",
+                 "maxItems": CUA_EXTRACT_MAX_QUERIES,
+                 "items": {
+                     "type": "object",
+                     "properties": {
+                         "name": {"type": "string", "maxLength": 64},
+                         "css_selector": {"type": "string", "maxLength": 240},
+                         "attributes": {"type": "array", "items": {"type": "string"}},
+                         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                     },
+                     "required": ["name", "css_selector"],
+                     "additionalProperties": False,
+                 },
+             },
+             "include_text": {"type": "boolean"},
+             "max_text_chars": {"type": "integer", "minimum": 200, "maximum": 20000},
+             "include_browser_state": {"type": "boolean"},
          }, "additionalProperties": False}},
         {"name": "cua_browser",
          "description": mcp_first
-         + "Typed Chromium CDP browser actions via cua-driver (prepare, navigate, click, type, select, pointer, dialog). "
+         + "Typed Chromium CDP browser actions via cua-driver (prepare, navigate, click, type, select, pointer, dialog, batch). "
          "Always prefer semantic refs from cua_observe(target='browser') over pixel coordinates. "
+         "Use action='batch' with 1-12 declarative steps (click/type/select by semantic ref, scroll/hover pointer, or wait) "
+         "to execute low-risk multi-step sequences (e.g. filling form fields or selecting options) in ONE Signet-reviewed turn "
+         "with an optional post-batch semantic_v2 observation (observe_after=true). "
          "For credentials, 2FA, CAPTCHA, or manual steps, leave Chrome on that page and pass the browser to the user in your reply "
          "(using present_ui_card with kind='browser' when available) rather than waiting.",
          "inputSchema": {"type": "object", "properties": {
@@ -399,6 +464,32 @@ def tool_definitions(schema, *, cua_available=False):
              "direction": {"type": "string"},
              "amount": {"type": "number"},
              "session": {"type": "string"},
+             "steps": {
+                 "type": "array",
+                 "minItems": 1,
+                 "maxItems": CUA_BATCH_MAX_STEPS,
+                 "items": {
+                     "type": "object",
+                     "properties": {
+                         "action": {"type": "string", "enum": sorted(CUA_BATCH_STEP_ACTIONS)},
+                         "ref": {"type": "string"},
+                         "text": {"type": "string"},
+                         "replace": {"type": "boolean"},
+                         "mode": {"type": "string"},
+                         "label": {"type": "string"},
+                         "value": {"type": "string"},
+                         "button": {"type": "string"},
+                         "pointer_action": {"type": "string", "enum": sorted(CUA_BATCH_POINTER_ACTIONS)},
+                         "direction": {"type": "string"},
+                         "amount": {"type": "number"},
+                         "ms": {"type": "number", "minimum": 0, "maximum": 3000},
+                     },
+                     "required": ["action"],
+                     "additionalProperties": False,
+                 },
+             },
+             "delay_ms": {"type": "integer", "minimum": 0, "maximum": 1000},
+             "observe_after": {"type": "boolean", "default": True},
          }, "required": ["action"], "additionalProperties": False}},
         {"name": "cua_desktop",
          "description": mcp_first
@@ -894,6 +985,225 @@ class Chrome:
             raise ScreenError("Chrome is partly outside the Hermes desktop. Open Hermes browser and fit the window.")
         raise ScreenError("Chrome is no longer in front. Capture it again before sending input.")
 
+    def _validate_batch_steps(self, args):
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return "cua_browser batch requires a non-empty steps list."
+        if len(steps) > CUA_BATCH_MAX_STEPS:
+            return f"cua_browser batch allows at most {CUA_BATCH_MAX_STEPS} steps."
+        delay_ms = args.get("delay_ms", 100)
+        if isinstance(delay_ms, bool) or not isinstance(delay_ms, (int, float)) or delay_ms < 0 or delay_ms > 1000:
+            return "cua_browser batch delay_ms must be between 0 and 1000."
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                return f"Batch step {idx} must be an object."
+            if not step.keys() <= CUA_BATCH_STEP_FIELDS:
+                return f"Batch step {idx} contains disallowed fields."
+            s_action = step.get("action")
+            if not isinstance(s_action, str) or s_action not in CUA_BATCH_STEP_ACTIONS:
+                return f"Batch step {idx} has unsupported action: {s_action}."
+            if s_action == "wait":
+                ms = step.get("ms", 0)
+                if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms < 0 or ms > 3000:
+                    return f"Batch step {idx} wait ms must be between 0 and 3000."
+            elif s_action == "pointer":
+                p_action = str(step.get("pointer_action") or "").strip().lower()
+                if p_action not in CUA_BATCH_POINTER_ACTIONS:
+                    return f"Batch step {idx} pointer_action must be one of {sorted(CUA_BATCH_POINTER_ACTIONS)}."
+            else:
+                ref = step.get("ref")
+                if not isinstance(ref, str) or not ref.strip():
+                    return f"Batch step {idx} ({s_action}) requires a semantic DOM ref."
+        return None
+
+    def _perform_cua_extract(self, args, epoch, target, env, *, turn=None):
+        _, window_id, pid = target
+        queries = args.get("queries")
+        if queries is not None:
+            if not isinstance(queries, list) or len(queries) > CUA_EXTRACT_MAX_QUERIES:
+                return {"error": f"cua_observe extract queries must be a list of at most {CUA_EXTRACT_MAX_QUERIES} items."}
+            for idx, q in enumerate(queries):
+                if (
+                    not isinstance(q, dict)
+                    or not isinstance(q.get("name"), str)
+                    or not q["name"].strip()
+                    or not isinstance(q.get("css_selector"), str)
+                    or not q["css_selector"].strip()
+                ):
+                    return {"error": f"Invalid extract query at index {idx}: name and css_selector are required."}
+        include_text = args.get("include_text")
+        if include_text is None:
+            include_text = not bool(queries)
+        max_text_chars = args.get("max_text_chars", 4000)
+        if isinstance(max_text_chars, bool) or not isinstance(max_text_chars, int):
+            max_text_chars = 4000
+        max_text_chars = max(200, min(20000, max_text_chars))
+        include_browser_state = bool(args.get("include_browser_state") is True)
+        session = args.get("session")
+
+        out = {"mode": "extract", "window_id": window_id, "pid": pid}
+        if args.get("target_id"):
+            out["target_id"] = args["target_id"]
+        if args.get("tab_id"):
+            out["tab_id"] = args["tab_id"]
+
+        if include_text:
+            if self.epoch() != epoch:
+                raise ScreenError("Chrome control changed. Observe again after handback.")
+            p_args = {"action": "get_text", "pid": pid, "window_id": window_id}
+            if session:
+                p_args["session"] = session
+            res = self.cua_driver.call_tool("page", p_args, env=env)
+            if isinstance(res, dict) and "error" in res:
+                out["text_error"] = res["error"]
+            else:
+                raw_txt = res.get("text", "") if isinstance(res, dict) else str(res)
+                if len(raw_txt) > max_text_chars:
+                    out["text"] = raw_txt[:max_text_chars]
+                    out["text_truncated"] = True
+                else:
+                    out["text"] = raw_txt
+                    out["text_truncated"] = False
+
+        if queries:
+            extracted = {}
+            for q in queries:
+                if self.epoch() != epoch:
+                    raise ScreenError("Chrome control changed. Observe again after handback.")
+                q_args = {
+                    "action": "query_dom",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "css_selector": q["css_selector"].strip(),
+                }
+                if isinstance(q.get("attributes"), list):
+                    q_args["attributes"] = [str(a) for a in q["attributes"] if str(a).strip()]
+                if session:
+                    q_args["session"] = session
+                res = self.cua_driver.call_tool("page", q_args, env=env)
+                limit = q.get("limit")
+                if isinstance(res, dict) and isinstance(res.get("text"), str) and isinstance(limit, int) and limit > 0:
+                    lines = res["text"].splitlines()
+                    if len(lines) > limit:
+                        res = {**res, "text": "\n".join(lines[:limit]), "truncated_to": limit, "total_lines": len(lines)}
+                extracted[q["name"].strip()] = res
+            out["extracted"] = extracted
+
+        if include_browser_state:
+            if self.epoch() != epoch:
+                raise ScreenError("Chrome control changed. Observe again after handback.")
+            b_args = {}
+            if args.get("target_id") and args.get("tab_id"):
+                b_args["target_id"] = args["target_id"]
+                b_args["tab_id"] = args["tab_id"]
+                b_args["snapshot_format"] = args.get("snapshot_format") or "semantic_v2"
+                for k in ("scope_ref", "query", "continuation", "include_screenshot"):
+                    if k in args:
+                        b_args[k] = args[k]
+            else:
+                b_args["pid"] = pid
+                b_args["window_id"] = window_id
+            if session:
+                b_args["session"] = session
+            bs = self.cua_driver.call_tool("get_browser_state", b_args, env=env)
+            out["browser_state"] = bs
+
+        if self.epoch() != epoch:
+            raise ScreenError("Chrome control changed. Observe again after handback.")
+        self.captured = (epoch, target, turn)
+        if self.signet_client is not None:
+            surface = (
+                f"tab:{args['target_id']}:{args['tab_id']}"
+                if args.get("target_id") and args.get("tab_id")
+                else f"win:{window_id}"
+            )
+            self.captured_sha256 = self.signet_client.observe_capture(out, page_id=surface)
+        return out
+
+    def _perform_cua_browser_batch(self, args, epoch, target, env, *, turn=None):
+        _, window_id, pid = target
+        steps = args["steps"]
+        delay_ms = float(args.get("delay_ms", 100))
+        observe_after = bool(args.get("observe_after", True))
+        shared_ctx = {}
+        for k in ("target_id", "tab_id", "session", "delivery_mode"):
+            if k in args and args[k] is not None:
+                shared_ctx[k] = args[k]
+
+        results = []
+        completed = 0
+        for idx, step in enumerate(steps):
+            if self.epoch() != epoch:
+                return {
+                    "ok": False,
+                    "completed_steps": completed,
+                    "failed_step": idx,
+                    "may_have_mutated": completed > 0,
+                    "error": "Chrome control changed during batch execution. Observe again after handback.",
+                    "results": results,
+                }
+            s_action = step["action"]
+            if s_action == "wait":
+                ms = float(step.get("ms", 0))
+                if ms > 0:
+                    time.sleep(ms / 1000.0)
+                results.append({"step": idx, "action": "wait", "ms": ms, "ok": True})
+                completed += 1
+                continue
+
+            driver_tool = CUA_BATCH_STEP_ACTIONS[s_action]
+            step_args = {**shared_ctx, **{k: v for k, v in step.items() if k != "action"}}
+            if s_action == "pointer" and "pointer_action" in step_args:
+                step_args["action"] = step_args.pop("pointer_action")
+            elif s_action == "click" and "delivery_mode" not in step_args and sys.platform.startswith("linux"):
+                step_args["delivery_mode"] = "foreground"
+
+            res = self.cua_driver.call_tool(driver_tool, step_args, env=env)
+            if isinstance(res, dict) and "error" in res:
+                results.append({"step": idx, "action": s_action, "ok": False, "error": res["error"]})
+                return {
+                    "ok": False,
+                    "completed_steps": completed,
+                    "failed_step": idx,
+                    "may_have_mutated": completed > 0,
+                    "error": f"Batch stopped at step {idx} ({s_action}): {res['error']}",
+                    "results": results,
+                }
+            results.append({"step": idx, "action": s_action, "ok": True, "result": res if isinstance(res, dict) else "ok"})
+            completed += 1
+            if delay_ms > 0 and idx + 1 < len(steps):
+                time.sleep(delay_ms / 1000.0)
+
+        out = {
+            "ok": True,
+            "completed_steps": completed,
+            "results": results,
+        }
+        if observe_after and self.epoch() == epoch:
+            if args.get("target_id") and args.get("tab_id"):
+                obs_args = {
+                    "target_id": args["target_id"],
+                    "tab_id": args["tab_id"],
+                    "snapshot_format": "semantic_v2",
+                }
+                if args.get("session"):
+                    obs_args["session"] = args["session"]
+                obs = self.cua_driver.call_tool("get_browser_state", obs_args, env=env)
+                surface = f"tab:{args['target_id']}:{args['tab_id']}"
+            else:
+                obs = self.cua_driver.call_tool(
+                    "get_window_state",
+                    {"pid": pid, "window_id": window_id, "include_screenshot": False},
+                    env=env,
+                )
+                surface = f"win:{window_id}"
+            if self.epoch() == epoch and (isinstance(obs, ToolContent) or (isinstance(obs, dict) and "error" not in obs)):
+                self.captured = (epoch, target, turn)
+                if self.signet_client is not None:
+                    self.captured_sha256 = self.signet_client.observe_capture(obs, page_id=surface)
+                out["observation"] = obs if isinstance(obs, dict) else "captured"
+        return out
+
     def _perform_cua(self, name, args, epoch, *, turn=None):
         if self.cua_driver is None:
             return {"error": "cua-driver is not installed on this host. Run hermes computer-use install or use computer_use/chrome_input."}
@@ -906,7 +1216,7 @@ class Chrome:
             if obs_target not in CUA_OBSERVE_TARGETS:
                 return {"error": f"Unsupported cua_observe target: {obs_target}"}
             driver_tool = CUA_OBSERVE_TARGETS[obs_target]
-            need_chrome = obs_target in ("window", "browser") and not args.get("target_id") and not args.get("window_id")
+            need_chrome = obs_target in ("window", "browser", "page", "extract") and not args.get("target_id") and not args.get("window_id")
             if obs_target in ("windows", "apps", "desktop"):
                 try:
                     target = self.window(epoch, open_or_activate=False, fit_capture=False)
@@ -919,16 +1229,33 @@ class Chrome:
                 target = self.window(epoch, open_or_activate=need_chrome, fit_capture=(obs_target == "window" and not args.get("window_id")))
             _, window_id, pid = target
             env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
-            cua_args = {k: v for k, v in args.items() if k != "target"}
-            if obs_target in ("windows", "apps", "desktop"):
-                cua_args.pop("include_screenshot", None)
-            elif obs_target == "browser" and not (cua_args.get("target_id") and cua_args.get("tab_id")):
-                cua_args.pop("include_screenshot", None)
-            if obs_target in ("window", "browser") and not cua_args.get("target_id"):
-                cua_args.setdefault("pid", pid)
-                cua_args.setdefault("window_id", window_id)
-            if obs_target == "window":
-                cua_args.setdefault("include_screenshot", True)
+            if obs_target == "extract":
+                return self._perform_cua_extract(args, epoch, target, env, turn=turn)
+            if obs_target == "page":
+                page_action = str(args.get("page_action") or ("query_dom" if args.get("css_selector") else "get_text")).strip().lower()
+                if page_action not in ("get_text", "query_dom"):
+                    return {"error": f"Unsupported page_action: {page_action}"}
+                cua_args = {"action": page_action, "pid": args.get("pid") or pid, "window_id": args.get("window_id") or window_id}
+                if args.get("css_selector"):
+                    cua_args["css_selector"] = args["css_selector"]
+                if isinstance(args.get("attributes"), list):
+                    cua_args["attributes"] = args["attributes"]
+                if args.get("session"):
+                    cua_args["session"] = args["session"]
+            else:
+                cua_args = {
+                    k: v for k, v in args.items()
+                    if k not in ("target", "page_action", "css_selector", "attributes", "queries", "include_text", "max_text_chars", "include_browser_state")
+                }
+                if obs_target in ("windows", "apps", "desktop"):
+                    cua_args.pop("include_screenshot", None)
+                elif obs_target == "browser" and not (cua_args.get("target_id") and cua_args.get("tab_id")):
+                    cua_args.pop("include_screenshot", None)
+                if obs_target in ("window", "browser") and not cua_args.get("target_id"):
+                    cua_args.setdefault("pid", pid)
+                    cua_args.setdefault("window_id", window_id)
+                if obs_target == "window":
+                    cua_args.setdefault("include_screenshot", True)
             result = self.cua_driver.call_tool(driver_tool, cua_args, env=env)
             if self.epoch() != epoch:
                 raise ScreenError("Chrome control changed. Observe again after handback.")
@@ -947,6 +1274,10 @@ class Chrome:
         if name == "cua_browser":
             if not isinstance(action, str) or action not in CUA_BROWSER_ACTIONS or not args.keys() <= CUA_BROWSER_FIELDS:
                 return {"error": "Invalid cua_browser action or fields."}
+            if action == "batch":
+                batch_err = self._validate_batch_steps(args)
+                if batch_err:
+                    return {"error": batch_err}
             driver_tool = CUA_BROWSER_ACTIONS[action]
         else:
             if not isinstance(action, str) or action not in CUA_DESKTOP_ACTIONS or not args.keys() <= CUA_DESKTOP_FIELDS:
@@ -968,7 +1299,9 @@ class Chrome:
 
         _, window_id, pid = target
         env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
-        cua_args = {k: v for k, v in args.items() if k != "action"}
+        if name == "cua_browser" and action == "batch":
+            return self._perform_cua_browser_batch(args, epoch, target, env, turn=turn)
+        cua_args = {k: v for k, v in args.items() if k not in ("action", "steps", "delay_ms", "observe_after")}
         if name == "cua_browser":
             if action == "prepare":
                 cua_args.setdefault("pid", pid)
@@ -1119,7 +1452,7 @@ class Chrome:
         if act_tool == "cua_browser":
             if self.cua_driver is None:
                 return {"error": "cua-driver is not installed on this host."}
-            if not isinstance(action, str) or action not in CUA_BROWSER_ACTIONS or not act_args.keys() <= CUA_BROWSER_FIELDS:
+            if not isinstance(action, str) or action == "batch" or action not in CUA_BROWSER_ACTIONS or not act_args.keys() <= CUA_BROWSER_FIELDS:
                 return {"error": "Invalid cua_browser checkout_action."}
         elif act_tool == "cua_desktop":
             if self.cua_driver is None:

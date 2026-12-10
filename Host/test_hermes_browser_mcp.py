@@ -599,3 +599,176 @@ class ChromeComputerUseTests(unittest.TestCase):
         res = chrome.call("cua_observe", {"target": "windows"}, None)
         self.assertEqual(res["windows"][0]["title"], "Open Files")
         cua.call_tool.assert_called_once_with("list_windows", {}, env={"DISPLAY": ":22"})
+
+    def test_cua_observe_extract_and_page_and_semantic_v2(self):
+        cua = Mock()
+        cua.call_tool.side_effect = [
+            {"text": "Molten Necklace\n£125.00\nIn Stock"},
+            {"text": "- [1] price £125.00\n- [2] price £145.00\n- [3] price £95.00"},
+            {"target_id": "t1", "tab_id": "tab1", "url": "https://www.missoma.com/p/1", "action_refs": [{"ref": "r1", "role": "button", "name": "Add"}]},
+            {"text": "- [10] link Home"},
+            {"target_id": "t1", "tab_id": "tab1", "snapshot_format": "semantic_v2", "action_refs": []},
+        ]
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-extract-1"
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20"}
+
+        res = chrome.call(
+            "cua_observe",
+            {
+                "target": "extract",
+                "target_id": "t1",
+                "tab_id": "tab1",
+                "include_text": True,
+                "max_text_chars": 200,
+                "queries": [{"name": "prices", "css_selector": ".price", "attributes": ["data-price"], "limit": 2}],
+                "include_browser_state": True,
+            },
+            None,
+        )
+        self.assertEqual(res["mode"], "extract")
+        self.assertIn("£125.00", res["text"])
+        self.assertEqual(res["extracted"]["prices"]["truncated_to"], 2)
+        self.assertEqual(res["extracted"]["prices"]["total_lines"], 3)
+        self.assertEqual(res["browser_state"]["url"], "https://www.missoma.com/p/1")
+        signet.observe_capture.assert_called_once()
+        self.assertEqual(signet.observe_capture.call_args.kwargs["page_id"], "tab:t1:tab1")
+
+        # target='page' with css_selector defaults page_action to query_dom
+        p_res = chrome.call("cua_observe", {"target": "page", "css_selector": "a", "attributes": ["href"]}, None)
+        self.assertIn("Home", p_res["text"])
+        self.assertEqual(
+            cua.call_tool.call_args_list[3].args,
+            ("page", {"action": "query_dom", "pid": 123, "window_id": 33, "css_selector": "a", "attributes": ["href"]}),
+        )
+
+        # target='browser' passes through semantic_v2 / scope_ref / continuation
+        chrome.call(
+            "cua_observe",
+            {"target": "browser", "target_id": "t1", "tab_id": "tab1", "snapshot_format": "semantic_v2", "scope_ref": "c1"},
+            None,
+        )
+        self.assertEqual(
+            cua.call_tool.call_args_list[4].args,
+            ("get_browser_state", {"target_id": "t1", "tab_id": "tab1", "snapshot_format": "semantic_v2", "scope_ref": "c1"}),
+        )
+
+    def test_cua_browser_batch_executes_signet_approved_steps_and_refreshes_observation(self):
+        cua = Mock()
+        cua.call_tool.side_effect = [
+            {"target_id": "t1", "tab_id": "tab1", "action_refs": [{"ref": "r1"}, {"ref": "r2"}, {"ref": "r3"}]},
+            {"typed": True},
+            {"selected": True},
+            {"scrolled": True},
+            {"clicked": True},
+            {"target_id": "t1", "tab_id": "tab1", "url": "https://shop.example/bag", "action_refs": [{"ref": "r9"}]},
+        ]
+        signet = Mock()
+        signet.observe_capture.side_effect = ["sha-before", "sha-after"]
+        signet.verify_lease.return_value = True
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20"}
+
+        chrome.call("cua_observe", {"target": "browser", "target_id": "t1", "tab_id": "tab1", "snapshot_format": "semantic_v2"}, None)
+        batch_args = {
+            "action": "batch",
+            "target_id": "t1",
+            "tab_id": "tab1",
+            "delay_ms": 0,
+            "observe_after": True,
+            "steps": [
+                {"action": "type", "ref": "r1", "text": "Skye", "replace": True},
+                {"action": "select", "ref": "r2", "label": "Medium"},
+                {"action": "pointer", "pointer_action": "scroll", "direction": "down", "amount": 200},
+                {"action": "wait", "ms": 0},
+                {"action": "click", "ref": "r3"},
+            ],
+        }
+        with patch("hermes_browser_mcp.sys.platform", "linux"):
+            res = chrome.call("cua_browser", batch_args, None)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["completed_steps"], 5)
+        self.assertEqual(res["observation"]["url"], "https://shop.example/bag")
+        signet.verify_lease.assert_called_once_with("cua_browser", batch_args, "sha-before")
+        self.assertEqual(chrome.captured_sha256, "sha-after")
+        self.assertEqual(cua.call_tool.call_args_list[1].args[0], "browser_type")
+        self.assertEqual(cua.call_tool.call_args_list[2].args[0], "browser_select")
+        self.assertEqual(cua.call_tool.call_args_list[3].args, ("browser_pointer", {"target_id": "t1", "tab_id": "tab1", "action": "scroll", "direction": "down", "amount": 200}))
+        self.assertEqual(cua.call_tool.call_args_list[4].args, ("browser_click", {"target_id": "t1", "tab_id": "tab1", "ref": "r3", "delivery_mode": "foreground"}))
+        self.assertEqual(cua.call_tool.call_args_list[5].args, ("get_browser_state", {"target_id": "t1", "tab_id": "tab1", "snapshot_format": "semantic_v2"}))
+
+    def test_cua_browser_batch_stops_on_error_and_rejects_invalid_or_purchase_batches(self):
+        cua = Mock()
+        cua.call_tool.side_effect = [
+            {"target_id": "t1", "tab_id": "tab1", "action_refs": [{"ref": "r1"}, {"ref": "r2"}]},
+            {"typed": True},
+            {"error": "element detached"},
+        ]
+        signet = Mock()
+        signet.observe_capture.return_value = "sha-1"
+        signet.verify_lease.return_value = True
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20"}
+
+        # Validation rejects raw coords and disallowed actions before touching driver
+        for bad in (
+            {"action": "batch", "steps": [{"action": "navigate", "url": "https://x.com"}]},
+            {"action": "batch", "steps": [{"action": "click"}]},
+            {"action": "batch", "steps": [{"action": "pointer", "pointer_action": "drag"}]},
+            {"action": "batch", "steps": []},
+        ):
+            self.assertIn("error", chrome.call("cua_browser", bad, None))
+        cua.call_tool.assert_not_called()
+
+        # request_purchase_approval rejects action='batch'
+        chrome.call("cua_observe", {"target": "browser", "target_id": "t1", "tab_id": "tab1"}, None)
+        pa_err = chrome.call(
+            "request_purchase_approval",
+            {
+                "merchant": "Shop",
+                "items": [{"title": "Ring", "quantity": 1}],
+                "total_minor": 1000,
+                "currency": "GBP",
+                "total_display": "£10.00",
+                "checkout_action": {"tool": "cua_browser", "args": {"action": "batch", "steps": [{"action": "click", "ref": "r1"}]}},
+            },
+            None,
+        )
+        self.assertIn("Invalid cua_browser checkout_action", pa_err["error"])
+
+        # Mid-batch error halts immediately and sets may_have_mutated=True
+        chrome.captured = (1, (":20", 33, 123), None)
+        chrome.captured_sha256 = "sha-1"
+        res = chrome.call(
+            "cua_browser",
+            {
+                "action": "batch",
+                "target_id": "t1",
+                "tab_id": "tab1",
+                "delay_ms": 0,
+                "steps": [
+                    {"action": "type", "ref": "r1", "text": "Skye"},
+                    {"action": "click", "ref": "r2"},
+                ],
+            },
+            None,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["completed_steps"], 1)
+        self.assertEqual(res["failed_step"], 1)
+        self.assertTrue(res["may_have_mutated"])
+        self.assertIn("element detached", res["error"])
