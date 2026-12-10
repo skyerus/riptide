@@ -7,6 +7,7 @@ actor HermesSSHTalk: HermesTalkCalling {
     private var polling = false
     private var closed = false
     private var chatReplyPlayback = false
+    private var awaitingHostReady = false
     private var events = HermesTalkEvents()
 
     init(connect: @escaping @Sendable () -> (any JSONMessageTransport)?) {
@@ -20,14 +21,20 @@ actor HermesSSHTalk: HermesTalkCalling {
         guard let transport = connect() else { throw NativeVoiceError.authentication }
         self.transport = transport
         do {
-            var params: [String: JSON] = ["operation": "start", "sessionID": .string(sessionID), "sdp": .string(offer)]
-            if let voice, try await Self.catalog(over: transport).voices.contains(voice) {
+            var params: [String: JSON] = [
+                "operation": "start",
+                "sessionID": .string(sessionID),
+                "sdp": .string(offer),
+                "earlyAnswer": .boolean(true),
+            ]
+            if let voice, !voice.isEmpty {
                 params["voice"] = .string(voice)
             }
             let reply = try await Self.exchange(.object(params), over: transport, timeout: .seconds(44))
             guard !closed else { throw NativeVoiceError.expired }
             let answer = try NativeVoiceHTTP.checkedSDP(reply["sdp"]?.string)
             chatReplyPlayback = reply["playback"] == "chatReplies"
+            awaitingHostReady = reply["awaitingReady"] == .boolean(true)
             started = true
             return answer
         } catch {
@@ -60,6 +67,7 @@ actor HermesSSHTalk: HermesTalkCalling {
     }
 
     func playsOnlyChatReplies() async -> Bool { chatReplyPlayback }
+    func awaitsHostReady() async -> Bool { awaitingHostReady }
 
     func poll() async throws -> HermesTalkVoice.Activity? {
         guard !closed, started, !polling, let transport else { throw NativeVoiceError.expired }

@@ -42,6 +42,7 @@ final class CodexVoiceMedia: NSObject {
 
     private var peer: RTCPeerConnection?
     private var disconnectDeadline: Task<Void, Never>?
+    private var gatheringContinuation: CheckedContinuation<Void, Never>?
     private var microphone: RTCAudioTrack?
     private var playbackAllowed: Bool?
     private var channel: RTCDataChannel?
@@ -151,12 +152,41 @@ final class CodexVoiceMedia: NSObject {
         }
         let offer = try await peer.offer(for: constraints)
         try await peer.setLocalDescription(offer)
-        for _ in 0..<50 {
-            try Task.checkCancellation()
-            if peer.iceGatheringState == .complete, let sdp = peer.localDescription?.sdp { return sdp }
-            try await Task.sleep(for: .milliseconds(100))
+        if peer.iceGatheringState != .complete {
+            let timeout = Task { @MainActor [weak self] in
+                // Return promptly once local host candidates are gathered instead of waiting up to 5s on slow interfaces.
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+                if self?.peer?.localDescription?.sdp.contains("a=candidate:") != true {
+                    try? await Task.sleep(for: .seconds(4))
+                }
+                guard !Task.isCancelled else { return }
+                self?.resumeGathering()
+            }
+            defer { timeout.cancel() }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    guard self.peer === peer, peer.iceGatheringState != .complete else {
+                        continuation.resume()
+                        return
+                    }
+                    self.gatheringContinuation = continuation
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.resumeGathering() }
+            }
+        }
+        try Task.checkCancellation()
+        if let sdp = peer.localDescription?.sdp,
+           peer.iceGatheringState == .complete || sdp.contains("a=candidate:") {
+            return sdp
         }
         throw VoiceMediaError.network
+    }
+
+    private func resumeGathering() {
+        gatheringContinuation?.resume()
+        gatheringContinuation = nil
     }
 
     func accept(_ answer: String) async throws {
@@ -187,6 +217,7 @@ final class CodexVoiceMedia: NSObject {
     func close() {
         disconnectDeadline?.cancel()
         disconnectDeadline = nil
+        resumeGathering()
         setMuted(true)
         channel?.close()
         peer?.close()
@@ -253,7 +284,10 @@ extension CodexVoiceMedia: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {}
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
+        guard newState == .complete else { return }
+        Task { @MainActor [weak self] in self?.resumeGathering() }
+    }
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}

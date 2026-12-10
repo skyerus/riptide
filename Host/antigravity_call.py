@@ -6,10 +6,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import pty
 import pwd
 import re
 import shlex
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -33,6 +35,18 @@ VOICES = ("Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari"
 MAX_TEXT = 4000
 START_VOICE = b"\x1b[17~"  # F6 in the xterm-256color terminal used by the CLI.
 DA1_RESPONSE = b"\x1b[?62;c"  # Instant DA1 reply avoids the CLI's 1s terminal probe timeout.
+NICE = "/usr/bin/nice"
+PTY_QUERY_REPLIES = (
+    (b"\x1b[c", DA1_RESPONSE),
+    (b"\x1b[0c", DA1_RESPONSE),
+    (b"\x1b]11;?", b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
+    (b"\x1b]10;?", b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\"),
+    (b"\x1b[6n", b"\x1b[1;1R"),
+    (b"\x1b[?u", b"\x1b[?0u"),
+    (b"\x1b[>q", b"\x1bP>|xterm(370)\x1b\\"),
+    (b"\x1b[?2026$p", b"\x1b[?2026;2$y"),
+    (b"\x1b[?2027$p", b"\x1b[?2027;2$y"),
+)
 TOOL_SPEC = {
     "name": TOOL,
     "description": "Submit the caller's actual words to the existing Hermes chat and wait for its reply. "
@@ -146,6 +160,54 @@ trigger: always_on
 ''')
 
 
+def check_no_plugins(account_home, directory):
+    """Fast filesystem check that no third-party Antigravity CLI plugins are installed."""
+    for base in (Path(account_home) / ".gemini" / "antigravity-cli" / "plugins",
+                 Path(directory) / ".agents" / "plugins"):
+        try:
+            for entry in base.iterdir():
+                if not entry.name.startswith("."):
+                    raise TalkError("disabled")
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise TalkError("disabled") from error
+
+
+async def ensure_onboarding_fast(account_home, directory):
+    """Avoid spawning a helper subprocess when onboarding.json is already complete."""
+    path = Path(account_home) / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("onboardingComplete") is True and data.get("consumerOnboardingComplete") is True:
+            return
+    except (OSError, ValueError):
+        pass
+    await ensure_onboarding(directory)
+
+
+def read_session_messages_fast(profile, session_id):
+    """Read active visible user/assistant turns directly from state.db to skip 1-2s JSON-RPC serialization."""
+    db_path = Path(profile) / "state.db"
+    if not db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            rows = conn.execute(
+                "SELECT id, role, content FROM messages "
+                "WHERE session_id = ? AND COALESCE(active, 1) = 1 AND COALESCE(compacted, 0) = 0 "
+                "AND role IN ('user', 'assistant') AND content IS NOT NULL AND content != '' "
+                "ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [{"row_id": row[0], "role": row[1], "content": row[2]} for row in rows]
+    except (OSError, sqlite3.Error):
+        return None
+
+
 class GoogleCall(Call):
     def __init__(self, profile, workspace, gateway, *, media_factory=CallMedia, acp_home=None):
         super().__init__(profile, workspace, None, gateway, None)
@@ -153,6 +215,10 @@ class GoogleCall(Call):
         self.acp_home = Path(acp_home) if acp_home is not None else Path.home()
         self.call_id = uuid.uuid4().hex
         self.account = None
+        self._event_signal = asyncio.Event()
+        self._startup_done = asyncio.Event()
+        self._startup_done.set()
+        self._boot_task = None
 
     def subscription(self):
         if not available():
@@ -209,13 +275,29 @@ class GoogleCall(Call):
             extra["voice"] = {"voice": voice}
         return json.dumps(terminal.cli_settings(**extra))
 
+    def emit(self, kind, **fields):
+        super().emit(kind, **fields)
+        self._event_signal.set()
+
+    async def poll_events(self, after):
+        if not self._startup_done.is_set() and after == self.event_cursor:
+            self._event_signal.clear()
+            if not self._startup_done.is_set() and after == self.event_cursor:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._event_signal.wait(), 2.0)
+        return self.events(after)
+
     @staticmethod
-    def build_cli_command(settings, *, conversation_id=None, agent=AGENT):
+    def build_cli_argv(settings, *, conversation_id=None, agent=AGENT):
         argv = [AGY, "--sandbox", "--agent", agent]
         if conversation_id:
             argv.extend(["--conversation", conversation_id])
         argv.extend(["--settings", settings])
-        return shlex.join(argv)
+        return argv
+
+    @staticmethod
+    def build_cli_command(settings, *, conversation_id=None, agent=AGENT):
+        return shlex.join(GoogleCall.build_cli_argv(settings, conversation_id=conversation_id, agent=agent))
 
     @staticmethod
     async def cli_output(directory, *args):
@@ -251,29 +333,137 @@ class GoogleCall(Call):
                 raise TalkError("googleSignIn") from error
             raise TalkError("unavailable") from error
 
-    async def start(self, held, offer, voice=None):
+    async def _spawn_cli_pty(self, directory, settings, *, conversation_id=None, agent=AGENT, call_home=None):
+        """Launch agy directly in a native PTY with instant terminal-probe replies (no script/draft delay)."""
+        master, slave = pty.openpty()
+        os.set_blocking(master, False)
+        env = dict(self.session.environment or {})
+        env["SHELL"] = "/bin/sh"
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        if call_home is not None:
+            env["HOME"] = str(call_home)
+        argv = self.build_cli_argv(settings, conversation_id=conversation_id, agent=agent)
+        prefix = (NICE, "-n", "10") if os.access(NICE, os.X_OK) else ()
+        try:
+            cli = await asyncio.create_subprocess_exec(
+                *RUNUSER, *prefix, *argv, cwd=directory, env=env, start_new_session=True,
+                stdin=slave, stdout=slave, stderr=slave,
+            )
+        except BaseException:
+            os.close(slave)
+            os.close(master)
+            raise
+        os.close(slave)
+
+        loop = asyncio.get_running_loop()
+        closed = False
+
+        def send_keys(data):
+            if closed or cli.returncode is not None:
+                return
+            with suppress(OSError):
+                os.write(master, data)
+
+        async def async_send_keys(data):
+            send_keys(data)
+
+        def on_pty_read():
+            if closed:
+                return
+            try:
+                chunk = os.read(master, 8192)
+            except BlockingIOError:
+                return
+            except OSError:
+                loop.remove_reader(master)
+                return
+            if not chunk:
+                loop.remove_reader(master)
+                return
+            for query, reply in PTY_QUERY_REPLIES:
+                if query in chunk:
+                    send_keys(reply)
+
+        loop.add_reader(master, on_pty_read)
+
+        async def cleanup_cli():
+            nonlocal closed
+            closed = True
+            with suppress(Exception):
+                loop.remove_reader(master)
+            with suppress(OSError):
+                os.close(master)
+            await stop_process(cli)
+
+        self.stack.push_async_callback(cleanup_cli)
+        return cli, async_send_keys
+
+    async def _await_voice_ready(self, cli, send_keys, directory, *, t0, t_spawn, resumed, initial_prompt=None):
+        try:
+            await asyncio.sleep(0.04)
+            await send_keys(DA1_RESPONSE)
+            await send_keys(START_VOICE)
+            await self.session.wait_for_voice_input(
+                cli, retry=lambda: send_keys(START_VOICE), retry_interval=0.12,
+            )
+            t_voice = asyncio.get_running_loop().time()
+            append_media_diag(
+                "call_ready",
+                call=self.call_id[:8],
+                resumed=resumed,
+                spawn_ms=round((t_spawn - t0) * 1000),
+                voice_ms=round((t_voice - t_spawn) * 1000),
+                total_ms=round((t_voice - t0) * 1000),
+            )
+            if initial_prompt is not None:
+                await send_keys(initial_prompt)
+            return True
+        except Exception:
+            if cli.returncode is not None:
+                with suppress(Exception):
+                    await self.confirm_google_sign_in(directory)
+            raise
+
+    async def start(self, held, offer, voice=None, *, early_answer=False):
         if (self.client is not None or self.session is not None or not identifier(held) or not sdp(offer)
                 or (voice is not None and voice not in self.voices())):
             raise TalkError("invalidRequest")
+        t0 = asyncio.get_running_loop().time()
         self.subscription()
-        target = await asyncio.to_thread(self.gateway.target, self.profile, self.workspace, held)
-        if target is None:
-            raise TalkError("wrongChat")
-        self.client = await self.gateway_client()
-        snapshot = await self.client.rpc("session.resume", session_id=target)
-        if snapshot.get("session_id") != target or snapshot.get("running") or snapshot.get("pending") or snapshot.get("prompts"):
-            raise TalkError("wrongChat")
-        self.target = target
-        await self.check_runtime()
-        binding = await self.read_antigravity_session()
-        self.drain = asyncio.create_task(self.drain_gateway())
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="riptide-agy-call-"))).resolve()
         os.chown(directory, -1, self.account.pw_gid)
         directory.chmod(0o750)
+        check_no_plugins(self.account.pw_dir, directory)
+        self.session = self._make_media(directory)
+        prepare_audio = getattr(self.session, "prepare_audio", None)
+        negotiate = getattr(self.session, "negotiate", None)
+
+        # Overlap gateway target resolution, gateway connection, audio setup, and onboarding check.
+        setup_tasks = [
+            asyncio.to_thread(self.gateway.target, self.profile, self.workspace, held),
+            self.gateway_client(),
+            ensure_onboarding_fast(self.account.pw_dir, directory),
+        ]
+        if callable(prepare_audio) and callable(negotiate):
+            setup_tasks.append(prepare_audio())
+        target, client, *_ = await asyncio.gather(*setup_tasks)
+        self.client = client
+        if target is None:
+            raise TalkError("wrongChat")
+        fast_messages = await asyncio.to_thread(read_session_messages_fast, self.profile, target)
+        if fast_messages is not None:
+            snapshot = await self.client.rpc("session.resume", session_id=target, omit_messages=True)
+            messages = fast_messages
+        else:
+            snapshot = await self.client.rpc("session.resume", session_id=target)
+            messages = snapshot.get("messages")
+        if snapshot.get("session_id") != target or snapshot.get("running") or snapshot.get("pending") or snapshot.get("prompts"):
+            raise TalkError("wrongChat")
+        self.target = target
+        _, binding = await asyncio.gather(self.check_runtime(), self.read_antigravity_session())
+        self.drain = asyncio.create_task(self.drain_gateway())
         relay = directory / "hermes.sock"
-        t0 = asyncio.get_running_loop().time()
-        await ensure_onboarding(directory)
-        plan = plan_handoff(binding, self.workspace, snapshot.get("messages"))
+        plan = plan_handoff(binding, self.workspace, messages)
         call_home = None
         if plan.conversation_id:
             call_home = await asyncio.to_thread(
@@ -286,62 +476,37 @@ class GoogleCall(Call):
                     extra_context=plan.extra_context)
         terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
         settings = self.build_cli_settings(terminal, voice=voice)
-        self.session = self._make_media(directory)
-        prepare_audio = getattr(self.session, "prepare_audio", None)
-        negotiate = getattr(self.session, "negotiate", None)
-        preflight_tasks = [
-            self.confirm_google_sign_in(directory),
-            self.cli_output(directory, "--settings", settings, "plugin", "list", "--json"),
-            self.cli_output(directory, "--settings", settings, "agents"),
-        ]
-        if callable(prepare_audio) and callable(negotiate):
-            preflight_tasks.append(prepare_audio())
-        _, plugins_raw, catalog_raw, *_ = await asyncio.gather(*preflight_tasks)
-        t_preflight = asyncio.get_running_loop().time()
-        # A second MCP server could present actions outside the bound Hermes chat.
-        if json.loads(plugins_raw) != []:
-            raise TalkError("disabled")
-        # Discovery and the interactive call must see the same trusted scratch workspace.
-        catalog = catalog_raw.decode("utf-8", "replace")
-        if not re.search(rf"(?<![\w-]){re.escape(AGENT)}(?![\w-])", catalog):
-            # Interactive --agent can fall back to the default agent when discovery fails.
-            raise TalkError("googleCallConfiguration")
         server = await asyncio.start_unix_server(self.receive, relay, limit=32 * 1024)
         await self.stack.enter_async_context(server)
         os.chown(relay, -1, self.account.pw_gid)
         relay.chmod(0o660)
-        answer = None
-        if not (callable(prepare_audio) and callable(negotiate)):
-            answer = await self.session.start(offer)
 
-        await self.stack.enter_async_context(await terminal.start())
-        command = self.build_cli_command(settings, conversation_id=plan.conversation_id if call_home else None)
-        env_args = ["/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true"]
-        if call_home is not None:
-            env_args.append(f"HOME={call_home}")
-        cli = await self.session.process(*env_args, RUN_TERMINAL, "--quiet", "--return", "--flush",
-                                         "--echo", "never", "--command", command, "/dev/null",
-                                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
-        await asyncio.sleep(0.12)
-        with suppress(Exception):
-            await terminal.keys(cli, DA1_RESPONSE)
-        if await terminal.draft(cli, require_text=False):
-            raise TalkError("invalidReply")
-        await terminal.keys(cli, START_VOICE)
-        await self.session.wait_for_voice_input(cli, retry=lambda: terminal.keys(cli, START_VOICE), retry_interval=0.5)
-        t_voice = asyncio.get_running_loop().time()
-        if answer is None:
-            answer = await negotiate(offer)
-        t_done = asyncio.get_running_loop().time()
-        append_media_diag(
-            "call_ready",
-            call=self.call_id[:8],
-            resumed=bool(call_home),
-            preflight_ms=round((t_preflight - t0) * 1000),
-            voice_ms=round((t_voice - t_preflight) * 1000),
-            negotiate_ms=round((t_done - t_voice) * 1000),
-            total_ms=round((t_done - t0) * 1000),
+        t_spawn = asyncio.get_running_loop().time()
+        cli, send_keys = await self._spawn_cli_pty(
+            directory, settings, conversation_id=plan.conversation_id if call_home else None, call_home=call_home,
         )
+        answer = await (negotiate(offer) if callable(prepare_audio) and callable(negotiate) else self.session.start(offer))
+
+        if early_answer:
+            # Return the SDP immediately so iOS finishes ICE/DTLS while agy boots, then emit "ready".
+            self._startup_done.clear()
+
+            async def complete_startup():
+                try:
+                    await self._await_voice_ready(cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=bool(call_home))
+                    self.emit("ready")
+                    self._startup_done.set()
+                    self.reader = asyncio.create_task(self.watch_cli(cli))
+                except asyncio.CancelledError:
+                    self._startup_done.set()
+                except Exception:
+                    self._startup_done.set()
+                    self.emit("error")
+
+            self._boot_task = asyncio.create_task(complete_startup())
+            return {"ok": True, "sdp": answer, "awaitingReady": True}
+
+        await self._await_voice_ready(cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=bool(call_home))
         self.reader = asyncio.create_task(self.watch_cli(cli))
         return {"ok": True, "sdp": answer}
 
@@ -354,52 +519,41 @@ class GoogleCall(Call):
     async def preview(self, voice, offer):
         if self.client is not None or self.session is not None or not sdp(offer) or voice not in self.voices():
             raise TalkError("invalidRequest")
+        t0 = asyncio.get_running_loop().time()
         self.subscription()
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="riptide-agy-preview-"))).resolve()
         os.chown(directory, -1, self.account.pw_gid)
         directory.chmod(0o750)
-        await ensure_onboarding(directory)
+        check_no_plugins(self.account.pw_dir, directory)
         write_preview_agent(directory, voice)
         terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
         settings = self.build_cli_settings(terminal, voice=voice, allow_chat_tool=False)
         self.session = self._make_media(directory)
         prepare_audio = getattr(self.session, "prepare_audio", None)
         negotiate = getattr(self.session, "negotiate", None)
-        preflight_tasks = [
-            self.confirm_google_sign_in(directory),
-            self.cli_output(directory, "--settings", settings, "plugin", "list", "--json"),
-            self.cli_output(directory, "--settings", settings, "agents"),
-        ]
+        prep_tasks = [ensure_onboarding_fast(self.account.pw_dir, directory)]
         if callable(prepare_audio) and callable(negotiate):
-            preflight_tasks.append(prepare_audio())
-        _, plugins_raw, catalog_raw, *_ = await asyncio.gather(*preflight_tasks)
-        if json.loads(plugins_raw) != []:
-            raise TalkError("disabled")
-        catalog = catalog_raw.decode("utf-8", "replace")
-        if not re.search(rf"(?<![\w-]){re.escape(PREVIEW_AGENT)}(?![\w-])", catalog):
-            raise TalkError("googleCallConfiguration")
-        answer = None
-        if not (callable(prepare_audio) and callable(negotiate)):
-            answer = await self.session.start(offer)
+            prep_tasks.append(prepare_audio())
+        await asyncio.gather(*prep_tasks)
 
-        await self.stack.enter_async_context(await terminal.start())
-        command = self.build_cli_command(settings, agent=PREVIEW_AGENT)
-        env_args = ["/usr/bin/env", "SHELL=/bin/sh", "AGY_CLI_DISABLE_AUTO_UPDATE=true"]
-        cli = await self.session.process(*env_args, RUN_TERMINAL, "--quiet", "--return", "--flush",
-                                         "--echo", "never", "--command", command, "/dev/null",
-                                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL)
-        await asyncio.sleep(0.12)
-        with suppress(Exception):
-            await terminal.keys(cli, DA1_RESPONSE)
-        if await terminal.draft(cli, require_text=False):
-            raise TalkError("invalidReply")
-        await terminal.keys(cli, START_VOICE)
-        await self.session.wait_for_voice_input(cli, retry=lambda: terminal.keys(cli, START_VOICE), retry_interval=0.5)
-        if answer is None:
-            answer = await negotiate(offer)
-        await terminal.keys(cli, f"Hi! Introduce yourself as {voice} in one short sentence.\r".encode("utf-8"))
+        t_spawn = asyncio.get_running_loop().time()
+        cli, send_keys = await self._spawn_cli_pty(directory, settings, agent=PREVIEW_AGENT)
+        answer = await (negotiate(offer) if callable(prepare_audio) and callable(negotiate) else self.session.start(offer))
+        await self._await_voice_ready(
+            cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=False,
+            initial_prompt=f"Hi! Introduce yourself as {voice} in one short sentence.\r".encode("utf-8"),
+        )
         self.reader = asyncio.create_task(self.watch_preview(cli))
         return {"ok": True, "sdp": answer}
+
+    async def close(self):
+        if self._boot_task is not None and not self._boot_task.done():
+            self._boot_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._boot_task
+        self._startup_done.set()
+        self._event_signal.set()
+        await super().close()
 
     async def watch_preview(self, cli):
         try:

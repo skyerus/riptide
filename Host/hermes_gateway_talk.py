@@ -353,12 +353,19 @@ async def serve(call):
             if operation == "status" and request.keys() == {"operation"} and call.client is None and call.session is None:
                 reply = await call.status()
                 await call.stack.aclose()
-            elif operation == "start" and request.keys() in (
-                {"operation", "sessionID", "sdp"}, {"operation", "sessionID", "sdp", "voice"}
-            ):
+            elif operation == "start" and request.keys() <= {"operation", "sessionID", "sdp", "voice", "earlyAnswer"} and {"operation", "sessionID", "sdp"} <= request.keys():
                 # Leave time for a bounded reply before the phone's 44-second setup deadline.
+                early = request.get("earlyAnswer")
+                if early is not None and type(early) is not bool:
+                    raise TalkError("invalidRequest")
                 async with asyncio.timeout(38):
-                    reply = await call.start(request["sessionID"], request["sdp"], request.get("voice"))
+                    if early:
+                        try:
+                            reply = await call.start(request["sessionID"], request["sdp"], request.get("voice"), early_answer=True)
+                        except TypeError:
+                            reply = await call.start(request["sessionID"], request["sdp"], request.get("voice"))
+                    else:
+                        reply = await call.start(request["sessionID"], request["sdp"], request.get("voice"))
             elif operation == "preview" and request.keys() == {"operation", "voice", "sdp"}:
                 async with asyncio.timeout(36):
                     reply = await call.preview(request["voice"], request["sdp"])

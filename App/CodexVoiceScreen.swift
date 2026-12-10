@@ -38,6 +38,7 @@ final class CodexVoiceCallModel: VoiceCallControls {
     private(set) var audioRoute = VoiceCallAudioRoute()
     private var systemAudioActive = false
     private var held = false
+    @ObservationIgnored private let ringback = VoiceRingbackTone()
     @ObservationIgnored private var mediaTask: Task<Void, Never>?
     @ObservationIgnored private var began = false
     @ObservationIgnored private var signaling: CodexLiveClient?
@@ -183,6 +184,8 @@ final class CodexVoiceCallModel: VoiceCallControls {
         if connected && !listenOnly {
             status = held ? "On hold" : active ? "Connected" : "Audio paused"
         }
+        let shouldRing = !finished && !listenOnly && !connected && !held && systemAudioActive
+        if shouldRing { ringback.start() } else { ringback.stop() }
     }
 
     func requestEnd() {
@@ -199,6 +202,7 @@ final class CodexVoiceCallModel: VoiceCallControls {
         finished = true
         connected = false
         muted = true
+        ringback.stop()
         status = message ?? "Call ended"
         startupDeadline?.cancel()
         mediaTask?.cancel()
@@ -239,6 +243,7 @@ final class CodexVoiceCallModel: VoiceCallControls {
         switch state {
         case .connected:
             guard !connected else { return }
+            ringback.stop()
             connected = true
             connectedAt = .now
             connectedInstant = clock.now

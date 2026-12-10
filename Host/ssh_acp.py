@@ -1023,9 +1023,15 @@ if __name__ == "__main__":
     if requested in ("riptide-antigravity-dictation", "riptide-antigravity-talk"):
         try:
             route = antigravity_gateway(args.hermes_talk_config, args.hermes_screen[0] if args.hermes_screen else None, command)
-            dictation, call = antigravity_audio_capabilities(route)
             is_call = requested == "riptide-antigravity-talk"
-            if route is None or not (call if is_call else dictation) or not Path(args.workspace).is_absolute():
+            if is_call:
+                from antigravity_call_media import available as call_audio_available
+                from antigravity_dictation import AGY
+                ready = os.access(AGY, os.X_OK) and call_audio_available()
+            else:
+                dictation, _ = antigravity_audio_capabilities(route)
+                ready = dictation
+            if route is None or not ready or not Path(args.workspace).is_absolute():
                 raise ValueError
             gateway, profile = route
             root = Path(__file__).resolve().parent

@@ -18,12 +18,13 @@ from antigravity_dictation import PYTHON, RUNUSER, stop_process
 SPEAKER_RATE = 48000
 SPEAKER_FRAME_SAMPLES = 960
 SPEAKER_FRAME_BYTES = SPEAKER_FRAME_SAMPLES * 2
-SPEAKER_MAX_BUFFERED_FRAMES = 6  # Cap pre-connect / live speaker headroom at 120 ms (6 x 20 ms frames).
-SPEAKER_LIVE_MAX_BUFFERED_FRAMES = 6
+SPEAKER_MAX_BUFFERED_FRAMES = 6  # Cap pre-connect backlog at 120 ms (6 x 20 ms frames).
+SPEAKER_LIVE_MAX_BUFFERED_FRAMES = 8  # Cap live speaker headroom at 160 ms (8 x 20 ms frames).
+SPEAKER_PREROLL_FRAMES = 3  # 60 ms utterance cushion eliminates first-word underruns.
 SPEAKER_SILENCE_PEAK = 100
 SILENCE_FRAME = b"\0" * SPEAKER_FRAME_BYTES
 MIC_DEFAULT_RATE = 16000
-MIC_MAX_BUFFERED_FRAMES = 8  # Cap mic queue at 160 ms so latency never backs up.
+MIC_MAX_BUFFERED_FRAMES = 12  # Cap mic queue at 240 ms so latency never backs up.
 MIC_STARTUP_MUTE_FRAMES = 6  # 120 ms mute to swallow CallKit/AudioUnit activation pops.
 MIC_STARTUP_FADE_FRAMES = 2  # 40 ms linear ramp after startup mute.
 SUPPORTED_AUDIO_RATES = frozenset((8000, 16000, 22050, 24000, 32000, 44100, 48000))
@@ -130,6 +131,71 @@ def scale_pcm(raw, gain):
     return scaled if length == len(raw) else scaled + raw[length:]
 
 
+def strip_mdns_candidates(sdp_text):
+    """Drop unresolvable .local mDNS ICE host candidates so aioice skips 1-2s DNS timeouts."""
+    if not sdp_text:
+        return sdp_text
+    eol = "\r\n" if "\r\n" in sdp_text else "\n"
+    trailing = sdp_text.endswith(("\r\n", "\n"))
+    kept = []
+    for line in sdp_text.splitlines():
+        if line.startswith("a=candidate:"):
+            parts = line.split()
+            if len(parts) >= 5 and parts[4].lower().endswith(".local"):
+                continue
+        kept.append(line)
+    return eol.join(kept) + (eol if trailing else "")
+
+
+def ensure_opus_fec_sdp(sdp_text):
+    """Advertise useinbandfec=1 on Opus in the SDP answer so iOS recovers single-packet loss."""
+    if not sdp_text:
+        return sdp_text
+    eol = "\r\n" if "\r\n" in sdp_text else "\n"
+    trailing = sdp_text.endswith(("\r\n", "\n"))
+    lines = sdp_text.splitlines()
+    opus_pt = None
+    in_audio = False
+    for line in lines:
+        if line.startswith("m="):
+            in_audio = line.startswith("m=audio ")
+        elif in_audio and line.startswith("a=rtpmap:") and " opus/48000/" in line.lower():
+            opus_pt = line[len("a=rtpmap:"):].split()[0]
+            break
+    if opus_pt is None:
+        return sdp_text
+    fmtp_prefix = f"a=fmtp:{opus_pt} "
+    has_fmtp = any(line.startswith(fmtp_prefix) for line in lines)
+    updated = []
+    inserted = False
+    for line in lines:
+        if line.startswith(fmtp_prefix):
+            if "useinbandfec=1" not in line:
+                line = f"{line};useinbandfec=1"
+            updated.append(line)
+            continue
+        updated.append(line)
+        if not has_fmtp and not inserted and line.startswith(f"a=rtpmap:{opus_pt} "):
+            updated.append(f"a=fmtp:{opus_pt} minptime=10;useinbandfec=1")
+            inserted = True
+    return eol.join(updated) + (eol if trailing else "")
+
+
+def answer_uses_opus(sdp_text):
+    """Return True when Opus is the primary negotiated audio codec in the SDP answer."""
+    in_audio = False
+    primary_pt = None
+    for line in (sdp_text or "").splitlines():
+        if line.startswith("m="):
+            in_audio = line.startswith("m=audio ")
+            if in_audio:
+                parts = line.split()
+                primary_pt = parts[3] if len(parts) > 3 else None
+        elif in_audio and primary_pt and line.startswith(f"a=rtpmap:{primary_pt} "):
+            return "opus/48000/" in line.lower()
+    return False
+
+
 def summarize_sdp(sdp_text):
     """Extract non-sensitive audio codec lines and ICE candidate type counts from SDP."""
     codecs = []
@@ -188,14 +254,19 @@ def peer_uid(writer):
 
 
 class SpeakerFrameBuffer:
-    """Bounded real-time PCM buffer with async backpressure during live calls and instant barge-in flush."""
+    """Bounded real-time PCM buffer with async backpressure, utterance pre-roll, and instant barge-in flush."""
 
-    def __init__(self, max_frames=SPEAKER_MAX_BUFFERED_FRAMES, *, live_max_frames=SPEAKER_LIVE_MAX_BUFFERED_FRAMES):
+    def __init__(self, max_frames=SPEAKER_MAX_BUFFERED_FRAMES, *, live_max_frames=SPEAKER_LIVE_MAX_BUFFERED_FRAMES,
+                 preroll_frames=SPEAKER_PREROLL_FRAMES):
         self._max_frames = max_frames
         self._live_max_frames = max(max_frames, live_max_frames)
+        self._preroll_frames = max(1, min(preroll_frames, self._live_max_frames))
         self._frames = deque()
         self._live = False
         self._eof = False
+        self._priming = True
+        self._priming_ticks = 0
+        self._utterance_ended = False
         self._space = asyncio.Event()
         self._space.set()
         self.dropped = 0
@@ -215,6 +286,12 @@ class SpeakerFrameBuffer:
                 self._frames.popleft()
                 self.dropped += 1
         self._update_space()
+
+    def begin_utterance(self):
+        self._utterance_ended = False
+
+    def end_utterance(self):
+        self._utterance_ended = True
 
     def push(self, frame):
         """Non-blocking push used before live streaming or in synchronous callers."""
@@ -255,20 +332,34 @@ class SpeakerFrameBuffer:
         """Drop queued frames immediately (e.g. on barge-in when paplay is terminated)."""
         if self._frames:
             self._frames.clear()
+        self._priming = True
+        self._priming_ticks = 0
+        self._utterance_ended = False
         self._update_space()
 
     def mark_eof(self):
         self._eof = True
+        self._utterance_ended = True
         self._space.set()
 
     def pop_or_silence(self):
-        if self._frames:
-            frame = self._frames.popleft()
-            self._update_space()
-            return frame
-        if self._eof:
-            return None
-        return SILENCE_FRAME
+        if not self._frames:
+            self._priming = True
+            self._priming_ticks = 0
+            if self._eof:
+                return None
+            return SILENCE_FRAME
+        if self._live and not self._eof and self._priming:
+            if (len(self._frames) < self._preroll_frames
+                    and not self._utterance_ended
+                    and self._priming_ticks < self._preroll_frames):
+                self._priming_ticks += 1
+                return SILENCE_FRAME
+            self._priming = False
+            self._priming_ticks = 0
+        frame = self._frames.popleft()
+        self._update_space()
+        return frame
 
 
 async def pump_speaker(stream, buffer, frame_bytes=SPEAKER_FRAME_BYTES):
@@ -410,6 +501,8 @@ class CallMedia:
                 return
             self._spk_generation += 1
             generation = self._spk_generation
+            if self._speaker_buffer is not None:
+                self._speaker_buffer.begin_utterance()
             in_samples = rate // 50
             in_bytes = in_samples * channels * 2
             layout = "mono" if channels == 1 else "stereo"
@@ -448,6 +541,8 @@ class CallMedia:
                         pcm_buf.extend(b"\0" * (SPEAKER_FRAME_BYTES - len(pcm_buf)))
                         await self._speaker_buffer.put(bytes(pcm_buf[:SPEAKER_FRAME_BYTES]))
                         self._spk_in_frames += 1
+                    if self._speaker_buffer is not None:
+                        self._speaker_buffer.end_utterance()
                     writer.write(b"\x01")
                     await writer.drain()
                     break
@@ -525,7 +620,14 @@ class CallMedia:
     async def negotiate(self, offer):
         from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
         from aiortc.mediastreams import MediaStreamError
-        from av import AudioFrame, AudioResampler
+        from av import AudioFrame, AudioResampler, CodecContext
+
+        # Prioritize the lightweight (<2% CPU) audio bridge over agy/background tasks when permitted.
+        if hasattr(os, "nice") and os.geteuid() == 0:
+            with suppress(OSError):
+                cur = os.nice(0)
+                if cur > -15:
+                    os.nice(-15 - cur)
 
         await self.prepare_audio()
         speaker_buffer = self._speaker_buffer
@@ -537,8 +639,28 @@ class CallMedia:
             "spk_frames": 0, "spk_voiced": 0, "spk_peak": 0,
         }
         self._stats = stats
+        inline_opus_enabled = [False]
 
         class Speaker(AudioStreamTrack):
+            def __init__(self):
+                super().__init__()
+                self._codec = None
+                self._enc_pts = 0
+                self._first_pkt_pts = None
+                self._pending_packets = deque()
+
+            def _ensure_opus(self):
+                if self._codec is None:
+                    codec = CodecContext.create("libopus", "w")
+                    codec.bit_rate = 48000
+                    codec.format = "s16"
+                    codec.layout = "mono"
+                    codec.sample_rate = SPEAKER_RATE
+                    codec.time_base = Fraction(1, SPEAKER_RATE)
+                    codec.options = {"application": "voip", "fec": "1", "packet_loss": "10"}
+                    self._codec = codec
+                return self._codec
+
             async def recv(self):
                 pts, time_base = await self.next_timestamp()
                 if media.closed:
@@ -555,6 +677,28 @@ class CallMedia:
                     stats["spk_peak"] = peak
                 if peak > 300:
                     stats["spk_voiced"] += 1
+                if inline_opus_enabled[0]:
+                    # Encode Opus inline (0.2ms) as an av.Packet to bypass aiortc's run_in_executor thread hops.
+                    codec = self._ensure_opus()
+                    raw_in = samples
+                    while not self._pending_packets:
+                        frame = AudioFrame(format="s16", layout="mono", samples=SPEAKER_FRAME_SAMPLES)
+                        frame.planes[0].update(raw_in)
+                        frame.pts = self._enc_pts
+                        frame.time_base = Fraction(1, SPEAKER_RATE)
+                        frame.sample_rate = SPEAKER_RATE
+                        self._enc_pts += SPEAKER_FRAME_SAMPLES
+                        packets = codec.encode(frame)
+                        if packets:
+                            self._pending_packets.extend(packets)
+                        else:
+                            raw_in = SILENCE_FRAME
+                    packet = self._pending_packets.popleft()
+                    if self._first_pkt_pts is None:
+                        self._first_pkt_pts = packet.pts
+                    packet.pts = packet.pts - self._first_pkt_pts
+                    packet.time_base = Fraction(1, SPEAKER_RATE)
+                    return packet
                 frame = AudioFrame(format="s16", layout="mono", samples=SPEAKER_FRAME_SAMPLES)
                 frame.planes[0].update(samples)
                 frame.pts, frame.time_base, frame.sample_rate = pts, time_base, SPEAKER_RATE
@@ -687,11 +831,13 @@ class CallMedia:
                 ice=peer.iceConnectionState,
             )
 
-        await peer.setRemoteDescription(RTCSessionDescription(sdp=offer, type="offer"))
+        clean_offer = strip_mdns_candidates(offer)
+        await peer.setRemoteDescription(RTCSessionDescription(sdp=clean_offer, type="offer"))
         peer.addTrack(Speaker())
         await peer.setLocalDescription(await peer.createAnswer())
-        answer = peer.localDescription.sdp
-        self._diag("negotiate", offer=summarize_sdp(offer), answer=summarize_sdp(answer))
+        answer = ensure_opus_fec_sdp(peer.localDescription.sdp)
+        inline_opus_enabled[0] = answer_uses_opus(answer)
+        self._diag("negotiate", offer=summarize_sdp(offer), answer=summarize_sdp(answer), inline_opus=inline_opus_enabled[0])
         self._track_task(report_stats())
         return answer
 
