@@ -69,4 +69,41 @@ struct SignetOAuthTests {
             _ = try await client.completeSignetOAuth(state: callback.state, code: callback.code)
         }
     }
+
+    @Test func fixtureTransportSupportsFullSignetControlPlane() async throws {
+        let transport = try FixtureTransport(target: AgentTarget.demos[1], signetOAuthDemo: true)
+        let client = ACPClient(transport: transport)
+
+        let ov = try await client.readSignetOverview()
+        #expect(ov.hubOnline)
+        #expect(ov.catalogItem(id: "freeagent")?.oauthConfigured == false)
+        #expect(ov.catalogItem(id: "elevenlabs")?.supportsToken == true)
+
+        try await client.saveSignetOAuthClient(integrationID: "freeagent", clientID: "fa_cid", clientSecret: "fa_sec")
+        let ovAfterClient = try await client.readSignetOverview()
+        #expect(ovAfterClient.catalogItem(id: "freeagent")?.oauthConfigured == true)
+
+        let direct = try await client.connectSignetDirect(
+            integrationID: "elevenlabs",
+            instanceID: "studio",
+            authType: "api_key",
+            token: "sk_fixture_test"
+        )
+        #expect(direct.upstreamID == "elevenlabs/studio")
+
+        let updatedAgent = try await client.updateSignetAgentGrants(
+            agentID: "hermes",
+            grants: [SignetAgentGrant(integration: "elevenlabs", instance: "studio")]
+        )
+        #expect(updatedAgent.hasGrant(integration: "elevenlabs", instance: "studio"))
+
+        try await client.updateSignetJudge(provider: "openai", model: "gpt-5-mini")
+        let testRes = try await client.testSignetJudge()
+        #expect(testRes.decision == "allow")
+        #expect(testRes.provider == "openai")
+
+        try await client.disconnectSignet(upstreamID: "elevenlabs/studio")
+        let ovAfterDisc = try await client.readSignetOverview()
+        #expect(ovAfterDisc.connectedInstance(integrationID: "elevenlabs", instanceID: "studio") == nil)
+    }
 }

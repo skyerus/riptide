@@ -2118,6 +2118,83 @@ public final class AgentChatModel {
         )
     }
 
+    public func readSignetOverview() async throws -> SignetOverview {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.readSignetOverview()
+    }
+
+    public func saveSignetOAuthClient(
+        integrationID: String,
+        clientID: String,
+        clientSecret: String = ""
+    ) async throws {
+        guard let client else { throw SignetOAuthError.unavailable }
+        try await client.saveSignetOAuthClient(
+            integrationID: integrationID,
+            clientID: clientID,
+            clientSecret: clientSecret
+        )
+    }
+
+    public func connectSignetDirect(
+        integrationID: String,
+        instanceID: String = "personal",
+        label: String = "",
+        authType: String = "",
+        token: String = "",
+        url: String = "",
+        grantAgentID: String = "*"
+    ) async throws -> SignetOAuthCompletion {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.connectSignetDirect(
+            integrationID: integrationID,
+            instanceID: instanceID,
+            label: label,
+            authType: authType,
+            token: token,
+            url: url,
+            grantAgentID: grantAgentID
+        )
+    }
+
+    public func disconnectSignet(upstreamID: String, deleteAccount: Bool = true) async throws {
+        guard let client else { throw SignetOAuthError.unavailable }
+        try await client.disconnectSignet(upstreamID: upstreamID, deleteAccount: deleteAccount)
+    }
+
+    public func updateSignetAgentGrants(
+        agentID: String,
+        grants: [SignetAgentGrant]
+    ) async throws -> SignetAgentRecord {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.updateSignetAgentGrants(agentID: agentID, grants: grants)
+    }
+
+    public func createSignetAgent(
+        id: String,
+        name: String,
+        description: String = "",
+        grants: [SignetAgentGrant] = []
+    ) async throws -> SignetCreatedAgent {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.createSignetAgent(id: id, name: name, description: description, grants: grants)
+    }
+
+    public func updateSignetJudge(provider: String, model: String, baseURL: String = "") async throws {
+        guard let client else { throw SignetOAuthError.unavailable }
+        try await client.updateSignetJudge(provider: provider, model: model, baseURL: baseURL)
+    }
+
+    public func testSignetJudge() async throws -> SignetJudgeTestResult {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.testSignetJudge()
+    }
+
+    public func resolveSignetEscalation(escalationID: String, approve: Bool, note: String = "") async throws {
+        guard let client else { throw SignetOAuthError.unavailable }
+        try await client.resolveSignetEscalation(escalationID: escalationID, approve: approve, note: note)
+    }
+
     private func observe(_ client: ACPClient) {
         guard observer == nil else { return }
         scheduleIdleExpiration()

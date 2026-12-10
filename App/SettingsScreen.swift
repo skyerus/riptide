@@ -106,11 +106,11 @@ struct SettingsScreen: View {
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(ChatTheme.sidebarAccent)
                             .frame(width: 22, height: 22)
-                        Text("Agent Signet MCP")
+                        Text("Agent Signet")
                             .foregroundStyle(ChatTheme.ink)
                     }
                     Spacer(minLength: 8)
-                    Text("OAuth Vault")
+                    Text("MCP & Vault")
                         .font(.subheadline)
                         .foregroundStyle(ChatTheme.muted)
                 }
