@@ -257,17 +257,21 @@ class AgentProfileTests(unittest.IsolatedAsyncioTestCase):
         hermes_home = self.root / ".hermes"
         profile_a = hermes_home / "profiles" / "sable-socials"
         profile_b = hermes_home / "profiles" / "rack"
-        profile_a.mkdir(parents=True)
-        profile_b.mkdir(parents=True)
+        (profile_a / "workspace").mkdir(parents=True)
+        (profile_b / "workspace").mkdir(parents=True)
         (hermes_home / "AGENTS.md").write_text("# Default profile\n\nExisting rules.\n", encoding="utf-8")
-        (profile_a / "AGENTS.md").write_text("# Sable Socials\n", encoding="utf-8")
+        (profile_a / "workspace" / "AGENTS.md").write_text("# Sable Socials\n", encoding="utf-8")
 
         self.assertEqual(mod.main(["--hermes-home", str(hermes_home), "--check"]), 2)
         self.assertEqual(mod.main(["--hermes-home", str(hermes_home)]), 0)
         self.assertEqual(mod.main(["--hermes-home", str(hermes_home), "--check"]), 0)
 
-        for home in (hermes_home, profile_a, profile_b):
-            content = (home / "AGENTS.md").read_text(encoding="utf-8")
+        for target in (
+            hermes_home / "AGENTS.md",
+            profile_a / "workspace" / "AGENTS.md",
+            profile_b / "workspace" / "AGENTS.md",
+        ):
+            content = target.read_text(encoding="utf-8")
             self.assertIn("set_activity_title", content)
             self.assertEqual(content.count(mod.START_MARKER), 1)
             self.assertEqual(content.count(mod.END_MARKER), 1)
