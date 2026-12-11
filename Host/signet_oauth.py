@@ -48,7 +48,7 @@ def resolve_default_redirect_uri(daemon_config_path: Path = DEFAULT_DAEMON_CONFI
 
 SIGNET_RPC_PARAMS: dict[str, set[str]] = {
     SIGNET_OAUTH_STATUS: set(),
-    SIGNET_OAUTH_START: {"integrationId", "instanceId", "label", "scopes", "redirectUri", "grantAgentId"},
+    SIGNET_OAUTH_START: {"integrationId", "instanceId", "label", "scopes", "redirectUri", "grantAgentId", "oauthClientKey"},
     SIGNET_OAUTH_COMPLETE: {"state", "code", "grantAgentId"},
     SIGNET_OVERVIEW: set(),
     SIGNET_OAUTH_CLIENT_SAVE: {"integrationId", "clientId", "clientSecret"},
@@ -85,8 +85,19 @@ def _format_instance(inst: dict) -> dict:
     }
 
 
+def _format_oauth_client(raw: dict) -> dict:
+    return {
+        "id": str(raw.get("id") or ""),
+        "label": str(raw.get("label") or raw.get("id") or ""),
+        "source": str(raw.get("source") or ""),
+        "clientIdPreview": str(raw.get("client_id_preview") or ""),
+        "instanceHint": str(raw.get("instance_hint") or ""),
+    }
+
+
 def _format_provider(raw: dict) -> dict:
     connected = [_format_instance(inst) for inst in (raw.get("connected_instances") or []) if isinstance(inst, dict)]
+    clients = [_format_oauth_client(c) for c in (raw.get("available_clients") or []) if isinstance(c, dict) and c.get("id")]
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or ""),
@@ -94,12 +105,14 @@ def _format_provider(raw: dict) -> dict:
         "defaultScopes": str(raw.get("default_scopes") or ""),
         "configured": bool(raw.get("configured", False)),
         "credentialSource": str(raw.get("credential_source") or ""),
+        "availableClients": clients,
         "connectedInstances": connected,
     }
 
 
 def _format_catalog_item(raw: dict) -> dict:
     connected = [_format_instance(inst) for inst in (raw.get("connected_instances") or []) if isinstance(inst, dict)]
+    clients = [_format_oauth_client(c) for c in (raw.get("available_clients") or []) if isinstance(c, dict) and c.get("id")]
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or ""),
@@ -108,6 +121,7 @@ def _format_catalog_item(raw: dict) -> dict:
         "supportsOAuth": bool(raw.get("supports_oauth", False)),
         "oauthConfigured": bool(raw.get("oauth_configured", False)),
         "oauthCredentialSource": str(raw.get("oauth_credential_source") or ""),
+        "availableClients": clients,
         "defaultScopes": str(raw.get("default_scopes") or ""),
         "supportsToken": bool(raw.get("supports_token", False)),
         "tokenLabel": str(raw.get("token_label") or "API Key"),
@@ -493,6 +507,7 @@ def start_signet_oauth_sync(
     scopes: str | None = None,
     redirect_uri: str = SIGNET_REDIRECT_URI,
     grant_agent_id: str = "*",
+    oauth_client_key: str | None = None,
 ) -> dict:
     integ = str(integration_id or "").strip().lower()
     inst = str(instance_id or "personal").strip().lower()
@@ -522,6 +537,8 @@ def start_signet_oauth_sync(
         payload["label"] = label.strip()
     if scopes is not None and scopes.strip():
         payload["scopes"] = scopes.strip()
+    if oauth_client_key is not None and str(oauth_client_key).strip():
+        payload["oauth_client_key"] = str(oauth_client_key).strip()
     status, body = _http_json(f"{config.base_url}/admin/api/oauth/start", token, payload)
     if status != 200 or not body.get("authorize_url"):
         return {"ok": False, "error": str(body.get("error") or f"Could not start OAuth flow (HTTP {status}).")}
@@ -603,6 +620,7 @@ async def handle_signet_rpc(method: str, params: dict, config: PurchaseBridgeCon
             scopes=p.get("scopes"),
             redirect_uri=p.get("redirectUri", SIGNET_REDIRECT_URI),
             grant_agent_id=p.get("grantAgentId", "*"),
+            oauth_client_key=p.get("oauthClientKey"),
         )
     if method == SIGNET_OAUTH_COMPLETE:
         return await asyncio.to_thread(

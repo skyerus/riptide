@@ -2088,7 +2088,8 @@ public final class AgentChatModel {
         label: String? = nil,
         scopes: String? = nil,
         redirectURI: String = SignetOAuthStart.defaultRedirectURI,
-        grantAgentID: String = "*"
+        grantAgentID: String = "*",
+        oauthClientKey: String? = nil
     ) async throws -> SignetOAuthStart {
         guard let client else {
             throw SignetOAuthError.unavailable
@@ -2099,7 +2100,8 @@ public final class AgentChatModel {
             label: label,
             scopes: scopes,
             redirectURI: redirectURI,
-            grantAgentID: grantAgentID
+            grantAgentID: grantAgentID,
+            oauthClientKey: oauthClientKey
         )
     }
 

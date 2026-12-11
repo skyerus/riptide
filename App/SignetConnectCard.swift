@@ -26,6 +26,7 @@ struct SignetConnectCard: View {
             description: block.reason ?? "",
             supportsOAuth: provider != nil,
             oauthConfigured: provider?.configured ?? false,
+            availableClients: provider?.availableClients ?? [],
             defaultScopes: provider?.defaultScopes ?? "",
             supportsToken: true,
             tokenLabel: block.integrationID == "github" ? "Personal Access Token" : "API Key",
@@ -238,6 +239,7 @@ struct SignetConnectCard: View {
         case "google-workspace", "google-drive": "folder.badge.person.crop"
         case "google-gmail": "envelope.badge.shield.half.filled"
         case "google-calendar": "calendar"
+        case "google-colab": "cpu"
         case "google-veo": "film"
         case "slack": "number.square"
         case "linear": "checklist"
@@ -258,6 +260,7 @@ struct SignetConnectCard: View {
         case "google-gmail": "Gmail"
         case "google-drive": "Google Drive"
         case "google-calendar": "Google Calendar"
+        case "google-colab": "Google Colab"
         case "slack": "Slack"
         case "linear": "Linear"
         case "freeagent": "FreeAgent"

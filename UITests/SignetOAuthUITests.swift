@@ -125,6 +125,62 @@ final class SignetOAuthUITests: XCTestCase {
     }
 
     @MainActor
+    func testMultiClientOAuthPickerSelection() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_FIXTURE_SIGNET_OAUTH_DEMO"] = "1"
+        app.launch()
+
+        let settingsButton = app.buttons["sidebar-settings"]
+        XCTAssertTrue(settingsButton.waitForExistence(timeout: 8), app.debugDescription)
+        settingsButton.tap()
+
+        let signetRow = app.buttons["settings-signet-accounts"]
+        XCTAssertTrue(signetRow.waitForExistence(timeout: 8), app.debugDescription)
+        signetRow.tap()
+
+        var colabConnect = app.buttons["signet-settings-connect-google-colab"]
+        for _ in 0..<5 where !colabConnect.isHittable {
+            app.swipeUp()
+            Thread.sleep(forTimeInterval: 0.25)
+            colabConnect = app.buttons["signet-settings-connect-google-colab"]
+        }
+        XCTAssertTrue(colabConnect.waitForExistence(timeout: 6), app.debugDescription)
+        colabConnect.tap()
+
+        // Multi-client OAuth opens the setup sheet with the native OAuth app picker
+        let picker = app.buttons["signet-setup-oauth-client-picker"]
+        let pickerOther = app.otherElements["signet-setup-oauth-client-picker"]
+        let pickerControl = picker.waitForExistence(timeout: 6) ? picker : pickerOther
+        XCTAssertTrue(pickerControl.exists, app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "05-signet-oauth-client-picker-initial")
+
+        pickerControl.tap()
+        let sableOption = app.buttons["Sable House Workspace (sable-house)"]
+        XCTAssertTrue(sableOption.waitForExistence(timeout: 6), app.debugDescription)
+        capture(app, as: "06-signet-oauth-client-picker-menu")
+        sableOption.tap()
+
+        let instanceField = app.textFields["signet-setup-instance"]
+        XCTAssertTrue(instanceField.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertEqual(instanceField.value as? String, "sable-house")
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "07-signet-oauth-client-picker-selected")
+
+        app.buttons["signet-setup-submit"].tap()
+        Thread.sleep(forTimeInterval: 0.6)
+        app.swipeDown()
+        app.swipeDown()
+        XCTAssertTrue(
+            app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "google-colab/sable-house")).firstMatch.waitForExistence(timeout: 8),
+            app.debugDescription
+        )
+    }
+
+    @MainActor
     private func capture(_ app: XCUIApplication, as name: String) {
         let screenshot = app.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)

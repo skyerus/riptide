@@ -39,6 +39,15 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
                             "default_scopes": "repo read:user",
                             "configured": True,
                             "credential_source": "saved_client",
+                            "available_clients": [
+                                {
+                                    "id": "vault:google-workspace-sable-house",
+                                    "label": "Sable House Workspace (sable-house)",
+                                    "source": "vault_account",
+                                    "client_id_preview": "2222222222…googleuser.com",
+                                    "instance_hint": "sable-house",
+                                }
+                            ],
                             "connected_instances": [],
                         }
                     ],
@@ -109,15 +118,26 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
             self.assertTrue(status_res["hubOnline"])
             self.assertEqual(status_res["providers"][0]["id"], "github")
             self.assertTrue(status_res["providers"][0]["configured"])
+            self.assertEqual(
+                status_res["providers"][0]["availableClients"][0]["id"],
+                "vault:google-workspace-sable-house",
+            )
+            self.assertEqual(
+                status_res["providers"][0]["availableClients"][0]["instanceHint"],
+                "sable-house",
+            )
 
             start_res = signet_oauth.start_signet_oauth_sync(
                 cfg,
                 integration_id="github",
                 instance_id="personal",
+                oauth_client_key="vault:google-workspace-sable-house",
             )
             self.assertTrue(start_res["ok"])
             self.assertEqual(start_res["redirectUri"], "riptide://signet/oauth/callback")
             self.assertEqual(start_res["state"], "st_123456789012")
+            start_payload = next(p for m, path, p in calls if path == "/admin/api/oauth/start")
+            self.assertEqual(start_payload["oauth_client_key"], "vault:google-workspace-sable-house")
 
             comp_res = signet_oauth.complete_signet_oauth_sync(
                 cfg,

@@ -289,6 +289,41 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
     }
 }
 
+public struct SignetOAuthClientChoice: Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let source: String
+    public let clientIDPreview: String
+    public let instanceHint: String
+
+    public init(
+        id: String,
+        label: String,
+        source: String = "",
+        clientIDPreview: String = "",
+        instanceHint: String = ""
+    ) {
+        self.id = id
+        self.label = label
+        self.source = source
+        self.clientIDPreview = clientIDPreview
+        self.instanceHint = instanceHint
+    }
+
+    init?(wire: JSON) {
+        guard let id = wire["id"]?.string, !id.isEmpty else {
+            return nil
+        }
+        self.init(
+            id: id,
+            label: wire["label"]?.string ?? id,
+            source: wire["source"]?.string ?? "",
+            clientIDPreview: wire["clientIdPreview"]?.string ?? wire["client_id_preview"]?.string ?? "",
+            instanceHint: wire["instanceHint"]?.string ?? wire["instance_hint"]?.string ?? ""
+        )
+    }
+}
+
 public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
     public let id: String
     public let name: String
@@ -296,6 +331,7 @@ public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
     public let defaultScopes: String
     public let configured: Bool
     public let credentialSource: String
+    public let availableClients: [SignetOAuthClientChoice]
     public let connectedInstances: [SignetConnectedInstance]
 
     public var isConnected: Bool { !connectedInstances.isEmpty }
@@ -311,6 +347,7 @@ public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
         defaultScopes: String,
         configured: Bool,
         credentialSource: String = "",
+        availableClients: [SignetOAuthClientChoice] = [],
         connectedInstances: [SignetConnectedInstance] = []
     ) {
         self.id = id
@@ -319,6 +356,7 @@ public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
         self.defaultScopes = defaultScopes
         self.configured = configured
         self.credentialSource = credentialSource
+        self.availableClients = availableClients
         self.connectedInstances = connectedInstances
     }
 
@@ -327,6 +365,8 @@ public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
               let name = wire["name"]?.string, !name.isEmpty else {
             return nil
         }
+        let clients = (wire["availableClients"]?.array ?? wire["available_clients"]?.array ?? [])
+            .compactMap(SignetOAuthClientChoice.init(wire:))
         let instances = (wire["connectedInstances"]?.array ?? []).compactMap(SignetConnectedInstance.init(wire:))
         self.init(
             id: id,
@@ -335,6 +375,7 @@ public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
             defaultScopes: wire["defaultScopes"]?.string ?? "",
             configured: wire["configured"] == .boolean(true),
             credentialSource: wire["credentialSource"]?.string ?? "",
+            availableClients: clients,
             connectedInstances: instances
         )
     }
@@ -514,6 +555,7 @@ public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
     public let supportsOAuth: Bool
     public let oauthConfigured: Bool
     public let oauthCredentialSource: String
+    public let availableClients: [SignetOAuthClientChoice]
     public let defaultScopes: String
     public let supportsToken: Bool
     public let tokenLabel: String
@@ -536,6 +578,7 @@ public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
         supportsOAuth: Bool = false,
         oauthConfigured: Bool = false,
         oauthCredentialSource: String = "",
+        availableClients: [SignetOAuthClientChoice] = [],
         defaultScopes: String = "",
         supportsToken: Bool = true,
         tokenLabel: String = "API Key",
@@ -551,6 +594,7 @@ public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
         self.supportsOAuth = supportsOAuth
         self.oauthConfigured = oauthConfigured
         self.oauthCredentialSource = oauthCredentialSource
+        self.availableClients = availableClients
         self.defaultScopes = defaultScopes
         self.supportsToken = supportsToken
         self.tokenLabel = tokenLabel
@@ -563,6 +607,8 @@ public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
     init?(wire: JSON) {
         guard let id = wire["id"]?.string, !id.isEmpty,
               let name = wire["name"]?.string, !name.isEmpty else { return nil }
+        let clients = (wire["availableClients"]?.array ?? wire["available_clients"]?.array ?? [])
+            .compactMap(SignetOAuthClientChoice.init(wire:))
         let instances = (wire["connectedInstances"]?.array ?? []).compactMap(SignetConnectedInstance.init(wire:))
         self.init(
             id: id,
@@ -572,6 +618,7 @@ public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
             supportsOAuth: wire["supportsOAuth"] == .boolean(true),
             oauthConfigured: wire["oauthConfigured"] == .boolean(true),
             oauthCredentialSource: wire["oauthCredentialSource"]?.string ?? "",
+            availableClients: clients,
             defaultScopes: wire["defaultScopes"]?.string ?? "",
             supportsToken: wire["supportsToken"] == .boolean(true),
             tokenLabel: wire["tokenLabel"]?.string ?? "API Key",
