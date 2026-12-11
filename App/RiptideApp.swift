@@ -25,9 +25,22 @@ struct RiptideApp: App {
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
         let showMultiUserDemo = demos && environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
         let showActionCardDemo = demos && environment["RIPTIDE_FIXTURE_ACTION_CARD_DEMO"] == "1"
+        let showActivityTitlesDemo = demos && environment["RIPTIDE_FIXTURE_ACTIVITY_TITLES"] == "1"
         if showMultiUserDemo || showActionCardDemo {
             targets = [
                 AgentTarget(id: "sable-socials", name: "Sable Socials", mainSessionID: "demo-sable-socials-main", cwd: "/demo")
+            ]
+        } else if showActivityTitlesDemo {
+            targets = [
+                AgentTarget(id: "socials-demo", name: "Socials Desk", mainSessionID: "demo-socials-main", cwd: "/demo",
+                            activityTitle: "Daily X feed digest check"),
+                AgentTarget(id: "hermes", name: "Hermes VPS", mainSessionID: "demo-hermes-main", cwd: "/demo",
+                            activityTitle: "Activity title tool rollout"),
+                AgentTarget(id: "finance-demo", name: "Accounts Desk", mainSessionID: "demo-finance-main", cwd: "/demo",
+                            activityTitle: "Companies House director verification"),
+                AgentTarget(id: "studio-demo", name: "Studio Ops", mainSessionID: "demo-studio-main", cwd: "/demo",
+                            activityTitle: "Verified team mailbox setup"),
+                AgentTarget(id: "openclaw", name: "Release Bot", mainSessionID: "demo-openclaw-main", cwd: "/demo")
             ]
         }
         if showAntigravityDemo {

@@ -115,6 +115,8 @@ In a paired ACP chat, say “Change your name to Harbor.” The `set_display_nam
 
 Say “Generate a minimal avatar and set it as your Riptide profile picture.” The agent can create the image with its available tools and call `set_profile_photo` with a PNG, JPEG, or WebP filename directly in its paired workspace. The host saves the photo for that agent and sends it to Riptide over the existing private connection. You can still change or reset the avatar locally. Reconnecting leaves that choice in place until the agent sets a new photo.
 
+Each paired agent also has `set_activity_title`, which lets it set a short plain-text title (3–8 words, up to 100 characters) shown under its name in Riptide’s Active list for what it has been most recently working on. The host stores it alongside the profile state file (`.topic`) and pushes updates over `_riptide/agent/profile`; Riptide persists it on device and falls back to a cleaned last-message preview when no activity title has been set yet. For Hermes profiles, run `python3 Host/deploy/sync-profile-activity-title-guidance.py` to add the managed `AGENTS.md` guidance block across all profiles.
+
 With the updated iPhone app and host payload, create a directory owned by the agent’s host account with mode `0700`. Use a distinct absolute state file inside it for each agent, such as `/home/agent/.local/state/riptide-profiles/harbor.json`. Keep the same file across releases. The tool creates the file on its first successful call.
 
 - **SSH** — Add `--agent-profile-state /absolute/path/to/agent.json` before the `--` separator in the paired key’s fixed `ssh_acp.py` command. For an existing versioned pairing, pass the same option to `Host/update_ssh_release.py`. Repeat for each agent you want to enable, with its own file.

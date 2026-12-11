@@ -71,6 +71,16 @@ final class RemoteStore {
         profiles = updated
     }
 
+    func updateActivityTitle(_ title: String, for id: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        var updated = profiles
+        updated[index].updateActivityTitle(title)
+        guard updated[index].activityTitle != profiles[index].activityTitle,
+              let metadata = try? encodePairings(updated, codexHosts) else { return }
+        defaults.set(metadata, forKey: metadataKey)
+        profiles = updated
+    }
+
     func updateSenderName(_ sender: String?, for id: UUID) {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         var updated = profiles

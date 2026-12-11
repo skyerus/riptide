@@ -11,6 +11,16 @@ enum RemotePairingFields {
         return (1...80).contains(name.unicodeScalars.count) ? name : nil
     }
 
+    static func validActivityTitle(_ proposed: String) -> String? {
+        guard !proposed.unicodeScalars.contains(where: {
+            [.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+        }) else { return nil }
+        let title = proposed
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        return (1...100).contains(title.unicodeScalars.count) ? title : nil
+    }
+
     static func secureURL(_ address: String) -> URL? {
         let normalized = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parts = URLComponents(string: normalized), parts.scheme == "wss",

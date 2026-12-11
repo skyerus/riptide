@@ -206,15 +206,17 @@ struct ThreadHomeScreen: View {
                 return false
             }
             if !search.isEmpty {
+                let activityTitle = item.activityTitle ?? ""
                 let preview = item.preview ?? ""
                 let reason = item.attentionReason?.title ?? ""
                 let scored = search.score(
-                    title: "\(item.title) \(item.agentName) \(preview)",
+                    title: "\(item.title) \(item.agentName) \(activityTitle) \(preview)",
                     context: "\(item.agentConnector) \(reason)"
                 ) != nil
                 if !scored {
                     let matchesRaw = item.title.localizedCaseInsensitiveContains(trimmedQuery)
                         || item.agentName.localizedCaseInsensitiveContains(trimmedQuery)
+                        || activityTitle.localizedCaseInsensitiveContains(trimmedQuery)
                         || preview.localizedCaseInsensitiveContains(trimmedQuery)
                     if !matchesRaw { return false }
                 }
@@ -763,7 +765,12 @@ private struct ThreadHomeRow: View {
         item.isMainChat ? item.agentName : item.title
     }
 
-    private var previewLine: String? {
+    private var subtitleLine: String? {
+        if item.isMainChat,
+           let activityTitle = item.activityTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activityTitle.isEmpty {
+            return activityTitle
+        }
         if let preview = item.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
             return preview
         }
@@ -827,8 +834,8 @@ private struct ThreadHomeRow: View {
                     .fixedSize(horizontal: true, vertical: false)
                 }
 
-                if let previewLine {
-                    Text(previewLine)
+                if let subtitleLine {
+                    Text(subtitleLine)
                         .font(.subheadline)
                         .foregroundStyle(item.isSettled ? ChatTheme.muted.opacity(0.65) : ChatTheme.muted)
                         .lineSpacing(1.5)

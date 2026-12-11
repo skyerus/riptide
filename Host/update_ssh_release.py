@@ -13,7 +13,7 @@ import stat
 import subprocess
 import tempfile
 
-from agent_profile import RENAME, SET_PHOTO, read_name
+from agent_profile import RENAME, SET_ACTIVITY_TITLE, SET_PHOTO, read_name
 from ssh_acp import validate_sender
 from ssh_pairing_files import Edit, key_command, lock_keys, read_owned, require
 
@@ -153,7 +153,7 @@ def verify(argv, verify_talk=False):
         require(result.returncode == 0, "The staged agent profile tool could not start.")
         tools = json.loads(result.stdout).get("result", {}).get("tools", [])
         names = {tool.get("name") for tool in tools}
-        require(RENAME in names, "The staged agent profile tool is missing.")
+        require(RENAME in names and SET_ACTIVITY_TITLE in names, "The staged agent profile tool is missing.")
         if SET_PHOTO not in names:
             print("Agent profile photos require Pillow in the paired Python interpreter.")
     if "--enable-ui-cards" in prefix:

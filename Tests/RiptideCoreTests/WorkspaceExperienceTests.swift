@@ -81,6 +81,8 @@ struct WorkspaceExperienceTests {
         #expect(WorkspaceAttention(chat: chat, title: "Main Chat", reason: .reply, replyText: " \n\t").notificationBody == "Reply ready")
         #expect(WorkspaceAttention(chat: chat, title: "Main Chat", reason: .approval, replyText: "Tool details").notificationBody == "Approval needed")
         #expect(WorkspaceAttention.preview(String(repeating: "🙂", count: 200)) == String(repeating: "🙂", count: 179) + "…")
+        #expect(WorkspaceAttention.preview("**Done and verified on `hello@example.com`.**") == "Done and verified on hello@example.com.")
+        #expect(WorkspaceAttention.preview("## Status [PR #42](https://github.com/org/repo/pull/42) merged") == "Status PR #42 merged")
     }
 
     @Test func codexReplyPreviewUsesTheFinalAnswerWhenPresent() {

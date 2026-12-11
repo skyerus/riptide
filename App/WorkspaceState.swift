@@ -19,6 +19,7 @@ struct WorkspaceThreadItem: Identifiable, Equatable {
     let agentSymbol: String
     let agentConnector: String
     let isMainChat: Bool
+    let activityTitle: String?
     let preview: String?
     let lastActivityAt: Date?
     let status: ThreadStatusPill.Kind?
@@ -974,6 +975,10 @@ final class WorkspaceState {
                 shelf = .active
             }
 
+            let activityTitle: String? = isMain
+                ? (profile(agent.id)?.activityTitle ?? model?.target.activityTitle)
+                : nil
+
             items.append(WorkspaceThreadItem(
                 id: chatID,
                 title: title,
@@ -981,6 +986,7 @@ final class WorkspaceState {
                 agentSymbol: agent.symbol,
                 agentConnector: agent.connector,
                 isMainChat: isMain,
+                activityTitle: activityTitle,
                 preview: preview,
                 lastActivityAt: lastActivityAt,
                 status: status,
@@ -1486,6 +1492,8 @@ final class WorkspaceState {
         }, connect: { [remotes, avatars] in
             profile.makeACPClient(credential: bearer, onDisplayName: { [weak remotes] name in
                 remotes?.updateDisplayName(name, for: profile.id)
+            }, onActivityTitle: { [weak remotes] title in
+                remotes?.updateActivityTitle(title, for: profile.id)
             }, onProfilePhoto: { [weak remotes, weak avatars] revision, data in
                 guard remotes?.profiles.contains(where: { $0.id == profile.id }) == true else { return }
                 await avatars?.applyProfilePhoto(data, revision: revision, for: id)

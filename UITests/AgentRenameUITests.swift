@@ -58,7 +58,13 @@ final class AgentRenameUITests: XCTestCase {
         app.buttons["send-message"].tap()
         XCTAssertTrue(app.staticTexts["I updated my profile picture."].firstMatch.waitForExistence(timeout: 10))
 
+        composer.tap()
+        composer.typeText("Update your activity title")
+        app.buttons["send-message"].tap()
+        XCTAssertTrue(app.staticTexts["Verified the Companies House directors."].firstMatch.waitForExistence(timeout: 10))
+
         app.buttons["BackButton"].tap()
+        XCTAssertTrue(app.staticTexts["Companies House director verification"].firstMatch.waitForExistence(timeout: 10))
         let updated = app.showAgentGrid().buttons[agentID]
         XCTAssertEqual(updated.label, "Harbor")
 
@@ -95,6 +101,24 @@ final class AgentRenameUITests: XCTestCase {
         _ = app.showAgentGrid()
         openPhotoEditor()
         XCTAssertFalse(reset.exists)
+    }
+
+    @MainActor
+    func testActivityTitlesRenderOnHomeRowsAndSupportSearch() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_ACTIVITY_TITLES"] = "1"
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["Socials Desk"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Daily X feed digest check"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Activity title tool rollout"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Companies House director verification"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Verified team mailbox setup"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Release Bot"].firstMatch.waitForExistence(timeout: 10))
+        capture(app, "home-activity-titles")
     }
 
     @MainActor

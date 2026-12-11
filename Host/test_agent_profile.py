@@ -20,12 +20,23 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
 from acp_bridge import bridge_server
-from agent_profile import PROFILE_UPDATE, RENAME, SET_PHOTO, call_tool, read_name, read_photo
+from agent_profile import (
+    PROFILE_UPDATE,
+    RENAME,
+    SET_ACTIVITY_TITLE,
+    SET_PHOTO,
+    call_tool,
+    read_activity_title,
+    read_name,
+    read_photo,
+)
 
 HOST = Path(__file__).resolve().parent
 WORKSPACE = "/riptide-profile-fixture"
 NEW_NAME = "Harbor"
 PHOTO_REQUEST = "Set your profile picture"
+TOPIC_REQUEST = "Update your activity title"
+NEW_TOPIC = "Companies House director verification"
 FIXTURE_AGENT = """
 import json, subprocess, sys
 connector = None
@@ -46,10 +57,20 @@ for line in sys.stdin:
         result = {"sessionId": "main"}
     elif method == "session/prompt":
         emit({"method": "_riptide/agent/profile", "params": {"name": "Untrusted agent frame",
+              "activityTitle": "Untrusted topic frame",
               "photo": {"revision": "00000000-0000-0000-0000-000000000000", "dataBase64": "dGVzdA=="}}})
-        wants_photo = any(block.get("text") == "Set your profile picture" for block in packet["params"]["prompt"])
-        name, arguments = ("set_profile_photo", {"filename": "avatar.png"}) if wants_photo else (
-            "set_display_name", {"name": "Harbor"})
+        prompt_texts = [block.get("text") for block in packet["params"]["prompt"]]
+        wants_photo = "Set your profile picture" in prompt_texts
+        wants_topic = "Update your activity title" in prompt_texts
+        if wants_photo:
+            name, arguments = "set_profile_photo", {"filename": "avatar.png"}
+            reply_text = "I updated my profile picture."
+        elif wants_topic:
+            name, arguments = "set_activity_title", {"title": "Companies House director verification"}
+            reply_text = "Verified the Companies House directors."
+        else:
+            name, arguments = "set_display_name", {"name": "Harbor"}
+            reply_text = "My name is Harbor."
         def request(id, method, params):
             return json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params}) + "\\n"
         frames = request(1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {}})
@@ -59,8 +80,7 @@ for line in sys.stdin:
         reply = json.loads(mcp.stdout.splitlines()[1])["result"]
         assert not reply["isError"], reply
         emit({"method": "session/update", "params": {"sessionId": "main", "update": {
-            "sessionUpdate": "agent_message_chunk", "content": {"type": "text",
-                "text": "I updated my profile picture." if wants_photo else "My name is Harbor."}
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply_text}
         }}})
         result = {"stopReason": "end_turn"}
     else:
@@ -97,6 +117,33 @@ class AgentProfileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call_tool(other, RENAME, {"name": "Dock"}, None), {"name": "Dock"})
         self.assertEqual(read_name(self.state), "Harbor ⚓")
         self.assertEqual(read_name(other), "Dock")
+
+    def test_activity_title_validates_collapses_spaces_and_isolates_state(self):
+        self.assertIsNone(read_activity_title(self.state))
+        self.assertEqual(
+            call_tool(self.state, SET_ACTIVITY_TITLE, {"title": "  Companies   House   verification  "}, None),
+            {"activityTitle": "Companies House verification"},
+        )
+        self.assertEqual(self.state.with_suffix(".json.topic").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(read_activity_title(self.state), "Companies House verification")
+        self.assertIsNone(read_name(self.state))
+        for args in (
+            {"title": "   "},
+            {"title": "a" * 101},
+            {"title": "Line one\nLine two"},
+            {"title": "Tab\tseparated"},
+            {"title": "\ud800"},
+            {"title": "Valid", "extra": True},
+            {"name": "Wrong key"},
+        ):
+            self.assertIn("error", call_tool(self.state, SET_ACTIVITY_TITLE, args, None))
+        other = self.root / "other-agent.json"
+        self.assertEqual(
+            call_tool(other, SET_ACTIVITY_TITLE, {"title": "Weekly reconciliation"}, None),
+            {"activityTitle": "Weekly reconciliation"},
+        )
+        self.assertEqual(read_activity_title(self.state), "Companies House verification")
+        self.assertEqual(read_activity_title(other), "Weekly reconciliation")
 
     def test_photo_accepts_only_an_owned_image_in_the_paired_workspace(self):
         workspace = self.root / "work"
@@ -150,6 +197,10 @@ class AgentProfileTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(updates), 1)
             saved_photo = updates[0]["photo"]
             self.assertEqual((UUID(saved_photo["revision"]), base64.b64decode(saved_photo["dataBase64"])), read_photo(self.state))
+            send(process, request(5, "session/prompt", sessionId="main", prompt=[{"type": "text", "text": TOPIC_REQUEST}]))
+            updates = [frame["params"] for frame in (receive(process) for _ in range(3)) if frame.get("method") == PROFILE_UPDATE]
+            self.assertEqual(updates, [{"activityTitle": NEW_TOPIC}])
+            self.assertEqual(read_activity_title(self.state), NEW_TOPIC)
         finally:
             process.stdin.close()
             process.wait(timeout=5)
@@ -160,6 +211,7 @@ class AgentProfileTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(receive(reconnected)["id"], 1)
             self.assertEqual(receive(reconnected)["params"], {"name": NEW_NAME})
             self.assertEqual(receive(reconnected)["params"], {"photo": saved_photo})
+            self.assertEqual(receive(reconnected)["params"], {"activityTitle": NEW_TOPIC})
         finally:
             reconnected.stdin.close()
             reconnected.wait(timeout=5)
@@ -187,6 +239,56 @@ class AgentProfileTests(unittest.IsolatedAsyncioTestCase):
                 updates = [frame["params"]["photo"] for frame in frames if frame.get("method") == PROFILE_UPDATE]
                 photo, = updates
                 self.assertEqual((UUID(photo["revision"]), base64.b64decode(photo["dataBase64"])), read_photo(self.state))
+                await socket.send(json.dumps(request(5, "session/prompt", sessionId="main",
+                                                     prompt=[{"type": "text", "text": TOPIC_REQUEST}])))
+                frames = [json.loads(await socket.recv()) for _ in range(3)]
+                updates = [frame["params"]["activityTitle"] for frame in frames if frame.get("method") == PROFILE_UPDATE]
+                self.assertEqual(updates, [NEW_TOPIC])
+                self.assertEqual(read_activity_title(self.state), NEW_TOPIC)
+
+    def test_profile_guidance_sync_is_idempotent(self):
+        import importlib.util
+
+        script = HOST / "deploy" / "sync-profile-activity-title-guidance.py"
+        spec = importlib.util.spec_from_file_location("sync_profile_guidance_test", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        hermes_home = self.root / ".hermes"
+        profile_a = hermes_home / "profiles" / "sable-socials"
+        profile_b = hermes_home / "profiles" / "rack"
+        profile_a.mkdir(parents=True)
+        profile_b.mkdir(parents=True)
+        (hermes_home / "AGENTS.md").write_text("# Default profile\n\nExisting rules.\n", encoding="utf-8")
+        (profile_a / "AGENTS.md").write_text("# Sable Socials\n", encoding="utf-8")
+
+        self.assertEqual(mod.main(["--hermes-home", str(hermes_home), "--check"]), 2)
+        self.assertEqual(mod.main(["--hermes-home", str(hermes_home)]), 0)
+        self.assertEqual(mod.main(["--hermes-home", str(hermes_home), "--check"]), 0)
+
+        for home in (hermes_home, profile_a, profile_b):
+            content = (home / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("set_activity_title", content)
+            self.assertEqual(content.count(mod.START_MARKER), 1)
+            self.assertEqual(content.count(mod.END_MARKER), 1)
+        self.assertIn("Existing rules.", (hermes_home / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_stage_includes_activity_title_compat_patch(self):
+        import importlib.util
+
+        stage_path = HOST / "deploy" / "stage-hermes-execution-runtime.py"
+        spec = importlib.util.spec_from_file_location("stage_hermes_activity_title_test", stage_path)
+        stage_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage_mod)
+
+        patch_path = stage_mod.AGENT_PROFILE_ACTIVITY_TITLE_PATCH
+        self.assertTrue(patch_path.is_file(), f"Missing compat patch: {patch_path}")
+        self.assertEqual(stage_mod._patch_targets(patch_path), ["gateway/session_local_mcp.py"])
+        source = stage_path.read_text(encoding="utf-8")
+        self.assertLess(
+            source.index("CRON_COMPLETION_NOTES_PATCH,\n"),
+            source.index("AGENT_PROFILE_ACTIVITY_TITLE_PATCH,\n"),
+        )
 
 
 async def run_ui_fixture(cert, key, port_file):

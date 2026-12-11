@@ -942,6 +942,7 @@ struct ChatScreen: View {
 
         for entry in entries {
             if case .tool(let activity) = entry.content {
+                if activity.isQuietProfileHousekeeping { continue }
                 if pendingToolID == nil { pendingToolID = entry.id }
                 pendingTools.append(activity)
             } else {
