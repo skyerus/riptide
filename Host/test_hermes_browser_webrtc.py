@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from hermes_browser_webrtc import (
     StealthChromeController,
+    _write_yuv420p_frame,
     mobile_framebuffer_size,
     sanitize_navigation_url,
 )
@@ -32,6 +33,40 @@ class BrowserWebRTCHelperTests(unittest.TestCase):
         self.assertGreaterEqual(w, 512)
         self.assertGreater(h, w)
         self.assertAlmostEqual(h / w, 740 / 393, delta=0.05)
+
+    def test_mobile_framebuffer_size_aligns_non_multiple_minimum_width(self):
+        w, h = mobile_framebuffer_size(393, 740, minimum_width=632)
+        self.assertEqual(w % 32, 0)
+        self.assertEqual(h % 2, 0)
+        self.assertGreaterEqual(w, 632)
+
+    def test_write_yuv420p_frame_handles_padded_plane_strides(self):
+        class FakePlane:
+            def __init__(self, line_size, rows):
+                self.line_size = line_size
+                self.rows = rows
+                self.payload = None
+
+            def update(self, buf):
+                data = bytes(buf)
+                if len(data) != self.line_size * self.rows:
+                    raise ValueError(f"got {len(data)} bytes; need {self.line_size * self.rows} bytes")
+                self.payload = data
+
+        class FakeFrame:
+            def __init__(self):
+                self.planes = [FakePlane(640, 4), FakePlane(320, 2), FakePlane(320, 2)]
+
+        raw = bytes([0xAA] * (632 * 4) + [0xBB] * (316 * 2) + [0xCC] * (316 * 2))
+        frame = FakeFrame()
+        _write_yuv420p_frame(frame, raw, 632, 4)
+        self.assertEqual(frame.planes[0].payload[:632], bytes([0xAA] * 632))
+        self.assertEqual(frame.planes[0].payload[632:640], bytes(8))
+        self.assertEqual(frame.planes[0].payload[640:640 + 632], bytes([0xAA] * 632))
+        self.assertEqual(frame.planes[1].payload[:316], bytes([0xBB] * 316))
+        self.assertEqual(frame.planes[1].payload[316:320], bytes(4))
+        self.assertEqual(frame.planes[2].payload[:316], bytes([0xCC] * 316))
+        self.assertEqual(frame.planes[2].payload[316:320], bytes(4))
 
     def test_browser_window_enter_and_restore_mobile_fullscreen(self):
         window = BrowserWindow({}, "/tmp/none")

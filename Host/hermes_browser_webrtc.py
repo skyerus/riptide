@@ -125,11 +125,11 @@ def mobile_framebuffer_size(viewport_width, viewport_height, minimum_width=512):
         return 520, 960
     aspect = max(0.35, min(2.5, vh / vw))
     width = max(int(minimum_width or 512), int(round(vw)))
-    width = min(width, 1280)
+    # Video encoders (H.264 / VP8 / yuv420p) require even dimensions; aligning
+    # width up to a 32-pixel boundary also keeps Y and U/V planes 16-byte aligned.
+    width = min(1280, ((width + 31) // 32) * 32)
     height = int(round(width * aspect))
     height = max(360, min(height, 1920))
-    # Video encoders (H.264 / VP8 / yuv420p) require even dimensions.
-    width = width - (width % 2)
     height = height - (height % 2)
     return width, height
 
@@ -652,6 +652,32 @@ class StealthChromeController:
             self._cua = None
 
 
+def _update_plane(plane, data, row_bytes, rows):
+    """Copy packed plane rows into a PyAV plane, padding each row to plane.line_size when needed."""
+    stride = plane.line_size
+    if stride == row_bytes:
+        plane.update(data)
+        return
+    padded = bytearray(stride * rows)
+    for row in range(rows):
+        src = row * row_bytes
+        dst = row * stride
+        padded[dst : dst + row_bytes] = data[src : src + row_bytes]
+    plane.update(padded)
+
+
+def _write_yuv420p_frame(frame, raw, width, height):
+    """Populate a yuv420p PyAV VideoFrame from tightly packed raw bytes, respecting plane strides."""
+    view = memoryview(raw)
+    y_len = width * height
+    uv_w = width // 2
+    uv_h = height // 2
+    uv_len = uv_w * uv_h
+    _update_plane(frame.planes[0], view[:y_len], width, height)
+    _update_plane(frame.planes[1], view[y_len : y_len + uv_len], uv_w, uv_h)
+    _update_plane(frame.planes[2], view[y_len + uv_len : y_len + 2 * uv_len], uv_w, uv_h)
+
+
 class X11WebRTCSession:
     """Streams the VPS X11 viewport to iOS over WebRTC (aiortc) + receives input on RTCDataChannel."""
 
@@ -737,11 +763,7 @@ class X11WebRTCSession:
                         await asyncio.sleep(delay)
                 raw = latest["frame"] or self._blank
                 frame = VideoFrame(width=width, height=height, format="yuv420p")
-                y_len = width * height
-                uv_len = y_len // 4
-                frame.planes[0].update(raw[:y_len])
-                frame.planes[1].update(raw[y_len : y_len + uv_len])
-                frame.planes[2].update(raw[y_len + uv_len : frame_bytes])
+                _write_yuv420p_frame(frame, raw, width, height)
                 frame.pts = self._pts
                 frame.time_base = Fraction(1, 90000)
                 return frame
