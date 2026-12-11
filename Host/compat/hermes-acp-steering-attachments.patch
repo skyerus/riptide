@@ -1,0 +1,397 @@
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index 998d345..4e22701 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -201,10 +201,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+     async def initialize(self, **kwargs):
+         from hermes_cli import __version__
+         from acp_adapter.auth import build_auth_methods
++        field_meta = {"riptide.app/steering-attachments": 1}
++        if self._riptide_fast_resume:
++            field_meta[_RIPTIDE_FAST_RESUME] = 1
+         return InitializeResponse(protocol_version=acp.PROTOCOL_VERSION,
+             agent_info=Implementation(name="hermes-agent", version=__version__),
+             agent_capabilities=AgentCapabilities(load_session=True,
+-                field_meta={_RIPTIDE_FAST_RESUME: 1} if self._riptide_fast_resume else None,
++                field_meta=field_meta,
+                 prompt_capabilities=PromptCapabilities(image=True),
+                 session_capabilities=SessionCapabilities(fork=SessionForkCapabilities(), list=SessionListCapabilities(),
+                                                          resume=SessionResumeCapabilities())),
+@@ -222,10 +225,26 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             raise acp.RequestError.method_not_found(f"_{method}")
+         editor_id, text = params.get("sessionId"), params.get("text")
+         observed = params.get("admissionId")
+-        if (set(params) - {"sessionId", "text", "admissionId"} or not isinstance(editor_id, str)
+-                or not isinstance(text, str) or not text.strip() or len(text) > 65_536
++        has_prompt = "prompt" in params
++        if (set(params) - {"sessionId", "text", "prompt", "admissionId"} or not isinstance(editor_id, str)
+                 or ("admissionId" in params and (not isinstance(observed, str) or not 0 < len(observed) <= 256))):
+             raise acp.RequestError.invalid_params()
++        prompt_blocks = None
++        if has_prompt:
++            if "text" in params and (not isinstance(text, str) or len(text) > 65_536):
++                raise acp.RequestError.invalid_params()
++            if not isinstance(params.get("prompt"), list) or not params["prompt"]:
++                raise acp.RequestError.invalid_params()
++            from acp.schema import PromptRequest
++            from pydantic import ValidationError
++            try:
++                prompt_blocks = PromptRequest.model_validate(
++                    {"sessionId": editor_id, "prompt": params["prompt"]}
++                ).prompt
++            except ValidationError as exc:
++                raise acp.RequestError.invalid_params() from exc
++        elif not isinstance(text, str) or not text.strip() or len(text) > 65_536:
++            raise acp.RequestError.invalid_params()
+         session_id = self._held_session(editor_id)
+         if observed is not None:
+             if self._riptide_turns.get(session_id) != observed:
+@@ -247,11 +266,29 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+             return {"status": "idle", "delivered": False}
+         if receipt.get("status") != "started" or type(receipt.get("execution_generation")) is not int:
+             raise acp.RequestError(-32000, "Hermes is not ready to steer this turn.")
++        steer_text = text or ""
++        steer_attachments = []
++        if prompt_blocks is not None:
++            from acp_adapter.content import _content_blocks_to_openai_user_content
++            from acp_adapter.gateway_media import stage_user_content
++            content = _content_blocks_to_openai_user_content(prompt_blocks)
++            try:
++                steer_text, steer_attachments = await stage_user_content(content, self._home)
++            except GatewayClientError as exc:
++                raise acp.RequestError.invalid_params() from exc
++            if (not steer_text.strip() and not steer_attachments) or len(steer_text) > 65_536:
++                raise acp.RequestError.invalid_params()
++        redirect_params = {
++            "session_id": session_id,
++            "text": steer_text,
++            "execution_generation": receipt["execution_generation"],
++        }
++        if steer_attachments:
++            redirect_params["attachments"] = steer_attachments
+         try:
+             # The gateway's redirect preserves the active turn and forwards to
+             # native turn/steer when the execution is backed by Codex.
+-            result = await client.rpc("session.redirect", session_id=session_id, text=text,
+-                                      execution_generation=receipt["execution_generation"])
++            result = await client.rpc("session.redirect", **redirect_params)
+         except GatewayRPCError as exc:
+             if str(exc) == "stale_generation":
+                 return {"status": "idle", "delivered": False}
+diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
+index ed9775d..fce849d 100644
+--- a/agent/agent_runtime_helpers.py
++++ b/agent/agent_runtime_helpers.py
+@@ -3149,9 +3149,14 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
+         _requeue_pending_steer(agent, steer_text)
+         return
+     messages.append(steer_user_row(steer_text))
++    preview = (
++        steer_text if isinstance(steer_text, str) else "\n".join(
++            part.get("text", "") for part in steer_text if isinstance(part, dict) and part.get("type") == "text"
++        ) or "[multimodal steer]"
++    )
+     _ra().logger.info(
+-        "Delivered /steer to agent after tool batch (%d chars) as new user message: %s", len(steer_text),
+-        steer_text[:120] + ("..." if len(steer_text) > 120 else ""),
++        "Delivered /steer to agent after tool batch (%d chars) as new user message: %s", len(preview),
++        preview[:120] + ("..." if len(preview) > 120 else ""),
+     )
+ 
+ 
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index fdc568a..4b0d92d 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -351,7 +351,23 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
+     elif visible:
+         checkpoint_parts += ["Visible response before the interruption:", visible]
+     checkpoint = "\n\n".join(checkpoint_parts)
+-    correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{text}"
++    if isinstance(text, list):
++        texts = [
++            part["text"]
++            for part in text
++            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
++        ]
++        media = [
++            dict(part)
++            for part in text
++            if isinstance(part, dict) and part.get("type") != "text"
++        ]
++        joined_text = "\n".join(texts).strip()
++        prefixed = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{joined_text}".strip()
++        user_row = {"role": "user", "content": [{"type": "text", "text": prefixed}, *media]}
++    else:
++        correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{text}"
++        user_row = {"role": "user", "content": text, "api_content": correction}
+ 
+     # The live tail is normally user or tool, so an assistant placeholder + correction
+     # keeps strict alternation; if the tail is already assistant, the checkpoint is folded
+@@ -363,7 +379,7 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
+         # as assistant text the model echoes it (#81841).
+         append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
+     # Transcript shows the user's own words; the provider replays the scaffolded form.
+-    append_message(messages, {"role": "user", "content": text, "api_content": correction})
++    append_message(messages, user_row)
+ 
+     # Stateful scrubber for <memory-context> spans split across stream deltas (#5719).  sanitize_context()
+     # alone can't survive chunk boundaries because the block regex needs both tags in one string.
+diff --git a/agent/interrupt_control.py b/agent/interrupt_control.py
+index e73e57f..9ef10b4 100644
+--- a/agent/interrupt_control.py
++++ b/agent/interrupt_control.py
+@@ -87,19 +87,45 @@ def _ic_slot(agent, lock_attr: str, slot: str):
+     return getattr(agent, slot)
+ 
+ 
++def _normalize_steer_content(content):
++    if isinstance(content, str):
++        cleaned = content.strip()
++        return cleaned if cleaned else None
++    if isinstance(content, list) and content and all(isinstance(part, dict) for part in content):
++        return [dict(part) for part in content]
++    return None
++
++
++def _join_steer_items(items: list, *, separator: str = "\n"):
++    non_empty = [item for item in items if item]
++    if not non_empty:
++        return None
++    if all(isinstance(item, str) for item in non_empty):
++        return separator.join(non_empty) or None
++    combined = []
++    for index, item in enumerate(non_empty):
++        if index > 0 and separator:
++            combined.append({"type": "text", "text": separator})
++        if isinstance(item, str):
++            combined.append({"type": "text", "text": item})
++        elif isinstance(item, list):
++            combined.extend(dict(part) for part in item if isinstance(part, dict))
++    return combined or None
++
++
+ def _steer_parts(agent) -> list:
+-    """The buffered steers as ``(ticket, text)`` pairs; ``_pending_steer`` is their newline join. A ticket
++    """The buffered steers as ``(ticket, content)`` pairs; ``_pending_steer`` is their join. A ticket
+     names one submission (a gateway transfer). A buffer another writer set directly is one ticketless part."""
+     pending = _ic_slot(agent, "_pending_steer_lock", "_pending_steer")
+     parts = vars(agent).get("_pending_steer_parts") or []
+-    if "\n".join(text for _, text in parts) != (pending or ""):
++    if _join_steer_items([item for _, item in parts]) != (pending or None):
+         return [(None, pending)] if pending else []
+     return list(parts)
+ 
+ 
+ def _set_steer_parts(agent, parts: list) -> None:
+     agent._pending_steer_parts = parts
+-    agent._pending_steer = "\n".join(text for _, text in parts) or None
++    agent._pending_steer = _join_steer_items([item for _, item in parts])
+ 
+ 
+ def _steer_fates(agent) -> dict:
+@@ -312,12 +338,12 @@ class InterruptControlMixin:
+         return True
+ 
+     def steer(self, text: str, *, ticket=None) -> bool:
+-        """Queue user text for delivery as its own user row after the current tool batch finishes (no
+-        interrupt); multiple calls concatenate with newlines. Returns False for empty text. ``ticket``
++        """Queue user text or multimodal content for delivery as its own user row after the current tool
++        batch finishes (no interrupt); multiple calls concatenate. Returns False for empty content. ``ticket``
+         names the submission, so ``withdraw_steer`` can settle exactly it, whatever text others carry."""
+-        if not text or not text.strip():
++        cleaned = _normalize_steer_content(text)
++        if not cleaned:
+             return False
+-        cleaned = text.strip()
+         with _ic_lock(self, "_pending_steer_lock"):
+             _set_steer_parts(self, _steer_parts(self) + [(ticket, cleaned)])
+         # The turn no longer ran on its own (first-task-done detection reads this off the result).
+@@ -328,10 +354,10 @@ class InterruptControlMixin:
+         """Redirect the active turn without converting it into a new task: during a model request only that
+         request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
+         correction is appended as a real user message, the loop retries); during tool execution it degrades
+-        to ``steer()``; Codex app-server uses native ``turn/steer``. False when no live turn / empty text."""
+-        if not text or not text.strip():
++        to ``steer()``; Codex app-server uses native ``turn/steer``. False when no live turn / empty content."""
++        cleaned = _normalize_steer_content(text)
++        if not cleaned:
+             return False
+-        cleaned = text.strip()
+ 
+         _native_steer = _ic_codex_method(self, "request_steer")
+         if _native_steer is not None:
+@@ -371,7 +397,8 @@ class InterruptControlMixin:
+             if self._interrupt_requested and not existing:
+                 return False
+             self._pending_redirect = (
+-                f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
++                _join_steer_items([existing, cleaned], separator="\n\n[Additional user correction]\n")
++                if existing else cleaned
+             )
+             self._interrupt_requested = True
+             self._interrupt_message = None
+@@ -418,7 +445,7 @@ class InterruptControlMixin:
+         with _ic_lock(self, "_pending_steer_lock"):
+             parts = _steer_parts(self)
+             _set_steer_parts(self, [part for part in parts if part[0] is not None])
+-        return "\n".join(text for ticket, text in parts if ticket is None) or None
++        return _join_steer_items([item for ticket, item in parts if ticket is None])
+ 
+     def withdraw_steer(self, ticket) -> bool:
+         """Settle one ``steer(text, ticket=...)`` by identity (the gateway's transfer of a queued prompt):
+diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
+index fed7a8c..7c021e2 100644
+--- a/agent/prompt_builder.py
++++ b/agent/prompt_builder.py
+@@ -582,11 +582,25 @@ def format_steer_marker(steer_text: str) -> str:
+ STEER_DISPLAY_KIND = "steer"
+ 
+ 
+-def steer_user_row(steer_text: str) -> dict[str, Any]:
++def steer_user_row(steer_text: Any) -> dict[str, Any]:
+     """The standalone ``role:user`` row a mid-turn /steer is delivered as (after the newest tool
+     result). Its own row — never smeared onto the already-persisted tool row, which append-only
+     persistence would leave divergent from the live request — and typed so the alternation repair
+     never merges the next real prompt into it and history renderers can label it."""
++    if isinstance(steer_text, list):
++        texts = [
++            part["text"]
++            for part in steer_text
++            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
++        ]
++        media = [
++            dict(part)
++            for part in steer_text
++            if isinstance(part, dict) and part.get("type") != "text"
++        ]
++        wrapped = format_steer_marker("\n".join(texts).strip() or "[Attached image]").lstrip()
++        return {"role": "user", "content": [{"type": "text", "text": wrapped}, *media],
++                "display_kind": STEER_DISPLAY_KIND}
+     return {"role": "user", "content": format_steer_marker(steer_text).lstrip(),
+             "display_kind": STEER_DISPLAY_KIND}
+ 
+diff --git a/agent/transports/codex_app_server_session.py b/agent/transports/codex_app_server_session.py
+index 7037fd7..1023988 100644
+--- a/agent/transports/codex_app_server_session.py
++++ b/agent/transports/codex_app_server_session.py
+@@ -333,11 +333,17 @@ class CodexAppServerSession:
+         """Idempotent: signal the active turn loop to issue turn/interrupt and unwind."""
+         self._interrupt_event.set()
+ 
+-    def request_steer(self, text: str) -> bool:
+-        """Append user guidance to the active Codex turn via ``turn/steer``."""
+-        cleaned = str(text or "").strip()
+-        if not cleaned:
+-            return False
++    def request_steer(self, text: Any) -> bool:
++        """Append user guidance (text or multimodal parts) to the active Codex turn via ``turn/steer``."""
++        if isinstance(text, list):
++            items, _ = _build_turn_input(text)
++            if not items:
++                return False
++        else:
++            cleaned = str(text or "").strip()
++            if not cleaned:
++                return False
++            items = [{"type": "text", "text": cleaned}]
+         with self._active_turn_lock:
+             turn_id, thread_id, client = self._active_turn_id, self._thread_id, self._client
+         if not turn_id or not thread_id or client is None:
+@@ -345,7 +351,7 @@ class CodexAppServerSession:
+         try:
+             response = client.request(
+                 "turn/steer",
+-                {"threadId": thread_id, "input": [{"type": "text", "text": cleaned}], "expectedTurnId": turn_id}, timeout=10,
++                {"threadId": thread_id, "input": items, "expectedTurnId": turn_id}, timeout=10,
+             )
+         except (CodexAppServerError, TimeoutError):
+             logger.debug("turn/steer rejected for active Codex turn", exc_info=True)
+diff --git a/agent/turn_iteration_prep.py b/agent/turn_iteration_prep.py
+index 4276dda..c2203af 100644
+--- a/agent/turn_iteration_prep.py
++++ b/agent/turn_iteration_prep.py
+@@ -371,8 +371,14 @@ def begin_iteration(
+     if _redirect_text:
+         _apply_active_turn_redirect(agent, messages, _redirect_text)
+         if isinstance(original_user_message, str):
++            _redirect_preview = (
++                _redirect_text if isinstance(_redirect_text, str) else "\n".join(
++                    part.get("text", "") for part in _redirect_text
++                    if isinstance(part, dict) and part.get("type") == "text"
++                ) or "[Attached image]"
++            )
+             original_user_message = (
+-                f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
++                f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_preview}"
+             )
+         agent._persist_session(messages, conversation_history)
+ 
+diff --git a/gateway/session_busy_controls.py b/gateway/session_busy_controls.py
+index 70b77f6..6b944ec 100644
+--- a/gateway/session_busy_controls.py
++++ b/gateway/session_busy_controls.py
+@@ -193,17 +193,42 @@ def person_input_joined(authority, ref):
+         running.clear_turn_origin()
+ 
+ 
++def _steer_payload_for_attachments(text, attachments):
++    """Validate staged image attachments under the profile image cache and build multimodal parts."""
++    from agent.image_routing import build_native_content_parts
++    from gateway.platforms.base import get_image_cache_dir
++    from gateway.session_ingress_media import _ATTACHMENT_LIMIT, _ATTACHMENT_MIMES
++
++    if (not isinstance(attachments, list) or not attachments or len(attachments) > _ATTACHMENT_LIMIT
++            or any(not isinstance(item, dict) or set(item) != {'path', 'mime'}
++                   or not isinstance(item['path'], str) or item['mime'] not in _ATTACHMENT_MIMES
++                   for item in attachments)):
++        raise AuthorityRefusal('invalid_params')
++    staging = get_image_cache_dir().resolve()
++    paths = [Path(item['path']) for item in attachments]
++    if any(not path.is_absolute() or path.resolve().parent != staging or not path.is_file() for path in paths):
++        raise AuthorityRefusal('invalid_params')
++    parts, skipped = build_native_content_parts(text, [str(path) for path in paths])
++    if skipped or not parts:
++        raise AuthorityRefusal('invalid_params')
++    return parts
++
++
+ async def correct(connection, ref, params, *, verb):
+-    if (set(params) - {'session_id', 'profile', 'text', 'execution_generation'}
+-            or not isinstance(params.get('text'), str) or not params['text'].strip()
++    attachments = params.get('attachments')
++    has_attachments = 'attachments' in params and attachments is not None
++    if (set(params) - {'session_id', 'profile', 'text', 'attachments', 'execution_generation'}
++            or not isinstance(params.get('text'), str)
++            or (not params['text'].strip() and not has_attachments)
+             or type(params.get('execution_generation')) is not int):
+         raise AuthorityRefusal('invalid_params')
+     authorize(connection, ref, params, 'session:control')
++    payload = _steer_payload_for_attachments(params['text'], attachments) if has_attachments else params['text']
+     # TUI-26: text typed during a running turn in Ink's interrupt/steer busy modes arrives here, not
+     # at prompt.submit. A bare stop phrase in a LOCAL voice chat ends the chat and reaches no agent,
+     # whatever generation is running.
+     voice_stop = getattr(connection, '_typed_voice_stop', None)
+-    if voice_stop is not None and await voice_stop(ref, params):
++    if not has_attachments and voice_stop is not None and await voice_stop(ref, params):
+         return {'voice_stopped': True}
+     authority = connection.authority
+     generation = params['execution_generation']
+@@ -214,7 +239,7 @@ async def correct(connection, ref, params, *, verb):
+             raise AuthorityRefusal('unsupported_control')
+         # Accepted for this exact claim before its turn built an agent: steer_agent latches it for
+         # the agent this generation adopts, never a later one.
+-        agent, latched = authority.steer_agent(ref, generation, params['text'] if verb == 'steer' else None)
++        agent, latched = authority.steer_agent(ref, generation, payload if verb == 'steer' else None)
+         if latched:
+             person_input_joined(authority, ref)
+             return {'status': 'queued', 'text': params['text'], 'execution_generation': generation,
+@@ -231,7 +256,7 @@ async def correct(connection, ref, params, *, verb):
+         method = getattr(agent, verb, None)
+         if not callable(method):
+             raise AuthorityRefusal('execution_not_ready')
+-        accepted = method(params['text'])
++        accepted = method(payload)
+         if accepted:
+             person_input_joined(authority, ref)
+         return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),

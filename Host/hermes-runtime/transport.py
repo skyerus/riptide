@@ -1,5 +1,7 @@
 """Own a whole agent turn using standard ACP v1 over stdio."""
 
+from base64 import b64decode
+from binascii import Error as Base64Error
 from contextlib import suppress
 import hashlib
 import json
@@ -169,6 +171,47 @@ def approval_reply(options, decision):
     return {"outcome": {"outcome": "cancelled"}}
 
 
+def _steer_prompt_blocks(content):
+    """Convert steer text or OpenAI multimodal content parts into ``(acp_blocks, record_text)``."""
+    if isinstance(content, str):
+        cleaned = content.strip()
+        if not cleaned:
+            return None, ""
+        return [{"type": "text", "text": cleaned}], cleaned
+    if not isinstance(content, list):
+        return None, ""
+    blocks = []
+    record_texts = []
+    for part in content:
+        if not isinstance(part, dict):
+            return None, ""
+        kind = part.get("type")
+        if kind == "text":
+            raw_text = part.get("text")
+            if not isinstance(raw_text, str):
+                return None, ""
+            cleaned = raw_text.strip()
+            if cleaned:
+                blocks.append({"type": "text", "text": cleaned})
+                record_texts.append(cleaned)
+            continue
+        if kind == "image_url":
+            url = (part.get("image_url") or {}).get("url", "") if isinstance(part.get("image_url"), dict) else ""
+            header, sep, data = url.partition(",")
+            if sep and header in {"data:image/png;base64", "data:image/jpeg;base64"} and len(data) <= 1400000:
+                try:
+                    b64decode(data, validate=True)
+                except Base64Error:
+                    return None, ""
+                blocks.append({"type": "image", "mimeType": header[5:-7], "data": data})
+                continue
+        return None, ""
+    if not blocks:
+        return None, ""
+    record_text = "\n".join(record_texts).strip() or "[Attached image]"
+    return blocks, record_text
+
+
 class ACPProcess:
     def __init__(self, argv, workspace, interrupted, update, approve, timeout=600,
                  max_turn_duration=3600, activity=None, skip_permissions=False, extra_env=None):
@@ -235,10 +278,10 @@ class ACPProcess:
         with self._prompt_lock:
             self._on_steer = on_steer
 
-    def request_steer(self, text):
+    def request_steer(self, content):
         """Steer an active Antigravity ACP turn by sending a concurrent ``session/prompt``."""
-        cleaned = str(text or "").strip()
-        if not cleaned:
+        blocks, record_text = _steer_prompt_blocks(content)
+        if not blocks:
             return False
         with self._prompt_lock:
             if (self._active_prompt_id is None or self.session_id is None
@@ -251,7 +294,7 @@ class ACPProcess:
                 self.send(
                     id=steer_id,
                     method="session/prompt",
-                    params={"sessionId": self.session_id, "prompt": [{"type": "text", "text": cleaned}]},
+                    params={"sessionId": self.session_id, "prompt": blocks},
                 )
             except OSError:
                 return False
@@ -261,7 +304,7 @@ class ACPProcess:
         self._touch("antigravity acp: steer")
         if callable(on_steer):
             with suppress(Exception):
-                on_steer(cleaned)
+                on_steer(record_text)
         return True
 
     def start(self):

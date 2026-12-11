@@ -1,6 +1,6 @@
 # Live steering over ACP
 
-Riptide sends `_riptide/session/steer` for an active ACP reply. The paired adapter accepts `sessionId` and literal `text`. It returns `steered` after the running turn accepts the input, or `idle` when that turn has already ended. An unavailable extension or refusal leaves the draft in the composer. Queue is available over ordinary ACP.
+Riptide sends `_riptide/session/steer` for an active ACP reply. The paired adapter accepts `sessionId` and either literal `text` or standard ACP `prompt` content blocks (when advertising `agentCapabilities._meta["riptide.app/steering-attachments"] = 1`). It returns `steered` after the running turn accepts the input, or `idle` when that turn has already ended. An unavailable extension or refusal leaves the draft in the composer. Queue is available over ordinary ACP.
 
 Apply the matching patch from a checkout at the pinned revision. Check it with `git apply --check <patch>` before `git apply <patch>`. Rebuild or restart the ACP adapter from that source and reopen the chat. The HTTPS bridge passes the extension through. For SSH, stage the revised Riptide SSH payload with `Host/update_ssh_release.py` so the forced command admits the extension.
 

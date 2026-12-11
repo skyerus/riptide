@@ -438,11 +438,11 @@ public struct Transcript: Equatable, Sendable {
         visibleProgress.removeAll()
     }
 
-    fileprivate mutating func addSteering(_ text: String, sender: String? = nil) {
+    fileprivate mutating func addSteering(_ text: String, photos: [TranscriptPhoto] = [], sender: String? = nil) {
         openMessage = nil
         latestPromptIndex = entries.count
         entries.append(ChatEntry(content: .message(.user, text), sender: SenderAttribution.validName(sender),
-                                 receipt: .delivered, timestamp: .now))
+                                 photos: photos, receipt: .delivered, timestamp: .now))
     }
 
     public mutating func apply(_ event: ACPEvent) {
@@ -611,6 +611,7 @@ public final class AgentChatModel {
         public fileprivate(set) var supportsAntigravityDictation = false
         public fileprivate(set) var supportsAntigravityCall = false
         fileprivate var supportsSteering = false
+        public fileprivate(set) var supportsSteeringAttachments = false
         public fileprivate(set) var supportsUsage = false
         public fileprivate(set) var context: ContextUsage?
         fileprivate var subscriptionUsageByExecutor: [String: SubscriptionUsageSnapshot] = [:]
@@ -652,6 +653,13 @@ public final class AgentChatModel {
         public var hasDisplayHistory: Bool { !availableHistory.entries.isEmpty || notificationReply != nil }
         public var canStop: Bool { submittingPrompt }
         public var canSteer: Bool { (submittingPrompt && supportsSteering) || steerAdmissionID != nil }
+
+        public func canSteer(attachments: [ChatAttachment]) -> Bool {
+            guard canSteer else { return false }
+            if attachments.isEmpty { return true }
+            let sendsImageBlocks = acceptsImages && attachments.contains { $0.imageMIMEType != nil }
+            return !sendsImageBlocks || supportsSteeringAttachments
+        }
 
         public var modelName: String? {
             configOptions.first { $0.category == .model }?.currentName ?? reportedModelName
@@ -1733,17 +1741,25 @@ public final class AgentChatModel {
         chats[sessionID]?.steeringError = message
     }
 
-    public func steer(_ rawText: String, in sessionID: String, allowQueueFallback: Bool? = nil) async -> Bool {
+    public func steer(_ rawText: String, attachments: [ChatAttachment] = [], in sessionID: String,
+                      allowQueueFallback: Bool? = nil) async -> Bool {
         let allowQueue = allowQueueFallback ?? !alwaysSteer
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = AssistantCitation.expandForProvider(trimmed)
-        guard let client, let chat = chats[sessionID], sessionID == selectedID, !text.isEmpty,
+        guard let client, let chat = chats[sessionID], sessionID == selectedID,
+              !text.isEmpty || !attachments.isEmpty,
               chat.loaded, !chat.loading, !chat.configuring, !chat.stopping, !chat.steering else { return false }
-        if !chat.working { return startPrompt(text, in: sessionID) }
+        if !chat.working { return startPrompt(text, attachments: attachments, in: sessionID) }
         guard chat.canSteer else {
             chats[sessionID]?.steeringError = allowQueue
                 ? "This reply can’t be steered. Use Queue to send your follow-up."
                 : "This reply can’t be steered right now."
+            return false
+        }
+        guard chat.canSteer(attachments: attachments) else {
+            chats[sessionID]?.steeringError = allowQueue
+                ? "This host can’t steer image attachments while a reply is running. Hold Send to queue the message instead."
+                : "This host can’t steer image attachments while a reply is running."
             return false
         }
         if chat.preparingPrompt {
@@ -1752,6 +1768,8 @@ public final class AgentChatModel {
         }
         let prompt = prompts[sessionID]
         let observedAdmissionID = chat.submittingPrompt ? nil : chat.steerAdmissionID
+        let message = SentPhotoMessage(text: text, attachments: attachments)
+        let photoID = message.photos.isEmpty ? nil : UUID()
         chats[sessionID]?.steering = true
         chats[sessionID]?.steeringError = nil
         defer {
@@ -1761,24 +1779,30 @@ public final class AgentChatModel {
             }
         }
         do {
-            let outcome = try await client.steerOutcome(text, sessionID: sessionID, observedAdmissionID: observedAdmissionID,
+            if let photoID { try photoStore.save(message, id: photoID.uuidString, chat: sessionID) }
+            let outcome = try await client.steerOutcome(text, sessionID: sessionID, attachments: attachments,
+                                                        photoID: photoID, observedAdmissionID: observedAdmissionID,
                                                         allowQueueHint: allowQueue)
-            guard self.client === client else { return false }
+            guard self.client === client else {
+                if let photoID { photoStore.remove(id: photoID.uuidString, chat: sessionID) }
+                return false
+            }
             if outcome == .accepted {
-                chats[sessionID]?.transcript.addSteering(text, sender: localSender)
+                chats[sessionID]?.transcript.addSteering(message.text, photos: message.photos, sender: localSender)
                 return true
             }
+            if let photoID { photoStore.remove(id: photoID.uuidString, chat: sessionID) }
             if outcome == .notDelivered {
-                if startPrompt(text, in: sessionID) { return true }
+                if startPrompt(text, attachments: attachments, in: sessionID) { return true }
                 if allowQueue {
-                    var followUp = QueuedChatMessage(text: text)
+                    var followUp = QueuedChatMessage(text: text, attachments: attachments)
                     followUp.confirmedUndelivered = true
                     chats[sessionID]?.queuedMessages.append(followUp)
                     return true
                 }
                 await prompt?.value
                 guard self.client === client, !Task.isCancelled else { return false }
-                if startPrompt(text, in: sessionID) { return true }
+                if startPrompt(text, attachments: attachments, in: sessionID) { return true }
                 chats[sessionID]?.steeringError = "That reply ended before it could be steered. Your draft is still here."
                 return false
             }
@@ -1788,10 +1812,11 @@ public final class AgentChatModel {
                 chats[sessionID]?.steeringError = "That reply ended before it could be steered. Your draft is still here."
                 return false
             }
-            return startPrompt(text, in: sessionID)
+            return startPrompt(text, attachments: attachments, in: sessionID)
         } catch {
+            if let photoID { photoStore.remove(id: photoID.uuidString, chat: sessionID) }
             if self.client === client {
-                chats[sessionID]?.uncertainFollowUp = text
+                if !message.text.isEmpty { chats[sessionID]?.uncertainFollowUp = message.text }
                 chats[sessionID]?.steeringError = error.localizedDescription
             }
             return false
@@ -1845,13 +1870,14 @@ public final class AgentChatModel {
         guard let chat = chats[sessionID], !chat.steering, chat.sendingQueuedID == nil,
               let index = chat.queuedMessages.firstIndex(where: { !chat.queuePaused || $0.confirmedUndelivered }) else { return }
         let message = chat.queuedMessages[index]
-        if alwaysSteer, message.waitingForConnection, message.attachments.isEmpty,
-           chat.loaded, chat.working, chat.canSteer, sessionID == selectedID {
+        if alwaysSteer, message.waitingForConnection,
+           chat.loaded, chat.working, chat.canSteer(attachments: message.attachments), sessionID == selectedID {
             let activeClient = client
             chats[sessionID]?.queuedMessages[index].waitingForConnection = false
             chats[sessionID]?.sendingQueuedID = message.id
             Task {
-                let sent = await self.steer(message.text, in: sessionID, allowQueueFallback: false)
+                let sent = await self.steer(message.text, attachments: message.attachments,
+                                            in: sessionID, allowQueueFallback: false)
                 guard self.client === activeClient else { return }
                 if self.chats[sessionID]?.sendingQueuedID == message.id {
                     self.chats[sessionID]?.sendingQueuedID = nil
@@ -2478,6 +2504,7 @@ public final class AgentChatModel {
         chat.supportsAntigravityDictation = opened.supportsAntigravityDictation
         chat.supportsAntigravityCall = opened.supportsAntigravityCall
         chat.supportsSteering = opened.supportsSteering
+        chat.supportsSteeringAttachments = opened.supportsSteeringAttachments
         chat.supportsUsage = opened.supportsUsage
         chat.loaded = true
         chat.connectionLost = false

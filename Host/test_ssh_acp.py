@@ -160,6 +160,39 @@ for line in sys.stdin:
                 }}
                 self.assertFalse(admitted(packet, "/agent/workspace", set()))
 
+    def test_steering_admits_validated_prompt_blocks_and_stamps_sender(self):
+        jpeg = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10").decode()
+        valid_prompt = [
+            {"type": "text", "text": "Use this image"},
+            {"type": "image", "mimeType": "image/jpeg", "data": jpeg},
+        ]
+        image_only = [{"type": "image", "mimeType": "image/jpeg", "data": jpeg}]
+        for params in (
+            {"sessionId": "main", "prompt": valid_prompt},
+            {"sessionId": "main", "prompt": image_only, "admissionId": "active-admission"},
+        ):
+            with self.subTest(params=params):
+                packet = {"jsonrpc": "2.0", "id": 1, "method": "_riptide/session/steer", "params": params}
+                self.assertTrue(admitted(packet, "/agent/workspace", set()))
+        for bad_params in (
+            {"sessionId": "main", "prompt": []},
+            {"sessionId": "main", "prompt": [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(b"not-jpeg").decode()}]},
+            {"sessionId": "main", "prompt": [{"type": "unknown"}]},
+            {"sessionId": "main"},
+        ):
+            with self.subTest(bad_params=bad_params):
+                packet = {"jsonrpc": "2.0", "id": 1, "method": "_riptide/session/steer", "params": bad_params}
+                self.assertFalse(admitted(packet, "/agent/workspace", set()))
+
+        stamped = stamp_sender_packet(
+            {"jsonrpc": "2.0", "id": 2, "method": "_riptide/session/steer", "params": {
+                "sessionId": "main", "prompt": image_only,
+            }},
+            "Skye",
+        )
+        self.assertEqual(stamped["params"]["prompt"][0], {"type": "text", "text": "[Riptide sender: Skye]"})
+        self.assertEqual(stamped["params"]["prompt"][1], image_only[0])
+
     def test_staging_preserves_bytes_and_limits_filenames_and_permissions(self):
         data = b"%PDF-example"
         attachment = {"name": "report.pdf", "dataBase64": base64.b64encode(data).decode()}
