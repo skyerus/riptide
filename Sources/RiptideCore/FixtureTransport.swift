@@ -45,10 +45,11 @@ public actor FixtureTransport: ACPTransport {
     private var timeoutOnSteer: Bool
     private var startObservedTurn: Bool
     private var purchaseMandateStatus = "pending"
-    private var signetPendingFlows: [String: (integrationID: String, instanceID: String, label: String, scopes: String)] = [:]
+    private var signetPendingFlows: [String: (integrationID: String, instanceID: String, label: String, scopes: String, oauthClientKey: String)] = [:]
     private var signetSavedOAuthClients: Set<String> = ["github", "google-workspace", "google-gmail", "google-drive", "google-calendar", "google-colab", "slack", "linear"]
-    private var signetConnectedUpstreams: [(integrationID: String, instanceID: String, accountID: String, label: String, authType: String, url: String)] = [
-        ("google-workspace", "sable-house", "google-workspace-sable-house", "Google Workspace (Sable House)", "oauth2", "")
+    private var signetConnectedUpstreams: [(integrationID: String, instanceID: String, accountID: String, label: String, authType: String, url: String, oauthClientKey: String, clientIDPreview: String)] = [
+        ("google-workspace", "sable-house", "google-workspace-sable-house", "Google Workspace (Sable House)", "oauth2", "", "vault:google-workspace-sable-house", "2222222222…googleuser.com"),
+        ("google-gmail", "studio", "gmail-studio", "Studio Gmail (studio)", "oauth2", "", "vault:gmail-studio", "8515126104…rcontent.com"),
     ]
     private var signetAgents: [(id: String, name: String, grants: [(integration: String, instance: String)])] = [
         ("hermes", "Hermes", [("google-workspace", "sable-house")]),
@@ -262,7 +263,7 @@ public actor FixtureTransport: ACPTransport {
                 }
                 let accountID = authType == "none" ? "" : "\(integrationID)-\(instanceID)"
                 if !signetConnectedUpstreams.contains(where: { $0.integrationID == integrationID && $0.instanceID == instanceID }) {
-                    signetConnectedUpstreams.append((integrationID, instanceID, accountID, label, authType, url))
+                    signetConnectedUpstreams.append((integrationID, instanceID, accountID, label, authType, url, "", ""))
                 }
                 for idx in signetAgents.indices {
                     if !signetAgents[idx].grants.contains(where: { $0.integration == integrationID && $0.instance == instanceID }) {
@@ -348,8 +349,9 @@ public actor FixtureTransport: ACPTransport {
                 let label = params["label"]?.string ?? "\(Self.fixtureSignetProviderName(integrationID)) (\(instanceID))"
                 let scopes = params["scopes"]?.string ?? Self.fixtureSignetDefaultScopes(integrationID)
                 let redirectURI = params["redirectUri"]?.string ?? SignetOAuthStart.defaultRedirectURI
+                let oauthClientKey = params["oauthClientKey"]?.string ?? ""
                 let state = "st_fixture_\(integrationID)_\(instanceID)"
-                signetPendingFlows[state] = (integrationID, instanceID, label, scopes)
+                signetPendingFlows[state] = (integrationID, instanceID, label, scopes, oauthClientKey)
                 emit(.reply(id, result: [
                     "ok": .boolean(true),
                     "authorizeUrl": .string("riptide-fixture://signet/oauth/authorize?state=\(state)&code=gh_fixture_code_9481"),
@@ -372,8 +374,17 @@ public actor FixtureTransport: ACPTransport {
                     return
                 }
                 let accountID = "\(flow.integrationID)-\(flow.instanceID)"
-                if !signetConnectedUpstreams.contains(where: { $0.integrationID == flow.integrationID && $0.instanceID == flow.instanceID }) {
-                    signetConnectedUpstreams.append((flow.integrationID, flow.instanceID, accountID, flow.label, "oauth2", ""))
+                let preview = Self.fixtureSignetClientPreview(integrationID: flow.integrationID, clientKey: flow.oauthClientKey)
+                if let idx = signetConnectedUpstreams.firstIndex(where: { $0.integrationID == flow.integrationID && $0.instanceID == flow.instanceID }) {
+                    signetConnectedUpstreams[idx].label = flow.label
+                    if !flow.oauthClientKey.isEmpty {
+                        signetConnectedUpstreams[idx].oauthClientKey = flow.oauthClientKey
+                    }
+                    if !preview.isEmpty {
+                        signetConnectedUpstreams[idx].clientIDPreview = preview
+                    }
+                } else {
+                    signetConnectedUpstreams.append((flow.integrationID, flow.instanceID, accountID, flow.label, "oauth2", "", flow.oauthClientKey, preview))
                 }
                 for idx in signetAgents.indices {
                     if !signetAgents[idx].grants.contains(where: { $0.integration == flow.integrationID && $0.instance == flow.instanceID }) {
@@ -791,10 +802,19 @@ public actor FixtureTransport: ACPTransport {
         ]
     }
 
+    private static func fixtureSignetClientPreview(integrationID: String, clientKey: String) -> String {
+        for client in fixtureSignetAvailableClients(integrationID, configured: true) {
+            if client["id"]?.string == clientKey {
+                return client["clientIdPreview"]?.string ?? ""
+            }
+        }
+        return ""
+    }
+
     private static func fixtureSignetAvailableClients(_ id: String, configured: Bool) -> [JSON] {
         guard configured else { return [] }
         if id.hasPrefix("google-") {
-            return [
+            var clients: [JSON] = [
                 [
                     "id": .string("vault:google-workspace-personal"),
                     "label": .string("Personal Google Workspace (personal)"),
@@ -810,6 +830,16 @@ public actor FixtureTransport: ACPTransport {
                     "instanceHint": .string("sable-house"),
                 ],
             ]
+            if id == "google-gmail" {
+                clients.append([
+                    "id": .string("vault:gmail-studio"),
+                    "label": .string("Studio Gmail (studio)"),
+                    "source": .string("vault_account"),
+                    "clientIdPreview": .string("8515126104…rcontent.com"),
+                    "instanceHint": .string("studio"),
+                ])
+            }
+            return clients
         }
         return [
             [
@@ -849,6 +879,8 @@ public actor FixtureTransport: ACPTransport {
                         "url": .string(inst.url),
                         "authType": .string(inst.authType),
                         "scopes": .array(Self.fixtureSignetScopeArray(inst.integrationID)),
+                        "oauthClientKey": .string(inst.oauthClientKey),
+                        "clientIdPreview": .string(inst.clientIDPreview),
                     ]
                 }
             return [
@@ -910,6 +942,8 @@ public actor FixtureTransport: ACPTransport {
                         "url": .string(inst.url),
                         "authType": .string(inst.authType),
                         "scopes": .array(Self.fixtureSignetScopeArray(inst.integrationID)),
+                        "oauthClientKey": .string(inst.oauthClientKey),
+                        "clientIdPreview": .string(inst.clientIDPreview),
                     ]
                 }
             return [
@@ -941,6 +975,8 @@ public actor FixtureTransport: ACPTransport {
                 "url": .string(inst.url),
                 "authType": .string(inst.authType),
                 "scopes": .array(Self.fixtureSignetScopeArray(inst.integrationID)),
+                "oauthClientKey": .string(inst.oauthClientKey),
+                "clientIdPreview": .string(inst.clientIDPreview),
             ]
         }
         return [

@@ -34,9 +34,13 @@ final class SignetOAuthUITests: XCTestCase {
         }
         let settingsButton = app.buttons["sidebar-settings"]
         XCTAssertTrue(settingsButton.waitForExistence(timeout: 8), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
         settingsButton.tap()
 
         let signetRow = app.buttons["settings-signet-accounts"]
+        if !signetRow.waitForExistence(timeout: 5) {
+            settingsButton.tap()
+        }
         XCTAssertTrue(signetRow.waitForExistence(timeout: 8), app.debugDescription)
         signetRow.tap()
 
@@ -135,9 +139,13 @@ final class SignetOAuthUITests: XCTestCase {
 
         let settingsButton = app.buttons["sidebar-settings"]
         XCTAssertTrue(settingsButton.waitForExistence(timeout: 8), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
         settingsButton.tap()
 
         let signetRow = app.buttons["settings-signet-accounts"]
+        if !signetRow.waitForExistence(timeout: 5) {
+            settingsButton.tap()
+        }
         XCTAssertTrue(signetRow.waitForExistence(timeout: 8), app.debugDescription)
         signetRow.tap()
 
@@ -178,6 +186,93 @@ final class SignetOAuthUITests: XCTestCase {
             app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "google-colab/sable-house")).firstMatch.waitForExistence(timeout: 8),
             app.debugDescription
         )
+    }
+
+    @MainActor
+    func testReconnectConnectedOAuthAccount() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_FIXTURE_SIGNET_OAUTH_DEMO"] = "1"
+        app.launch()
+
+        let settingsButton = app.buttons["sidebar-settings"]
+        XCTAssertTrue(settingsButton.waitForExistence(timeout: 8), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        settingsButton.tap()
+
+        let signetRow = app.buttons["settings-signet-accounts"]
+        if !signetRow.waitForExistence(timeout: 5) {
+            settingsButton.tap()
+        }
+        XCTAssertTrue(signetRow.waitForExistence(timeout: 8), app.debugDescription)
+        signetRow.tap()
+
+        // Expand the connected Gmail row
+        let gmailConnected = app.buttons["signet-connected-google-gmail"].exists
+            ? app.buttons["signet-connected-google-gmail"]
+            : app.otherElements["signet-connected-google-gmail"]
+        XCTAssertTrue(gmailConnected.waitForExistence(timeout: 8), app.debugDescription)
+        gmailConnected.tap()
+
+        let reconnectButton = app.buttons["signet-reconnect-google-gmail/studio"]
+        XCTAssertTrue(reconnectButton.waitForExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.35)
+        capture(app, as: "08-signet-gmail-expanded-reconnect")
+
+        // Open Reconnect sheet and verify pre-filled instance, label, OAuth client, and reconnect copy
+        reconnectButton.tap()
+
+        XCTAssertTrue(app.navigationBars["Reconnect Gmail"].waitForExistence(timeout: 6), app.debugDescription)
+
+        let instanceField = app.textFields["signet-setup-instance"]
+        XCTAssertTrue(instanceField.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertEqual(instanceField.value as? String, "studio")
+
+        let labelField = app.textFields["signet-setup-label"]
+        XCTAssertTrue(labelField.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertEqual(labelField.value as? String, "Studio Gmail (studio)")
+
+        let picker = app.buttons["signet-setup-oauth-client-picker"]
+        let pickerOther = app.otherElements["signet-setup-oauth-client-picker"]
+        let pickerControl = picker.waitForExistence(timeout: 6) ? picker : pickerOther
+        XCTAssertTrue(pickerControl.exists, app.debugDescription)
+        XCTAssertTrue(
+            app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "Studio Gmail (studio)", "Studio Gmail (studio)"))
+                .firstMatch
+                .waitForExistence(timeout: 4),
+            app.debugDescription
+        )
+
+        let submitButton = app.buttons["signet-setup-submit"]
+        XCTAssertTrue(submitButton.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(submitButton.label.contains("Reconnect Gmail"), "Expected 'Reconnect Gmail' button, got: \(submitButton.label)")
+        Thread.sleep(forTimeInterval: 0.35)
+        capture(app, as: "09-signet-gmail-reconnect-sheet")
+
+        // Switching OAuth app in Reconnect mode must not clobber explicit instance ID
+        pickerControl.tap()
+        let sableOption = app.buttons["Sable House Workspace (sable-house)"]
+        XCTAssertTrue(sableOption.waitForExistence(timeout: 6), app.debugDescription)
+        sableOption.tap()
+        XCTAssertEqual(instanceField.value as? String, "studio")
+
+        // Switch back to Studio Gmail client and submit reconnect
+        pickerControl.tap()
+        let studioOption = app.buttons["Studio Gmail (studio)"]
+        XCTAssertTrue(studioOption.waitForExistence(timeout: 6), app.debugDescription)
+        studioOption.tap()
+        XCTAssertEqual(instanceField.value as? String, "studio")
+
+        submitButton.tap()
+        XCTAssertTrue(
+            app.staticTexts["Reconnected google-gmail/studio in Agent Signet Vault."].waitForExistence(timeout: 8),
+            app.debugDescription
+        )
+        Thread.sleep(forTimeInterval: 0.35)
+        capture(app, as: "10-signet-gmail-reconnected-banner")
     }
 
     @MainActor

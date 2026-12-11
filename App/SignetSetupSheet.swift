@@ -16,7 +16,10 @@ struct SignetIntegrationSetupSheet: View {
     let item: SignetCatalogItem
     let model: AgentChatModel
     let initialInstanceID: String
+    let initialLabel: String
     let initialScopes: String?
+    let initialOAuthClientKey: String?
+    let isReconnecting: Bool
     let redirectURI: String
     let onConnected: (SignetOAuthCompletion) -> Void
 
@@ -39,26 +42,33 @@ struct SignetIntegrationSetupSheet: View {
         item: SignetCatalogItem,
         model: AgentChatModel,
         initialInstanceID: String = "personal",
+        initialLabel: String = "",
         initialScopes: String? = nil,
+        initialOAuthClientKey: String? = nil,
+        isReconnecting: Bool = false,
         redirectURI: String = SignetOAuthStart.defaultRedirectURI,
         onConnected: @escaping (SignetOAuthCompletion) -> Void
     ) {
         self.item = item
         self.model = model
         self.initialInstanceID = initialInstanceID
+        self.initialLabel = initialLabel
         self.initialScopes = initialScopes
+        self.initialOAuthClientKey = initialOAuthClientKey
+        self.isReconnecting = isReconnecting
         self.redirectURI = redirectURI
         self.onConnected = onConnected
         let normalizedInitial = initialInstanceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matchedClient = item.availableClients.first {
-            !$0.instanceHint.isEmpty && $0.instanceHint.lowercased() == normalizedInitial
-        } ?? item.availableClients.first
+        let matchedClient = item.preferredOAuthClient(
+            clientKey: initialOAuthClientKey,
+            instanceID: initialInstanceID
+        )
         let resolvedInstance = normalizedInitial.isEmpty
             ? (matchedClient?.instanceHint.isEmpty == false ? matchedClient!.instanceHint : "personal")
             : initialInstanceID
         _mode = State(initialValue: item.supportsOAuth ? .oauth : .token)
         _instanceID = State(initialValue: resolvedInstance)
-        _label = State(initialValue: "")
+        _label = State(initialValue: initialLabel)
         _selectedOAuthClientKey = State(initialValue: matchedClient?.id ?? "")
         _editingOAuthCreds = State(initialValue: !item.oauthConfigured)
         _serverURL = State(initialValue: item.defaultURL)
@@ -133,6 +143,7 @@ struct SignetIntegrationSetupSheet: View {
                         TextField("Optional (e.g. Work)", text: $label)
                             .multilineTextAlignment(.trailing)
                             .foregroundStyle(ChatTheme.ink)
+                            .accessibilityIdentifier("signet-setup-label")
                     }
                     .listRowBackground(ChatTheme.surface)
                 } header: {
@@ -166,7 +177,7 @@ struct SignetIntegrationSetupSheet: View {
                                     .tint(.black)
                                     .controlSize(.small)
                             } else {
-                                Image(systemName: "lock.shield.fill")
+                                Image(systemName: isReconnecting && mode == .oauth && item.supportsOAuth ? "arrow.clockwise" : "lock.shield.fill")
                                     .font(.subheadline.weight(.semibold))
                             }
                             Text(primaryButtonTitle)
@@ -193,7 +204,7 @@ struct SignetIntegrationSetupSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(ChatTheme.background)
-            .navigationTitle("Set up \(item.name)")
+            .navigationTitle(isReconnecting ? "Reconnect \(item.name)" : "Set up \(item.name)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -219,6 +230,7 @@ struct SignetIntegrationSetupSheet: View {
                     .listRowBackground(ChatTheme.surface)
                     .accessibilityIdentifier("signet-setup-oauth-client-picker")
                     .onChange(of: selectedOAuthClientKey) { oldKey, newKey in
+                        guard !isReconnecting else { return }
                         let oldHint = item.availableClients.first { $0.id == oldKey }?.instanceHint.lowercased() ?? ""
                         let newHint = item.availableClients.first { $0.id == newKey }?.instanceHint ?? ""
                         let current = instanceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -360,8 +372,11 @@ struct SignetIntegrationSetupSheet: View {
     }
 
     private var primaryButtonTitle: String {
-        if busy { return "Saving to Agent Signet…" }
+        if busy { return isReconnecting ? "Reconnecting…" : "Saving to Agent Signet…" }
         if mode == .oauth && item.supportsOAuth {
+            if isReconnecting {
+                return editingOAuthCreds ? "Save & Reconnect \(item.name)" : "Reconnect \(item.name)"
+            }
             return editingOAuthCreds ? "Save & Sign in with \(item.name)" : "Sign in with \(item.name)"
         }
         return "Save to Signet Vault"

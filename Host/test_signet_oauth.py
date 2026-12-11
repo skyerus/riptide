@@ -305,6 +305,24 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
                 "https://www.googleapis.com/auth/calendar",
             ],
         )
+        self.assertEqual(formatted["oauthClientKey"], "")
+        self.assertEqual(formatted["clientIdPreview"], "")
+
+    def test_format_instance_forwards_oauth_client_metadata(self) -> None:
+        formatted = signet_oauth._format_instance({
+            "upstream_id": "google-gmail/joinrack",
+            "integration_id": "google-gmail",
+            "instance_id": "joinrack",
+            "account_id": "gmail-joinrack",
+            "label": "Rack Gmail (joinrack)",
+            "transport": "stdio",
+            "auth_type": "oauth2",
+            "scopes": ["https://www.googleapis.com/auth/gmail.modify"],
+            "oauth_client_key": "vault:gmail-joinrack",
+            "client_id_preview": "8515126104…rcontent.com",
+        })
+        self.assertEqual(formatted["oauthClientKey"], "vault:gmail-joinrack")
+        self.assertEqual(formatted["clientIdPreview"], "8515126104…rcontent.com")
 
 
 if __name__ == "__main__":

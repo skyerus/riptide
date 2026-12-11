@@ -12,13 +12,27 @@ struct SignetAccountsScreen: View {
         var id: String { rawValue }
     }
 
+    private struct SetupSheetTarget: Identifiable {
+        let item: SignetCatalogItem
+        let instance: SignetConnectedInstance?
+
+        var id: String {
+            if let instance {
+                return "reconnect:\(instance.id)"
+            }
+            return "setup:\(item.id)"
+        }
+
+        var isReconnecting: Bool { instance != nil }
+    }
+
     @Environment(WorkspaceState.self) private var workspace
     @Namespace private var tabNamespace
     @State private var selectedTab: Tab = .connections
     @State private var overview: SignetOverview?
     @State private var loading = true
     @State private var connectingID: String?
-    @State private var setupItem: SignetCatalogItem?
+    @State private var setupTarget: SetupSheetTarget?
     @State private var showingCustomMCP = false
     @State private var showingNewAgent = false
     @State private var pendingDisconnect: SignetConnectedInstance?
@@ -138,14 +152,20 @@ struct SignetAccountsScreen: View {
         .task {
             await loadOverview()
         }
-        .sheet(item: $setupItem) { item in
+        .sheet(item: $setupTarget) { target in
             if let model = activeModel {
                 SignetIntegrationSetupSheet(
-                    item: item,
+                    item: target.item,
                     model: model,
+                    initialInstanceID: target.instance?.instanceID ?? "personal",
+                    initialLabel: target.instance?.label ?? "",
+                    initialOAuthClientKey: target.instance?.oauthClientKey,
+                    isReconnecting: target.isReconnecting,
                     redirectURI: overview?.redirectURI ?? SignetOAuthStart.defaultRedirectURI
                 ) { done in
-                    bannerMessage = "Connected \(done.upstreamID) in Agent Signet Vault."
+                    bannerMessage = target.isReconnecting
+                        ? "Reconnected \(done.upstreamID) in Agent Signet Vault."
+                        : "Connected \(done.upstreamID) in Agent Signet Vault."
                     Task { await loadOverview() }
                 }
             }
@@ -205,10 +225,20 @@ struct SignetAccountsScreen: View {
         if !overview.upstreams.isEmpty {
             Section {
                 ForEach(overview.upstreams) { instance in
+                    let isOAuth = isOAuthInstance(instance, overview: overview)
                     connectedRow(instance: instance, overview: overview)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button("Disconnect", role: .destructive) {
                                 pendingDisconnect = instance
+                            }
+                            if isOAuth {
+                                Button {
+                                    openReconnect(for: instance, overview: overview)
+                                } label: {
+                                    Label("Reconnect", systemImage: "arrow.clockwise")
+                                }
+                                .tint(ChatTheme.sidebarAccent)
+                                .accessibilityIdentifier("signet-swipe-reconnect-\(instance.upstreamID)")
                             }
                         }
                 }
@@ -304,13 +334,46 @@ struct SignetAccountsScreen: View {
         .listRowBackground(ChatTheme.surface)
     }
 
+    private func isOAuthInstance(_ instance: SignetConnectedInstance, overview: SignetOverview) -> Bool {
+        instance.authType.lowercased() == "oauth2"
+            || overview.catalogItem(id: instance.integrationID)?.supportsOAuth == true
+    }
+
+    private func openReconnect(for instance: SignetConnectedInstance, overview: SignetOverview) {
+        let item: SignetCatalogItem
+        if let found = overview.catalogItem(id: instance.integrationID) {
+            item = found
+        } else {
+            let provider = overview.providers.first {
+                $0.id.caseInsensitiveCompare(instance.integrationID) == .orderedSame
+            }
+            item = SignetCatalogItem(
+                id: instance.integrationID,
+                name: provider?.name ?? SignetConnectCard.fallbackDisplayName(for: instance.integrationID),
+                description: provider?.description ?? "",
+                supportsOAuth: true,
+                oauthConfigured: provider?.configured ?? !instance.oauthClientKey.isEmpty,
+                oauthCredentialSource: provider?.credentialSource ?? "",
+                availableClients: provider?.availableClients ?? [],
+                defaultScopes: provider?.defaultScopes ?? "",
+                supportsToken: false,
+                authType: instance.authType.isEmpty ? "oauth2" : instance.authType,
+                defaultTransport: instance.transport,
+                defaultURL: instance.url,
+                connectedInstances: [instance]
+            )
+        }
+        setupTarget = SetupSheetTarget(item: item, instance: instance)
+    }
+
     private func connectedRow(instance: SignetConnectedInstance, overview: SignetOverview) -> some View {
         let catalogItem = overview.catalogItem(id: instance.integrationID)
         let catalogName = catalogItem?.name
             ?? SignetConnectCard.fallbackDisplayName(for: instance.integrationID)
+        let isOAuth = isOAuthInstance(instance, overview: overview)
         let fallbackScopes = instance.authType.lowercased() == "oauth2" ? (catalogItem?.defaultScopes ?? "") : ""
         let scopes = instance.effectiveCapabilityScopes(defaultScopes: fallbackScopes)
-        let isExpandable = !scopes.isEmpty
+        let isExpandable = !scopes.isEmpty || isOAuth
         let isExpanded = expandedConnectedIDs.contains(instance.id)
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -374,27 +437,68 @@ struct SignetAccountsScreen: View {
             .accessibilityAddTraits(isExpandable ? .isButton : [])
             .accessibilityIdentifier("signet-connected-\(instance.integrationID)")
 
-            if isExpanded, !scopes.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
+            if isExpanded, isExpandable {
+                VStack(alignment: .leading, spacing: 10) {
                     Rectangle()
                         .fill(ChatTheme.border)
                         .frame(height: 0.5)
                         .padding(.top, 10)
 
-                    Text(instance.hasExplicitScopes ? "Granted scopes" : "Included scopes")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(ChatTheme.muted)
+                    if !scopes.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(instance.hasExplicitScopes ? "Granted scopes" : "Included scopes")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(ChatTheme.muted)
 
-                    SignetScopeFlowLayout(spacing: 6) {
-                        ForEach(scopes) { scope in
-                            SignetScopeChip(scope: scope, accent: true)
+                            SignetScopeFlowLayout(spacing: 6) {
+                                ForEach(scopes) { scope in
+                                    SignetScopeChip(scope: scope, accent: true)
+                                }
+                            }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("signet-connected-scopes-\(instance.integrationID)")
+                    }
+
+                    if isOAuth {
+                        HStack(spacing: 10) {
+                            Button {
+                                openReconnect(for: instance, overview: overview)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("Reconnect")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(ChatTheme.sidebarAccent.opacity(0.14))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .stroke(ChatTheme.sidebarAccent.opacity(0.35), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("signet-reconnect-\(instance.upstreamID)")
+
+                            if !instance.clientIDPreview.isEmpty {
+                                Text(instance.clientIDPreview)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(ChatTheme.muted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                         }
                     }
                 }
                 .padding(.leading, 40)
                 .padding(.bottom, 2)
                 .transition(.opacity.combined(with: .move(edge: .top)))
-                .accessibilityIdentifier("signet-connected-scopes-\(instance.integrationID)")
             }
         }
         .padding(.vertical, 3)
@@ -465,7 +569,7 @@ struct SignetAccountsScreen: View {
                     let isSecondary = item.isConnected || coveringName != nil
                     Button(isSecondary ? "Add" : "Connect") {
                         if item.availableClients.count > 1 {
-                            setupItem = item
+                            setupTarget = SetupSheetTarget(item: item, instance: nil)
                         } else {
                             Task { await quickOAuthConnect(item) }
                         }
@@ -487,7 +591,7 @@ struct SignetAccountsScreen: View {
                     .accessibilityIdentifier("signet-settings-connect-\(item.id)")
                 } else {
                     Button(item.isConnected ? "Add" : "Set up") {
-                        setupItem = item
+                        setupTarget = SetupSheetTarget(item: item, instance: nil)
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(ChatTheme.sidebarAccent)
@@ -516,7 +620,7 @@ struct SignetAccountsScreen: View {
                         }
                     }
                 } else {
-                    setupItem = item
+                    setupTarget = SetupSheetTarget(item: item, instance: nil)
                 }
             }
 
@@ -533,7 +637,7 @@ struct SignetAccountsScreen: View {
                             .foregroundStyle(ChatTheme.muted)
                         Spacer()
                         Button("Configure…") {
-                            setupItem = item
+                            setupTarget = SetupSheetTarget(item: item, instance: nil)
                         }
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(ChatTheme.sidebarAccent)
@@ -939,6 +1043,7 @@ private struct SignetScopeFlowLayout: Layout {
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
 
         for subview in subviews {
             let size = subview.sizeThatFits(.unspecified)
@@ -948,9 +1053,11 @@ private struct SignetScopeFlowLayout: Layout {
                 rowHeight = 0
             }
             rowHeight = max(rowHeight, size.height)
-            x += size.width + spacing
+            let lineRight = x + size.width
+            maxLineWidth = max(maxLineWidth, lineRight)
+            x = lineRight + spacing
         }
-        return CGSize(width: min(maxWidth, x), height: y + rowHeight)
+        return CGSize(width: min(maxWidth, maxLineWidth), height: y + rowHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
