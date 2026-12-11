@@ -44,6 +44,22 @@ public struct ToolActivity: Codable, Sendable, Equatable {
         self.title = title
         self.status = status
     }
+
+    public var isQuietProfileHousekeeping: Bool {
+        guard status?.lowercased() != "failed",
+              let raw = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        return lower == "set_activity_title"
+            || lower.hasSuffix(":set_activity_title")
+            || lower.hasSuffix("/set_activity_title")
+            || lower.hasSuffix(".set_activity_title")
+            || lower.hasSuffix("__set_activity_title")
+            || lower.hasSuffix("· set_activity_title")
+            || lower.hasSuffix(" set_activity_title")
+    }
 }
 
 public struct PermissionRequest: Identifiable, Sendable, Equatable {
@@ -121,6 +137,7 @@ public actor ACPClient {
     private let requestsFastResume: Bool
     private let usesLegacyRiptideExtensions: Bool
     private let onDisplayName: (@MainActor @Sendable (String) -> Void)?
+    private let onActivityTitle: (@MainActor @Sendable (String) -> Void)?
     private let onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)?
     private let onSenderIdentity: (@MainActor @Sendable (String?) -> Void)?
     private var reader: Task<Void, Never>?
@@ -142,6 +159,7 @@ public actor ACPClient {
     public init(transport: any ACPTransport, restrictedSSH: Bool = false, requestsFastResume: Bool = false,
                 usesLegacyRiptideExtensions: Bool = true,
                 onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
+                onActivityTitle: (@MainActor @Sendable (String) -> Void)? = nil,
                 onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil,
                 onSenderIdentity: (@MainActor @Sendable (String?) -> Void)? = nil) {
         self.transport = transport
@@ -149,6 +167,7 @@ public actor ACPClient {
         self.requestsFastResume = requestsFastResume
         self.usesLegacyRiptideExtensions = usesLegacyRiptideExtensions
         self.onDisplayName = onDisplayName
+        self.onActivityTitle = onActivityTitle
         self.onProfilePhoto = onProfilePhoto
         self.onSenderIdentity = onSenderIdentity
         (events, emit) = AsyncStream.makeStream()
@@ -1188,6 +1207,9 @@ public actor ACPClient {
             } else if method == "_riptide/agent/profile", initialization != nil {
                 if let proposed = params["name"]?.string, let name = RemoteProfile.validDisplayName(proposed) {
                     await onDisplayName?(name)
+                }
+                if let proposed = params["activityTitle"]?.string, let title = RemoteProfile.validActivityTitle(proposed) {
+                    await onActivityTitle?(title)
                 }
                 if let onProfilePhoto, let photo = params["photo"],
                    let revision = photo["revision"]?.string.flatMap(UUID.init(uuidString:)),

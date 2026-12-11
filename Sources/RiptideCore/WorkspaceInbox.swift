@@ -58,12 +58,35 @@ public struct WorkspaceAttention: Identifiable, Equatable, Codable, Sendable {
     static func preview(_ rawText: String) -> String? {
         let text = AssistantCitation.plainTextPreview(for: rawText)
         for line in text.split(whereSeparator: \.isNewline) {
-            let content = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let content = Self.stripInlineMarkdown(String(line))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !content.isEmpty else { continue }
             if content.unicodeScalars.count <= 180 { return content }
             return String(content.unicodeScalars.prefix(179)).trimmingCharacters(in: .whitespaces) + "…"
         }
         return nil
+    }
+
+    private static func stripInlineMarkdown(_ line: String) -> String {
+        var result = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        while result.hasPrefix("#") {
+            let trimmed = result.drop(while: { $0 == "#" })
+            guard trimmed.first == " " else { break }
+            result = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        // Replace markdown links [label](url) with label.
+        result = result.replacingOccurrences(
+            of: #"\[([^\]]+)\]\(([^)\s]+)\)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        // Strip inline bold/italic/strikethrough/code delimiters.
+        result = result.replacingOccurrences(
+            of: #"(\*\*|__|~~|`)"#,
+            with: "",
+            options: .regularExpression
+        )
+        return result
     }
 
     public static func prioritized(_ entries: [Self]) -> [Self] {

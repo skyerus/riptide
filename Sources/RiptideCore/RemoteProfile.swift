@@ -48,6 +48,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public let kind: RemoteKind
     public private(set) var name: String
+    public private(set) var activityTitle: String?
     public let address: String
     public let workspace: String
     public let mainSessionID: String?
@@ -78,6 +79,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         id = UUID()
         self.kind = kind
         self.name = name
+        self.activityTitle = nil
         self.workspace = workspace
         self.mainSessionID = kind.chatProtocol == .acpV1 ? mainSessionID : nil
         self.senderName = SenderAttribution.validName(senderName)
@@ -89,6 +91,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         self.id = id
         kind = .retiredCodex
         name = project.name
+        activityTitle = nil
         address = host.address
         workspace = project.roots.first ?? ""
         mainSessionID = nil
@@ -103,12 +106,20 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         if let name = Self.validDisplayName(proposed) { self.name = name }
     }
 
+    public mutating func updateActivityTitle(_ proposed: String) {
+        if let title = Self.validActivityTitle(proposed) { self.activityTitle = title }
+    }
+
     public mutating func updateSenderName(_ proposed: String?) {
         senderName = SenderAttribution.validName(proposed)
     }
 
     static func validDisplayName(_ proposed: String) -> String? {
         RemotePairingFields.validDisplayName(proposed)
+    }
+
+    public static func validActivityTitle(_ proposed: String) -> String? {
+        RemotePairingFields.validActivityTitle(proposed)
     }
 
     public mutating func bindCodexAccount(_ fingerprint: String) {
@@ -161,6 +172,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public func makeACPClient(credential: String,
                               hostPool: SSHHostPool = .shared,
                               onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
+                              onActivityTitle: (@MainActor @Sendable (String) -> Void)? = nil,
                               onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil,
                               onSenderIdentity: (@MainActor @Sendable (String?) -> Void)? = nil) -> ACPClient? {
         guard kind.chatProtocol == .acpV1, mainSessionID != nil else { return nil }
@@ -175,15 +187,15 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
             )
             return ACPClient(transport: transport, restrictedSSH: true, requestsFastResume: kind == .hermes,
                              usesLegacyRiptideExtensions: !kind.usesGenericACP,
-                             onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto,
-                             onSenderIdentity: onSenderIdentity)
+                             onDisplayName: onDisplayName, onActivityTitle: onActivityTitle,
+                             onProfilePhoto: onProfilePhoto, onSenderIdentity: onSenderIdentity)
         }
         guard let url = Self.secureURL(address), Self.validBearer(credential) else { return nil }
         let transport = RemoteWebSocketTransport(url: url, bearer: credential, maximumMessageSize: 2 * 1024 * 1024)
         return ACPClient(transport: transport,
                          usesLegacyRiptideExtensions: !kind.usesGenericACP,
-                         onDisplayName: onDisplayName, onProfilePhoto: onProfilePhoto,
-                         onSenderIdentity: onSenderIdentity)
+                         onDisplayName: onDisplayName, onActivityTitle: onActivityTitle,
+                         onProfilePhoto: onProfilePhoto, onSenderIdentity: onSenderIdentity)
     }
 
     public func makeACPDictation(credential: String) -> CodexDictation? {

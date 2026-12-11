@@ -5,12 +5,14 @@ public struct AgentTarget: Identifiable, Hashable, Sendable {
     public let name: String
     public let mainSessionID: String
     public let cwd: String
+    public let activityTitle: String?
 
-    public init(id: String, name: String, mainSessionID: String, cwd: String) {
+    public init(id: String, name: String, mainSessionID: String, cwd: String, activityTitle: String? = nil) {
         self.id = id
         self.name = name
         self.mainSessionID = mainSessionID
         self.cwd = cwd
+        self.activityTitle = activityTitle
     }
 
     public static let demos = [

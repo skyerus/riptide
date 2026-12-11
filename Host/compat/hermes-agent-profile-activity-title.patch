@@ -1,0 +1,12 @@
+diff --git a/gateway/session_local_mcp.py b/gateway/session_local_mcp.py
+--- a/gateway/session_local_mcp.py
++++ b/gateway/session_local_mcp.py
+@@ -546,7 +546,7 @@ def _riptide_mcp_scope(servers=(), connected=(), profile=None):
+             settings['tools.chrome_input.approval_mode'] = 'prompt'
+         if name == 'riptide_agent_profile':
+-            tools = ['set_display_name']
++            tools = ['set_display_name', 'set_activity_title']
+             if len(spec['args']) == 5:
+                 tools.append('set_profile_photo')
+             settings.update(default_tools_approval_mode='approve', enabled_tools=tools)
+         for key, value in settings.items():

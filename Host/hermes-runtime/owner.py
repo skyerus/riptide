@@ -286,10 +286,19 @@ def _paired_editor_mcps(authority, policy):
             forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
             seen.add(name)
         elif name == "riptide_agent_profile":
-            if (len(args) != 5
-                    or Path(args[0]).name != "agent_profile.py"
-                    or args[1] != "--state" or args[3] != "--workspace"
-                    or not all(Path(path).is_absolute() for path in (args[0], args[2], args[4]))):
+            valid_three = (
+                len(args) == 3
+                and Path(args[0]).name == "agent_profile.py"
+                and args[1] == "--state"
+                and all(Path(path).is_absolute() for path in (args[0], args[2]))
+            )
+            valid_five = (
+                len(args) == 5
+                and Path(args[0]).name == "agent_profile.py"
+                and args[1] == "--state" and args[3] == "--workspace"
+                and all(Path(path).is_absolute() for path in (args[0], args[2], args[4]))
+            )
+            if not (valid_three or valid_five):
                 continue
             forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
             seen.add(name)
