@@ -100,7 +100,10 @@ final class CodexVoiceCallModel: VoiceCallControls {
 
     func startMedia(systemAudio: Bool) throws {
         let media = CodexVoiceMedia { [weak self] state in self?.handle(state) }
-        if systemAudio { try media.prepareSystemAudio() }
+        if systemAudio {
+            try media.prepareSystemAudio()
+            ringback.prepare()
+        }
         self.media = media
         status = "Connecting…"
         mediaTask = Task { await connect(media) }
@@ -179,7 +182,7 @@ final class CodexVoiceCallModel: VoiceCallControls {
 
     private func updateAudio() {
         let active = systemAudioActive && !held && !finished
-        media?.setSystemAudioEnabled(active)
+        media?.setSystemAudioEnabled(connected && active)
         media?.setMuted(!active || !connected || muted)
         if connected && !listenOnly {
             status = held ? "On hold" : active ? "Connected" : "Audio paused"

@@ -306,7 +306,10 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     func startMedia(systemAudio: Bool) throws {
         let peer = CodexVoiceMedia(onState: { [weak self] state in self?.receive(state) },
                                    onData: { [weak self] data in self?.receiveHermes(data) })
-        if systemAudio { try peer.prepareSystemAudio() }
+        if systemAudio {
+            try peer.prepareSystemAudio()
+            ringback.prepare()
+        }
         media = peer
         status = "Connecting…"
         startup = Task { await connect(peer) }
@@ -491,7 +494,9 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     }
 
     private func updateAudio() {
-        media?.setSystemAudioEnabled(audioControlsEnabled)
+        // Keep WebRTC's VoiceProcessingIO disabled while ringing so AVAudioPlayer owns CallKit's audio session
+        // cleanly and starts dialing immediately without AudioUnit contention.
+        media?.setSystemAudioEnabled(connected && audioControlsEnabled)
         updateMicrophone()
         updateRingback()
     }
@@ -514,7 +519,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
         connectedAt = Date()
         connectedInstant = clock.now
         status = listenOnly ? "Connected · Microphone off" : "Connected"
-        updateMicrophone()
+        updateAudio()
         if !listenOnly { NativeCallSystem.shared.connected(self) }
         deadline?.cancel()
     }
