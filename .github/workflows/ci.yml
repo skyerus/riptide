@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   guardrails:
-    uses: skyerus/ci/.github/workflows/guardrails.yml@d004955e9e3df2d0acb2d6412da806f2f84b7a85
+    uses: skyerus/ci/.github/workflows/guardrails.yml@bd5114a59fff26f0646cf779a9b70738688f82f1
     with:
-      ci_ref: d004955e9e3df2d0acb2d6412da806f2f84b7a85
+      ci_ref: bd5114a59fff26f0646cf779a9b70738688f82f1
       forbidden_files: "*.pbxproj"
       block_screenshots: true
       allow_media_paths: "App/Assets.xcassets/,docs/,.agents/skills/"
@@ -38,6 +38,29 @@ jobs:
           node-version: 22
       - name: Run Rendering unit tests
         run: node --test Rendering/hermes-screen.test.mjs
-      - name: Run Host Python unit tests
+      - name: Run zero-dependency Host Python unit tests
         working-directory: Host
-        run: PYTHONPATH=. python3 -m unittest discover -s . -p "test_*.py" -v
+        # Runs all stdlib Host suites on sable-node-linux (suites requiring
+        # websockets/cryptography can be added once baked into the runner image).
+        run: |
+          PYTHONPATH=. python3 -m unittest -v \
+            test_acp_setup \
+            test_agent_bridge \
+            test_agent_usage \
+            test_antigravity_call \
+            test_antigravity_dictation \
+            test_attention_relay \
+            test_codex_dictation \
+            test_hermes_attention \
+            test_hermes_chrome_rollout \
+            test_hermes_codex_voice \
+            test_hermes_gateway_talk \
+            test_hermes_owned_codex_call \
+            test_hermes_pairing \
+            test_hermes_ssh_talk \
+            test_riptide_acp_daemon \
+            test_riptide_terminal \
+            test_riptide_ui_mcp \
+            test_signet_oauth \
+            test_update_hermes_harnesses \
+            test_update_ssh_release
