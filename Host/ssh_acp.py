@@ -53,7 +53,7 @@ REQUESTS = {
     RECENT_HISTORY: {"sessionId", "cwd"},
     READ_IMAGE: {"sessionId", "imageId", "offset"},
     "session/prompt": {"sessionId", "prompt"},
-    "_riptide/session/steer": {"sessionId", "text", "admissionId"},
+    "_riptide/session/steer": {"sessionId", "text", "prompt", "admissionId"},
     "session/cancel": {"sessionId"},
     "session/set_config_option": {"sessionId", "configId", "type", "value"},
     USAGE_READ: {"sessionId", "runtime"},
@@ -130,6 +130,15 @@ def stamp_sender_packet(packet, sender):
                 stamped_blocks.insert(0, {"type": "text", "text": format_sender_header(name)})
             return {**packet, "params": {**params, "prompt": stamped_blocks}}
     elif method == "_riptide/session/steer":
+        blocks = params.get("prompt")
+        if isinstance(blocks, list) and blocks:
+            stamped_blocks = list(blocks)
+            first = stamped_blocks[0]
+            if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+                stamped_blocks[0] = {**first, "text": stamp_sender_text(first["text"], name)}
+            else:
+                stamped_blocks.insert(0, {"type": "text", "text": format_sender_header(name)})
+            return {**packet, "params": {**params, "prompt": stamped_blocks}}
         text = params.get("text")
         if isinstance(text, str):
             return {**packet, "params": {**params, "text": stamp_sender_text(text, name)}}
@@ -467,10 +476,20 @@ def admitted(packet, workspace, pending, session_settings=None):
                     params["value"] in ("normal", "fast", "auto", "cold", "ultrafast"))
         return params.get("configId") in ("model", "effort", "reasoning_effort") and isinstance(params.get("value"), str)
     if method == "_riptide/session/steer":
-        text = params.get("text")
         admission = params.get("admissionId")
-        return (isinstance(text, str) and bool(text.strip()) and len(text) <= 65_536
-                and ("admissionId" not in params or isinstance(admission, str) and 0 < len(admission) <= 256))
+        if "admissionId" in params and not (isinstance(admission, str) and 0 < len(admission) <= 256):
+            return False
+        if "prompt" in params:
+            blocks = params.get("prompt")
+            if not (isinstance(blocks, list) and bool(blocks) and all(map(prompt_block, blocks))):
+                return False
+            if "text" in params:
+                text = params.get("text")
+                if not (isinstance(text, str) and len(text) <= 65_536):
+                    return False
+            return True
+        text = params.get("text")
+        return isinstance(text, str) and bool(text.strip()) and len(text) <= 65_536
     if method == READ_IMAGE:
         ref, offset = params.get("imageId"), params.get("offset")
         return (isinstance(ref, str) and bool(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", ref))

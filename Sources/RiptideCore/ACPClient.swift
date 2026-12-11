@@ -501,6 +501,7 @@ public actor ACPClient {
                              supportsAntigravityDictation: metadata?["riptide.app/antigravity-dictation"] == .integer(1),
                              supportsAntigravityCall: metadata?["riptide.app/antigravity-call"] == .integer(1),
                              supportsSteering: usesLegacyRiptideExtensions || metadata?["riptide.app/steering"] == .integer(1),
+                             supportsSteeringAttachments: metadata?["riptide.app/steering-attachments"] == .integer(1),
                              supportsUsage: metadata?["riptide.app/usage"] == .integer(1),
                              localSender: SenderAttribution.validName(metadata?[SenderAttribution.wireMetadataKey]?.string),
                              historySnapshot: historySnapshot)
@@ -918,15 +919,47 @@ public actor ACPClient {
     enum SteerOutcome: Equatable, Sendable { case accepted, idle, notDelivered }
 
     /// False means the host confirmed that it did not accept the follow-up.
-    public func steer(_ text: String, sessionID: String, observedAdmissionID: String? = nil) async throws -> Bool {
-        try await steerOutcome(text, sessionID: sessionID, observedAdmissionID: observedAdmissionID) == .accepted
+    public func steer(_ text: String, sessionID: String, attachments: [ChatAttachment] = [],
+                      observedAdmissionID: String? = nil) async throws -> Bool {
+        try await steerOutcome(text, sessionID: sessionID, attachments: attachments,
+                               observedAdmissionID: observedAdmissionID) == .accepted
     }
 
-    func steerOutcome(_ text: String, sessionID: String, observedAdmissionID: String?,
+    func steerOutcome(_ text: String, sessionID: String, attachments: [ChatAttachment] = [],
+                      photoID: UUID? = nil, observedAdmissionID: String?,
                       allowQueueHint: Bool = true) async throws -> SteerOutcome {
         guard loadedSessions.contains(sessionID), observedAdmissionID != nil || activePrompts.contains(sessionID) else { return .idle }
-        var params: [String: JSON] = ["sessionId": .string(sessionID), "text": .string(text)]
+        var params: [String: JSON] = ["sessionId": .string(sessionID)]
         params["admissionId"] = observedAdmissionID.map(JSON.string)
+        var sentPromptBlocks = false
+        if attachments.isEmpty {
+            params["text"] = .string(text)
+        } else {
+            let capabilities = try await initialize()
+            let blocks = try await promptBlocks(text, attachments: attachments, capabilities: capabilities, photoID: photoID)
+            let hasMediaBlock = blocks.contains { $0["type"]?.string != "text" }
+            let supportsAttachmentBlocks = capabilities["_meta"]?["riptide.app/steering-attachments"] == .integer(1)
+            if hasMediaBlock {
+                guard supportsAttachmentBlocks else {
+                    let message = allowQueueHint
+                        ? "This host can’t steer image attachments while a reply is running. Hold Send to queue the message instead."
+                        : "This host can’t steer image attachments while a reply is running."
+                    throw ACPError.rejected(message)
+                }
+                params["prompt"] = .array(blocks)
+                sentPromptBlocks = true
+            } else {
+                let combinedText = blocks.compactMap { $0["text"]?.string }.joined(separator: "\n")
+                if combinedText.count <= 65_536 {
+                    params["text"] = .string(combinedText)
+                } else if supportsAttachmentBlocks {
+                    params["prompt"] = .array(blocks)
+                    sentPromptBlocks = true
+                } else {
+                    throw ACPError.rejected("This follow-up is too long to steer while a reply is running.")
+                }
+            }
+        }
         let result: JSON
         do {
             result = try await call("_riptide/session/steer", .object(params))
@@ -934,6 +967,11 @@ public actor ACPClient {
             let message = allowQueueHint
                 ? "This host can’t steer an active reply. Hold Send to queue the message instead."
                 : "This host can’t steer an active reply."
+            throw ACPError.rejected(message)
+        } catch ACPError.invalidParameters where sentPromptBlocks {
+            let message = allowQueueHint
+                ? "Update the Riptide host bridge to steer with image attachments. Hold Send to queue the message instead."
+                : "Update the Riptide host bridge to steer with image attachments."
             throw ACPError.rejected(message)
         }
         switch result["status"]?.string {

@@ -188,6 +188,7 @@ public actor FixtureTransport: ACPTransport {
             case "initialize":
                 var meta: [String: JSON] = [
                     "riptide.app/attachments": .integer(1),
+                    "riptide.app/steering-attachments": .integer(1),
                     "riptide.app/usage": .integer(1),
                     "riptide.app/demo-media": .integer(1),
                     "riptide.app/signet-oauth": .integer(1)
@@ -467,7 +468,12 @@ public actor FixtureTransport: ACPTransport {
                 emit(.reply(id, result: ["configOptions": configuration(sessions[index])]))
                 reportUsage(for: sessions[index])
             case "_riptide/session/steer":
-                guard let text = params["text"]?.string, !text.isEmpty else {
+                let steerText: String
+                if let blocks = params["prompt"]?.array, !blocks.isEmpty {
+                    steerText = blocks.compactMap { $0["text"]?.string }.joined(separator: "\n")
+                } else if let text = params["text"]?.string, !text.isEmpty {
+                    steerText = text
+                } else {
                     emit(.failure(id, code: -32602, message: "Enter a follow-up message."))
                     return
                 }
@@ -480,7 +486,7 @@ public actor FixtureTransport: ACPTransport {
                         finish(sessionID, reason: "end_turn", timedOut: true)
                         return
                     }
-                    let stampedSteer = localSender.map { SenderAttribution.stamp(text, sender: $0) } ?? text
+                    let stampedSteer = localSender.map { SenderAttribution.stamp(steerText, sender: $0) } ?? steerText
                     try record(Self.chunk("user_message_chunk", id: UUID().uuidString, text: stampedSteer),
                                in: sessionID, live: false)
                     emit(.reply(id, result: ["status": "steered"]))

@@ -28,6 +28,7 @@ STREAMED_REPLY_RESUME_PATCH = HOST / "compat" / "hermes-acp-streamed-reply-resum
 EXECUTION_CONFIG_CONTRACT_PATCH = HOST / "compat" / "hermes-execution-runtime-config-contract.patch"
 CRON_COMPLETION_NOTES_PATCH = HOST / "compat" / "hermes-acp-cron-completion-notes.patch"
 AGENT_PROFILE_ACTIVITY_TITLE_PATCH = HOST / "compat" / "hermes-agent-profile-activity-title.patch"
+STEERING_ATTACHMENTS_PATCH = HOST / "compat" / "hermes-acp-steering-attachments.patch"
 VOICE_PATCH = HOST / "compat" / "hermes-owned-codex-call.patch"
 MODULES = HOST / "hermes-runtime"
 
@@ -172,6 +173,7 @@ def install(source, releases, owned_codex_voice=False):
         EXECUTION_CONFIG_CONTRACT_PATCH,
         CRON_COMPLETION_NOTES_PATCH,
         AGENT_PROFILE_ACTIVITY_TITLE_PATCH,
+        STEERING_ATTACHMENTS_PATCH,
     )
     patches = (*base_patches, VOICE_PATCH) if owned_codex_voice else base_patches
     staged_patches = []

@@ -697,6 +697,9 @@ final class WorkspaceUXUITests: XCTestCase {
         let turnedOn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: toggle)
         XCTAssertEqual(XCTWaiter.wait(for: [turnedOn], timeout: 5), .completed, app.debugDescription)
         saveCapture("01-settings-always-steer-on.png", app: app)
+        if app.buttons["settings-done"].waitForExistence(timeout: 2) {
+            app.buttons["settings-done"].tap()
+        }
 
         // 2. Open Hermes main chat and start an active reply.
         openMainChat(in: app, agent: "hermes")
@@ -744,6 +747,9 @@ final class WorkspaceUXUITests: XCTestCase {
         toggleOffControl.tap()
         let turnedOff = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "0"), object: toggle)
         XCTAssertEqual(XCTWaiter.wait(for: [turnedOff], timeout: 5), .completed, app.debugDescription)
+        if app.buttons["settings-done"].waitForExistence(timeout: 2) {
+            app.buttons["settings-done"].tap()
+        }
 
         openMainChat(in: app, agent: "hermes")
         XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
@@ -757,6 +763,89 @@ final class WorkspaceUXUITests: XCTestCase {
         XCTAssertTrue(queuedBadge.waitForExistence(timeout: 5), app.debugDescription)
         deny.tap()
         XCTAssertTrue(transcript.staticTexts["Queued after turning off Always steer"].waitForExistence(timeout: 8), app.debugDescription)
+    }
+
+    @MainActor
+    func testSteerWithImageAttachmentWhileReplyIsRunning() throws {
+        let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_STEER_ATTACHMENT_CAPTURE_DIR"]
+        if let captureDir {
+            try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        }
+        func saveCapture(_ name: String, app: XCUIApplication) {
+            capture(app, as: name)
+            if let captureDir {
+                let path = (captureDir as NSString).appendingPathComponent(name)
+                try? app.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: path))
+            }
+        }
+
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        continueAfterFailure = false
+        app.terminate()
+        app.launch()
+        if !app.buttons["sidebar-settings"].waitForExistence(timeout: 4) {
+            app.terminate()
+            app.launch()
+        }
+
+        // 1. Enable "Always steer" so any remaining attachment-steering block would surface immediately.
+        let settingsTab = app.buttons["sidebar-settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 8), app.debugDescription)
+        settingsTab.tap()
+        let toggle = app.switches["settings-always-steer"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 8), app.debugDescription)
+        if toggle.value as? String == "0" {
+            let switchControl = toggle.switches.firstMatch.exists ? toggle.switches.firstMatch : toggle
+            switchControl.tap()
+            let turnedOn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: toggle)
+            XCTAssertEqual(XCTWaiter.wait(for: [turnedOn], timeout: 5), .completed, app.debugDescription)
+        }
+        if app.buttons["settings-done"].waitForExistence(timeout: 2) {
+            app.buttons["settings-done"].tap()
+        }
+
+        // 2. Open Hermes main chat and trigger an active running reply.
+        openMainChat(in: app, agent: "hermes")
+        let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+        editor.tap()
+        editor.typeText("Show an approval")
+        let send = app.buttons["send-message"]
+        send.tap()
+        let deny = app.buttons["approval-reject_once"]
+        XCTAssertTrue(deny.waitForExistence(timeout: 8), app.debugDescription)
+
+        // 3. Paste a photo while the reply is running (image-only follow-up, no caption text).
+        pastePhotos([.systemTeal], into: editor, in: app)
+        XCTAssertTrue(send.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(send.label, "Steer")
+        XCTAssertFalse(app.staticTexts["chat-steering-status"].exists)
+        saveCapture("01-composer-ready-to-steer-photo.png", app: app)
+
+        // 4. Tap Steer: photo is sent immediately into the active reply and appears in the transcript.
+        send.tap()
+        let sentPhoto = app.buttons["sent-photo-0"]
+        XCTAssertTrue(sentPhoto.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.buttons["remove-attachment"].firstMatch.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["chat-steering-status"].exists)
+        XCTAssertFalse(app.buttons["queued-messages"].exists)
+        saveCapture("02-steered-photo-in-transcript.png", app: app)
+
+        // 5. Clean up: resolve the approval and turn Always steer back off.
+        deny.tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 8), app.debugDescription)
+        settingsTab.tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 8), app.debugDescription)
+        if toggle.value as? String == "1" {
+            let switchControl = toggle.switches.firstMatch.exists ? toggle.switches.firstMatch : toggle
+            switchControl.tap()
+        }
+        if app.buttons["settings-done"].waitForExistence(timeout: 2) {
+            app.buttons["settings-done"].tap()
+        }
     }
 
     @MainActor

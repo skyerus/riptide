@@ -601,7 +601,8 @@ struct ChatScreen: View {
         case .steer:
             if selected.working {
                 Task {
-                    if await model.steer(message.text, in: chat.chat, allowQueueFallback: !workspace.alwaysSteer) {
+                    if await model.steer(message.text, attachments: message.attachments, in: chat.chat,
+                                         allowQueueFallback: !workspace.alwaysSteer) {
                         message.clear()
                     }
                 }
@@ -619,23 +620,28 @@ struct ChatScreen: View {
                     _ = model.submit(message.text, attachments: message.attachments, onWritten: message.clear,
                                      onRejected: message.restoreIfEmpty)
                 }
-            } else if !message.attachments.isEmpty {
-                model.reportSteeringUnavailable("Attachments can’t be steered while a reply is running.", in: chat.chat)
+            } else if !message.attachments.isEmpty && selected.canSteer && !selected.canSteer(attachments: message.attachments) {
+                model.reportSteeringUnavailable("This host can’t steer image attachments while a reply is running.", in: chat.chat)
             } else {
                 Task {
-                    if await model.steer(message.text, in: chat.chat, allowQueueFallback: false) { message.clear() }
+                    if await model.steer(message.text, attachments: message.attachments, in: chat.chat,
+                                         allowQueueFallback: false) { message.clear() }
                 }
             }
         case .send:
-            if selected.working && !message.attachments.isEmpty {
+            if selected.working && !selected.canSteer(attachments: message.attachments) {
                 if workspace.alwaysSteer {
-                    model.reportSteeringUnavailable("Attachments can’t be steered while a reply is running.", in: chat.chat)
+                    let reason = !message.attachments.isEmpty && selected.canSteer
+                        ? "This host can’t steer image attachments while a reply is running."
+                        : "This reply can’t be steered right now."
+                    model.reportSteeringUnavailable(reason, in: chat.chat)
                 } else if model.enqueue(message.text, attachments: message.attachments, in: chat.chat) {
                     message.clear()
                 }
             } else if selected.working {
                 Task {
-                    if await model.steer(message.text, in: chat.chat, allowQueueFallback: !workspace.alwaysSteer) {
+                    if await model.steer(message.text, attachments: message.attachments, in: chat.chat,
+                                         allowQueueFallback: !workspace.alwaysSteer) {
                         message.clear()
                     }
                 }
@@ -662,7 +668,7 @@ struct ChatScreen: View {
         let loading = awaitingHistory
         let attachments = Binding(get: { workspace.drafts[attachments: chatKey] },
                                   set: { workspace.drafts[attachments: chatKey] = $0 })
-        let canSteer = selected.canSteer && attachments.wrappedValue.isEmpty
+        let canSteer = selected.canSteer(attachments: attachments.wrappedValue)
         let followUpPlan = FollowUpPolicy.resolve(
             working: selected.working,
             canSteer: canSteer,
@@ -1495,7 +1501,7 @@ private struct ChatQueueSheet: View {
     private func queueRow(_ message: QueuedChatMessage) -> some View {
         let isSending = chat.sendingQueuedID == message.id || steeringID == message.id
         let canSendNow = isSelected && chat.loaded && !isSending && chat.sendingQueuedID == nil && steeringID == nil &&
-            (chat.queuePaused || !chat.working || (chat.canSteer && message.attachments.isEmpty))
+            (chat.queuePaused || !chat.working || chat.canSteer(attachments: message.attachments))
 
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
@@ -1555,10 +1561,10 @@ private struct ChatQueueSheet: View {
             model.resumeQueue(in: sessionID)
             return
         }
-        guard chat.canSteer, message.attachments.isEmpty else { return }
+        guard chat.canSteer(attachments: message.attachments) else { return }
         steeringID = message.id
         Task {
-            let sent = await model.steer(message.text, in: sessionID)
+            let sent = await model.steer(message.text, attachments: message.attachments, in: sessionID)
             if sent {
                 model.removeQueuedMessage(message.id, in: sessionID)
             }

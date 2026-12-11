@@ -1263,6 +1263,84 @@ answer(steer2, stopReason="end_turn")
             prior_next = antigravity_session.prior_turns_before_user(persisted_messages, "Next turn")
             self.assertEqual(turns_saved, prior_next)
 
+    def test_acp_process_steers_active_turn_with_multimodal_image_parts(self):
+        import base64
+        import threading
+
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        steer_fixture = f"""
+import json, sys
+def read():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+def send(**frame):
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", **frame}}) + "\\n")
+    sys.stdout.flush()
+def answer(req, **result):
+    send(id=req["id"], result=result)
+def emit(update):
+    send(method="session/update", params={{"sessionId": "agy-img-steer", "update": update}})
+
+init = read()
+answer(init, protocolVersion=1, agentInfo={{"name": "Antigravity ACP Server"}})
+opening = read()
+answer(opening, sessionId="agy-img-steer", modes={{"currentModeId": "auto", "availableModes": [{{"id": "auto"}}]}})
+first = read()
+emit({{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Working..."}}}})
+steer_req = read()
+assert steer_req["method"] == "session/prompt"
+assert steer_req["params"]["prompt"] == [
+    {{"type": "text", "text": "Use this photo"}},
+    {{"type": "image", "mimeType": "image/png", "data": "{png_b64}"}},
+]
+emit({{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Got the photo."}}}})
+answer(steer_req, stopReason="end_turn")
+answer(first, stopReason="cancelled")
+"""
+        with tempfile.TemporaryDirectory() as workspace:
+            first_chunk = threading.Event()
+            output = TurnOutput(
+                lambda chunk: first_chunk.set() if "Working" in chunk else None,
+                lambda *_: None,
+                lambda *_: None,
+                "hermes-img-steer-turn",
+            )
+            steer_ok = []
+            with ACPProcess([sys.executable, "-c", steer_fixture], workspace, lambda: False,
+                            output.update, lambda _: None, timeout=5) as client:
+                client.set_steer_callback(output.record_steer)
+
+                def driver():
+                    assert first_chunk.wait(3)
+                    steer_ok.append(client.request_steer([
+                        {"type": "text", "text": "Use this photo"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                    ]))
+
+                thread = threading.Thread(target=driver, daemon=True)
+                thread.start()
+                stopped = client.turn(_prompt_blocks("Start"), [])
+                thread.join(timeout=3)
+
+            self.assertEqual(stopped, "end_turn")
+            self.assertEqual(steer_ok, [True])
+            rows, final_text = output.projected_messages_and_final()
+            self.assertEqual(final_text, "Got the photo.")
+            self.assertEqual(rows, [
+                {"role": "assistant", "content": "Working..."},
+                {"role": "user", "content": "Use this photo"},
+                {"role": "assistant", "content": "Got the photo."},
+            ])
+
+    def test_steering_attachments_patch_is_registered_in_stage_script(self):
+        script_path = Path(__file__).parent / "deploy" / "stage-hermes-execution-runtime.py"
+        mod_spec = importlib.util.spec_from_file_location("stage_hermes_execution_runtime_steer_attachments", script_path)
+        stage_mod = importlib.util.module_from_spec(mod_spec)
+        mod_spec.loader.exec_module(stage_mod)
+        self.assertTrue(stage_mod.STEERING_ATTACHMENTS_PATCH.is_file())
+        source = script_path.read_text(encoding="utf-8")
+        self.assertIn("STEERING_ATTACHMENTS_PATCH,", source)
+
     def test_run_selected_turn_registers_active_session_for_steering_and_clears_after(self):
         import threading
 
