@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guardrails:
+    uses: skyerus/ci/.github/workflows/guardrails.yml@bd5114a59fff26f0646cf779a9b70738688f82f1
+    with:
+      ci_ref: bd5114a59fff26f0646cf779a9b70738688f82f1
+      forbidden_files: "*.pbxproj"
+      block_screenshots: true
+      allow_media_paths: "App/Assets.xcassets/,docs/,.agents/skills/"
+      require_agents_md: true
+      pr_media_labels: "flagship,launch"
+      pr_ui_screenshot_paths: "App/"
+      pr_ui_screenshot_mode: "warn"
+
+  host-and-rendering-tests:
+    runs-on: ["self-hosted", "Linux", "X64", "sable-node-linux"]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Run Rendering unit tests
+        run: node --test Rendering/hermes-screen.test.mjs
+      - name: Run zero-dependency Host Python unit tests
+        working-directory: Host
+        # Runs all stdlib Host suites on sable-node-linux (suites requiring
+        # websockets/cryptography can be added once baked into the runner image).
+        run: |
+          PYTHONPATH=. python3 -m unittest -v \
+            test_acp_setup \
+            test_agent_bridge \
+            test_agent_usage \
+            test_antigravity_call \
+            test_antigravity_dictation \
+            test_attention_relay \
+            test_codex_dictation \
+            test_hermes_attention \
+            test_hermes_chrome_rollout \
+            test_hermes_codex_voice \
+            test_hermes_gateway_talk \
+            test_hermes_owned_codex_call \
+            test_hermes_pairing \
+            test_hermes_ssh_talk \
+            test_riptide_acp_daemon \
+            test_riptide_terminal \
+            test_riptide_ui_mcp \
+            test_signet_oauth \
+            test_update_hermes_harnesses \
+            test_update_ssh_release
