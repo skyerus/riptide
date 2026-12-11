@@ -2,9 +2,34 @@ diff --git a/browser/desktop_profile.py b/browser/desktop_profile.py
 index a9903d514b..fce3db5a0c 100644
 --- a/browser/desktop_profile.py
 +++ b/browser/desktop_profile.py
-@@ -86,13 +86,10 @@ SHARED_PROFILE_ARGS = ("--test-type", f"--disk-cache-size={DISK_CACHE_BYTES}")
+@@ -86,13 +86,37 @@ SHARED_PROFILE_ARGS = ("--test-type", f"--disk-cache-size={DISK_CACHE_BYTES}")
  
  
++def _default_profile_directory(user_data_dir: str) -> Optional[str]:
++    """Pick an explicit Chrome profile when user-data-dir has multiple profiles so Chrome skips the profile picker."""
++    import json
++
++    local_state = Path(user_data_dir) / "Local State"
++    if not local_state.is_file():
++        return None
++    try:
++        data = json.loads(local_state.read_text(encoding="utf-8", errors="replace"))
++    except (OSError, ValueError):
++        return None
++    profile = data.get("profile") if isinstance(data, dict) else None
++    if not isinstance(profile, dict):
++        return None
++    info_cache = profile.get("info_cache") if isinstance(profile.get("info_cache"), dict) else {}
++    if len(info_cache) <= 1:
++        return None
++    last_used = profile.get("last_used")
++    if isinstance(last_used, str) and last_used in info_cache:
++        return last_used
++    if "Default" in info_cache:
++        return "Default"
++    return next((name for name in info_cache if isinstance(name, str) and name), None)
++
++
  def dock_argv(exe: str, user_data_dir: str, *, sandbox_bypass: Optional[bool] = None) -> list[str]:
 -    """Command the dock's Browser icon runs. ``--remote-debugging-port=0`` makes a human-started
 -    instance attachable (Chromium writes the chosen port to ``<user-data-dir>/DevToolsActivePort``);
@@ -14,8 +39,10 @@ index a9903d514b..fce3db5a0c 100644
      from browser.launcher import CHROMIUM_SANDBOX_BYPASS_ARGS, needs_chromium_sandbox_bypass
 -    return [exe, f"--user-data-dir={user_data_dir}", "--remote-debugging-port=0", "--no-first-run",
 -            "--no-default-browser-check", *SHARED_PROFILE_ARGS,
++    profile_dir_name = _default_profile_directory(user_data_dir)
++    profile_args = (f"--profile-directory={profile_dir_name}",) if profile_dir_name else ()
 +    return [exe, f"--user-data-dir={user_data_dir}", "--remote-debugging-port=0", "--no-first-run",
-+            "--no-default-browser-check", f"--disk-cache-size={DISK_CACHE_BYTES}",
++            "--no-default-browser-check", f"--disk-cache-size={DISK_CACHE_BYTES}", *profile_args,
              *(CHROMIUM_SANDBOX_BYPASS_ARGS if (needs_chromium_sandbox_bypass() if sandbox_bypass is None
                                                else sandbox_bypass) else ())]
  

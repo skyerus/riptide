@@ -462,6 +462,52 @@ class ChromeComputerUseTests(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_cua_driver_client_preserves_structured_content_for_text_and_image_results(self):
+        import stat
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fake-cua-driver-structured"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2024-11-05'}}), flush=True)\n"
+                "    elif msg.get('method') == 'tools/call':\n"
+                "        params = msg['params']\n"
+                "        if params['name'] == 'get_browser_state' and not params['arguments'].get('include_screenshot'):\n"
+                "            result = {\n"
+                "                'content': [{'type': 'text', 'text': 'bound target bt-1 (exact) with 1 tab(s)'}],\n"
+                "                'structuredContent': {'target_id': 'bt-1', 'tabs': [{'tab_id': 'tab-1', 'active': True}]},\n"
+                "            }\n"
+                "        else:\n"
+                "            result = {\n"
+                "                'content': [{'type': 'text', 'text': 'semantic snapshot p1'}, {'type': 'image', 'mimeType': 'image/png', 'data': 'AA=='}],\n"
+                "                'structuredContent': {'target_id': 'bt-1', 'tab_id': 'tab-1', 'refs': [{'ref': 'p1:0'}]},\n"
+                "            }\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            client = CuaDriverClient(fake_bin, timeout=5.0)
+            try:
+                bind = client.call_tool("get_browser_state", {"window_id": 77}, env={"DISPLAY": ":20"})
+                self.assertEqual(bind["target_id"], "bt-1")
+                self.assertEqual(bind["tabs"][0]["tab_id"], "tab-1")
+                self.assertIn("bound target bt-1", bind["text"])
+
+                snap = client.call_tool(
+                    "get_browser_state",
+                    {"target_id": "bt-1", "tab_id": "tab-1", "include_screenshot": True},
+                    env={"DISPLAY": ":20"},
+                )
+                self.assertEqual(snap.content[1], {"type": "image", "mimeType": "image/png", "data": "AA=="})
+                self.assertEqual(json.loads(snap.content[2]["text"]), {"target_id": "bt-1", "tab_id": "tab-1", "refs": [{"ref": "p1:0"}]})
+            finally:
+                client.close()
+
     def test_codex_profile_mcp_args_upgrades_riptide_browser_cua_tools(self):
         import importlib.util
 
