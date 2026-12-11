@@ -1,11 +1,14 @@
 import asyncio
 from hashlib import sha256
+import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from hermes_screen import BrowserWindow, Display
+from hermes_screen import BrowserWindow, Display, VIEWER_MARKER_NAME, serve
 
 
 class BrowserWindowTests(unittest.TestCase):
@@ -120,3 +123,190 @@ class DisplayTests(unittest.IsolatedAsyncioTestCase):
                 report.assert_called_once_with("control", held=owns_lease, in_use=True,
                                                minimum_browser_width=512 if owns_lease else None)
         display.prepare_browser.assert_awaited_once()
+
+    async def test_close_and_release_release_lease_before_slow_cleanup_and_restore_window(self):
+        for command in ("close", "release"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                events = []
+                display = Display(None, None, tmp)
+                display.viewer = "phone-1"
+                display._owns_lease = True
+                display._write_viewer_marker()
+                display.browser = Mock(env={"DISPLAY": ":99"}, window=0x1234)
+                display.browser.restore = Mock(side_effect=lambda: events.append("restore_browser"))
+                display.browser.minimum_width = Mock(return_value=512)
+                display._original_size = (1280, 800)
+
+                async def fake_stop_streams():
+                    events.append("stop_streams_start")
+                    await asyncio.sleep(0.05)
+                    events.append("stop_streams_end")
+
+                async def fake_call(method, **params):
+                    events.append(f"rpc:{method}")
+                    if method == "display.lease.release":
+                        return {"lease": {"holder": "agent", "epoch": 2}}
+                    if method == "display.status":
+                        raise AssertionError("restore_browser must not re-check display.status post-release")
+                    return {}
+
+                display._stop_streams = fake_stop_streams
+                display.call = AsyncMock(side_effect=fake_call)
+
+                reader = asyncio.StreamReader()
+                reader.feed_data(f'{{"command":"{command}"}}\n'.encode())
+                reader.feed_eof()
+
+                with patch("hermes_screen.report") as report, \
+                     patch("hermes_screen.xrandr_resize", side_effect=lambda *_a: events.append("xrandr_resize")):
+                    await display.input(reader)
+
+                # Lease release must occur BEFORE slow stream teardown, browser restore, and xrandr resize.
+                self.assertEqual(events[0], "rpc:display.lease.release")
+                self.assertEqual(
+                    events,
+                    ["rpc:display.lease.release", "stop_streams_start", "stop_streams_end", "restore_browser", "xrandr_resize"],
+                )
+                self.assertTrue(display._released)
+                marker = Path(tmp) / "bot-desktop" / VIEWER_MARKER_NAME
+                self.assertFalse(marker.exists())
+                report.assert_called_once()
+                self.assertEqual(report.call_args.args, ("released",))
+                self.assertEqual(report.call_args.kwargs["in_use"], False)
+
+    async def test_viewer_marker_written_0600_on_acquire_and_cleaned_only_if_matching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            display = Display(None, None, tmp)
+            display.viewer = "viewer-abc"
+            display.browser = Mock(env=None, window=None)
+            owner_hash = sha256(b"viewer-abc").hexdigest()[:12]
+
+            display.call = AsyncMock(side_effect=[
+                {"lease": {"holder": "human", "viewer_hash": owner_hash}},
+                {"lease": {"holder": "agent"}},
+            ])
+            reader = asyncio.StreamReader()
+            reader.feed_data(b'{"command":"acquire"}\n')
+            reader.feed_eof()
+            with patch("hermes_screen.report"):
+                await display.input(reader)
+
+            marker = Path(tmp) / "bot-desktop" / VIEWER_MARKER_NAME
+            self.assertTrue(marker.is_file())
+            mode = stat.S_IMODE(marker.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+            payload = json.loads(marker.read_text("utf-8"))
+            self.assertEqual(payload["viewer_id"], "viewer-abc")
+            self.assertEqual(payload["pid"], os.getpid())
+            self.assertIsInstance(payload["started_at"], float)
+
+            # Release removes our matching marker.
+            reader2 = asyncio.StreamReader()
+            reader2.feed_data(b'{"command":"release"}\n')
+            reader2.feed_eof()
+            with patch("hermes_screen.report"):
+                await display.input(reader2)
+            self.assertFalse(marker.exists())
+
+            # If a newer viewer overwrote the marker, our cleanup must NOT delete it.
+            marker.write_text(json.dumps({"viewer_id": "viewer-newer", "pid": os.getpid() + 1, "started_at": 1.0}))
+            display._released = False
+            display._owns_lease = True
+            display.call = AsyncMock(return_value={"lease": {"holder": "human", "viewer_hash": "other"}})
+            await display.release_lease()
+            self.assertTrue(marker.is_file())
+            self.assertEqual(json.loads(marker.read_text("utf-8"))["viewer_id"], "viewer-newer")
+
+    async def test_native_open_writes_viewer_marker_with_0600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            display = Display(None, None, tmp)
+            viewer_id = "native-viewer-1"
+            owner_hash = sha256(viewer_id.encode()).hexdigest()[:12]
+
+            async def fake_call(method, **params):
+                if method == "display.status":
+                    return {"running": True, "lease": {"holder": "agent"}}
+                if method == "display.observe":
+                    return {"viewer_id": viewer_id, "placement": "terminal", "lease": {"holder": "agent"}}
+                if method == "display.lease.acquire":
+                    return {"lease": {"holder": "human", "viewer_hash": owner_hash}}
+                return {}
+
+            display.call = AsyncMock(side_effect=fake_call)
+            with patch("hermes_screen.report"):
+                await display.open(native_mode=True)
+
+            marker = Path(tmp) / "bot-desktop" / VIEWER_MARKER_NAME
+            self.assertTrue(marker.is_file())
+            self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+            payload = json.loads(marker.read_text("utf-8"))
+            self.assertEqual(payload["viewer_id"], viewer_id)
+            self.assertEqual(payload["pid"], os.getpid())
+
+    async def test_serve_finally_releases_lease_before_slow_cleanup_on_abrupt_eof(self):
+        from urllib.parse import urlsplit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            viewer_id = "eof-viewer-1"
+            owner_hash = sha256(viewer_id.encode()).hexdigest()[:12]
+            marker = Path(tmp) / "bot-desktop" / VIEWER_MARKER_NAME
+
+            class FakeGateway:
+                subprotocol = "hermes.v1"
+
+                def __init__(self):
+                    self.replies = asyncio.Queue()
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_exc):
+                    return False
+
+                async def send(self, raw):
+                    msg = json.loads(raw)
+                    method = msg["method"]
+                    req_id = msg["id"]
+                    events.append(f"rpc:{method}")
+                    if method == "display.status":
+                        res = {"running": True, "lease": {"holder": "agent"}}
+                    elif method == "display.observe":
+                        res = {"viewer_id": viewer_id, "placement": "terminal", "lease": {"holder": "agent"}}
+                    elif method == "display.lease.acquire":
+                        res = {"lease": {"holder": "human", "viewer_hash": owner_hash}}
+                    elif method == "display.lease.release":
+                        res = {"lease": {"holder": "agent"}}
+                    else:
+                        res = {}
+                    await self.replies.put(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}))
+
+                async def recv(self):
+                    return await self.replies.get()
+
+            async def slow_cleanup(self, *, owned_before_release=None):
+                events.append(f"cleanup_native:{owned_before_release}")
+                await asyncio.sleep(0.05)
+
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, b'{"command":"open","mode":"native"}\n')
+            os.close(write_fd)
+            stdin_file = os.fdopen(read_fd, "rb")
+            try:
+                fake_sys = Mock(stdin=Mock(buffer=stdin_file))
+                with patch("hermes_screen.sys", fake_sys), \
+                     patch("hermes_screen.attach", AsyncMock(return_value=(urlsplit("ws://127.0.0.1:9999/api/ws"), ["hermes.v1"]))), \
+                     patch("hermes_screen.websockets.connect", return_value=FakeGateway()), \
+                     patch("hermes_screen.report"), \
+                     patch.object(Display, "cleanup_native", slow_cleanup):
+                    await serve("hermes", tmp)
+            finally:
+                stdin_file.close()
+
+            self.assertIn("rpc:display.lease.release", events)
+            self.assertIn("cleanup_native:True", events)
+            self.assertLess(
+                events.index("rpc:display.lease.release"),
+                events.index("cleanup_native:True"),
+            )
+            self.assertFalse(marker.exists())
