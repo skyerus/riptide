@@ -225,6 +225,8 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
     public let url: String
     public let authType: String
     public let scopes: [String]
+    public let oauthClientKey: String
+    public let clientIDPreview: String
 
     public var id: String { upstreamID.isEmpty ? "\(integrationID)/\(instanceID)" : upstreamID }
 
@@ -237,7 +239,9 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
         transport: String = "http",
         url: String = "",
         authType: String = "",
-        scopes: [String] = []
+        scopes: [String] = [],
+        oauthClientKey: String = "",
+        clientIDPreview: String = ""
     ) {
         self.upstreamID = upstreamID
         self.integrationID = integrationID
@@ -248,6 +252,8 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
         self.url = url
         self.authType = authType
         self.scopes = scopes
+        self.oauthClientKey = oauthClientKey
+        self.clientIDPreview = clientIDPreview
     }
 
     public func effectiveCapabilityScopes(defaultScopes: String = "") -> [SignetScopeDescriptor] {
@@ -284,7 +290,9 @@ public struct SignetConnectedInstance: Equatable, Hashable, Identifiable, Sendab
             transport: wire["transport"]?.string ?? "http",
             url: wire["url"]?.string ?? "",
             authType: wire["authType"]?.string ?? "",
-            scopes: rawScopes
+            scopes: rawScopes,
+            oauthClientKey: wire["oauthClientKey"]?.string ?? wire["oauth_client_key"]?.string ?? "",
+            clientIDPreview: wire["clientIdPreview"]?.string ?? wire["client_id_preview"]?.string ?? ""
         )
     }
 }
@@ -338,6 +346,26 @@ public struct SignetOAuthProvider: Equatable, Hashable, Identifiable, Sendable {
 
     public var capabilityScopes: [SignetScopeDescriptor] {
         SignetScopeCatalog.capabilityScopes(from: SignetScopeCatalog.parseScopes(defaultScopes))
+    }
+
+    /// Resolve the preferred OAuth client for setup or reconnect:
+    /// match explicit `clientKey` first, fall back to `instanceHint` matching `instanceID`, then `.first`.
+    public func preferredOAuthClient(clientKey: String? = nil, instanceID: String = "") -> SignetOAuthClientChoice? {
+        let normalizedKey = clientKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !normalizedKey.isEmpty,
+           let byKey = availableClients.first(where: {
+               $0.id.caseInsensitiveCompare(normalizedKey) == .orderedSame
+           }) {
+            return byKey
+        }
+        let normalizedInstance = instanceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedInstance.isEmpty,
+           let byHint = availableClients.first(where: {
+               !$0.instanceHint.isEmpty && $0.instanceHint.lowercased() == normalizedInstance
+           }) {
+            return byHint
+        }
+        return availableClients.first
     }
 
     public init(
@@ -568,6 +596,26 @@ public struct SignetCatalogItem: Equatable, Hashable, Identifiable, Sendable {
 
     public var capabilityScopes: [SignetScopeDescriptor] {
         SignetScopeCatalog.capabilityScopes(from: SignetScopeCatalog.parseScopes(defaultScopes))
+    }
+
+    /// Resolve the preferred OAuth client for setup or reconnect:
+    /// match explicit `clientKey` first, fall back to `instanceHint` matching `instanceID`, then `.first`.
+    public func preferredOAuthClient(clientKey: String? = nil, instanceID: String = "") -> SignetOAuthClientChoice? {
+        let normalizedKey = clientKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !normalizedKey.isEmpty,
+           let byKey = availableClients.first(where: {
+               $0.id.caseInsensitiveCompare(normalizedKey) == .orderedSame
+           }) {
+            return byKey
+        }
+        let normalizedInstance = instanceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedInstance.isEmpty,
+           let byHint = availableClients.first(where: {
+               !$0.instanceHint.isEmpty && $0.instanceHint.lowercased() == normalizedInstance
+           }) {
+            return byHint
+        }
+        return availableClients.first
     }
 
     public init(

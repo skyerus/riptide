@@ -148,4 +148,65 @@ struct SignetOAuthTests {
         #expect(started.integrationID == "google-colab")
         #expect(started.instanceID == "sable-house")
     }
+
+    @Test func decodesConnectedInstanceOAuthClientMetadataAndResolvesPreferredClient() throws {
+        let camelWire: JSON = [
+            "upstreamId": "google-gmail/joinrack",
+            "integrationId": "google-gmail",
+            "instanceId": "joinrack",
+            "accountId": "gmail-joinrack",
+            "label": "Rack Gmail (joinrack)",
+            "authType": "oauth2",
+            "oauthClientKey": "vault:gmail-joinrack",
+            "clientIdPreview": "8515126104…rcontent.com",
+        ]
+        let camel = try #require(SignetConnectedInstance(wire: camelWire))
+        #expect(camel.oauthClientKey == "vault:gmail-joinrack")
+        #expect(camel.clientIDPreview == "8515126104…rcontent.com")
+
+        let snakeWire: JSON = [
+            "upstreamId": "google-gmail/joinrack",
+            "integrationId": "google-gmail",
+            "instanceId": "joinrack",
+            "accountId": "gmail-joinrack",
+            "label": "Rack Gmail (joinrack)",
+            "authType": "oauth2",
+            "oauth_client_key": "vault:gmail-joinrack",
+            "client_id_preview": "8515126104…rcontent.com",
+        ]
+        let snake = try #require(SignetConnectedInstance(wire: snakeWire))
+        #expect(snake.oauthClientKey == "vault:gmail-joinrack")
+        #expect(snake.clientIDPreview == "8515126104…rcontent.com")
+
+        let omittedWire: JSON = [
+            "upstreamId": "elevenlabs/studio",
+            "integrationId": "elevenlabs",
+            "instanceId": "studio",
+            "authType": "api_key",
+        ]
+        let omitted = try #require(SignetConnectedInstance(wire: omittedWire))
+        #expect(omitted.oauthClientKey == "")
+        #expect(omitted.clientIDPreview == "")
+
+        let catalogItem = SignetCatalogItem(
+            id: "google-gmail",
+            name: "Gmail",
+            description: "Gmail MCP",
+            supportsOAuth: true,
+            oauthConfigured: true,
+            availableClients: [
+                SignetOAuthClientChoice(id: "vault:google-workspace-personal", label: "Personal", instanceHint: "personal"),
+                SignetOAuthClientChoice(id: "vault:google-workspace-sable-house", label: "Sable House", instanceHint: "sable-house"),
+                SignetOAuthClientChoice(id: "vault:gmail-joinrack", label: "Rack Gmail (joinrack)", instanceHint: "joinrack"),
+            ]
+        )
+
+        // Exact oauthClientKey match wins even if instanceID differs
+        #expect(catalogItem.preferredOAuthClient(clientKey: "vault:gmail-joinrack", instanceID: "personal")?.id == "vault:gmail-joinrack")
+        // Falls back to instanceHint matching instanceID when clientKey is empty or unmatched
+        #expect(catalogItem.preferredOAuthClient(clientKey: nil, instanceID: "sable-house")?.id == "vault:google-workspace-sable-house")
+        #expect(catalogItem.preferredOAuthClient(clientKey: "vault:missing", instanceID: "joinrack")?.id == "vault:gmail-joinrack")
+        // Falls back to .first when neither matches
+        #expect(catalogItem.preferredOAuthClient(clientKey: nil, instanceID: "other")?.id == "vault:google-workspace-personal")
+    }
 }

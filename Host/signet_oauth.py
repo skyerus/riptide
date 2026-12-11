@@ -82,6 +82,8 @@ def _format_instance(inst: dict) -> dict:
         "url": str(inst.get("url") or ""),
         "authType": str(inst.get("auth_type") or ""),
         "scopes": scopes,
+        "oauthClientKey": str(inst.get("oauth_client_key") or ""),
+        "clientIdPreview": str(inst.get("client_id_preview") or ""),
     }
 
 
