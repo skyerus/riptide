@@ -116,9 +116,35 @@ async def serve_ssh(socket, scope=None, *, device=None):
     print(json.dumps(response, ensure_ascii=False), flush=True)
 
 
+def _is_cron_completion_note(row):
+    if row.get("role") != "user" or row.get("display_kind") != "internal_notification":
+        return False
+    meta = row.get("display_metadata")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except (ValueError, TypeError):
+            return False
+    notes = meta.get("completion_note") if isinstance(meta, dict) else None
+    if not isinstance(notes, list):
+        return False
+    for entry in notes:
+        if isinstance(entry, str):
+            try:
+                parsed = json.loads(entry)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, list) and parsed and parsed[0] == "cron":
+                return True
+    return False
+
+
 def attention(event):
     kind, payload = event.get("type"), event.get("payload", {})
     if kind == "message.complete" and payload.get("status") == "complete":
+        admission = payload.get("admission_id") or event.get("admission_id")
+        return "reply", admission, "active", reply_preview(payload.get("text"))
+    if kind == "cron.note" and payload.get("notification_category") != "diagnostic":
         admission = payload.get("admission_id") or event.get("admission_id")
         return "reply", admission, "active", reply_preview(payload.get("text"))
     if kind in ("approval.request", "approval.settled", "clarify.request", "clarify.settled"):
@@ -231,7 +257,10 @@ class HermesAttention:
         reason, event_id, disposition, preview = notification
         if not valid(event_id, EVENT_ID):
             return
-        row = (event["payload"].get("persisted_turn") or {}).get("final_assistant_row_id") if reason == "reply" else None
+        if event.get("type") == "cron.note":
+            row = event["payload"].get("row_id")
+        else:
+            row = (event["payload"].get("persisted_turn") or {}).get("final_assistant_row_id") if reason == "reply" else None
         if reason == "reply" and preview is None:
             preview = reply_preview(await self.stored_reply(gateway, event["session_id"], row))
             if preview is None:
@@ -348,7 +377,7 @@ class HermesAttention:
             LOG.warning("Hermes notification reply lookup failed (%s)", type(error).__name__)
             return None
         for row in page.get("rows", []):
-            if row.get("row_id") == row_id and row.get("role") == "assistant":
+            if row.get("row_id") == row_id and (row.get("role") == "assistant" or _is_cron_completion_note(row)):
                 return row.get("text")
         return None
 

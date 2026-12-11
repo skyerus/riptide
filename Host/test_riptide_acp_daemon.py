@@ -572,6 +572,8 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
                     ('main', 'assistant', 'Working...', 1700000002.0, NULL, '{{"app.riptide.assistantProgress": true}}', 1, 0),
                     ('main', 'tool', '{{"status":"ok"}}', 1700000003.0, NULL, NULL, 1, 0),
                     ('main', 'assistant', 'Failed marker', 1700000004.0, 'failed_turn', NULL, 1, 0),
+                    ('main', 'user', 'Hidden background notice', 1700000004.2, 'internal_notification', '{{"completion_note": ["[\\"async_delegation\\",\\"sess\\",\\"1\\"]"]}}', 1, 0),
+                    ('main', 'user', 'Daily cron digest ready', 1700000004.5, 'internal_notification', '{{"completion_note": ["[\\"cron\\",\\"agent:sable-socials:local:dm:main\\",\\"abc\\"]"], "completion_admission": "adm-cron-1"}}', 1, 0),
                     ('main', 'assistant', 'Full reply ready right after notification!', 1700000005.0, NULL, NULL, 1, 0),
                     ('other', 'assistant', 'Secret from other workspace', 1700000006.0, NULL, NULL, 1, 0);
             """)
@@ -617,11 +619,13 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply["id"], 11)
                 self.assertLess(elapsed, 0.3)
                 updates = reply["result"]["updates"]
-                # Only real user + assistant messages (no tool rows, no assistantProgress, no failed_turn)
+                # Only real user + assistant messages plus cron completion notes (replayed as assistant);
+                # no tool rows, no assistantProgress, no failed_turn, no non-cron internal_notification
                 self.assertEqual(
                     [(u["sessionUpdate"], u["content"]["text"]) for u in updates],
                     [
                         ("user_message_chunk", "First prompt"),
+                        ("agent_message_chunk", "Daily cron digest ready"),
                         ("agent_message_chunk", "Full reply ready right after notification!"),
                     ],
                 )
