@@ -51,7 +51,8 @@ dock_uses_stable() {
     [[ "$launcher_id" =~ ^[0-9]{1,8}$ ]] || return 1
     local entry="$panel/launcher-$launcher_id/hermes.desktop"
     grep -q "^Exec=\"${chrome}\" " "$entry" \
-        && ! grep -Eq '^Exec=.*--(remote-debugging|enable-automation|test-type)' "$entry"
+        && grep -q -- "--remote-debugging-port=0" "$entry" \
+        && ! grep -Eq '^Exec=.*--(enable-automation|test-type)' "$entry"
 }
 
 ensure_at_spi() {

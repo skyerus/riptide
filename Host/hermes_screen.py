@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -373,6 +374,7 @@ class Display:
         self._viewport_size = (520, 960)
         self._last_page_state = None
         self._zoomed = False
+        self._released = False
 
     async def call(self, method, **params):
         self.request_id += 1
@@ -639,6 +641,7 @@ class Display:
             elif name in ("release", "close"):
                 await self.cleanup_native()
                 result = await self.call("display.lease.release", viewer_id=self.viewer)
+                self._released = True
                 report("released", in_use=result["lease"]["holder"] == "human",
                        browser_visible=await self.browser_visible())
                 if name == "close":
@@ -727,22 +730,38 @@ async def serve(hermes, home):
                 viewport=opening.get("viewport") if isinstance(opening.get("viewport"), dict) else None,
                 initial_url=opening.get("url") if isinstance(opening.get("url"), str) else None,
             )
+            pumps = [asyncio.create_task(display.input(reader)), asyncio.create_task(display.output())]
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                try:
+                    loop.add_signal_handler(sig, lambda: [t.cancel() for t in pumps])
+                except (NotImplementedError, RuntimeError):
+                    pass
             try:
-                pumps = [asyncio.create_task(display.input(reader)), asyncio.create_task(display.output())]
                 done, pending = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
                 for task in done:
-                    task.result()
+                    if not task.cancelled():
+                        task.result()
             finally:
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    try:
+                        loop.remove_signal_handler(sig)
+                    except (NotImplementedError, RuntimeError):
+                        pass
                 try:
-                    async with asyncio.timeout(3):
+                    async with asyncio.timeout(2.5):
                         await display.cleanup_native()
-                        if display.native_mode and display.viewer:
-                            await display.call("display.lease.release", viewer_id=display.viewer)
                 except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
                     pass
+                if display.viewer and not display._released:
+                    try:
+                        async with asyncio.timeout(2.5):
+                            await display.call("display.lease.release", viewer_id=display.viewer)
+                            display._released = True
+                    except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
+                        pass
                 if display.stream is not None:
                     await display.stream.close()
     finally:

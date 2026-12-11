@@ -276,9 +276,10 @@ class CuaDriverClient:
         res = resp.get("result")
         if not isinstance(res, dict):
             return {"error": f"cua-driver {tool_name} returned an invalid response."}
+        structured = res.get("structuredContent") if isinstance(res.get("structuredContent"), dict) else None
         content = res.get("content")
         if not isinstance(content, list):
-            return res
+            return structured if structured is not None else res
         if res.get("isError"):
             texts = [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
             return {"error": "\n".join(t for t in texts if t).strip() or f"cua-driver {tool_name} failed."}
@@ -297,9 +298,17 @@ class CuaDriverClient:
                         "mimeType": str(block.get("mimeType") or "image/png"),
                         "data": str(block["data"]),
                     })
+            if structured is not None and not any(
+                b.get("type") == "text" and b.get("text", "").lstrip().startswith("{") for b in blocks
+            ):
+                blocks.append({"type": "text", "text": json.dumps(structured, separators=(",", ":"))})
             return ToolContent(blocks)
         texts = [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
         joined = "\n".join(t for t in texts if t).strip()
+        if structured is not None:
+            if joined and "text" not in structured:
+                return {**structured, "text": joined}
+            return structured
         if joined.startswith("{"):
             try:
                 parsed = json.loads(joined)
