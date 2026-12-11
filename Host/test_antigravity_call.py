@@ -15,8 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from antigravity_call import (
-    ACCOUNT, AGENT, PREVIEW_AGENT, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall,
-    check_no_plugins, write_agent, write_preview_agent,
+    ACCOUNT, AGENT, PREVIEW_AGENT, START_VOICE, TOOL, TOOL_SERVER, VOICES, CallMedia, GoogleCall,
+    PtyVoiceMonitor, check_no_plugins, read_session_state_fast, write_agent, write_preview_agent,
 )
 from antigravity_call_media import (
     SILENCE_FRAME, SPEAKER_FRAME_BYTES, SPEAKER_MAX_BUFFERED_FRAMES,
@@ -434,6 +434,70 @@ class GoogleCallTests(unittest.IsolatedAsyncioTestCase):
         await emitter
         self.assertEqual(reply["cursor"], 1)
         self.assertEqual([e["type"] for e in reply["events"]], ["ready"])
+
+    def test_pty_voice_monitor_tracks_prompt_listening_and_self_heals_mute(self):
+        monitor = PtyVoiceMonitor(unmute_cooldown=0.6)
+        sent = []
+
+        # CSI sequences with '>' (such as Kitty keyboard protocol \x1b[>4m) must NOT falsely trigger prompt_ready.
+        monitor.feed(b"\x1b[>4m\x1b[>4;2m\x1b[>5u\nWelcome to the Antigravity CLI.\nSigning in...", now=0.8, send_keys=sent.append)
+        self.assertFalse(monitor.prompt_ready.is_set())
+        self.assertFalse(monitor.voice_started.is_set())
+        self.assertFalse(monitor.listening.is_set())
+        self.assertEqual(sent, [])
+
+        # Terminal queries still receive instant replies.
+        monitor.feed(b"\x1b[?2026$p\x1b[?u", now=0.85, send_keys=sent.append)
+        self.assertIn(b"\x1b[?2026;2$y", sent)
+        self.assertIn(b"\x1b[?0u", sent)
+        sent.clear()
+
+        # Real prompt banner sets prompt_ready.
+        monitor.feed(b"Auto is now the default agent mode\r\n> \r\n", now=2.1, send_keys=sent.append)
+        self.assertTrue(monitor.prompt_ready.is_set())
+        self.assertFalse(monitor.voice_started.is_set())
+
+        # Voice start and listening state transitions.
+        monitor.feed(b"> /voice\r\nStarted voice chat \xc2\xb7 9:49AM\r\n", now=2.2, send_keys=sent.append)
+        self.assertTrue(monitor.voice_started.is_set())
+        self.assertFalse(monitor.listening.is_set())
+
+        monitor.feed(b"listening \xc2\xb7 f6 mute \xc2\xb7 f7 hang up", now=4.1, send_keys=sent.append)
+        self.assertTrue(monitor.listening.is_set())
+        self.assertEqual(sent, [])
+
+        # If agy ever shows muted, monitor sends one debounced F6 to unmute.
+        monitor.feed(b"muted \xc2\xb7 f6 unmute \xc2\xb7 f7 hang up", now=5.0, send_keys=sent.append)
+        monitor.feed(b"muted \xc2\xb7 f6 unmute \xc2\xb7 f7 hang up", now=5.2, send_keys=sent.append)
+        self.assertEqual(sent, [START_VOICE])
+        self.assertEqual(monitor.muted_count, 1)
+
+    def test_read_session_state_fast_reads_messages_and_antigravity_binding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            profile = Path(temp)
+            db_path = profile / "state.db"
+            turns = [("user", "Check build"), ("assistant", "Build is green")]
+            count, digest = fingerprint(turns)
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, active INTEGER, compacted INTEGER)")
+                db.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
+                db.execute("INSERT INTO messages VALUES (1, 'sess-1', 'user', 'Check build', 1, 0)")
+                db.execute("INSERT INTO messages VALUES (2, 'sess-1', 'assistant', 'Build is green', 1, 0)")
+                db.execute("INSERT INTO messages VALUES (3, 'sess-1', 'user', 'Compacted', 1, 1)")
+                db.execute("INSERT INTO state_meta VALUES (?, ?)", (
+                    "riptide.antigravity_session.v1:sess-1",
+                    json.dumps({
+                        "conversation_id": "conv-xyz",
+                        "workspace": "/workspace",
+                        "synced_count": count,
+                        "synced_digest": digest,
+                    }),
+                ))
+                db.commit()
+            messages, binding = read_session_state_fast(profile, "sess-1")
+            self.assertEqual(len(messages), 2)
+            self.assertEqual([m["content"] for m in messages], ["Check build", "Build is green"])
+            self.assertEqual(binding, SessionBinding("conv-xyz", "/workspace", count, digest, ".riptide-antigravity"))
 
     def test_summarize_sdp_and_media_diag_avoid_ips_and_bound_log_size(self):
         sample_sdp = (

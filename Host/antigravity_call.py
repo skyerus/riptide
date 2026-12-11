@@ -35,7 +35,9 @@ VOICES = ("Fola", "Arlo", "Cleo", "Finn", "Gero", "Lora", "Neno", "Olin", "Tari"
 MAX_TEXT = 4000
 START_VOICE = b"\x1b[17~"  # F6 in the xterm-256color terminal used by the CLI.
 DA1_RESPONSE = b"\x1b[?62;c"  # Instant DA1 reply avoids the CLI's 1s terminal probe timeout.
-NICE = "/usr/bin/nice"
+_ANSI_ESCAPE_RE = re.compile(
+    rb"\x1b\[[0-9;?<>!=]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[>=<M78]"
+)
 PTY_QUERY_REPLIES = (
     (b"\x1b[c", DA1_RESPONSE),
     (b"\x1b[0c", DA1_RESPONSE),
@@ -188,9 +190,15 @@ async def ensure_onboarding_fast(account_home, directory):
 
 def read_session_messages_fast(profile, session_id):
     """Read active visible user/assistant turns directly from state.db to skip 1-2s JSON-RPC serialization."""
+    messages, _ = read_session_state_fast(profile, session_id)
+    return messages
+
+
+def read_session_state_fast(profile, session_id):
+    """Read active visible messages and Antigravity session binding directly from state.db in ~5ms."""
     db_path = Path(profile) / "state.db"
     if not db_path.is_file():
-        return None
+        return None, None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
         try:
@@ -201,11 +209,89 @@ def read_session_messages_fast(profile, session_id):
                 "ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
+            messages = [{"row_id": row[0], "role": row[1], "content": row[2]} for row in rows]
+            binding = None
+            try:
+                meta_row = conn.execute(
+                    "SELECT value FROM state_meta WHERE key = ?",
+                    (f"riptide.antigravity_session.v1:{session_id}",),
+                ).fetchone()
+                if meta_row and isinstance(meta_row[0], str) and meta_row[0]:
+                    raw = json.loads(meta_row[0])
+                    if isinstance(raw, dict):
+                        binding = parse_session_binding({
+                            "key": SESSION_CONFIG_ID,
+                            "value": raw.get("conversation_id", ""),
+                            "options": {
+                                "workspace": raw.get("workspace", ""),
+                                "synced_count": str(raw.get("synced_count", "")),
+                                "synced_digest": raw.get("synced_digest", ""),
+                                "gemini_dir": raw.get("gemini_dir", ".riptide-antigravity"),
+                            },
+                        })
+            except (sqlite3.Error, ValueError):
+                binding = None
+            return messages, binding
         finally:
             conn.close()
-        return [{"row_id": row[0], "role": row[1], "content": row[2]} for row in rows]
     except (OSError, sqlite3.Error):
-        return None
+        return None, None
+
+
+class PtyVoiceMonitor:
+    """Track agy PTY readiness, prevent F6 mute toggles, and self-heal if agy ever mutes."""
+
+    def __init__(self, *, unmute_cooldown=0.6):
+        self.prompt_ready = asyncio.Event()
+        self.voice_started = asyncio.Event()
+        self.listening = asyncio.Event()
+        self.muted_count = 0
+        self._unmute_cooldown = unmute_cooldown
+        self._last_unmute_at = -10.0
+        self._tail = ""
+
+    @staticmethod
+    def strip_ansi(chunk):
+        return _ANSI_ESCAPE_RE.sub(b"", chunk).decode("utf-8", "ignore")
+
+    def feed(self, chunk, *, now, send_keys):
+        for query, reply in PTY_QUERY_REPLIES:
+            if query in chunk:
+                send_keys(reply)
+        text = self.strip_ansi(chunk).replace("\r", "\n")
+        if not text:
+            return
+        window = (self._tail + text)[-512:]
+        self._tail = window[-160:]
+        low = window.lower()
+
+        if not self.prompt_ready.is_set():
+            if (
+                "\n>" in window
+                or window.lstrip().startswith("> ")
+                or "auto is now the default" in low
+                or "google ai" in low
+                or "? for shortcuts" in low
+            ):
+                self.prompt_ready.set()
+
+        if "started voice chat" in low:
+            self.prompt_ready.set()
+            self.voice_started.set()
+
+        if "listening" in low and ("f6 mute" in low or "hang up" in low):
+            self.prompt_ready.set()
+            self.voice_started.set()
+            self.listening.set()
+
+        if self.voice_started.is_set() and (
+            ("muted" in low and "f6" in low) or "f6 unmute" in low
+        ):
+            if now - self._last_unmute_at >= self._unmute_cooldown:
+                self._last_unmute_at = now
+                self.muted_count += 1
+                self._tail = ""
+                send_keys(START_VOICE)
 
 
 class GoogleCall(Call):
@@ -334,7 +420,7 @@ class GoogleCall(Call):
             raise TalkError("unavailable") from error
 
     async def _spawn_cli_pty(self, directory, settings, *, conversation_id=None, agent=AGENT, call_home=None):
-        """Launch agy directly in a native PTY with instant terminal-probe replies (no script/draft delay)."""
+        """Launch agy directly in a native PTY with instant terminal-probe replies and voice state tracking."""
         master, slave = pty.openpty()
         os.set_blocking(master, False)
         env = dict(self.session.environment or {})
@@ -343,10 +429,9 @@ class GoogleCall(Call):
         if call_home is not None:
             env["HOME"] = str(call_home)
         argv = self.build_cli_argv(settings, conversation_id=conversation_id, agent=agent)
-        prefix = (NICE, "-n", "10") if os.access(NICE, os.X_OK) else ()
         try:
             cli = await asyncio.create_subprocess_exec(
-                *RUNUSER, *prefix, *argv, cwd=directory, env=env, start_new_session=True,
+                *RUNUSER, *argv, cwd=directory, env=env, start_new_session=True,
                 stdin=slave, stdout=slave, stderr=slave,
             )
         except BaseException:
@@ -356,6 +441,7 @@ class GoogleCall(Call):
         os.close(slave)
 
         loop = asyncio.get_running_loop()
+        monitor = PtyVoiceMonitor()
         closed = False
 
         def send_keys(data):
@@ -380,9 +466,7 @@ class GoogleCall(Call):
             if not chunk:
                 loop.remove_reader(master)
                 return
-            for query, reply in PTY_QUERY_REPLIES:
-                if query in chunk:
-                    send_keys(reply)
+            monitor.feed(chunk, now=loop.time(), send_keys=send_keys)
 
         loop.add_reader(master, on_pty_read)
 
@@ -396,24 +480,49 @@ class GoogleCall(Call):
             await stop_process(cli)
 
         self.stack.push_async_callback(cleanup_cli)
-        return cli, async_send_keys
+        return cli, async_send_keys, monitor
 
-    async def _await_voice_ready(self, cli, send_keys, directory, *, t0, t_spawn, resumed, initial_prompt=None):
+    async def _await_voice_ready(self, cli, send_keys, directory, *, t0, t_spawn, resumed, monitor=None, initial_prompt=None):
+        loop = asyncio.get_running_loop()
         try:
             await asyncio.sleep(0.04)
             await send_keys(DA1_RESPONSE)
-            await send_keys(START_VOICE)
+            # Wait for agy's prompt before sending F6 so we never queue extra F6 toggles that mute the mic.
+            if monitor is not None:
+                prompt_deadline = loop.time() + 2.5
+                while not monitor.prompt_ready.is_set() and cli.returncode is None and loop.time() < prompt_deadline:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(monitor.prompt_ready.wait(), min(0.1, max(0.01, prompt_deadline - loop.time())))
+
+            async def maybe_start_voice():
+                if monitor is not None and monitor.voice_started.is_set():
+                    return
+                mic_connected = getattr(self.session, "_mic_connected", None)
+                if mic_connected is not None and mic_connected.is_set():
+                    return
+                await send_keys(START_VOICE)
+
+            await maybe_start_voice()
             await self.session.wait_for_voice_input(
-                cli, retry=lambda: send_keys(START_VOICE), retry_interval=0.12,
+                cli, retry=maybe_start_voice, retry_interval=0.40,
             )
-            t_voice = asyncio.get_running_loop().time()
+            t_mic = loop.time()
+            # Wait for agy's status bar to show "listening" so the call answers only once Gemini Live is live.
+            if monitor is not None and not monitor.listening.is_set():
+                listen_deadline = loop.time() + 5.0
+                while not monitor.listening.is_set() and cli.returncode is None and loop.time() < listen_deadline:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(monitor.listening.wait(), min(0.1, max(0.01, listen_deadline - loop.time())))
+            t_voice = loop.time()
             append_media_diag(
                 "call_ready",
                 call=self.call_id[:8],
                 resumed=resumed,
                 spawn_ms=round((t_spawn - t0) * 1000),
+                mic_ms=round((t_mic - t_spawn) * 1000),
                 voice_ms=round((t_voice - t_spawn) * 1000),
                 total_ms=round((t_voice - t0) * 1000),
+                unmutes=monitor.muted_count if monitor is not None else 0,
             )
             if initial_prompt is not None:
                 await send_keys(initial_prompt)
@@ -423,6 +532,17 @@ class GoogleCall(Call):
                 with suppress(Exception):
                     await self.confirm_google_sign_in(directory)
             raise
+
+    async def _bind_gateway(self, target):
+        """Connect to Hermes gateway and validate the target chat concurrently with agy startup."""
+        client = await self.gateway_client()
+        snapshot = await client.rpc("session.resume", session_id=target, omit_messages=True)
+        if snapshot.get("session_id") != target or snapshot.get("running") or snapshot.get("pending") or snapshot.get("prompts"):
+            raise TalkError("wrongChat")
+        self.client = client
+        self.target = target
+        await self.check_runtime()
+        self.drain = asyncio.create_task(self.drain_gateway())
 
     async def start(self, held, offer, voice=None, *, early_answer=False):
         if (self.client is not None or self.session is not None or not identifier(held) or not sdp(offer)
@@ -438,30 +558,37 @@ class GoogleCall(Call):
         prepare_audio = getattr(self.session, "prepare_audio", None)
         negotiate = getattr(self.session, "negotiate", None)
 
-        # Overlap gateway target resolution, gateway connection, audio setup, and onboarding check.
-        setup_tasks = [
+        local_tasks = [
             asyncio.to_thread(self.gateway.target, self.profile, self.workspace, held),
-            self.gateway_client(),
             ensure_onboarding_fast(self.account.pw_dir, directory),
         ]
         if callable(prepare_audio) and callable(negotiate):
-            setup_tasks.append(prepare_audio())
-        target, client, *_ = await asyncio.gather(*setup_tasks)
-        self.client = client
+            local_tasks.append(prepare_audio())
+        target, *_ = await asyncio.gather(*local_tasks)
         if target is None:
             raise TalkError("wrongChat")
-        fast_messages = await asyncio.to_thread(read_session_messages_fast, self.profile, target)
-        if fast_messages is not None:
-            snapshot = await self.client.rpc("session.resume", session_id=target, omit_messages=True)
+
+        fast_messages, fast_binding = await asyncio.to_thread(read_session_state_fast, self.profile, target)
+        gateway_bind_task = None
+        if early_answer and fast_messages is not None:
+            # Overlap Hermes gateway connect + session.resume + runtime check with agy boot and WebRTC negotiate.
             messages = fast_messages
+            binding = fast_binding
+            gateway_bind_task = asyncio.create_task(self._bind_gateway(target))
         else:
-            snapshot = await self.client.rpc("session.resume", session_id=target)
-            messages = snapshot.get("messages")
-        if snapshot.get("session_id") != target or snapshot.get("running") or snapshot.get("pending") or snapshot.get("prompts"):
-            raise TalkError("wrongChat")
-        self.target = target
-        _, binding = await asyncio.gather(self.check_runtime(), self.read_antigravity_session())
-        self.drain = asyncio.create_task(self.drain_gateway())
+            self.client = await self.gateway_client()
+            if fast_messages is not None:
+                snapshot = await self.client.rpc("session.resume", session_id=target, omit_messages=True)
+                messages = fast_messages
+            else:
+                snapshot = await self.client.rpc("session.resume", session_id=target)
+                messages = snapshot.get("messages")
+            if snapshot.get("session_id") != target or snapshot.get("running") or snapshot.get("pending") or snapshot.get("prompts"):
+                raise TalkError("wrongChat")
+            self.target = target
+            _, binding = await asyncio.gather(self.check_runtime(), self.read_antigravity_session())
+            self.drain = asyncio.create_task(self.drain_gateway())
+
         relay = directory / "hermes.sock"
         plan = plan_handoff(binding, self.workspace, messages)
         call_home = None
@@ -471,7 +598,7 @@ class GoogleCall(Call):
                 plan.conversation_id, plan.gemini_dir, self.account.pw_uid, self.account.pw_gid,
             )
             if call_home is None:
-                plan = plan_handoff(None, self.workspace, snapshot.get("messages"))
+                plan = plan_handoff(None, self.workspace, messages)
         write_agent(directory, "/usr/bin/python3", str(Path(__file__).resolve()), relay,
                     extra_context=plan.extra_context)
         terminal = DictationTerminal(directory, self.account.pw_uid, self.account.pw_gid)
@@ -482,7 +609,7 @@ class GoogleCall(Call):
         relay.chmod(0o660)
 
         t_spawn = asyncio.get_running_loop().time()
-        cli, send_keys = await self._spawn_cli_pty(
+        cli, send_keys, monitor = await self._spawn_cli_pty(
             directory, settings, conversation_id=plan.conversation_id if call_home else None, call_home=call_home,
         )
         answer = await (negotiate(offer) if callable(prepare_audio) and callable(negotiate) else self.session.start(offer))
@@ -493,20 +620,38 @@ class GoogleCall(Call):
 
             async def complete_startup():
                 try:
-                    await self._await_voice_ready(cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=bool(call_home))
+                    startup_coros = [
+                        self._await_voice_ready(
+                            cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=bool(call_home), monitor=monitor,
+                        ),
+                    ]
+                    if gateway_bind_task is not None:
+                        startup_coros.append(gateway_bind_task)
+                    await asyncio.gather(*startup_coros)
                     self.emit("ready")
                     self._startup_done.set()
                     self.reader = asyncio.create_task(self.watch_cli(cli))
                 except asyncio.CancelledError:
+                    if gateway_bind_task is not None and not gateway_bind_task.done():
+                        gateway_bind_task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await gateway_bind_task
                     self._startup_done.set()
                 except Exception:
+                    if gateway_bind_task is not None and not gateway_bind_task.done():
+                        gateway_bind_task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await gateway_bind_task
+                    await stop_process(cli)
                     self._startup_done.set()
                     self.emit("error")
 
             self._boot_task = asyncio.create_task(complete_startup())
             return {"ok": True, "sdp": answer, "awaitingReady": True}
 
-        await self._await_voice_ready(cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=bool(call_home))
+        await self._await_voice_ready(
+            cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=bool(call_home), monitor=monitor,
+        )
         self.reader = asyncio.create_task(self.watch_cli(cli))
         return {"ok": True, "sdp": answer}
 
@@ -537,10 +682,10 @@ class GoogleCall(Call):
         await asyncio.gather(*prep_tasks)
 
         t_spawn = asyncio.get_running_loop().time()
-        cli, send_keys = await self._spawn_cli_pty(directory, settings, agent=PREVIEW_AGENT)
+        cli, send_keys, monitor = await self._spawn_cli_pty(directory, settings, agent=PREVIEW_AGENT)
         answer = await (negotiate(offer) if callable(prepare_audio) and callable(negotiate) else self.session.start(offer))
         await self._await_voice_ready(
-            cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=False,
+            cli, send_keys, directory, t0=t0, t_spawn=t_spawn, resumed=False, monitor=monitor,
             initial_prompt=f"Hi! Introduce yourself as {voice} in one short sentence.\r".encode("utf-8"),
         )
         self.reader = asyncio.create_task(self.watch_preview(cli))
@@ -571,7 +716,8 @@ class GoogleCall(Call):
         try:
             peer = writer.get_extra_info("socket")
             _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            if self.account is None or self.account.pw_uid != uid or self.session is None or not self.session.connected:
+            if (self.account is None or self.account.pw_uid != uid or self.session is None
+                    or not self.session.connected or self.client is None or self.target is None):
                 return
             request = json.loads(await asyncio.wait_for(reader.readline(), 3))
             if (not isinstance(request, dict) or request.keys() != {"id", "text"}
