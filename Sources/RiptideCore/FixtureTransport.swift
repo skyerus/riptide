@@ -46,7 +46,7 @@ public actor FixtureTransport: ACPTransport {
     private var startObservedTurn: Bool
     private var purchaseMandateStatus = "pending"
     private var signetPendingFlows: [String: (integrationID: String, instanceID: String, label: String, scopes: String)] = [:]
-    private var signetSavedOAuthClients: Set<String> = ["github", "google-workspace", "google-gmail", "google-drive", "google-calendar", "slack", "linear"]
+    private var signetSavedOAuthClients: Set<String> = ["github", "google-workspace", "google-gmail", "google-drive", "google-calendar", "google-colab", "slack", "linear"]
     private var signetConnectedUpstreams: [(integrationID: String, instanceID: String, accountID: String, label: String, authType: String, url: String)] = [
         ("google-workspace", "sable-house", "google-workspace-sable-house", "Google Workspace (Sable House)", "oauth2", "")
     ]
@@ -742,6 +742,7 @@ public actor FixtureTransport: ACPTransport {
         case "github": "GitHub"
         case "google-workspace": "Google Workspace"
         case "google-gmail": "Gmail"
+        case "google-colab": "Google Colab"
         case "slack": "Slack"
         case "linear": "Linear"
         case "freeagent": "FreeAgent"
@@ -760,6 +761,8 @@ public actor FixtureTransport: ACPTransport {
             "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email"
         case "google-calendar":
             "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email"
+        case "google-colab":
+            "https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/userinfo.email"
         case "slack": "channels:read chat:write users:read"
         case "linear": "read write"
         default: ""
@@ -782,6 +785,37 @@ public actor FixtureTransport: ACPTransport {
         ]
     }
 
+    private static func fixtureSignetAvailableClients(_ id: String, configured: Bool) -> [JSON] {
+        guard configured else { return [] }
+        if id.hasPrefix("google-") {
+            return [
+                [
+                    "id": .string("vault:google-workspace-personal"),
+                    "label": .string("Personal Google Workspace (personal)"),
+                    "source": .string("vault_account"),
+                    "clientIdPreview": .string("1111111111…googleuser.com"),
+                    "instanceHint": .string("personal"),
+                ],
+                [
+                    "id": .string("vault:google-workspace-sable-house"),
+                    "label": .string("Sable House Workspace (sable-house)"),
+                    "source": .string("vault_account"),
+                    "clientIdPreview": .string("2222222222…googleuser.com"),
+                    "instanceHint": .string("sable-house"),
+                ],
+            ]
+        }
+        return [
+            [
+                "id": .string("saved:\(id)"),
+                "label": .string("Saved \(fixtureSignetProviderName(id)) app"),
+                "source": .string("saved_client"),
+                "clientIdPreview": .string("oauth_client_\(id)"),
+                "instanceHint": .string(""),
+            ]
+        ]
+    }
+
     private func fixtureSignetStatus() -> JSON {
         let catalog: [(id: String, name: String, desc: String, scopes: String)] = [
             ("github", "GitHub", "Repositories, pull requests, issues, and deploy webhooks via MCP.", Self.fixtureSignetDefaultScopes("github")),
@@ -789,6 +823,7 @@ public actor FixtureTransport: ACPTransport {
             ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", Self.fixtureSignetDefaultScopes("google-gmail")),
             ("google-drive", "Google Drive", "Search, read, and upload Drive files through Agent Signet MCP.", Self.fixtureSignetDefaultScopes("google-drive")),
             ("google-calendar", "Google Calendar", "Inspect schedules and manage events through Agent Signet MCP.", Self.fixtureSignetDefaultScopes("google-calendar")),
+            ("google-colab", "Google Colab", "Provision GPU/TPU runtimes and execute Python via official Colab MCP.", Self.fixtureSignetDefaultScopes("google-colab")),
             ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", Self.fixtureSignetDefaultScopes("slack")),
             ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", Self.fixtureSignetDefaultScopes("linear")),
             ("freeagent", "FreeAgent", "Invoices, bills, and bank transactions via MCP.", ""),
@@ -817,6 +852,7 @@ public actor FixtureTransport: ACPTransport {
                 "defaultScopes": .string(item.scopes),
                 "configured": .boolean(configured),
                 "credentialSource": .string(configured ? "saved_client" : ""),
+                "availableClients": .array(Self.fixtureSignetAvailableClients(item.id, configured: configured)),
                 "connectedInstances": .array(connected)
             ]
         }
@@ -845,6 +881,7 @@ public actor FixtureTransport: ACPTransport {
             ("google-gmail", "Gmail", "Read, draft, and send email through Signet’s guarded Gmail MCP.", "communication", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-gmail")),
             ("google-drive", "Google Drive", "Search, read, and upload Drive files through Agent Signet MCP.", "productivity", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-drive")),
             ("google-calendar", "Google Calendar", "Inspect schedules and manage events through Agent Signet MCP.", "productivity", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-calendar")),
+            ("google-colab", "Google Colab", "Provision GPU/TPU runtimes and execute Python via official Colab MCP.", "developer", true, false, "Access Token", "oauth2", Self.fixtureSignetDefaultScopes("google-colab")),
             ("slack", "Slack", "Read channels and send guarded Slack messages via MCP.", "communication", true, true, "Bot Token", "oauth2", Self.fixtureSignetDefaultScopes("slack")),
             ("linear", "Linear", "Track issues, projects, and cycles via Agent Signet MCP.", "developer", true, true, "API Key", "oauth2", Self.fixtureSignetDefaultScopes("linear")),
             ("freeagent", "FreeAgent", "Invoices, bills, and bank transactions via MCP.", "finance", true, false, "Access Token", "oauth2", ""),
@@ -877,6 +914,7 @@ public actor FixtureTransport: ACPTransport {
                 "supportsOAuth": .boolean(item.oauth),
                 "oauthConfigured": .boolean(configured),
                 "oauthCredentialSource": .string(configured ? "saved_client" : ""),
+                "availableClients": .array(Self.fixtureSignetAvailableClients(item.id, configured: configured)),
                 "defaultScopes": .string(item.scopes),
                 "supportsToken": .boolean(item.token),
                 "tokenLabel": .string(item.tokenLabel),

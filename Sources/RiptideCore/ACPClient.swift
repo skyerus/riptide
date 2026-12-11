@@ -701,7 +701,8 @@ public actor ACPClient {
         label: String? = nil,
         scopes: String? = nil,
         redirectURI: String = SignetOAuthStart.defaultRedirectURI,
-        grantAgentID: String = "*"
+        grantAgentID: String = "*",
+        oauthClientKey: String? = nil
     ) async throws -> SignetOAuthStart {
         let capabilities = try await initialize()
         guard capabilities["_meta"]?["riptide.app/signet-oauth"] == .integer(1) else {
@@ -715,6 +716,7 @@ public actor ACPClient {
         ]
         if let label, !label.isEmpty { params["label"] = .string(label) }
         if let scopes, !scopes.isEmpty { params["scopes"] = .string(scopes) }
+        if let oauthClientKey, !oauthClientKey.isEmpty { params["oauthClientKey"] = .string(oauthClientKey) }
 
         let result: JSON
         do {

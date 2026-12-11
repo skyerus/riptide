@@ -464,7 +464,11 @@ struct SignetAccountsScreen: View {
                 } else if item.supportsOAuth && item.oauthConfigured {
                     let isSecondary = item.isConnected || coveringName != nil
                     Button(isSecondary ? "Add" : "Connect") {
-                        Task { await quickOAuthConnect(item) }
+                        if item.availableClients.count > 1 {
+                            setupItem = item
+                        } else {
+                            Task { await quickOAuthConnect(item) }
+                        }
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isSecondary ? ChatTheme.sidebarAccent : .black)

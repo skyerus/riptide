@@ -27,6 +27,7 @@ struct SignetIntegrationSetupSheet: View {
     @State private var label: String
     @State private var clientID = ""
     @State private var clientSecret = ""
+    @State private var selectedOAuthClientKey: String
     @State private var editingOAuthCreds: Bool
     @State private var tokenValue = ""
     @State private var serverURL: String
@@ -48,11 +49,23 @@ struct SignetIntegrationSetupSheet: View {
         self.initialScopes = initialScopes
         self.redirectURI = redirectURI
         self.onConnected = onConnected
+        let normalizedInitial = initialInstanceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matchedClient = item.availableClients.first {
+            !$0.instanceHint.isEmpty && $0.instanceHint.lowercased() == normalizedInitial
+        } ?? item.availableClients.first
+        let resolvedInstance = normalizedInitial.isEmpty
+            ? (matchedClient?.instanceHint.isEmpty == false ? matchedClient!.instanceHint : "personal")
+            : initialInstanceID
         _mode = State(initialValue: item.supportsOAuth ? .oauth : .token)
-        _instanceID = State(initialValue: initialInstanceID)
+        _instanceID = State(initialValue: resolvedInstance)
         _label = State(initialValue: "")
+        _selectedOAuthClientKey = State(initialValue: matchedClient?.id ?? "")
         _editingOAuthCreds = State(initialValue: !item.oauthConfigured)
         _serverURL = State(initialValue: item.defaultURL)
+    }
+
+    private var selectedOAuthClient: SignetOAuthClientChoice? {
+        item.availableClients.first { $0.id == selectedOAuthClientKey } ?? item.availableClients.first
     }
 
     private var needsURLInTokenMode: Bool {
@@ -194,19 +207,83 @@ struct SignetIntegrationSetupSheet: View {
     private var oauthSection: some View {
         Section {
             if item.oauthConfigured && !editingOAuthCreds {
-                HStack {
-                    Label("OAuth app ready", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(ChatTheme.sidebarAccent)
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Button("Edit app") {
-                        editingOAuthCreds = true
+                if item.availableClients.count > 1 {
+                    Picker("OAuth app", selection: $selectedOAuthClientKey) {
+                        ForEach(item.availableClients) { choice in
+                            Text(choice.label).tag(choice.id)
+                        }
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ChatTheme.muted)
+                    .pickerStyle(.menu)
+                    .foregroundStyle(ChatTheme.ink)
+                    .tint(ChatTheme.sidebarAccent)
+                    .listRowBackground(ChatTheme.surface)
+                    .accessibilityIdentifier("signet-setup-oauth-client-picker")
+                    .onChange(of: selectedOAuthClientKey) { oldKey, newKey in
+                        let oldHint = item.availableClients.first { $0.id == oldKey }?.instanceHint.lowercased() ?? ""
+                        let newHint = item.availableClients.first { $0.id == newKey }?.instanceHint ?? ""
+                        let current = instanceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !newHint.isEmpty,
+                           current.isEmpty || current == "personal" || current == oldHint || current == initialInstanceID.lowercased() {
+                            instanceID = newHint
+                        }
+                    }
+
+                    HStack {
+                        if let preview = selectedOAuthClient?.clientIDPreview, !preview.isEmpty {
+                            Text(preview)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(ChatTheme.muted)
+                                .lineLimit(1)
+                        } else {
+                            Label("Saved OAuth app", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                                .font(.caption.weight(.medium))
+                        }
+                        Spacer()
+                        Button("Use another app") {
+                            editingOAuthCreds = true
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatTheme.muted)
+                    }
+                    .listRowBackground(ChatTheme.surface)
+                } else {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("OAuth app ready", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                                .font(.subheadline.weight(.medium))
+                            if let single = selectedOAuthClient, !single.label.isEmpty {
+                                Text(single.label)
+                                    .font(.caption)
+                                    .foregroundStyle(ChatTheme.muted)
+                            }
+                        }
+                        Spacer()
+                        Button("Edit app") {
+                            editingOAuthCreds = true
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatTheme.muted)
+                    }
+                    .listRowBackground(ChatTheme.surface)
                 }
-                .listRowBackground(ChatTheme.surface)
             } else {
+                if item.oauthConfigured {
+                    HStack {
+                        Text("Custom OAuth credentials")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ChatTheme.muted)
+                        Spacer()
+                        Button("Use saved app") {
+                            editingOAuthCreds = false
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                    }
+                    .listRowBackground(ChatTheme.surface)
+                }
+
                 TextField("OAuth Client ID", text: $clientID)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -328,7 +405,8 @@ struct SignetIntegrationSetupSheet: View {
                     integrationID: item.id,
                     instanceID: cleanInstance,
                     label: cleanLabel.isEmpty ? nil : cleanLabel,
-                    scopes: initialScopes
+                    scopes: initialScopes,
+                    oauthClientKey: editingOAuthCreds ? nil : (selectedOAuthClientKey.isEmpty ? nil : selectedOAuthClientKey)
                 )
                 let (state, code) = try await SignetOAuthSessionRunner.authorize(started)
                 let done = try await model.completeSignetOAuth(state: state, code: code)

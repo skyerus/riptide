@@ -130,4 +130,22 @@ struct SignetOAuthTests {
         #expect(ov.coveringUpstreams(for: calendarCatalog).map(\.upstreamID) == ["google-workspace/sable-house"])
         #expect(ov.coveringUpstreams(for: gmailCatalog).isEmpty)
     }
+
+    @Test func decodesAvailableOAuthClientsAndForwardsSelectedClientKey() async throws {
+        let transport = try FixtureTransport(target: AgentTarget.demos[1], signetOAuthDemo: true)
+        let client = ACPClient(transport: transport)
+        let ov = try await client.readSignetOverview()
+
+        let colab = try #require(ov.catalogItem(id: "google-colab"))
+        #expect(colab.availableClients.count == 2)
+        #expect(colab.availableClients.map(\.instanceHint) == ["personal", "sable-house"])
+
+        let started = try await client.startSignetOAuth(
+            integrationID: "google-colab",
+            instanceID: "sable-house",
+            oauthClientKey: "vault:google-workspace-sable-house"
+        )
+        #expect(started.integrationID == "google-colab")
+        #expect(started.instanceID == "sable-house")
+    }
 }
