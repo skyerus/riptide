@@ -50,9 +50,17 @@ def discover_profile_homes(hermes_home: Path) -> list[Path]:
     return homes
 
 
+def target_agents_file(profile_home: Path) -> Path:
+    """Resolve the AGENTS.md path read in a profile's workspace cwd."""
+    workspace = profile_home / "workspace"
+    if workspace.is_dir():
+        return workspace / "AGENTS.md"
+    return profile_home / "AGENTS.md"
+
+
 def sync_profile_home(profile_home: Path, *, check_only: bool = False) -> tuple[Path, bool]:
-    """Sync AGENTS.md in one profile home. Returns (path, changed)."""
-    target = profile_home / "AGENTS.md"
+    """Sync AGENTS.md in one profile home (or its workspace/ cwd). Returns (path, changed)."""
+    target = target_agents_file(profile_home)
     existing = target.read_text(encoding="utf-8") if target.exists() else ""
     updated = upsert_guidance(existing)
     changed = updated != existing
