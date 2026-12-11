@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guardrails:
+    uses: skyerus/ci/.github/workflows/guardrails.yml@d004955e9e3df2d0acb2d6412da806f2f84b7a85
+    with:
+      ci_ref: d004955e9e3df2d0acb2d6412da806f2f84b7a85
+      forbidden_files: "*.pbxproj"
+      block_screenshots: true
+      allow_media_paths: "App/Assets.xcassets/,docs/,.agents/skills/"
+      require_agents_md: true
+      pr_media_labels: "flagship,launch"
+      pr_ui_screenshot_paths: "App/"
+      pr_ui_screenshot_mode: "warn"
+
+  host-and-rendering-tests:
+    runs-on: ["self-hosted", "Linux", "X64", "sable-node-linux"]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Run Rendering unit tests
+        run: node --test Rendering/hermes-screen.test.mjs
+      - name: Run Host Python unit tests
+        working-directory: Host
+        run: PYTHONPATH=. python3 -m unittest discover -s . -p "test_*.py" -v

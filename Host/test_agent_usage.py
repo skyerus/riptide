@@ -13,8 +13,18 @@ import ssh_acp
 
 
 def _load_hermes_runtime_transport():
-    path = Path(__file__).resolve().parent / "hermes-runtime" / "transport.py"
-    spec = importlib.util.spec_from_file_location("riptide_hermes_runtime_transport", path)
+    pkg_dir = Path(__file__).resolve().parent / "hermes-runtime"
+    pkg_name = "riptide_hermes_runtime_pkg"
+    if pkg_name not in sys.modules:
+        pkg_spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            pkg_dir / "__init__.py",
+            submodule_search_locations=[str(pkg_dir)],
+        )
+        pkg_module = importlib.util.module_from_spec(pkg_spec)
+        sys.modules[pkg_name] = pkg_module
+    path = pkg_dir / "transport.py"
+    spec = importlib.util.spec_from_file_location(f"{pkg_name}.transport", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
