@@ -201,6 +201,24 @@ def _session_db_stamp(workspace, session_id):
                 conn.close()
 
 
+def _is_cron_completion_note(role, display_kind, parsed_meta):
+    """True when a Hermes state.db row is a persisted cron completion note (#143547 CRON-11)."""
+    if role != "user" or display_kind != "internal_notification" or not isinstance(parsed_meta, dict):
+        return False
+    notes = parsed_meta.get("completion_note")
+    if not isinstance(notes, list):
+        return False
+    for entry in notes:
+        if isinstance(entry, str):
+            try:
+                parsed = json.loads(entry)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, list) and parsed and parsed[0] == "cron":
+                return True
+    return False
+
+
 def _read_recent_history_sqlite(workspace, session_id, cwd, *, limit=12):
     """Read the last `limit` live user/assistant messages directly from Hermes state.db (~0.7ms).
 
@@ -233,6 +251,7 @@ def _read_recent_history_sqlite(workspace, session_id, cwd, *, limit=12):
         if not {"id", "session_id", "role", "content"} <= msg_cols:
             return None
         ts_expr = "timestamp" if "timestamp" in msg_cols else "NULL"
+        dk_expr = "display_kind" if "display_kind" in msg_cols else "NULL"
         meta_expr = "display_metadata" if "display_metadata" in msg_cols else "NULL"
         filters = [
             "session_id = ?",
@@ -245,24 +264,30 @@ def _read_recent_history_sqlite(workspace, session_id, cwd, *, limit=12):
         if "compacted" in msg_cols:
             filters.append("COALESCE(compacted, 0) = 0")
         if "display_kind" in msg_cols:
-            filters.append("display_kind IS NULL")
+            filters.append("(display_kind IS NULL OR (role = 'user' AND display_kind = 'internal_notification'))")
 
         rows = conn.execute(
-            f"SELECT id, role, content, {ts_expr}, {meta_expr} "
+            f"SELECT id, role, content, {ts_expr}, {dk_expr}, {meta_expr} "
             f"FROM messages WHERE {' AND '.join(filters)} "
             f"ORDER BY id DESC LIMIT ?",
             (session_id, limit * 2),
         ).fetchall()
         updates = []
-        for row_id, role, content, ts, raw_meta in rows:
+        for row_id, role, content, ts, display_kind, raw_meta in rows:
             if not isinstance(content, str) or not content.strip():
                 continue
+            parsed_meta = None
             if isinstance(raw_meta, str) and raw_meta:
                 with suppress(ValueError):
-                    parsed_meta = json.loads(raw_meta)
-                    if isinstance(parsed_meta, dict) and parsed_meta.get("app.riptide.assistantProgress") is True:
-                        continue
-            kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
+                    candidate = json.loads(raw_meta)
+                    if isinstance(candidate, dict):
+                        parsed_meta = candidate
+            if isinstance(parsed_meta, dict) and parsed_meta.get("app.riptide.assistantProgress") is True:
+                continue
+            is_cron_note = _is_cron_completion_note(role, display_kind, parsed_meta)
+            if display_kind is not None and not is_cron_note:
+                continue
+            kind = "agent_message_chunk" if (role == "assistant" or is_cron_note) else "user_message_chunk"
             update = {
                 "sessionUpdate": kind,
                 "messageId": str(row_id),

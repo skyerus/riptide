@@ -1,0 +1,145 @@
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -33,6 +33,7 @@ _RIPTIDE_FAST_RESUME = "app.riptide.fastResume"
+ def _history_checkpoint(rows, checkpoint, generated_images=False):
+     """Only append deltas after an exact stored prefix and at a turn boundary."""
+     # Older checkpoints hold rows projected without message dates or stable IDs.
++    from acp_adapter.server import _is_cron_completion_note
+     digest = hashlib.sha256(b"riptide-history-timestamps-v1\n")
+     count = checkpoint.get("rows", -1)
+     expected = checkpoint.get("digest")
+@@ -47,6 +48,8 @@ def _history_checkpoint(rows, checkpoint, generated_images=False):
+         digest.update(json.dumps(row, sort_keys=True, separators=(",", ":")).encode())
+         if generated_images and stored_image_id(row):
+             digest.update(b"\0generated-image")
++        if _is_cron_completion_note(row):
++            digest.update(b"\0cron-assistant-note")
+         digest.update(b"\n")
+     result = {"rows": len(rows), "digest": digest.hexdigest()}
+     reused = reused or (count == len(rows) and result["digest"] == expected)
+@@ -287,7 +290,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+ 
+     async def _riptide_recent_history(self, params):
+         from acp_adapter.catalog import logical_session_id
+-        from acp_adapter.server import _riptide_message_history_meta
++        from acp_adapter.server import _is_cron_completion_note, _riptide_message_history_meta
+         if (set(params) != {"sessionId", "cwd"} or not isinstance(params["sessionId"], str)
+                 or not isinstance(params["cwd"], str)):
+             raise acp.RequestError.invalid_params()
+@@ -300,7 +303,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         for row in page.get("rows", []):
+             role, text = row.get("role"), row.get("text")
+             if row.get("row_kind") == "message" and role in ("user", "assistant") and isinstance(text, str):
+-                kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
++                effective_role = "assistant" if _is_cron_completion_note(row) else role
++                kind = "user_message_chunk" if effective_role == "user" else "agent_message_chunk"
+                 update = {"sessionUpdate": kind, "messageId": str(row["row_id"]),
+                           "content": {"type": "text", "text": text[:8192]}}
+                 metadata = _riptide_message_history_meta(row)
+@@ -415,6 +419,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+ 
+     @staticmethod
+     def _snapshot_turn_started_at(snapshot):
++        from acp_adapter.server import _is_cron_completion_note
+         started = snapshot.get("turn_started_at")
+         if type(started) in (int, float) and 0 < started < 253402300800:
+             return started
+@@ -425,7 +430,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         live = sorted((m for m in messages if not m.get("archived")), key=lambda m: m.get("row_id") or 0)
+         for row in reversed(live):
+             role = row.get("role")
+-            if role == "assistant":
++            if role == "assistant" or _is_cron_completion_note(row):
+                 meta = row.get("display_metadata")
+                 if (isinstance(meta, dict) and meta.get(ASSISTANT_PROGRESS) is True) or not row.get("content"):
+                     continue
+@@ -1399,6 +1404,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+                 update.field_meta = {GENERATED_IMAGE: ref}
+                 await self._conn.session_update(session_id=editor_id, update=update)
+             return
++        if kind == "cron.note":
++            text = _text(payload)
++            if text and self._conn:
++                await self._conn.session_update(session_id=editor_id, update=self._chunk(sid, text))
++                self._end_message(sid)
++            return
+         if kind == "message.delta":
+             text = _text(payload)
+             item_id = payload.get("codex_item_id") if self._assistant_progress else None
+diff --git a/acp_adapter/server.py b/acp_adapter/server.py
+--- a/acp_adapter/server.py
++++ b/acp_adapter/server.py
+@@ -164,6 +164,36 @@ def _content_refused_notice(message: dict[str, Any]) -> str | None:
+     return notice if isinstance(notice, str) and notice.strip() else CONTENT_REFUSED_NOTICE
+ 
+ 
++def _is_cron_completion_note(message: dict[str, Any]) -> bool:
++    """True when *message* is a persisted cron completion note (``#143547 CRON-11``).
++
++    Hermes stores local cron deliveries as ``role='user'``, ``display_kind='internal_notification'``
++    with ``display_metadata.completion_note`` entries beginning with ``["cron", ...]`` so no extra
++    model turn runs. Replay those finished digests as assistant messages so clients render them
++    on the assistant side with interactive cards instead of user bubbles.
++    """
++    if message.get("role") != "user" or message.get("display_kind") != "internal_notification":
++        return False
++    meta = message.get("display_metadata")
++    if isinstance(meta, str):
++        try:
++            meta = json.loads(meta)
++        except (ValueError, TypeError):
++            return False
++    notes = meta.get("completion_note") if isinstance(meta, dict) else None
++    if not isinstance(notes, list):
++        return False
++    for entry in notes:
++        if isinstance(entry, str):
++            try:
++                parsed = json.loads(entry)
++            except (ValueError, TypeError):
++                continue
++            if isinstance(parsed, list) and parsed and parsed[0] == "cron":
++                return True
++    return False
++
++
+ def _user_history_updates(message: dict[str, Any]):
+     """Replay a persisted user row. A retained ``content_refused`` row keeps the user's ask visible
+     (tagged ``hermes.contentRefused`` so a client can grey it) and is followed by the refusal notice
+@@ -179,6 +209,10 @@ def _user_history_updates(message: dict[str, Any]):
+             )
+         yield acp.update_agent_message_text(notice)
+         return
++    if _is_cron_completion_note(message):
++        if (chunk := _history_message_chunk("assistant", message)) is not None:
++            yield chunk
++        return
+     if (chunk := _history_message_chunk("user", message)) is not None:
+         yield chunk
+ 
+diff --git a/gateway/session_completion_notes.py b/gateway/session_completion_notes.py
+--- a/gateway/session_completion_notes.py
++++ b/gateway/session_completion_notes.py
+@@ -133,7 +133,7 @@ async def note_if_unviewed(authority, ref, row):
+                      if key in descriptor})
+     target = _physical_target(authority, ref.session_id)
+     # Keyed by its admission: a claim is never replayed, and this keeps a write retry exact.
+-    await tracked_write(authority, partial(
++    msg_id = await tracked_write(authority, partial(
+         authority_persistence(authority).messages.append_completion_note, target, row['admission_id'], row['payload']['text'],
+         descriptor.get('display_kind', 'internal_notification'), metadata))
+     refresh = getattr(authority.runner, '_refresh_agent_cache_message_count', None)
+@@ -142,5 +142,12 @@ async def note_if_unviewed(authority, ref, row):
+     if 'plugin_card' in descriptor:  # viewers attached now paint it; a later one hydrates the row
+         card = {**descriptor['plugin_card'], 'text': descriptor['display_text']}
+         live.event_stream.publish(ref.session_id, card, event_type='plugin.card')
++    if _producer(descriptor['identity']) == 'cron' and row['payload'].get('text'):
++        live.event_stream.publish(ref.session_id, {
++            'text': row['payload']['text'],
++            'row_id': msg_id,
++            'admission_id': row['admission_id'],
++            'notification_category': descriptor.get('notification_category'),
++        }, event_type='cron.note')
+     authority.pending_results[row['admission_id']] = {'result': {'final_response': '', 'messages': []}, 'usage': {}}
+     return ''

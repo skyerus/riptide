@@ -440,3 +440,108 @@ class HermesAttentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--attention-profile accountant --", updated)
         self.assertTrue(updated.endswith(unrelated))
         self.assertEqual(key_edits(updated, hermes, wrapper, socket)[0], updated)
+
+    async def test_cron_completion_notes_deliver_push_and_reply_preload(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        home = root / "profile"
+        home.mkdir()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        (root / "state").mkdir()
+        db = sqlite3.connect(home / "state.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, cwd TEXT, model_config TEXT);
+            CREATE TABLE session_admissions (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, admission_id TEXT, target_session_id TEXT,
+                status TEXT, outcome TEXT, payload_json TEXT);
+            CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
+                display_kind TEXT, display_metadata TEXT);
+        """)
+        db.execute("INSERT INTO sessions VALUES ('bot', 'local', ?, '{}')", (str(workspace),))
+        db.commit()
+
+        feed = HermesReplyFeed(home, str(workspace), root / "state", lambda sid: "main" if sid == "bot" else sid)
+        cp, initial = feed.read()
+        self.assertEqual(initial, [])
+        feed.save(cp)
+
+        cron_identity = json.dumps(["cron", "agent:sable-socials:local:dm:bot", "hash1"])
+        delegation_identity = json.dumps(["async_delegation", "agent:sable-socials:local:dm:bot", "hash2"])
+
+        def insert_note(aid, identity, text, category=None, row_id=None):
+            auto = {"identity": identity}
+            if category:
+                auto["notification_category"] = category
+            db.execute(
+                "INSERT INTO session_admissions VALUES (NULL, ?, 'bot', 'terminal', 'completed', ?)",
+                (aid, json.dumps({"local_automation_v1": auto, "text": text})),
+            )
+            db.execute(
+                "INSERT INTO state_meta VALUES (?, ?)",
+                (RESULT_PREFIX + aid, json.dumps({"result": {"final_response": "", "messages": []}})),
+            )
+            if row_id is not None:
+                meta = {"completion_note": [identity], "completion_admission": aid}
+                db.execute(
+                    "INSERT INTO messages (id, session_id, role, content, display_kind, display_metadata) VALUES (?, 'bot', 'user', ?, 'internal_notification', ?)",
+                    (row_id, text, json.dumps(meta)),
+                )
+            db.commit()
+
+        insert_note("adm-cron-ok", cron_identity, "3 new X drafts ready for review.\nMore details.", row_id=1749)
+        insert_note("adm-cron-diag", cron_identity, "Diagnostic only", category="diagnostic", row_id=1750)
+        insert_note("adm-delegation", delegation_identity, "Background delegation note", row_id=1751)
+
+        cp2, replies = feed.read()
+        self.assertIsNotNone(cp2)
+        self.assertEqual(replies, [("main", "adm-cron-ok", "3 new X drafts ready for review.", 1749)])
+
+        # Live cron.note attention event parsing
+        self.assertEqual(
+            attention({
+                "type": "cron.note",
+                "payload": {"admission_id": "adm-cron-ok", "text": "3 new X drafts ready.\nSecond line", "row_id": 1749},
+            }),
+            ("reply", "adm-cron-ok", "active", "3 new X drafts ready."),
+        )
+        self.assertIsNone(
+            attention({
+                "type": "cron.note",
+                "payload": {"admission_id": "adm-cron-diag", "text": "Diagnostic", "notification_category": "diagnostic"},
+            })
+        )
+
+        # stored_reply accepts cron completion notes and rejects ordinary user or non-cron rows
+        class FakeGateway:
+            async def rpc(self, method, **params):
+                self.last = (method, params)
+                return {
+                    "rows": [
+                        {"row_id": 1748, "role": "user", "text": "Plain user message"},
+                        {
+                            "row_id": 1749,
+                            "role": "user",
+                            "text": "3 new X drafts ready for review.\nMore details.",
+                            "display_kind": "internal_notification",
+                            "display_metadata": {"completion_note": [cron_identity], "completion_admission": "adm-cron-ok"},
+                        },
+                        {
+                            "row_id": 1751,
+                            "role": "user",
+                            "text": "Background delegation note",
+                            "display_kind": "internal_notification",
+                            "display_metadata": {"completion_note": [delegation_identity]},
+                        },
+                    ]
+                }
+
+        gw = FakeGateway()
+        self.assertEqual(
+            await HermesAttention.stored_reply(gw, "bot", 1749),
+            "3 new X drafts ready for review.\nMore details.",
+        )
+        self.assertIsNone(await HermesAttention.stored_reply(gw, "bot", 1748))
+        self.assertIsNone(await HermesAttention.stored_reply(gw, "bot", 1751))
