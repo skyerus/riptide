@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 
 from hermes_chrome_profile import BrowserRoute, browser_route, profile_slug
-from hermes_screen import BrowserWindow, ScreenError
+from hermes_screen import BrowserWindow, ScreenError, VIEWER_MARKER_NAME
 from mcp_stdio import MCPServer, ToolContent
 
 SERVER = "riptide_hermes_browser"
@@ -933,8 +933,43 @@ class Chrome:
             out["recommended_tools"] = ["cua_observe", "cua_browser", "cua_desktop"]
         return out
 
+    def _reclaim_orphaned_riptide_viewer(self, current):
+        current_viewer_id = getattr(current, "viewer_id", None)
+        if not isinstance(current_viewer_id, str) or not current_viewer_id:
+            return False
+        marker = Path(self.home) / "bot-desktop" / VIEWER_MARKER_NAME
+        try:
+            data = json.loads(marker.read_text("utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict) or data.get("viewer_id") != current_viewer_id:
+            return False
+        pid = data.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return False
+        self.lease.release(current_viewer_id, profile_key=str(self.home), epoch=current.epoch)
+        try:
+            latest = json.loads(marker.read_text("utf-8"))
+            if (isinstance(latest, dict)
+                    and latest.get("viewer_id") == current_viewer_id
+                    and latest.get("pid") == pid):
+                marker.unlink()
+        except (OSError, ValueError):
+            pass
+        return True
+
     def epoch(self):
         current = self.lease.get(str(self.home))
+        if current.holder != self.lease.AGENT:
+            if self._reclaim_orphaned_riptide_viewer(current):
+                current = self.lease.get(str(self.home))
         if current.holder != self.lease.AGENT:
             raise HumanControl("The user has control of Chrome. Wait for handback.")
         return current.epoch

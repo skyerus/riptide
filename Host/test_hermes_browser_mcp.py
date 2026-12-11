@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from hermes_browser_mcp import CuaDriverClient, Chrome, SignetBrowserClient, connector, tool_definitions, tool_result
 from hermes_chrome_profile import SHARED_BROWSER, browser_route
+from hermes_screen import VIEWER_MARKER_NAME
 
 
 class ChromeComputerUseTests(unittest.TestCase):
@@ -818,3 +820,115 @@ class ChromeComputerUseTests(unittest.TestCase):
         self.assertEqual(res["failed_step"], 1)
         self.assertTrue(res["may_have_mutated"])
         self.assertIn("element detached", res["error"])
+
+    def test_orphaned_dead_pid_riptide_viewer_lease_auto_reclaims_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bot_dir = home / "bot-desktop"
+            bot_dir.mkdir()
+            marker = bot_dir / VIEWER_MARKER_NAME
+            marker.write_text(json.dumps({
+                "viewer_id": "riptide-viewer-42",
+                "pid": 999999,
+                "started_at": 1700000000.0,
+            }), encoding="utf-8")
+
+            stale = SimpleNamespace(holder="human", viewer_id="riptide-viewer-42", epoch=7)
+            reclaimed = SimpleNamespace(holder="agent", viewer_id=None, epoch=8)
+            lease = Mock(AGENT="agent")
+            lease.get.side_effect = [stale, reclaimed, reclaimed, reclaimed, reclaimed]
+            chrome = Chrome(home, lease, Mock(), None, self.native, codex_reviewed_input=True)
+            chrome.window = Mock(return_value=(":20", 33, 123))
+
+            with patch("hermes_browser_mcp.os.kill", side_effect=ProcessLookupError) as kill_mock:
+                result = chrome.call("computer_use", {"action": "capture"}, None)
+
+            self.assertTrue(result["ok"])
+            kill_mock.assert_called_once_with(999999, 0)
+            lease.release.assert_called_once_with("riptide-viewer-42", profile_key=str(home), epoch=7)
+            self.assertFalse(marker.exists())
+
+    def test_live_pid_riptide_viewer_still_raises_human_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bot_dir = home / "bot-desktop"
+            bot_dir.mkdir()
+            marker = bot_dir / VIEWER_MARKER_NAME
+            marker.write_text(json.dumps({
+                "viewer_id": "riptide-viewer-live",
+                "pid": os.getpid(),
+                "started_at": 1700000000.0,
+            }), encoding="utf-8")
+
+            held = SimpleNamespace(holder="human", viewer_id="riptide-viewer-live", epoch=3)
+            lease = Mock(AGENT="agent")
+            lease.get.return_value = held
+            chrome = Chrome(home, lease, Mock(), None, self.native, codex_reviewed_input=True)
+            chrome.window = Mock(return_value=(":20", 33, 123))
+
+            with patch("hermes_browser_mcp.os.kill", return_value=None) as kill_mock:
+                result = chrome.call("computer_use", {"action": "capture"}, None)
+
+            self.assertEqual(result["code"], "human_has_control")
+            kill_mock.assert_called_once_with(os.getpid(), 0)
+            lease.release.assert_not_called()
+            self.assertTrue(marker.exists())
+            chrome.window.assert_not_called()
+
+    def test_foreign_viewer_without_matching_marker_still_raises_human_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bot_dir = home / "bot-desktop"
+            bot_dir.mkdir()
+            marker = bot_dir / VIEWER_MARKER_NAME
+
+            # Case 1: No riptide-viewer.json marker at all (e.g. Hermes Desktop / Web UI human).
+            held = SimpleNamespace(holder="human", viewer_id="hermes-web-ui-9", epoch=5)
+            lease = Mock(AGENT="agent")
+            lease.get.return_value = held
+            chrome = Chrome(home, lease, Mock(), None, self.native, codex_reviewed_input=True)
+            chrome.window = Mock(return_value=(":20", 33, 123))
+
+            res_missing = chrome.call("computer_use", {"action": "capture"}, None)
+            self.assertEqual(res_missing["code"], "human_has_control")
+            lease.release.assert_not_called()
+
+            # Case 2: Stale marker exists for a different viewer_id than current lease holder.
+            marker.write_text(json.dumps({
+                "viewer_id": "old-riptide-viewer-1",
+                "pid": 999999,
+                "started_at": 1700000000.0,
+            }), encoding="utf-8")
+            with patch("hermes_browser_mcp.os.kill", side_effect=ProcessLookupError) as kill_mock:
+                res_mismatch = chrome.call("computer_use", {"action": "capture"}, None)
+
+            self.assertEqual(res_mismatch["code"], "human_has_control")
+            kill_mock.assert_not_called()
+            lease.release.assert_not_called()
+            self.assertTrue(marker.exists())
+
+    def test_concurrent_takeover_during_reclaim_still_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bot_dir = home / "bot-desktop"
+            bot_dir.mkdir()
+            marker = bot_dir / VIEWER_MARKER_NAME
+            marker.write_text(json.dumps({
+                "viewer_id": "riptide-viewer-old",
+                "pid": 999999,
+                "started_at": 1700000000.0,
+            }), encoding="utf-8")
+
+            stale = SimpleNamespace(holder="human", viewer_id="riptide-viewer-old", epoch=7)
+            new_human = SimpleNamespace(holder="human", viewer_id="hermes-web-ui-new", epoch=8)
+            lease = Mock(AGENT="agent")
+            lease.get.side_effect = [stale, new_human]
+            chrome = Chrome(home, lease, Mock(), None, self.native, codex_reviewed_input=True)
+            chrome.window = Mock(return_value=(":20", 33, 123))
+
+            with patch("hermes_browser_mcp.os.kill", side_effect=ProcessLookupError):
+                res = chrome.call("computer_use", {"action": "capture"}, None)
+
+            self.assertEqual(res["code"], "human_has_control")
+            lease.release.assert_called_once_with("riptide-viewer-old", profile_key=str(home), epoch=7)
+            chrome.window.assert_not_called()

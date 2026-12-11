@@ -31,6 +31,7 @@ from hermes_browser_webrtc import (
 
 
 MAX_LINE = 128 * 1024
+VIEWER_MARKER_NAME = "riptide-viewer.json"
 
 
 class ScreenError(Exception):
@@ -374,7 +375,66 @@ class Display:
         self._viewport_size = (520, 960)
         self._last_page_state = None
         self._zoomed = False
+        self._owns_lease = False
+        self._owned_before_release = False
         self._released = False
+
+    def _viewer_marker_path(self):
+        return Path(self.home) / "bot-desktop" / VIEWER_MARKER_NAME
+
+    def _write_viewer_marker(self):
+        if not self.viewer or not self.home:
+            return
+        marker = self._viewer_marker_path()
+        payload = json.dumps({
+            "viewer_id": self.viewer,
+            "pid": os.getpid(),
+            "started_at": time.time(),
+        }, separators=(",", ":"))
+        tmp = marker.parent / f".{VIEWER_MARKER_NAME}.{os.getpid()}.tmp"
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    handle.write(payload)
+                os.replace(tmp, marker)
+            except OSError:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _remove_viewer_marker(self):
+        if not self.viewer or not self.home:
+            return
+        marker = self._viewer_marker_path()
+        try:
+            data = json.loads(marker.read_text("utf-8"))
+        except (OSError, ValueError):
+            return
+        if (isinstance(data, dict)
+                and data.get("viewer_id") == self.viewer
+                and data.get("pid") == os.getpid()):
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+
+    async def release_lease(self):
+        if not self.viewer or self._released:
+            return None, self._owned_before_release
+        had_lease = self._owns_lease or (self.browser is not None and self.browser.window is not None)
+        result = await self.call("display.lease.release", viewer_id=self.viewer)
+        self._released = True
+        self._owns_lease = False
+        self._remove_viewer_marker()
+        in_use = bool(result["lease"]["holder"] == "human")
+        self._owned_before_release = had_lease and not in_use
+        return result, self._owned_before_release
 
     async def call(self, method, **params):
         self.request_id += 1
@@ -412,6 +472,10 @@ class Display:
         # Native mobile browser mode: auto-acquire control lease, fit mobile portrait display, fullscreen Chrome.
         lease_result = await self.call("display.lease.acquire", viewer_id=self.viewer)
         owns_lease = self.owns(lease_result)
+        if owns_lease:
+            self._owns_lease = True
+            self._released = False
+            self._write_viewer_marker()
         in_use = lease_result["lease"]["holder"] == "human"
         browser_visible = False
         if owns_lease and self.browser.env is not None:
@@ -629,6 +693,10 @@ class Display:
             elif name == "acquire":
                 result = await self.call("display.lease.acquire", viewer_id=self.viewer)
                 owns_lease = self.owns(result)
+                if owns_lease:
+                    self._owns_lease = True
+                    self._released = False
+                    self._write_viewer_marker()
                 width = await self.prepare_browser() if owns_lease and self.browser.env is not None else None
                 report("control", held=owns_lease, in_use=result["lease"]["holder"] == "human",
                        minimum_browser_width=width)
@@ -639,17 +707,19 @@ class Display:
                         raise ScreenError("Hermes could not fit the browser to this screen.")
                     report("fitted")
             elif name in ("release", "close"):
-                await self.cleanup_native()
-                result = await self.call("display.lease.release", viewer_id=self.viewer)
-                self._released = True
-                report("released", in_use=result["lease"]["holder"] == "human",
-                       browser_visible=await self.browser_visible())
+                result, owned_before_release = await self.release_lease()
+                in_use = bool(result["lease"]["holder"] == "human") if result else False
                 if name == "close":
+                    report("released", in_use=in_use, browser_visible=None)
+                    await self.cleanup_native(owned_before_release=owned_before_release)
                     return
+                await self.cleanup_native(owned_before_release=owned_before_release)
+                report("released", in_use=in_use,
+                       browser_visible=await self.browser_visible())
             else:
                 raise ScreenError("Riptide sent an unsupported screen command.")
 
-    async def cleanup_native(self):
+    async def cleanup_native(self, *, owned_before_release=None):
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -659,13 +729,15 @@ class Display:
             self._poll_task = None
         await self._stop_streams()
         if self._zoomed and self.controller is not None:
-            await asyncio.to_thread(self.controller.x11.browser_zoom_reset)
             self._zoomed = False
-        await self.restore_browser()
+            if owned_before_release is not False:
+                await asyncio.to_thread(self.controller.x11.browser_zoom_reset)
+        await self.restore_browser(owned_before_release=owned_before_release)
         if self._original_size is not None and self.browser is not None and self.browser.env is not None:
             orig_w, orig_h = self._original_size
             self._original_size = None
-            await asyncio.to_thread(xrandr_resize, self.browser.env, orig_w, orig_h)
+            if owned_before_release is not False:
+                await asyncio.to_thread(xrandr_resize, self.browser.env, orig_w, orig_h)
         if self.controller is not None:
             self.controller.close()
             self.controller = None
@@ -698,8 +770,12 @@ class Display:
         lease = result["lease"]
         return lease["holder"] == "human" and lease.get("viewer_hash") == sha256(self.viewer.encode()).hexdigest()[:12]
 
-    async def restore_browser(self):
-        if self.browser.window is not None and self.owns(await self.call("display.status")):
+    async def restore_browser(self, *, owned_before_release=None):
+        if self.browser is None or self.browser.window is None:
+            return
+        if owned_before_release is None:
+            owned_before_release = self.owns(await self.call("display.status"))
+        if owned_before_release:
             await self.frame_browser(self.browser.restore)
 
     @staticmethod
@@ -725,18 +801,32 @@ async def serve(hermes, home):
             if gateway.subprotocol != protocols[0]:
                 raise ScreenError("Hermes did not accept the native gateway connection.")
             display = Display(gateway, endpoint, home)
-            await display.open(
-                native_mode=native_mode,
-                viewport=opening.get("viewport") if isinstance(opening.get("viewport"), dict) else None,
-                initial_url=opening.get("url") if isinstance(opening.get("url"), str) else None,
-            )
-            pumps = [asyncio.create_task(display.input(reader)), asyncio.create_task(display.output())]
+            active_tasks = []
+
+            def cancel_active():
+                for task in list(active_tasks):
+                    task.cancel()
+
             for sig in (signal.SIGTERM, signal.SIGHUP):
                 try:
-                    loop.add_signal_handler(sig, lambda: [t.cancel() for t in pumps])
+                    loop.add_signal_handler(sig, cancel_active)
                 except (NotImplementedError, RuntimeError):
                     pass
             try:
+                open_task = asyncio.create_task(display.open(
+                    native_mode=native_mode,
+                    viewport=opening.get("viewport") if isinstance(opening.get("viewport"), dict) else None,
+                    initial_url=opening.get("url") if isinstance(opening.get("url"), str) else None,
+                ))
+                active_tasks.append(open_task)
+                try:
+                    await open_task
+                except asyncio.CancelledError:
+                    return
+                finally:
+                    active_tasks.clear()
+                pumps = [asyncio.create_task(display.input(reader)), asyncio.create_task(display.output())]
+                active_tasks.extend(pumps)
                 done, pending = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
                 for task in pending:
                     task.cancel()
@@ -745,25 +835,37 @@ async def serve(hermes, home):
                     if not task.cancelled():
                         task.result()
             finally:
+                # Defer further SIGHUP/SIGTERM during bounded lease release and teardown so a
+                # follow-up signal cannot terminate the process before display.lease.release finishes.
                 for sig in (signal.SIGTERM, signal.SIGHUP):
                     try:
-                        loop.remove_signal_handler(sig)
+                        loop.add_signal_handler(sig, lambda: None)
                     except (NotImplementedError, RuntimeError):
                         pass
                 try:
-                    async with asyncio.timeout(2.5):
-                        await display.cleanup_native()
-                except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
-                    pass
-                if display.viewer and not display._released:
+                    owned_before_release = display._owned_before_release or display._owns_lease
+                    if display.viewer and not display._released:
+                        try:
+                            async with asyncio.timeout(2.5):
+                                _, owned_before_release = await display.release_lease()
+                        except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
+                            pass
                     try:
                         async with asyncio.timeout(2.5):
-                            await display.call("display.lease.release", viewer_id=display.viewer)
-                            display._released = True
+                            await display.cleanup_native(owned_before_release=owned_before_release)
                     except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
                         pass
-                if display.stream is not None:
-                    await display.stream.close()
+                    if display.stream is not None:
+                        try:
+                            await display.stream.close()
+                        except Exception:
+                            pass
+                finally:
+                    for sig in (signal.SIGTERM, signal.SIGHUP):
+                        try:
+                            loop.remove_signal_handler(sig)
+                        except (NotImplementedError, RuntimeError):
+                            pass
     finally:
         stdin.close()
 

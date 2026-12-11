@@ -21,6 +21,7 @@ struct HermesScreen: View {
     @State private var shareURL: IdentifiableBrowserURL?
     @State private var tapIndicator: CGPoint?
     @State private var viewportSize: CGSize = .zero
+    @State private var isClosing = false
     @FocusState private var addressFocused: Bool
     @FocusState private var textInputFocused: Bool
     @FocusState private var passwordInputFocused: Bool
@@ -654,17 +655,25 @@ struct HermesScreen: View {
     }
 
     private func closeQuietly() {
+        guard !isClosing else { return }
+        isClosing = true
         dismissKeyboardBar()
-        browser.closeSession()
-        onDismissToChat()
-        dismiss()
+        Task { @MainActor in
+            await browser.closeSession()
+            onDismissToChat()
+            dismiss()
+        }
     }
 
     private func finishAndNotifyAgent() {
+        guard !isClosing else { return }
+        isClosing = true
         dismissKeyboardBar()
-        browser.closeSession()
-        onDoneNotifyAgent()
-        dismiss()
+        Task { @MainActor in
+            await browser.closeSession()
+            onDoneNotifyAgent()
+            dismiss()
+        }
     }
 }
 
@@ -697,6 +706,10 @@ final class RemoteBrowserConnection {
     @ObservationIgnored private var webrtcMedia: BrowserWebRTCMedia?
     @ObservationIgnored private var webrtcFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var loadingResetTask: Task<Void, Never>?
+    @ObservationIgnored private var closeGraceTask: Task<Void, Never>?
+    @ObservationIgnored private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var closing = false
+    @ObservationIgnored private var receivedReleaseEvent = false
     @ObservationIgnored private var closed = false
 
     func run(_ transport: any JSONMessageTransport, viewport: RemoteBrowserViewport, initialURL: URL?) async {
@@ -723,6 +736,7 @@ final class RemoteBrowserConnection {
             }
         }
         teardown()
+        await transport.close()
     }
 
     private func read(_ transport: any JSONMessageTransport) async {
@@ -731,14 +745,18 @@ final class RemoteBrowserConnection {
                 if closed { break }
                 let event = try JSONDecoder().decode(RemoteBrowserEvent.self, from: raw)
                 await handle(event)
+                if closing && event.event == "released" { break }
             }
-            if !Task.isCancelled && !closed {
+            if !Task.isCancelled && !closed && !closing {
                 fail("The VPS browser connection closed.")
             }
         } catch {
-            if !Task.isCancelled && !closed {
+            if !Task.isCancelled && !closed && !closing {
                 fail(error.localizedDescription)
             }
+        }
+        if closing {
+            resumeReleaseWaiters()
         }
     }
 
@@ -746,23 +764,35 @@ final class RemoteBrowserConnection {
         do {
             for await command in commands {
                 if closed { break }
+                if closing && command.command != "close" { continue }
                 try await transport.send(JSONEncoder().encode(command))
+                if command.command == "close" { break }
             }
         } catch {
-            if !Task.isCancelled && !closed {
+            if closing {
+                resumeReleaseWaiters()
+            } else if !Task.isCancelled && !closed {
                 fail(error.localizedDescription)
             }
         }
     }
 
     private func checkReadiness() {
-        if !isReady && !closed {
+        if !isReady && !closed && !closing {
             fail("The VPS browser did not respond. Check the host connection and try again.")
         }
     }
 
     private func handle(_ event: RemoteBrowserEvent) async {
         guard error == nil, !closed else { return }
+        if closing {
+            if event.event == "released" {
+                isInteractive = false
+                receivedReleaseEvent = true
+                resumeReleaseWaiters()
+            }
+            return
+        }
         switch event.event {
         case "opened":
             isReady = true
@@ -815,6 +845,8 @@ final class RemoteBrowserConnection {
             pulseLoading()
         case "released":
             isInteractive = false
+            receivedReleaseEvent = true
+            resumeReleaseWaiters()
         case "error":
             fail(event.message ?? "Could not connect to the VPS browser.")
         default:
@@ -850,7 +882,7 @@ final class RemoteBrowserConnection {
         webrtcFallbackTask?.cancel()
         webrtcFallbackTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            guard let self, !Task.isCancelled, !self.usesWebRTC, !self.closed else { return }
+            guard let self, !Task.isCancelled, !self.usesWebRTC, !self.closed, !self.closing else { return }
             self.fallbackFromWebRTC()
         }
         do {
@@ -932,10 +964,23 @@ final class RemoteBrowserConnection {
         send(RemoteBrowserCommand(command: "zoom", direction: direction))
     }
 
-    func closeSession() {
+    func closeSession(gracePeriod: Duration = .milliseconds(500)) async {
         guard !closed else { return }
+        if closing {
+            await waitForCloseGrace(gracePeriod: gracePeriod)
+            return
+        }
+        closing = true
+        isInteractive = false
+        webrtcFallbackTask?.cancel()
+        webrtcFallbackTask = nil
+        loadingResetTask?.cancel()
+        loadingResetTask = nil
+        if sender != nil {
+            send(RemoteBrowserCommand(command: "close"))
+            await waitForCloseGrace(gracePeriod: gracePeriod)
+        }
         closed = true
-        send(RemoteBrowserCommand(command: "close"))
         teardown()
     }
 
@@ -944,6 +989,39 @@ final class RemoteBrowserConnection {
         error = message
         isLoading = false
         teardown()
+    }
+
+    private func waitForCloseGrace(gracePeriod: Duration) async {
+        if closed || receivedReleaseEvent { return }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if closed || receivedReleaseEvent {
+                    continuation.resume()
+                    return
+                }
+                releaseWaiters.append(continuation)
+                if closeGraceTask == nil {
+                    closeGraceTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: gracePeriod)
+                        self?.resumeReleaseWaiters()
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeReleaseWaiters()
+            }
+        }
+    }
+
+    private func resumeReleaseWaiters() {
+        closeGraceTask?.cancel()
+        closeGraceTask = nil
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 
     private func pulseLoading() {
@@ -957,7 +1035,7 @@ final class RemoteBrowserConnection {
     }
 
     private func sendInput(_ command: RemoteBrowserCommand) {
-        guard isInteractive, !closed else { return }
+        guard isInteractive, !closed, !closing else { return }
         // Prefer low-latency WebRTC DataChannel when connected; fall back seamlessly to SSH JSON.
         if usesWebRTC, let encoded = try? JSONEncoder().encode(command),
            webrtcMedia?.sendInput(encoded) == true {
@@ -967,6 +1045,7 @@ final class RemoteBrowserConnection {
     }
 
     private func send(_ command: RemoteBrowserCommand) {
+        guard !closed, (!closing || command.command == "close") else { return }
         _ = sender?.yield(command)
     }
 
@@ -975,6 +1054,7 @@ final class RemoteBrowserConnection {
         webrtcFallbackTask = nil
         loadingResetTask?.cancel()
         loadingResetTask = nil
+        resumeReleaseWaiters()
         webrtcMedia?.close()
         webrtcMedia = nil
         sender?.finish()
