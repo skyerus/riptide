@@ -73,7 +73,7 @@ struct TranscriptUserMessage: View {
             }
         }
         .padding(.leading, 48)
-        .transcriptTimestamp(timestamp, outgoing: true)
+        .transcriptTimestamp(timestamp, outgoing: true, alignment: .center)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
@@ -152,7 +152,7 @@ struct TranscriptPeerUserMessage: View {
             }
         }
         .padding(.trailing, 32)
-        .transcriptTimestamp(timestamp, outgoing: false)
+        .transcriptTimestamp(timestamp, outgoing: false, alignment: .center, trailingInset: 32)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
