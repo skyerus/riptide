@@ -59,12 +59,14 @@ final class BrowserWebRTCMedia: NSObject {
         let offer = try await peer.offer(for: constraints)
         try await peer.setLocalDescription(offer)
 
-        for _ in 0..<50 {
+        // Direct VPS host candidates gather in ~20-50ms when no STUN servers are configured.
+        // Poll tightly and cap at 600ms so WebRTC starts nearly instantly.
+        for _ in 0..<30 {
             try Task.checkCancellation()
             if peer.iceGatheringState == .complete, let sdp = peer.localDescription?.sdp {
                 return sdp
             }
-            try await Task.sleep(for: .milliseconds(80))
+            try await Task.sleep(for: .milliseconds(20))
         }
         if let sdp = peer.localDescription?.sdp {
             return sdp

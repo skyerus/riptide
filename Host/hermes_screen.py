@@ -21,6 +21,7 @@ import websockets.exceptions
 
 from mobile_chrome import ChromeError, MobileChrome
 from hermes_browser_webrtc import (
+    MobileWebRTCSession,
     StealthChromeController,
     X11MJPEGStream,
     X11WebRTCSession,
@@ -428,6 +429,7 @@ class Display:
         self._owns_lease = False
         self._owned_before_release = False
         self._released = False
+        self._gateway_lock = asyncio.Lock()
 
     def _viewer_marker_path(self):
         return Path(self.home) / "bot-desktop" / VIEWER_MARKER_NAME
@@ -492,15 +494,16 @@ class Display:
         return result, self._owned_before_release
 
     async def call(self, method, **params):
-        self.request_id += 1
-        request_id = self.request_id
-        await self.gateway.send(json.dumps({"jsonrpc": "2.0", "id": request_id,
-                                            "method": method, "params": params}))
-        async with asyncio.timeout(20):
-            while True:
-                reply = json.loads(await self.gateway.recv())
-                if reply.get("id") == request_id:
-                    break
+        async with self._gateway_lock:
+            self.request_id += 1
+            request_id = self.request_id
+            await self.gateway.send(json.dumps({"jsonrpc": "2.0", "id": request_id,
+                                                "method": method, "params": params}))
+            async with asyncio.timeout(20):
+                while True:
+                    reply = json.loads(await self.gateway.recv())
+                    if reply.get("id") == request_id:
+                        break
         if "error" in reply:
             raise ScreenError("Hermes could not " + {
                 "display.status": "check Bot Screen.", "display.start": "start Bot Screen.",
@@ -620,7 +623,8 @@ class Display:
                 await asyncio.sleep(0.15)
         await self.check_mobile_lease()
         mobile.last_state = page
-        report("opened", mode="touch_v1", held=True, in_use=True, page=page)
+        extra = {"webrtc_supported": True} if webrtc_available() else {}
+        report("opened", mode="touch_v1", held=True, in_use=True, page=page, **extra)
         mobile.streaming = True
         mobile.flush_frame()
         return True
@@ -720,12 +724,60 @@ class Display:
             await asyncio.sleep(0.25)
             await self._emit_page_state(force=True)
 
-    async def _start_webrtc(self, offer_sdp):
-        if self.browser is None or self.browser.env is None:
-            report("webrtc_error", message="No display available for WebRTC.")
+    async def _handle_mobile_command(self, command):
+        if not self.mobile or not self._owns_lease or self._released:
             return
+        name = command.get("command")
+        if name in ("close", "release", "webrtc_offer", "start_fallback_stream"):
+            return
+        continuing_drag = (name == "touch" and command.get("phase") == "touchMove"
+                           and self.mobile.touching)
+        if (not (name == "frame_ack" or continuing_drag)
+                or time.monotonic() - self.last_lease_check >= self.MOBILE_LEASE_CHECK_INTERVAL):
+            await self.check_mobile_lease()
+        try:
+            await self.mobile.handle(command)
+        except (ChromeError, TimeoutError):
+            self.mobile.world = None
+            self.mobile._observer_installed = False
+            self.mobile.changed.set()
+
+    async def _start_webrtc(self, offer_sdp):
         if not webrtc_available():
             report("webrtc_error", message="WebRTC dependencies are unavailable on this host.")
+            return
+        if self.mobile is not None:
+            await self._stop_streams()
+            vw, vh = self.mobile.viewport or (393, 740)
+            width = min(1200, vw * 2)
+            height = min(1600, vh * 2)
+            width -= width % 2
+            height -= height % 2
+
+            def on_mobile_webrtc_state(state):
+                report("webrtc_state", state=state)
+                if state in ("failed", "closed", "disconnected") and self.mobile is not None:
+                    asyncio.create_task(self.mobile.detach_webrtc())
+
+            session = MobileWebRTCSession(
+                width,
+                height,
+                fps=60,
+                on_input=self._handle_mobile_command,
+                on_state_change=on_mobile_webrtc_state,
+            )
+            try:
+                answer_sdp = await session.start(offer_sdp)
+                self.webrtc = session
+                await self.mobile.attach_webrtc(session.push_frame)
+                report("webrtc_answer", sdp=answer_sdp, width=width, height=height)
+            except Exception as exc:
+                await session.close()
+                await self.mobile.detach_webrtc()
+                report("webrtc_error", message=str(exc) or "Could not negotiate WebRTC stream.")
+            return
+        if self.browser is None or self.browser.env is None:
+            report("webrtc_error", message="No display available for WebRTC.")
             return
         await self._stop_streams()
         width, height = self._viewport_size
@@ -745,6 +797,11 @@ class Display:
             report("webrtc_error", message=str(exc) or "Could not negotiate WebRTC stream.")
 
     async def _start_fallback_stream(self):
+        if self.mobile is not None:
+            await self._stop_streams()
+            await self.mobile.detach_webrtc()
+            report("stream_mode", mode="delta_webp")
+            return
         if self.browser is None or self.browser.env is None or not fallback_stream_available():
             return
         await self._stop_streams()
@@ -807,22 +864,10 @@ class Display:
             if not isinstance(command, dict):
                 raise ScreenError("Riptide sent an invalid screen command.")
             name = command.get("command")
-            if self.mobile and name not in ("close", "release"):
+            if self.mobile and name not in ("close", "release", "webrtc_offer", "start_fallback_stream"):
                 # Never reuse a lease check for typing, taps, navigation or a
                 # dialog answer. Only coalesce samples within an active drag.
-                continuing_drag = (name == "touch" and command.get("phase") == "touchMove"
-                                   and self.mobile.touching)
-                if (not (name == "frame_ack" or continuing_drag)
-                        or time.monotonic() - self.last_lease_check >= self.MOBILE_LEASE_CHECK_INTERVAL):
-                    await self.check_mobile_lease()
-                try:
-                    await self.mobile.handle(command)
-                except (ChromeError, TimeoutError):
-                    # A navigation can replace the focused document mid-gesture.
-                    # Refresh metadata without replaying any user input.
-                    self.mobile.world = None
-                    self.mobile._observer_installed = False
-                    self.mobile.changed.set()
+                await self._handle_mobile_command(command)
             elif name == "frame" and set(command) == {"command", "data"} and self.stream is not None:
                 await self.stream.send(base64.b64decode(command["data"], validate=True))
             elif name == "webrtc_offer" and isinstance(command.get("sdp"), str):

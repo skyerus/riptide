@@ -626,6 +626,8 @@ class MobileChrome:
         self._cached_title = None
         self._history = (False, False)
         self._history_dirty = True
+        self.webrtc_sink = None
+        self.webrtc_active = False
 
     def _encoder(self, target_id=None):
         tid = target_id or self.target
@@ -744,6 +746,11 @@ class MobileChrome:
                     await self._send("Page.screencastFrameAck", {"sessionId": params["sessionId"]}, self.session)
                     data = params.get("data", "")
                     if not self.capturing and 0 < len(data) < 2_500_000:
+                        if self.webrtc_active and self.webrtc_sink is not None:
+                            with contextlib.suppress(ValueError):
+                                self.webrtc_sink(base64.b64decode(data))
+                            self.last_frame = time.monotonic()
+                            continue
                         if self.delta:
                             enc = self._encoder()
                             if data == enc.prev_raw_b64:
@@ -830,7 +837,14 @@ class MobileChrome:
         target = self.target
         self.capturing = True
         try:
-            if self.delta:
+            if self.webrtc_active and self.webrtc_sink is not None:
+                still = await self.page("Page.captureScreenshot", {
+                    "format": "jpeg", "quality": 90, "fromSurface": True, "captureBeyondViewport": False,
+                })
+                data = still.get("data", "")
+                if session == self.session and data and len(data) < 2_000_000:
+                    self.webrtc_sink(base64.b64decode(data))
+            elif self.delta:
                 still = await self.page("Page.captureScreenshot", {
                     "format": "webp", "quality": 82, "fromSurface": True, "captureBeyondViewport": False,
                 })
@@ -995,11 +1009,61 @@ class MobileChrome:
 
     def _screencast_params(self):
         w, h = self.viewport
+        if self.webrtc_active:
+            max_w = min(1200, w * 2)
+            max_h = min(1600, h * 2)
+            return {
+                "format": "jpeg",
+                "quality": 88,
+                "everyNthFrame": 1,
+                "maxWidth": max_w - (max_w % 2),
+                "maxHeight": max_h - (max_h % 2),
+            }
         if self.delta and Image is not None:
             # Lossless PNG over localhost loopback eliminates JPEG 8x8 block phase noise
             # so scroll CopyRect matching is bit-exact and patches are ~50x-100x smaller.
             return {"format": "png", "everyNthFrame": 1, "maxWidth": min(1200, w * 2), "maxHeight": min(1600, h * 2)}
         return {"format": "jpeg", "quality": 82, "everyNthFrame": 1, "maxWidth": 1200, "maxHeight": 1400}
+
+    async def attach_webrtc(self, sink):
+        """Route live CDP screencast frames directly to WebRTC (H.264) instead of SSH patches."""
+        async with self.lock:
+            self.webrtc_sink = sink
+            self.webrtc_active = True
+            self._pending_sc = None
+            self.latest = None
+            if self.refinement:
+                self.refinement.cancel()
+                self.refinement = None
+            if not self.session:
+                return
+            with contextlib.suppress(ChromeError, TimeoutError):
+                still = await self.page("Page.captureScreenshot", {
+                    "format": "jpeg", "quality": 90, "fromSurface": True, "captureBeyondViewport": False,
+                })
+                if still.get("data"):
+                    sink(base64.b64decode(still["data"]))
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.page("Page.stopScreencast")
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.page("Page.startScreencast", self._screencast_params())
+
+    async def detach_webrtc(self):
+        """Resume SSH delta-WebP streaming cleanly if WebRTC closes or falls back."""
+        async with self.lock:
+            was_active = self.webrtc_active
+            self.webrtc_sink = None
+            self.webrtc_active = False
+            if not was_active or not self.session:
+                return
+            self._encoder().reset()
+            self._pending_sc = None
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.page("Page.stopScreencast")
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self._still()
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.page("Page.startScreencast", self._screencast_params())
 
     async def _select(self, target, session):
         old_session = self.session
@@ -1076,7 +1140,7 @@ class MobileChrome:
                 await self._install_observer()
             await self.focus()
             navigated = warm.pop("navigated", False)
-            if self.delta and target in self._client_cached_tabs and not needs_resize and not navigated:
+            if not self.webrtc_active and self.delta and target in self._client_cached_tabs and not needs_resize and not navigated:
                 # Display the previous canvas while the next paint arrives.
                 self.latest = {"cached": True}
                 self.flush_frame(immediate=True)
@@ -1277,6 +1341,15 @@ class MobileChrome:
                     if self.target in self._sessions:
                         self._sessions[self.target]["viewport"] = size
                     await self._resize()
+                    if self.webrtc_active and self.webrtc_sink is not None:
+                        with contextlib.suppress(ChromeError, TimeoutError):
+                            await self.page("Page.stopScreencast")
+                            still = await self.page("Page.captureScreenshot", {
+                                "format": "jpeg", "quality": 90, "fromSurface": True, "captureBeyondViewport": False,
+                            })
+                            if still.get("data"):
+                                self.webrtc_sink(base64.b64decode(still["data"]))
+                            await self.page("Page.startScreencast", self._screencast_params())
                     if (self._cached_focus if self._observer_installed else await self.focus()):
                         await self.page("Runtime.evaluate", {
                             "expression": "globalThis.lastField?.scrollIntoView({block:'nearest'})",

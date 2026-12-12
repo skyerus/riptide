@@ -7,6 +7,7 @@ from contextlib import suppress
 from ctypes import CDLL, c_char_p, c_int, c_uint, c_ulong, c_void_p
 from fractions import Fraction
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -822,6 +823,173 @@ class X11WebRTCSession:
                     proc.kill()
                 with suppress(Exception):
                     await proc.wait()
+
+
+class MobileWebRTCSession:
+    """Streams MobileChrome CDP screencast frames over UDP WebRTC (H.264 up to 60fps)
+    and receives low-latency touch/keyboard input on the `browser-input` DataChannel."""
+
+    def __init__(self, width, height, *, fps=60, on_input=None, on_state_change=None):
+        self.width = max(320, int(width) - (int(width) % 2))
+        self.height = max(320, int(height) - (int(height) % 2))
+        self.fps = max(15, min(60, int(fps)))
+        self.on_input = on_input
+        self.on_state_change = on_state_change
+        self.peer = None
+        self._closed = False
+        self._tasks = set()
+        self._pending_bytes = None
+        self._last_frame = None
+        self._frame_event = asyncio.Event()
+
+    def push_frame(self, encoded_bytes):
+        """Accept the latest encoded JPEG/WebP/PNG bytes from CDP without queueing backlog."""
+        if self._closed or not encoded_bytes:
+            return
+        self._pending_bytes = encoded_bytes
+        self._frame_event.set()
+
+    def resize(self, width, height):
+        w = max(320, int(width) - (int(width) % 2))
+        h = max(320, int(height) - (int(height) % 2))
+        if (w, h) != (self.width, self.height):
+            self.width, self.height = w, h
+            self._last_frame = None
+
+    def _decode_yuv(self, encoded_bytes):
+        import av
+
+        with av.open(io.BytesIO(encoded_bytes)) as container:
+            for raw in container.decode(video=0):
+                w = max(320, raw.width - (raw.width % 2))
+                h = max(320, raw.height - (raw.height % 2))
+                # Match the decoded frame's exact aspect/resolution (even-aligned for yuv420p/H.264).
+                return raw.reformat(width=w, height=h, format="yuv420p")
+        return None
+
+    async def start(self, offer_sdp):
+        from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+        from aiortc.codecs import h264 as _h264
+        from aiortc.mediastreams import MediaStreamError
+        from av import VideoFrame
+
+        # Raise H.264 target bitrate so 2x mobile UI text stays sharp during fast scrolling.
+        _h264.DEFAULT_BITRATE = max(getattr(_h264, "DEFAULT_BITRATE", 1_000_000), 3_500_000)
+        _h264.MAX_BITRATE = max(getattr(_h264, "MAX_BITRATE", 3_000_000), 6_000_000)
+
+        session = self
+        min_interval = 1.0 / self.fps
+        idle_interval = 0.25  # 4fps keepalive when static to keep VPS CPU near zero
+
+        class CDPTrack(VideoStreamTrack):
+            kind = "video"
+
+            def __init__(self):
+                super().__init__()
+                self._start = None
+                self._last_emit = 0.0
+
+            async def recv(self):
+                if session._closed:
+                    raise MediaStreamError
+                loop = asyncio.get_running_loop()
+                now = loop.time()
+                if self._start is None:
+                    self._start = now
+                else:
+                    elapsed = now - self._last_emit
+                    if session._pending_bytes is not None:
+                        if elapsed < min_interval:
+                            await asyncio.sleep(min_interval - elapsed)
+                    else:
+                        wait_for = max(0.01, idle_interval - elapsed)
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(session._frame_event.wait(), timeout=wait_for)
+                        now2 = loop.time()
+                        elapsed2 = now2 - self._last_emit
+                        if elapsed2 < min_interval:
+                            await asyncio.sleep(min_interval - elapsed2)
+                if session._closed:
+                    raise MediaStreamError
+
+                session._frame_event.clear()
+                raw_bytes = session._pending_bytes
+                session._pending_bytes = None
+                if raw_bytes is not None:
+                    with suppress(Exception):
+                        decoded = await asyncio.to_thread(session._decode_yuv, raw_bytes)
+                        if decoded is not None:
+                            session._last_frame = decoded
+
+                frame = session._last_frame
+                if frame is None:
+                    w, h = session.width, session.height
+                    frame = VideoFrame(width=w, height=h, format="yuv420p")
+                    blank = bytes([16] * (w * h) + [128] * (w * h // 2))
+                    _write_yuv420p_frame(frame, blank, w, h)
+                    session._last_frame = frame
+
+                now_emit = loop.time()
+                self._last_emit = now_emit
+                frame.pts = max(0, int((now_emit - self._start) * 90000))
+                frame.time_base = Fraction(1, 90000)
+                return frame
+
+        peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        self.peer = peer
+
+        @peer.on("datachannel")
+        def on_datachannel(channel):
+            @channel.on("message")
+            def on_message(message):
+                if session._closed or session.on_input is None:
+                    return
+                if isinstance(message, (bytes, bytearray)):
+                    message = message.decode("utf-8", errors="replace")
+                if not isinstance(message, str):
+                    return
+                with suppress(ValueError):
+                    payload = json.loads(message)
+                    if isinstance(payload, dict):
+                        task = asyncio.create_task(session.on_input(payload))
+                        session._tasks.add(task)
+                        task.add_done_callback(session._tasks.discard)
+
+        @peer.on("connectionstatechange")
+        def on_connection_state():
+            if session.on_state_change is not None:
+                session.on_state_change(peer.connectionState)
+
+        await peer.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type="offer"))
+        peer.addTrack(CDPTrack())
+        # Prefer H.264 for iOS hardware VideoToolbox decoding + sharp mobile UI text.
+        with suppress(Exception):
+            from aiortc.rtcrtpsender import RTCRtpSender
+
+            caps = RTCRtpSender.getCapabilities("video")
+            if caps and caps.codecs:
+                h264_codecs = [c for c in caps.codecs if c.mimeType.lower() == "video/h264"]
+                other_codecs = [c for c in caps.codecs if c.mimeType.lower() != "video/h264"]
+                if h264_codecs:
+                    for transceiver in peer.getTransceivers():
+                        if transceiver.kind == "video":
+                            transceiver.setCodecPreferences(h264_codecs + other_codecs)
+        answer = await peer.createAnswer()
+        await peer.setLocalDescription(answer)
+        return peer.localDescription.sdp
+
+    async def close(self):
+        self._closed = True
+        self._frame_event.set()
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        if self.peer is not None:
+            with suppress(Exception):
+                await self.peer.close()
+            self.peer = None
 
 
 class X11MJPEGStream:
