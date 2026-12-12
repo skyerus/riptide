@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public struct RemoteBrowserViewport: Codable, Equatable, Hashable, Sendable {
@@ -9,6 +10,13 @@ public struct RemoteBrowserViewport: Codable, Equatable, Hashable, Sendable {
         self.width = width
         self.height = height
         self.scale = scale
+    }
+
+    public static func contentRect(for size: CGSize, in bounds: CGRect) -> CGRect {
+        guard size.width > 0, size.height > 0, !bounds.isEmpty else { return bounds }
+        let ratio = min(bounds.width / size.width, bounds.height / size.height)
+        let width = size.width * ratio, height = size.height * ratio
+        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
 }
 
@@ -36,7 +44,10 @@ public struct RemoteBrowserFocusedInput: Codable, Equatable, Hashable, Sendable 
     public let kind: String
     public let label: String
 
-    public init(kind: String, label: String = "") {
+    public let token: String?
+
+    public init(kind: String, label: String = "", token: String? = nil) {
+        self.token = token
         self.kind = kind
         self.label = label
     }
@@ -111,6 +122,18 @@ public struct RemoteBrowserPageState: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct RemoteBrowserTouch: Codable, Sendable, Equatable {
+    public let id: Int
+    public let x: Double
+    public let y: Double
+
+    public init(id: Int, x: Double, y: Double) {
+        self.id = id
+        self.x = min(max(x, 0), 1)
+        self.y = min(max(y, 0), 1)
+    }
+}
+
 public struct RemoteBrowserCommand: Encodable, Sendable {
     public let command: String
     public var mode: String?
@@ -132,6 +155,14 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
     public var tabID: String?
     public var index: Int?
     public var direction: String?
+    public var touchVersion: Int?
+    public var frameID: Int?
+    public var focusToken: String?
+    public var phase: String?
+    public var points: [RemoteBrowserTouch]?
+    public var elapsed: Double?
+    public var dialogID: String?
+    public var accept: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case command, mode, viewport, url, sdp, x, y, dx, dy
@@ -141,7 +172,12 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
         case toY = "to_y"
         case text, sensitive, key, modifiers
         case tabID = "tab_id"
-        case index, direction
+        case index, direction, phase, points, elapsed
+        case touchVersion = "touch_version"
+        case frameID = "frame_id"
+        case focusToken = "focus_token"
+        case dialogID = "dialog_id"
+        case accept
     }
 
     public init(
@@ -164,7 +200,13 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
         modifiers: [String]? = nil,
         tabID: String? = nil,
         index: Int? = nil,
-        direction: String? = nil
+        direction: String? = nil,
+        touchVersion: Int? = nil,
+        frameID: Int? = nil,
+        focusToken: String? = nil,
+        phase: String? = nil,
+        points: [RemoteBrowserTouch]? = nil,
+        elapsed: Double? = nil
     ) {
         self.command = command
         self.mode = mode
@@ -186,11 +228,30 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
         self.tabID = tabID
         self.index = index
         self.direction = direction
+        self.touchVersion = touchVersion
+        self.frameID = frameID
+        self.focusToken = focusToken
+        self.phase = phase
+        self.points = points
+        self.elapsed = elapsed
     }
 }
 
+public struct RemoteBrowserDialog: Decodable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let kind: String
+    public let host: String
+    public let message: String
+    public let initial: String
+
+    public var title: String { host.isEmpty ? "Website message" : host }
+}
+
 public struct RemoteBrowserEvent: Decodable, Sendable {
+    public let dialog: RemoteBrowserDialog?
     public let event: String
+    public let frameID: Int?
+    public let tabID: String?
     public let mode: String?
     public let data: String?
     public let sdp: String?
@@ -208,7 +269,9 @@ public struct RemoteBrowserEvent: Decodable, Sendable {
     public let message: String?
 
     private enum CodingKeys: String, CodingKey {
-        case event, mode, data, sdp, state, held
+        case event, mode, data, sdp, state, held, dialog
+        case frameID = "frame_id"
+        case tabID = "tab_id"
         case inUse = "in_use"
         case browserVisible = "browser_visible"
         case webrtcSupported = "webrtc_supported"
