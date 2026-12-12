@@ -23,6 +23,11 @@ public struct VoiceTranscript: Sendable {
 
     public init() {}
 
+    /// Live captions read the tail only, even on long calls.
+    public var latestCaption: String? {
+        segments.last?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public var lines: [VoiceTranscriptLine] {
         segments.compactMap {
             let text = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -92,6 +97,11 @@ public struct VoiceReplyPlayback {
     private var transcript = VoiceTranscript()
 
     public init() {}
+
+    public var latestCaption: String? {
+        let partial = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return partial.isEmpty ? transcript.latestCaption : partial
+    }
 
     public var lines: [VoiceTranscriptLine] {
         let partial = replyText.trimmingCharacters(in: .whitespacesAndNewlines)

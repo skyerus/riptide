@@ -392,58 +392,17 @@ private enum AgentPhaseStyle {
     }
 }
 
-/// Official Riptide Counter-Current R mark rendered as a crisp tintable vector.
 private struct RiptideMarkLogo: View {
     let height: CGFloat
     let color: Color
 
     var body: some View {
-        RiptideCounterCurrentShape()
-            .fill(color)
-            .frame(width: height * (530.0 / 594.0), height: height)
+        Image(.riptideMark)
+            .resizable()
+            .scaledToFit()
+            .foregroundStyle(color)
+            .frame(width: height * 1.15, height: height)
             .accessibilityHidden(true)
-    }
-}
-
-private struct RiptideCounterCurrentShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: rect.minX + x * w, y: rect.minY + y * h)
-        }
-        var path = Path()
-
-        // Upper counter-current ribbon
-        path.move(to: pt(0.0792, 0.0690))
-        path.addLine(to: pt(0.5628, 0.0686))
-        path.addCurve(to: pt(0.8424, 0.1746), control1: pt(0.6800, 0.0685), control2: pt(0.7780, 0.1120))
-        path.addCurve(to: pt(0.9226, 0.3939), control1: pt(0.9032, 0.2354), control2: pt(0.9261, 0.3141))
-        path.addCurve(to: pt(0.8509, 0.5567), control1: pt(0.9180, 0.4580), control2: pt(0.8920, 0.5120))
-        path.addCurve(to: pt(0.7226, 0.6448), control1: pt(0.8188, 0.5936), control2: pt(0.7732, 0.6301))
-        path.addLine(to: pt(0.5623, 0.5000))
-        path.addCurve(to: pt(0.6784, 0.4680), control1: pt(0.6080, 0.4995), control2: pt(0.6460, 0.4910))
-        path.addCurve(to: pt(0.7286, 0.3753), control1: pt(0.7080, 0.4450), control2: pt(0.7265, 0.4130))
-        path.addCurve(to: pt(0.6312, 0.2487), control1: pt(0.7295, 0.3240), control2: pt(0.6920, 0.2680))
-        path.addCurve(to: pt(0.5361, 0.2418), control1: pt(0.6002, 0.2406), control2: pt(0.5681, 0.2417))
-        path.addLine(to: pt(0.3380, 0.2416))
-        path.addCurve(to: pt(0.2220, 0.1980), control1: pt(0.2920, 0.2416), control2: pt(0.2520, 0.2260))
-        path.addLine(to: pt(0.0792, 0.0690))
-        path.closeSubpath()
-
-        // Lower counter-current ribbon
-        path.move(to: pt(0.0774, 0.3283))
-        path.addCurve(to: pt(0.3204, 0.3995), control1: pt(0.1650, 0.3285), control2: pt(0.2520, 0.3540))
-        path.addCurve(to: pt(0.4214, 0.4835), control1: pt(0.3573, 0.4241), control2: pt(0.3889, 0.4545))
-        path.addLine(to: pt(0.9208, 0.9310))
-        path.addLine(to: pt(0.7454, 0.9315))
-        path.addCurve(to: pt(0.5898, 0.8784), control1: pt(0.6825, 0.9319), control2: pt(0.6352, 0.9184))
-        path.addLine(to: pt(0.2566, 0.5803))
-        path.addCurve(to: pt(0.0774, 0.5000), control1: pt(0.2025, 0.5316), control2: pt(0.1545, 0.5073))
-        path.addLine(to: pt(0.0774, 0.3283))
-        path.closeSubpath()
-
-        return path
     }
 }
 

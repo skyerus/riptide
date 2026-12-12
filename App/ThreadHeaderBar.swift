@@ -3,6 +3,7 @@ import SwiftUI
 struct ThreadHeaderBar: View {
     let title: String
     let agentName: String
+    var agent: WorkspaceAgent? = nil
     var connectionStatus: HeaderConnectionStatus = .connected
     var modelBadge: String? = nil
     var statusLabel: String? = nil
@@ -54,25 +55,28 @@ struct ThreadHeaderBar: View {
     }
 
     var body: some View {
-        let content = VStack(alignment: .center, spacing: 1.5) {
-            Text(displayTitle)
-                .font(.headline.weight(.semibold))
-                .tracking(-0.2)
-                .foregroundStyle(ChatTheme.ink)
-                .lineLimit(1)
-                .truncationMode(.tail)
+        let content = HStack(spacing: 8) {
+            if let agent { AgentAvatar(agent: agent, size: 29) }
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(displayTitle)
+                    .font(.headline.weight(.semibold))
+                    .tracking(-0.2)
+                    .foregroundStyle(ChatTheme.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-            if let secondary = secondaryLine {
-                HStack(spacing: 5) {
-                    if secondary.showsDot {
-                        ConnectionStatusDot(status: connectionStatus, size: 6)
-                            .accessibilityHidden(true)
+                if let secondary = secondaryLine {
+                    HStack(spacing: 5) {
+                        if secondary.showsDot {
+                            ConnectionStatusDot(status: connectionStatus, size: 6)
+                                .accessibilityHidden(true)
+                        }
+                        Text(secondary.text)
+                            .font(.caption)
+                            .foregroundStyle(ChatTheme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    Text(secondary.text)
-                        .font(.caption)
-                        .foregroundStyle(ChatTheme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                 }
             }
         }

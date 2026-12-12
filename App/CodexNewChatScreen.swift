@@ -104,6 +104,7 @@ struct CodexNewChatScreen: View {
                     ProgressView("Loading project folders…")
                 }
             }
+            .moonpoolList()
             .navigationTitle("New chat")
             .navigationBarTitleDisplayMode(.inline)
             .task(id: rootsAttempt) { await loadRoots() }

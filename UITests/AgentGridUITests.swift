@@ -11,7 +11,7 @@ final class AgentGridUITests: XCTestCase {
         app.launch()
 
         XCTAssertFalse(app.buttons["sidebar-group-chats"].exists)
-        XCTAssertFalse(app.buttons["sidebar-agents"].exists)
+        XCTAssertTrue(app.buttons["sidebar-agents"].waitForExistence(timeout: 8))
         let grid = app.showAgentGrid()
         let openClaw = grid.buttons["sidebar-agent-openclaw"]
         let hermes = grid.buttons["sidebar-agent-hermes"]
@@ -26,7 +26,7 @@ final class AgentGridUITests: XCTestCase {
                       "Unexpected chat heading value: \(String(describing: app.chatHeading.value))")
         XCTAssertFalse(app.scrollViews["main-chat-agents"].exists)
         XCTAssertFalse(app.buttons["open-side-chats"].exists)
-        app.buttons["BackButton"].tap()
+        app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(hermes.waitForExistence(timeout: 8))
 
         func openPhotoEditor() {
@@ -90,6 +90,11 @@ extension XCUIApplication {
     @discardableResult
     func showAgentGrid() -> XCUIElement {
         let grid = scrollViews["agent-grid"]
+        if !grid.exists {
+            let tab = buttons["sidebar-agents"]
+            XCTAssertTrue(tab.waitForExistence(timeout: 8))
+            tab.tap()
+        }
         XCTAssertTrue(grid.waitForExistence(timeout: 8))
         return grid
     }

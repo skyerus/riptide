@@ -72,7 +72,7 @@ struct NewThreadSheet: View {
                 }
             }
             .background(ChatTheme.background.ignoresSafeArea())
-            .navigationTitle("New thread")
+            .navigationTitle("New chat")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -156,7 +156,7 @@ struct NewThreadSheet: View {
         .focused($promptFocused)
         .disabled(isCreating)
         .padding(16)
-        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .chatGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), focused: promptFocused)
         .padding(.horizontal, ChatTheme.gutter)
         .accessibilityIdentifier("new-thread-prompt")
     }
@@ -173,7 +173,7 @@ struct NewThreadSheet: View {
                 } else {
                     RiptideIcon(glyph: trimmedPrompt == nil ? .compose : .arrowUp, size: 15, weight: 1.85)
                 }
-                Text(isCreating ? "Starting…" : trimmedPrompt == nil ? "Start chat" : "Start thread")
+                Text(isCreating ? "Starting…" : "Start chat")
                     .font(.subheadline.weight(.semibold))
             }
             .foregroundStyle(ChatTheme.background)

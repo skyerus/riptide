@@ -447,7 +447,7 @@ private struct UsageProgressBar: View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.09))
+                    .fill(ChatTheme.sidebarDivider)
                 if clamped > 0 {
                     Capsule()
                         .fill(tint)

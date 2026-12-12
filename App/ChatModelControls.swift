@@ -272,8 +272,8 @@ private struct IntelligenceSteps: View {
             let selected = preview ?? active
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.16))
-                    .overlay { Capsule().strokeBorder(.white.opacity(0.08)) }
+                    .fill(ChatTheme.ink.opacity(0.16))
+                    .overlay { Capsule().strokeBorder(ChatTheme.border) }
                 if let selected {
                     Capsule().fill(ChatTheme.ink)
                         .frame(width: center(selected) + thumb / 2 - trackInset, height: thumb)
@@ -281,7 +281,7 @@ private struct IntelligenceSteps: View {
                 }
                 ForEach(choices.indices, id: \.self) { index in
                     if index != selected {
-                        Circle().fill(index < (selected ?? 0) ? .black.opacity(0.22) : .white.opacity(0.30))
+                        Circle().fill(index < (selected ?? 0) ? ChatTheme.background.opacity(0.32) : ChatTheme.ink.opacity(0.30))
                             .frame(width: 8, height: 8)
                             .offset(x: center(index) - 4)
                     }

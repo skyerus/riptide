@@ -83,6 +83,7 @@ struct CodexChatActionPrompts: ViewModifier {
                             .accessibilityIdentifier("codex-chat-new-name")
                             .onSubmit { rename(chat) }
                     }
+                    .moonpoolList()
                     .navigationTitle("Rename chat")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {

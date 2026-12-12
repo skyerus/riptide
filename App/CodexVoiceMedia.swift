@@ -56,6 +56,20 @@ final class CodexVoiceMedia: NSObject {
         self.onData = onData
     }
 
+    /// The inbound WebRTC meter drives only the visible call scene. No audio is copied or retained.
+    func remoteAudioLevel() async -> Float {
+        guard !audioDisabled, playbackAllowed != false, let peer else { return 0 }
+        return await withCheckedContinuation { continuation in
+            peer.statistics { report in
+                let levels = report.statistics.values.compactMap { stat -> Float? in
+                    guard stat.type == "inbound-rtp", stat.values["kind"] as? String == "audio" else { return nil }
+                    return (stat.values["audioLevel"] as? NSNumber)?.floatValue
+                }
+                continuation.resume(returning: levels.max() ?? 0)
+            }
+        }
+    }
+
     func prepareSystemAudio() throws {
         _ = Self.factory
         let session = RTCAudioSession.sharedInstance()

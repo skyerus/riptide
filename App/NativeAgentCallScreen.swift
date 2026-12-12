@@ -4,13 +4,18 @@ import RiptideCore
 import SwiftUI
 
 @MainActor
-protocol VoiceCallControls: SystemVoiceCall {
+protocol VoiceCallControls: AnyObject {
+    var name: String { get }
+    var connectedAt: Date? { get }
+    var finished: Bool { get }
     var displayStatus: String { get }
     var isThinking: Bool { get }
     var muted: Bool { get }
     var canMute: Bool { get }
     var audioRoute: VoiceCallAudioRoute { get }
     var audioControlsEnabled: Bool { get }
+    var liveCaption: String? { get }
+    func remoteAudioLevel() async -> Float
     func toggleMute()
     func refreshAudioRoute()
     func setAudioOutput(speaker: Bool, input: AVAudioSessionPortDescription?)
@@ -19,61 +24,66 @@ protocol VoiceCallControls: SystemVoiceCall {
 
 struct AgentCallScreen<Call: VoiceCallControls, Approvals: View>: View {
     let call: Call
-    let agent: WorkspaceAgent?
+    let agentID: String
     let context: String?
     let accessibilityPrefix: String
     let minimize: () -> Void
     @ViewBuilder let approvals: () -> Approvals
     @State private var showingAudioRoutes = false
+    @State private var captions = false
+    @State private var energy: Float = 0
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var size
+
+    private var sampling: Bool {
+        phase == .active && !call.finished && call.connectedAt != nil && call.audioControlsEnabled
+            && MoonpoolClock.shared.motion
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Spacer()
-                if !call.finished {
-                    Button(action: minimize) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 18, weight: .semibold))
-                            .frame(width: 44, height: 44)
-                            .background(.white.opacity(0.08), in: Circle())
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Minimize call")
-                    .accessibilityIdentifier("minimize-voice-call")
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 56)
-
-            GeometryReader { geometry in
-                ScrollView {
-                    VStack(spacing: 24) {
-                        Spacer(minLength: 24)
-                        caller
-                        Spacer(minLength: 24)
-                        approvals()
-                        controls
-                    }
-                    .frame(maxWidth: 460, minHeight: max(0, geometry.size.height - 40))
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 40)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-            }
-        }
-        .background {
+        GeometryReader { geometry in
+            let height = geometry.size.height
+            let top = geometry.safeAreaInsets.top
+            let compact = height < 470 || size.isAccessibilitySize
             ZStack(alignment: .top) {
-                ChatTheme.background
-                RadialGradient(colors: [ChatTheme.accent.opacity(0.16), .clear],
-                               center: .top, startRadius: 15, endRadius: 390)
+                if !compact {
+                    MoonpoolScene(layout: .call, agentID: agentID, working: call.isThinking, speech: energy)
+                        .frame(height: (height + top) * 0.755)
+                        .offset(y: -top)
+                }
+                VStack(spacing: 0) {
+                    header
+                    Spacer(minLength: 4)
+                    ViewThatFits(in: .vertical) {
+                        detail.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { detail }
+                            .background(ChatTheme.background.opacity(0.95), in: RoundedRectangle(cornerRadius: 24))
+                    }
+                    .frame(maxWidth: 480, maxHeight: compact ? .infinity : max(100, height * 0.315 - 108),
+                           alignment: .top)
+                    .padding(.horizontal, 20)
+                    controls
+                        .padding(.top, 12)
+                        .padding(.bottom, height > 620 ? 25 : 6)
+                }
+                .foregroundStyle(ChatTheme.ink)
             }
-            .ignoresSafeArea()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(ChatTheme.background.ignoresSafeArea())
+        .moonpoolColorScheme()
         .onAppear { call.refreshAudioRoute() }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
             call.refreshAudioRoute()
+        }
+        .task(id: sampling) {
+            guard sampling else { energy = 0; return }
+            while !Task.isCancelled {
+                let level = await call.remoteAudioLevel()
+                guard !Task.isCancelled else { return }
+                energy = max(min(sqrt(max(level, 0)) * 1.8, 1), energy * 0.55)
+                do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            }
         }
         .confirmationDialog("Call audio", isPresented: $showingAudioRoutes, titleVisibility: .visible) {
             Button("iPhone") { call.setAudioOutput(speaker: false, input: nil) }
@@ -84,77 +94,104 @@ struct AgentCallScreen<Call: VoiceCallControls, Approvals: View>: View {
         }
     }
 
-    private var caller: some View {
-        VStack(spacing: 10) {
-            Group {
-                if let agent {
-                    AgentAvatar(agent: agent, size: 100)
-                } else {
-                    Image(systemName: "person.fill")
-                        .font(.system(size: 38, weight: .medium))
-                        .frame(width: 100, height: 100)
-                        .background(ChatTheme.raised, in: Circle())
-                }
-            }
-            .background {
-                if call.isThinking {
-                    CallThinkingHalo()
-                        .allowsHitTesting(false)
-                }
-            }
-            .padding(.bottom, 8)
-            .accessibilityHidden(true)
+    private var header: some View {
+        VStack(spacing: 7) {
             Text(call.name)
-                .font(.largeTitle.weight(.semibold))
+                .font(.title.weight(.medium))
+                .tracking(-0.6)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
                 .accessibilityAddTraits(.isHeader)
-            Text(call.displayStatus)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("\(accessibilityPrefix)-status")
             if let connectedAt = call.connectedAt, !call.finished {
                 Text(connectedAt, style: .timer)
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(ChatTheme.ink.opacity(0.84))
                     .accessibilityIdentifier("\(accessibilityPrefix)-duration")
             }
             if let context {
-                Text(context)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(context).font(.footnote).lineLimit(1)
             }
         }
         .multilineTextAlignment(.center)
+        .padding(.horizontal, 68)
+        .padding(.top, 19)
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .topLeading) {
+            if !call.finished {
+                Button(action: minimize) {
+                    Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .padding(.leading, 16)
+                .accessibilityLabel("Minimize call")
+                .accessibilityIdentifier("minimize-voice-call")
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if call.liveCaption != nil, !call.finished {
+                Button { captions.toggle() } label: {
+                    Image(systemName: captions ? "captions.bubble.fill" : "captions.bubble")
+                        .font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .padding(.trailing, 16)
+                .accessibilityLabel(captions ? "Hide captions" : "Show captions")
+                .accessibilityIdentifier("\(accessibilityPrefix)-captions")
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var detail: some View {
+        VStack(spacing: 13) {
+            if call.connectedAt != nil && !call.finished {
+                MoonpoolBars(count: 35, height: 24, energy: max(call.isThinking ? 0.85 : 0.39, energy))
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+            }
+            Text(call.displayStatus)
+                .font(.title3)
+                .contentTransition(.opacity)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("\(accessibilityPrefix)-status")
+            if captions, let caption = call.liveCaption {
+                Text(caption)
+                    .font(.callout)
+                    .lineLimit(3)
+                    .truncationMode(.head)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(ChatTheme.muted)
+            }
+            approvals()
+        }
         .frame(maxWidth: .infinity)
     }
 
     private var controls: some View {
-        VStack(spacing: 32) {
+        HStack(alignment: .top, spacing: 0) {
             if !call.finished {
-                HStack(alignment: .top, spacing: 32) {
-                    callButton(call.muted ? "Unmute" : "Mute",
-                               symbol: call.muted ? "mic.slash.fill" : "mic.slash",
-                               active: call.muted, identifier: "mute") { call.toggleMute() }
-                        .disabled(!call.canMute)
-                    callButton(call.audioRoute.externalInputs.isEmpty ? "Speaker" : "Audio", symbol: call.audioRoute.symbol,
-                               active: call.audioRoute.onSpeaker, identifier: "audio") {
-                        if call.audioRoute.externalInputs.isEmpty {
-                            call.setAudioOutput(speaker: !call.audioRoute.onSpeaker, input: nil)
-                        } else {
-                            showingAudioRoutes = true
-                        }
-                    }
-                    .disabled(!call.audioControlsEnabled)
-                    .accessibilityValue(call.audioRoute.name)
-                }
+                callButton(call.muted ? "Unmute" : "Mute",
+                           symbol: call.muted ? "mic.slash.fill" : "mic",
+                           active: call.muted, identifier: "mute") { call.toggleMute() }
+                    .disabled(!call.canMute)
             }
             callButton(call.finished ? "Done" : "End Call",
                        symbol: call.finished ? "checkmark" : "phone.down.fill",
                        end: !call.finished, identifier: "end") {
-                if call.finished { minimize() }
-                else { call.requestEnd() }
+                if call.finished { minimize() } else { call.requestEnd() }
+            }
+            if !call.finished {
+                callButton(call.audioRoute.externalInputs.isEmpty ? "Speaker" : "Audio", symbol: call.audioRoute.symbol,
+                           active: call.audioRoute.onSpeaker, identifier: "audio") {
+                    if call.audioRoute.externalInputs.isEmpty {
+                        call.setAudioOutput(speaker: !call.audioRoute.onSpeaker, input: nil)
+                    } else {
+                        showingAudioRoutes = true
+                    }
+                }
+                .disabled(!call.audioControlsEnabled)
+                .accessibilityValue(call.audioRoute.name)
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: 328)
+        .padding(.horizontal, 14)
     }
 
     private func callButton(_ title: String, symbol: String, active: Bool = false, end: Bool = false,
@@ -162,53 +199,36 @@ struct AgentCallScreen<Call: VoiceCallControls, Approvals: View>: View {
         Button(action: action) {
             VStack(spacing: 8) {
                 Image(systemName: symbol)
-                    .font(.system(size: end ? 27 : 24, weight: .medium))
-                    .frame(width: end ? 72 : 64, height: end ? 72 : 64)
-                    .foregroundStyle(active ? .black : .white)
-                    .background(end ? Color.red : active ? .white : ChatTheme.raised, in: Circle())
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .multilineTextAlignment(.center)
+                    .font(.system(size: end ? 25 : 21, weight: .medium))
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: end ? 70 : 60, height: end ? 70 : 60)
+                    .foregroundStyle(end ? Color.white : active ? ChatTheme.background : ChatTheme.ink)
+                    .background {
+                        if end {
+                            Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.5, blue: 0.42),
+                                                                 Color(red: 0.94, green: 0.29, blue: 0.36)],
+                                                         startPoint: .top, endPoint: .bottom))
+                        } else if active {
+                            Circle().fill(ChatTheme.sidebarAccent)
+                        } else {
+                            Color.clear.chatGlass(in: Circle())
+                        }
+                    }
+                    .frame(height: 70)
+                Text(title).font(.caption.weight(.medium)).multilineTextAlignment(.center)
             }
-            .frame(minWidth: 76)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
         .accessibilityLabel(title)
         .accessibilityIdentifier("\(accessibilityPrefix)-\(identifier)")
     }
 }
 
-private struct CallThinkingHalo: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        if reduceMotion {
-            Circle()
-                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.65), lineWidth: 2)
-                .frame(width: 114, height: 114)
-        } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-                let rotation = context.date.timeIntervalSinceReferenceDate
-                    .truncatingRemainder(dividingBy: 2.4) / 2.4
-                Circle()
-                    .strokeBorder(
-                        AngularGradient(
-                            colors: [ChatTheme.sidebarAccent.opacity(0.15), ChatTheme.sidebarAccent,
-                                     ChatTheme.sidebarAccent.opacity(0.15)],
-                            center: .center
-                        ),
-                        lineWidth: 2
-                    )
-                    .rotationEffect(.degrees(rotation * 360))
-                    .frame(width: 114, height: 114)
-            }
-        }
-    }
-}
-
 @MainActor
 @Observable
-final class NativeAgentCall: Identifiable, VoiceCallControls {
+final class NativeAgentCall: Identifiable, VoiceCallControls, SystemVoiceCall {
     let id = UUID()
     let name: String
     let model: AgentChatModel
@@ -241,6 +261,10 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
     @ObservationIgnored private var playbackTail: Task<Void, Never>?
     private var delegating = false
 
+    private(set) var liveCaption: String?
+
+    func remoteAudioLevel() async -> Float { await media?.remoteAudioLevel() ?? 0 }
+
     var connected: Bool { connectedAt != nil && !finished }
     var canMute: Bool { connected && !listenOnly }
     var audioControlsEnabled: Bool { systemAudioActive && !held && !finished }
@@ -257,6 +281,8 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
             if case .openClaw = link { return "OpenClaw is working…" }
             return "Hermes is working…"
         }
+        if connected && !listenOnly && muted { return "Microphone off" }
+        if connected && talkActivity == .listening && !listenOnly { return "Listening" }
         return status
     }
 
@@ -553,8 +579,12 @@ final class NativeAgentCall: Identifiable, VoiceCallControls {
                 }
             }
         }
+        if let replyPlayback {
+            liveCaption = replyPlayback.latestCaption
+        }
         guard case .hermes = link else { return }
         transcript.acceptHermesMedia(data, listening: connected && audioControlsEnabled && !muted)
+        liveCaption = transcript.latestCaption
         switch hermesEvents.accept(data, listening: connected && audioControlsEnabled && !muted) {
         case .closed:
             finish()

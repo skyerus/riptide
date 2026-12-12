@@ -22,6 +22,7 @@ targets:
     type: application
     platform: iOS
     sources:
+      - path: Shared/Brand.xcassets
       - path: App
         excludes: [BuildInfo.plist, Riptide.entitlements, RiptidePush.entitlements]
       - path: Rendering/RichContent
@@ -83,6 +84,7 @@ targets:
     type: app-extension
     platform: iOS
     sources:
+      - path: Shared/Brand.xcassets
       - path: Widgets
         excludes: [Info.plist]
     dependencies:

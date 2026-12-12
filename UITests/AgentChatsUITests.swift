@@ -624,7 +624,7 @@ final class AgentChatsUITests: XCTestCase {
         app.showAgentGrid()
         XCTAssertTrue(openClaw.waitForExistence(timeout: 5))
         XCTAssertTrue(hermes.exists)
-        XCTAssertEqual(openClaw.frame.minY, hermes.frame.minY, accuracy: 1)
+        XCTAssertEqual(openClaw.frame.minX, hermes.frame.minX, accuracy: 1)
         capture(app, as: "Workspaces without waiting items")
 
         app.buttons["edit-roster"].tap()
@@ -636,13 +636,13 @@ final class AgentChatsUITests: XCTestCase {
         unpin.tap()
         XCTAssertTrue(app.buttons["pin-hermes"].waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
-        XCTAssertLessThan(openClaw.frame.minX, hermes.frame.minX)
+        XCTAssertLessThan(openClaw.frame.minY, hermes.frame.minY)
         app.terminate()
         app.launch()
         app.showAgentGrid()
 
         XCTAssertTrue(openClaw.waitForExistence(timeout: 5))
-        XCTAssertLessThan(openClaw.frame.minX, hermes.frame.minX)
+        XCTAssertLessThan(openClaw.frame.minY, hermes.frame.minY)
         openMainChat(app)
         let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
         composer.tap()

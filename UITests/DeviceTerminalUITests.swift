@@ -34,8 +34,8 @@ final class DeviceTerminalUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launch()
 
-        // 1. Verify Unified Home with calm agent strip, then long-press Hermes to verify Terminal in context menu
-        let hermesCard = app.buttons["sidebar-agent-hermes"]
+        // 1. Open the agent list, then long-press Hermes to verify Terminal in context menu
+        let hermesCard = app.showAgentGrid().buttons["sidebar-agent-hermes"]
         XCTAssertTrue(hermesCard.waitForExistence(timeout: 10), app.debugDescription)
         Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("01-unified-home-calm.png", app: app)

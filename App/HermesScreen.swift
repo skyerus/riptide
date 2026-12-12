@@ -1282,6 +1282,7 @@ private struct RemoteBrowserTabSwitcherSheet: View {
                     }
                 }
             }
+            .moonpoolList()
             .navigationTitle("VPS Tabs")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

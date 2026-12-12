@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 1000" width="1024" height="1024">
+  <title>Riptide</title>
+  <defs>
+    <path id="crest" d="M102 540C220 258 473 64 690 171C875 262 871 475 709 567C661 594 598 572 554 536C691 472 685 327 570 299C405 259 292 446 102 540Z"/>
+    <path id="wake" d="M99 841C228 580 350 430 495 359C382 509 478 552 611 631C739 707 804 763 916 709C813 880 629 889 462 750C340 649 231 751 99 841Z"/>
+    <clipPath id="cut"><use xlink:href="#crest"/><use xlink:href="#wake"/></clipPath>
+    <radialGradient id="deep" cx=".44" cy=".45" r=".78">
+      <stop stop-color="#103957"/><stop offset=".47" stop-color="#0a223b"/><stop offset=".85" stop-color="#040e20"/><stop offset="1" stop-color="#030816"/>
+    </radialGradient>
+    <radialGradient id="air">
+      <stop stop-color="#3bded4" stop-opacity=".27"/><stop offset="1" stop-color="#10cfcd" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="haze">
+      <stop stop-color="#9a92ff" stop-opacity=".29"/><stop offset="1" stop-color="#7f80ef" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="curl" gradientUnits="userSpaceOnUse" x1="139" y1="555" x2="678" y2="132">
+      <stop stop-color="#1766ab"/><stop offset=".23" stop-color="#28c6d3"/><stop offset=".48" stop-color="#98faef"/>
+      <stop offset=".72" stop-color="#ecfffc"/><stop offset="1" stop-color="#b3c5ff"/>
+    </linearGradient>
+    <radialGradient id="prism" gradientUnits="userSpaceOnUse" cx="799" cy="444" r="371">
+      <stop stop-color="#6760c9"/><stop offset=".41" stop-color="#9b9df6"/><stop offset=".74" stop-color="#a5ccfa" stop-opacity=".84"/>
+      <stop offset="1" stop-color="#b7fafa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="return" gradientUnits="userSpaceOnUse" x1="619" y1="575" x2="779" y2="244">
+      <stop stop-color="#64c0f2"/><stop offset=".21" stop-color="#e3fbff"/><stop offset=".58" stop-color="#c8c7ff" stop-opacity=".59"/>
+      <stop offset="1" stop-color="#9799ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tide" gradientUnits="userSpaceOnUse" x1="250" y1="491" x2="849" y2="813">
+      <stop stop-color="#8de3fa"/><stop offset=".2" stop-color="#f0ffff"/><stop offset=".49" stop-color="#83f7e4"/>
+      <stop offset=".72" stop-color="#21c4cd"/><stop offset="1" stop-color="#437cc9"/>
+    </linearGradient>
+    <linearGradient id="undertow" gradientUnits="userSpaceOnUse" x1="206" y1="799" x2="436" y2="594">
+      <stop stop-color="#606ec9"/><stop offset=".43" stop-color="#50b4ec" stop-opacity=".93"/><stop offset=".8" stop-color="#61e8ee" stop-opacity=".54"/>
+      <stop offset="1" stop-color="#b0fff4" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="glint" gradientUnits="userSpaceOnUse" x1="325" y1="332" x2="545" y2="635">
+      <stop stop-color="#9fc1ff"/><stop offset=".45" stop-color="#f9ffff"/><stop offset="1" stop-color="#98fffb" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="arc" gradientUnits="userSpaceOnUse" x1="470" y1="693" x2="776" y2="839">
+      <stop stop-color="#99ffff" stop-opacity="0"/><stop offset=".52" stop-color="#416bb5" stop-opacity=".42"/><stop offset="1" stop-color="#90aff3" stop-opacity=".89"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2=".44" y2="1">
+      <stop stop-color="white"/><stop offset=".53" stop-color="#bafcff" stop-opacity=".4"/><stop offset="1" stop-color="#d9e6ff" stop-opacity=".85"/>
+    </linearGradient>
+    <linearGradient id="depth" gradientUnits="userSpaceOnUse" x1="362" y1="598" x2="344" y2="726">
+      <stop stop-color="#54efde" stop-opacity="0"/><stop offset=".63" stop-color="#0d79aa" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#454baa" stop-opacity=".52"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#92fff3" stop-opacity=".77"/><stop offset="1" stop-color="#7bfff5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gleam">
+      <stop stop-color="#fff"/><stop offset=".22" stop-color="#fff" stop-opacity=".73"/><stop offset="1" stop-color="#f0ffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g id="background">
+    <rect width="1000" height="1000" fill="url(#deep)"/>
+    <ellipse cx="321" cy="491" rx="490" ry="460" fill="url(#air)"/>
+    <ellipse cx="755" cy="280" rx="417" ry="350" fill="url(#haze)"/>
+    <ellipse cx="630" cy="740" rx="427" ry="236" fill="url(#air)" opacity=".59"/>
+  </g>
+  <g id="mark" transform="translate(24 26) scale(.95)">
+    <use xlink:href="#crest" fill="url(#curl)"/>
+    <use xlink:href="#wake" fill="url(#tide)"/>
+    <g clip-path="url(#cut)">
+      <use xlink:href="#crest" fill="url(#prism)"/>
+      <path d="M102 540C286 385 454 177 655 262C777 314 792 460 700 589L520 565L534 326L322 458L78 581Z" fill="url(#return)" opacity=".31"/>
+      <path d="M541 538C795 530 877 324 677 164L919 148L927 564L711 605L537 568Z" fill="url(#return)"/>
+      <path d="M555 536C744 493 774 296 626 227C782 293 759 494 555 536Z" fill="#fff" opacity=".6"/>
+      <path d="M102 540C210 356 361 191 547 190C332 207 195 404 102 540Z" fill="#ecfffe" opacity=".52"/>
+      <path d="M99 841C375 380 472 948 916 709L912 938H30V872Z" fill="url(#undertow)"/>
+      <path d="M99 841C249 550 418 500 495 359C416 510 455 553 610 644C387 534 282 570 99 841Z" fill="url(#glint)" opacity=".5"/>
+      <path d="M99 841C351 452 520 916 916 709L940 929H65Z" fill="url(#depth)"/>
+      <path d="M99 841C273 567 390 630 522 739C386 637 281 585 99 841Z" fill="#e5faff" opacity=".93"/>
+      <path d="M312 630C546 757 725 896 916 709L965 918H303Z" fill="url(#arc)"/>
+      <path d="M417 695C603 829 762 875 916 709C772 880 610 839 417 695Z" fill="#caffff" opacity=".76"/>
+      <ellipse cx="610" cy="645" rx="193" ry="88" fill="url(#glow)" transform="rotate(32 610 645)"/>
+      <ellipse cx="322" cy="291" rx="167" ry="93" fill="url(#glow)" transform="rotate(-29 322 291)"/>
+      <path d="M495 359C265 709 740 785 916 709C727 800 255 718 495 359Z" fill="#eeffff" opacity=".42"/>
+      <g fill="none" stroke="url(#edge)" stroke-width="8">
+        <use xlink:href="#crest"/><use xlink:href="#wake"/>
+      </g>
+      <ellipse cx="424" cy="183" rx="176" ry="83" fill="url(#gleam)" transform="rotate(-23 424 183)"/>
+      <ellipse cx="441" cy="533" rx="104" ry="101" fill="url(#gleam)"/>
+      <ellipse cx="641" cy="205" rx="106" ry="27" fill="url(#gleam)" opacity=".49" transform="rotate(29 641 205)"/>
+      <ellipse cx="656" cy="570" rx="68" ry="34" fill="url(#gleam)"/>
+      <ellipse cx="556" cy="810" rx="114" ry="25" fill="url(#gleam)" opacity=".56" transform="rotate(20 556 810)"/>
+    </g>
+  </g>
+</svg>

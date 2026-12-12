@@ -202,6 +202,7 @@ private struct CodexApprovalFileChanges: View {
                 }
                 .padding()
             }
+            .moonpoolList()
             .navigationTitle("Proposed file changes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -221,6 +222,7 @@ private struct CodexApprovalToolArguments: View {
                 Text(verbatim: arguments).font(.footnote.monospaced()).textSelection(.enabled).padding()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .moonpoolList()
             .navigationTitle("Tool arguments")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

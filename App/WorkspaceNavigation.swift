@@ -10,6 +10,13 @@ struct WorkspaceNavigation: View {
     @State private var switcherSelection: WorkspaceRoute?
     @State private var newThreadFromSwitcher = false
 
+    // Settings and the switcher share a presenter with Notifications.
+    private func presentRequestedAlerts() {
+        guard workspace.alertsRequested else { return }
+        workspace.alertsRequested = false
+        workspace.showingAlerts = true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let call = workspace.calls.active, workspace.calls.presentation == nil, !call.finished {
@@ -32,11 +39,11 @@ struct WorkspaceNavigation: View {
         )) { presentation in
             switch presentation {
             case .codex(let call):
-                CodexVoiceScreen(call: call, agent: workspace.agent(call.workspaceID)) {
+                CodexVoiceScreen(call: call) {
                     workspace.calls.presentation = nil
                 }
             case .native(let call):
-                AgentCallScreen(call: call, agent: workspace.agent(call.locator.workspace), context: nil,
+                AgentCallScreen(call: call, agentID: call.locator.workspace, context: nil,
                                 accessibilityPrefix: "native-voice", minimize: { workspace.calls.presentation = nil }) {
                     call.approvals()
                 }
@@ -60,8 +67,9 @@ struct WorkspaceNavigation: View {
             } else if let tab = workspace.sidebarRequested {
                 workspace.sidebarRequested = nil
                 workspace.showSidebar(tab)
+            } else {
+                presentRequestedAlerts()
             }
-            else if workspace.alertsRequested { workspace.alertsRequested = false; workspace.showingAlerts = true }
         }) {
             WorkspaceSwitcher(
                 select: { route in
@@ -91,7 +99,7 @@ struct WorkspaceNavigation: View {
             }
             .environment(workspace)
         }
-        .sheet(isPresented: $workspace.showingSettings) {
+        .sheet(isPresented: $workspace.showingSettings, onDismiss: presentRequestedAlerts) {
             NavigationStack {
                 SettingsScreen()
                     .navigationTitle("Settings")
@@ -115,7 +123,7 @@ struct WorkspaceNavigation: View {
             }
             .environment(workspace)
             .environment(alerts)
-            .preferredColorScheme(.dark)
+            .moonpoolColorScheme()
             .tint(ChatTheme.accent)
         }
         .sheet(isPresented: $workspace.showingAlerts) { WorkspaceAlertSettings().environment(alerts) }
@@ -299,100 +307,6 @@ private struct ChatNavigationButtonStyle: ButtonStyle {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.65 : 1)
-    }
-}
-
-struct WorkspaceTabBar: View {
-    let selected: WorkspaceTab
-    @Environment(WorkspaceState.self) private var workspace
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var selection
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            tabs(expand: true)
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) { tabs(expand: false) }
-                    .scrollIndicators(.hidden)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onAppear { proxy.scrollTo(selected, anchor: .center) }
-                    .onChange(of: selected) { proxy.scrollTo(selected, anchor: .center) }
-            }
-        }
-        .padding(4)
-        .chatGlass(in: Capsule())
-        .padding(.horizontal, ChatTheme.gutter)
-        .padding(.top, 8)
-        .padding(.bottom, 3)
-        .sensoryFeedback(.selection, trigger: selected)
-    }
-
-    private func tabs(expand: Bool) -> some View {
-        let waiting = workspace.needsAttentionCount
-        return HStack(spacing: 4) {
-            tab(.threads, title: "Threads", glyph: .threads,
-                identifier: "sidebar-inbox", expand: expand, waiting: waiting)
-            tab(.agents, title: "Agents", glyph: .agents,
-                identifier: "sidebar-agents", expand: expand)
-            tab(.settings, title: "Settings", glyph: .settings,
-                identifier: "sidebar-settings", expand: expand)
-        }
-        .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: selected)
-    }
-
-    private func tab(
-        _ target: WorkspaceTab, title: String, glyph: RiptideGlyph,
-        identifier: String, expand: Bool, waiting: Int? = nil
-    ) -> some View {
-        let isSelected = selected == target
-        return Button {
-            if !isSelected { workspace.showSidebar(target) }
-        } label: {
-            VStack(spacing: 4) {
-                RiptideIcon(glyph: glyph, size: 19, weight: isSelected ? 1.75 : 1.45, filled: isSelected)
-                    .foregroundStyle(isSelected ? ChatTheme.sidebarAccent : ChatTheme.ink.opacity(0.56))
-                    .frame(width: 28, height: 22)
-                    .overlay(alignment: .trailing) {
-                        if let waiting, waiting > 0 {
-                            Text(waiting > 99 ? "99+" : waiting.formatted())
-                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                .padding(.horizontal, 4)
-                                .frame(minWidth: 16, minHeight: 16)
-                                .foregroundStyle(ChatTheme.background)
-                                .background(ChatTheme.sidebarAccent, in: Capsule())
-                                .offset(x: 13, y: -6)
-                        }
-                    }
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.system(size: 11, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? ChatTheme.ink : ChatTheme.muted)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(minWidth: 44, maxWidth: expand ? .infinity : nil, minHeight: 49)
-            .background {
-                if isSelected {
-                    Capsule()
-                        .fill(Color.white.opacity(0.06))
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.28), lineWidth: 0.5)
-                                .allowsHitTesting(false)
-                        }
-                        .matchedGeometryEffect(id: "selected-workspace-tab", in: selection)
-                        .transition(.identity)
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(waiting.map { $0 == 0 ? "All caught up" : "\($0) waiting" } ?? "")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier(identifier)
-        .id(target)
     }
 }
 

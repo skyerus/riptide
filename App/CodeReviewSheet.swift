@@ -68,6 +68,7 @@ private struct CodeReviewSheet: View {
     var body: some View {
         NavigationStack {
             overview
+                .moonpoolList()
                 .navigationTitle("Changed files")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -213,6 +214,7 @@ private struct ReviewFileScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .moonpoolList()
         .navigationTitle(file.path.split(separator: "/").last.map(String.init) ?? file.path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -342,6 +344,7 @@ private struct ReviewSourceScreen: View {
                 ProgressView("Opening source…")
             }
         }
+        .moonpoolList()
         .navigationTitle(filename)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -417,6 +420,7 @@ private struct ReviewCommentEditor: View {
                 }
             }
             .padding()
+            .moonpoolList()
             .navigationTitle("Review comment")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

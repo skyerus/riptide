@@ -13,6 +13,9 @@ struct RiptideApp: App {
     @State private var workspace: WorkspaceState
     #if DEBUG
     @State private var seededBusyInbox = false
+    #if targetEnvironment(simulator)
+    @State private var callFixture: MoonpoolCallFixture?
+    #endif
     #endif
 
     init() {
@@ -46,6 +49,12 @@ struct RiptideApp: App {
         if showAntigravityDemo {
             targets.insert(AgentTarget(id: "antigravity", name: "Hermes", mainSessionID: "demo-antigravity-main", cwd: "/demo"), at: 0)
         }
+        #if targetEnvironment(simulator)
+        if namespace != nil && demos && environment["RIPTIDE_MOONPOOL_CALL"] == "1",
+           let target = targets.first(where: { $0.id == (environment["RIPTIDE_MOONPOOL_AGENT"] ?? "hermes") }) {
+            _callFixture = State(initialValue: MoonpoolCallFixture(agentID: target.id, name: target.name))
+        }
+        #endif
         let base = demos ? targets.map { Self.makeDemo($0, namespace: namespace, historyDelay: historyDelay) } : []
         let busy = demos && namespace != nil && environment["RIPTIDE_BUSY_WORKSPACE"] == "1"
         roster = base + (busy ? (1...12).map { index in
@@ -76,9 +85,20 @@ struct RiptideApp: App {
                     WorkspaceNavigation(workspace: workspace)
                 }
             }
+            #if DEBUG && targetEnvironment(simulator)
+            .fullScreenCover(isPresented: Binding(
+                get: { callFixture != nil }, set: { if !$0 { callFixture = nil } }
+            )) {
+                if let callFixture {
+                    AgentCallScreen(call: callFixture, agentID: callFixture.agentID, context: nil,
+                                    accessibilityPrefix: "native-voice", minimize: { self.callFixture = nil }) {
+                        EmptyView()
+                    }
+                }
+            }
+            #endif
+            .modifier(MoonpoolAppearance())
             .defaultAppStorage(preferences)
-            .preferredColorScheme(.dark)
-            .tint(ChatTheme.accent)
             .task {
                 workspace.warmAllWorkspaces()
                 OnDeviceSpeechTranscriber.prewarm()
@@ -299,22 +319,4 @@ struct RiptideApp: App {
         }
     }
     #endif
-}
-
-enum ChatTheme {
-    static let background = Color(red: 9 / 255, green: 11 / 255, blue: 11 / 255)
-    static let surface = Color(red: 17 / 255, green: 19 / 255, blue: 19 / 255)
-    static let raised = Color(red: 28 / 255, green: 31 / 255, blue: 31 / 255)
-    static let ink = Color(red: 242 / 255, green: 244 / 255, blue: 243 / 255)
-    static let muted = Color(red: 139 / 255, green: 148 / 255, blue: 145 / 255)
-    static let inset = Color.white.opacity(0.035)
-    static let border = Color.white.opacity(0.08)
-    static let accent = ink
-    static let sidebarAccent = Color(red: 55 / 255, green: 239 / 255, blue: 179 / 255)
-    static let sidebarDivider = Color.white.opacity(0.065)
-    static let selected = raised
-    static let warning = Color(red: 239 / 255, green: 174 / 255, blue: 182 / 255)
-    static let attention = Color(red: 236 / 255, green: 196 / 255, blue: 132 / 255)
-    static let gutter: CGFloat = 20
-    static let readingWidth: CGFloat = 680
 }

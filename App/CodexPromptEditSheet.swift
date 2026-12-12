@@ -35,6 +35,7 @@ struct CodexPromptEditSheet: View {
                     Text(issue).foregroundStyle(.secondary)
                 }
             }
+            .moonpoolList()
             .navigationTitle("Revise as follow-up")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

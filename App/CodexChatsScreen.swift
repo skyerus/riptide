@@ -333,7 +333,7 @@ struct CodexSavedChatScreen: View {
         }
         .modifier(ChatModelPicker(settings: composerSettings, composerHeight: composerHeight,
                                   chatID: chatKey?.chat, isExpanded: $showModelPicker))
-        .background(ChatTheme.background)
+        .moonpoolChat(agentID: workspaceID, working: working, visible: workspace.calls.presentation == nil)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

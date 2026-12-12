@@ -212,7 +212,7 @@ struct CodexLiveScreen: View {
                 }
             }
         }
-        .background(ChatTheme.background.ignoresSafeArea())
+        .moonpoolChat(agentID: session?.locator?.workspace ?? "codex", working: active, visible: workspace.calls.presentation == nil)
         .navigationTitle("Live Codex")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

@@ -163,12 +163,12 @@ struct DiffPreview: View {
 
 }
 
-enum DiffLineStyle {
+@MainActor enum DiffLineStyle {
     static func foreground(_ kind: UnifiedDiff.Kind) -> Color {
         switch kind {
-        case .addition: Color(red: 0.73, green: 0.83, blue: 0.69)
+        case .addition: ChatTheme.light.isLight ? Color(red: 0.08, green: 0.37, blue: 0.24) : Color(red: 0.73, green: 0.83, blue: 0.69)
         case .deletion: ChatTheme.warning
-        case .hunk: Color(red: 0.68, green: 0.77, blue: 1)
+        case .hunk: ChatTheme.light.isLight ? Color(red: 0.14, green: 0.32, blue: 0.62) : Color(red: 0.68, green: 0.77, blue: 1)
         case .file: .secondary
         default: .primary
         }
@@ -221,17 +221,25 @@ private final class HighlightSpans: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName: String?, attributes: [String: String]) {
         let scopes = Set((attributes["class"] ?? "").split(separator: " "))
+        func adaptive(day: UIColor, night: UIColor) -> Color {
+            Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? night : day })
+        }
         let color: Color?
         if !scopes.isDisjoint(with: ["hljs-comment", "hljs-quote"]) {
-            color = Color(red: 0.57, green: 0.63, blue: 0.68)
+            color = adaptive(day: UIColor(red: 0.29, green: 0.37, blue: 0.41, alpha: 1),
+                             night: UIColor(red: 0.57, green: 0.63, blue: 0.68, alpha: 1))
         } else if !scopes.isDisjoint(with: ["hljs-keyword", "hljs-selector-tag", "hljs-meta"]) {
-            color = Color(red: 0.85, green: 0.69, blue: 1)
+            color = adaptive(day: UIColor(red: 0.42, green: 0.18, blue: 0.62, alpha: 1),
+                             night: UIColor(red: 0.85, green: 0.69, blue: 1, alpha: 1))
         } else if !scopes.isDisjoint(with: ["hljs-string", "hljs-regexp", "hljs-addition"]) {
-            color = Color(red: 0.67, green: 0.89, blue: 0.67)
+            color = adaptive(day: UIColor(red: 0.11, green: 0.36, blue: 0.16, alpha: 1),
+                             night: UIColor(red: 0.67, green: 0.89, blue: 0.67, alpha: 1))
         } else if !scopes.isDisjoint(with: ["hljs-number", "hljs-literal", "hljs-deletion"]) {
-            color = Color(red: 1, green: 0.75, blue: 0.57)
+            color = adaptive(day: UIColor(red: 0.57, green: 0.23, blue: 0.1, alpha: 1),
+                             night: UIColor(red: 1, green: 0.75, blue: 0.57, alpha: 1))
         } else if !scopes.isDisjoint(with: ["hljs-title", "hljs-type", "hljs-built_in", "hljs-attr"]) {
-            color = Color(red: 0.60, green: 0.83, blue: 1)
+            color = adaptive(day: UIColor(red: 0.05, green: 0.34, blue: 0.56, alpha: 1),
+                             night: UIColor(red: 0.60, green: 0.83, blue: 1, alpha: 1))
         } else {
             color = nil
         }

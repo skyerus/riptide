@@ -6,18 +6,20 @@ import SwiftUI
 
 struct CodexVoiceScreen: View {
     let call: CodexVoiceCallModel
-    let agent: WorkspaceAgent?
     let minimize: () -> Void
 
     var body: some View {
-        AgentCallScreen(call: call, agent: agent, context: call.chat?.title ?? "Temporary call",
+        AgentCallScreen(call: call, agentID: call.workspaceID, context: call.chat?.title ?? "Temporary call",
                         accessibilityPrefix: "codex-voice", minimize: minimize) { EmptyView() }
     }
 }
 
 @MainActor
 @Observable
-final class CodexVoiceCallModel: VoiceCallControls {
+final class CodexVoiceCallModel: VoiceCallControls, SystemVoiceCall {
+    var liveCaption: String? { nil }
+    func remoteAudioLevel() async -> Float { await media?.remoteAudioLevel() ?? 0 }
+
     let id = UUID()
     let workspaceID: String
     let chat: CodexChatSummary?

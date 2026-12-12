@@ -850,7 +850,7 @@ enum ChatLinks {
     private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
     @MainActor static let openURL = OpenURLAction { url in isWebLink(url) ? .systemAction : .discarded }
 
-    static func styled(_ text: AttributedString) -> AttributedString {
+    @MainActor static func styled(_ text: AttributedString) -> AttributedString {
         var result = text
         let plain = String(text.characters)
         for match in detector?.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) ?? [] {
