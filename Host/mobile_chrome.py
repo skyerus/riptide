@@ -632,6 +632,29 @@ class MobileChrome:
         self.webrtc_active = False
         self._webrtc_motion_sent = False
         self._nav_refresh_task = None
+        self._chrome_major = "131"
+
+    def _mobile_user_agent_params(self):
+        major = self._chrome_major or "131"
+        return {
+            "userAgent": (
+                f"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+                f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36"
+            ),
+            "platform": "Linux armv8l",
+            "userAgentMetadata": {
+                "brands": [
+                    {"brand": "Chromium", "version": major},
+                    {"brand": "Google Chrome", "version": major},
+                ],
+                "fullVersion": f"{major}.0.0.0",
+                "platform": "Android",
+                "platformVersion": "14.0.0",
+                "architecture": "",
+                "model": "Pixel 8",
+                "mobile": True,
+            },
+        }
 
     def _encoder(self, target_id=None):
         tid = target_id or self.target
@@ -646,10 +669,20 @@ class MobileChrome:
         self.socket = await websockets.connect(endpoint, open_timeout=1, close_timeout=0.5,
                                                compression=None, max_size=8 * 1024 * 1024)
         self.reader = asyncio.create_task(self._read())
-        info, _ = await asyncio.gather(
+        info, discover, version = await asyncio.gather(
             self.call("SystemInfo.getProcessInfo"),
             self.call("Target.setDiscoverTargets", {"discover": True}),
+            self.call("Browser.getVersion"),
+            return_exceptions=True,
         )
+        if isinstance(info, BaseException):
+            raise info
+        if isinstance(discover, BaseException):
+            raise discover
+        if isinstance(version, dict):
+            match = re.search(r"Chrome/(\d+)", str(version.get("product") or ""))
+            if match:
+                self._chrome_major = match.group(1)
         self._discovering_targets = True
         if not pid or not any(p["type"] == "browser" and p["id"] == pid for p in info["processInfo"]):
             raise ChromeError("Chrome did not match the paired window")
@@ -1168,6 +1201,7 @@ class MobileChrome:
                     "source": FOCUS_OBSERVER, "worldName": "RiptideKeyboard",
                 }),
                 self.page("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}),
+                self.page("Emulation.setUserAgentOverride", self._mobile_user_agent_params()),
                 self.page("Emulation.setDeviceMetricsOverride", {
                     "width": w, "height": h, "mobile": True, "deviceScaleFactor": 2,
                     "screenWidth": w, "screenHeight": h,
