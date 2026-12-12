@@ -1,0 +1,231 @@
+"""Regression tests for the phone's shared Chrome session."""
+
+import asyncio
+import base64
+import contextlib
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from hermes_screen import Display, ScreenError
+from mobile_chrome import ChromeError, MobileChrome, debug_endpoint, viewport_size
+
+
+class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.profile = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.port = self.profile / "DevToolsActivePort"
+        self.emit = Mock()
+        self.chrome = MobileChrome(self.emit)
+        self.chrome.target = "tab"
+        self.chrome.viewport = (390, 700)
+
+    def test_profile_cannot_redirect_chrome_connection(self):
+        self.port.write_text("8123\n/devtools/browser/0a-1b")
+        self.assertEqual(debug_endpoint(self.profile), "ws://127.0.0.1:8123/devtools/browser/0a-1b")
+        for invalid in ("8123\n@other-host:9000", "99999\n/devtools/browser/01", "80\n/devtools/page/0"):
+            self.port.write_text(invalid)
+            with self.assertRaises(ChromeError):
+                debug_endpoint(self.profile)
+
+    async def test_touch_tracks_two_fingers_and_never_targets_a_stale_tab(self):
+        self.chrome.page = AsyncMock()
+        points = [{"id": 0, "x": 0.2, "y": 0.6}, {"id": 1, "x": 0.8, "y": 0.2}]
+        touch = dict(command="touch", phase="touchStart", tab_id="tab", points=points)
+        await self.chrome.handle(dict(touch, tab_id="other"))
+        await self.chrome.handle(dict(touch, phase="touchMove"))
+        await self.chrome.handle(dict(touch, points=[dict(points[0], x=-1)]))
+        self.chrome.page.assert_not_awaited()
+        await self.chrome.handle(touch)
+        method, params = self.chrome.page.await_args.args
+        self.assertEqual(method, "Input.dispatchTouchEvent")
+        self.assertEqual(params["touchPoints"], [{"id": 0, "x": 78, "y": 420}, {"id": 1, "x": 312, "y": 140}])
+        await self.chrome.handle(dict(touch, phase="touchCancel", points=[], elapsed=0.1))
+        self.assertFalse(self.chrome.touching)
+        self.assertAlmostEqual(self.chrome.page.await_args.args[1]["timestamp"] - params["timestamp"], 0.1, places=5)
+
+    async def test_only_the_same_focused_input_receives_typing(self):
+        self.chrome.focus = AsyncMock(return_value={"kind": "password", "token": "second"})
+        self.chrome.page = AsyncMock()
+        command = dict(command="type_text", sensitive=True, text="fixture", focus_token="first")
+        await self.chrome.handle(command)
+        await self.chrome.handle(dict(command, command="press_key", key="BackSpace"))
+        await self.chrome.handle(dict(command, command="Runtime.evaluate"))
+        self.chrome.page.assert_not_awaited()
+        await self.chrome.handle(dict(command, focus_token="second"))
+        self.chrome.page.assert_awaited_once_with("Input.insertText", {"text": "fixture"})
+        self.chrome.focus.return_value = {"kind": "email", "token": "second"}
+        await self.chrome.handle(dict(command, focus_token="second"))
+        self.assertEqual(self.chrome.page.await_count, 1)
+
+    async def test_only_explicit_answers_resolve_the_current_site_dialog(self):
+        self.chrome.dialog = "current"
+        self.chrome.page = AsyncMock()
+        await self.chrome.handle(dict(command="dialog_reply", dialog_id="old", accept=True))
+        await self.chrome.handle(dict(command="dialog_reply", dialog_id="current", accept="false"))
+        await self.chrome.handle(dict(command="type_text", text="fixture"))
+        self.chrome.page.assert_not_awaited()
+        await self.chrome.handle(dict(command="dialog_reply", dialog_id="current", accept=False))
+        self.chrome.page.assert_awaited_once_with("Page.handleJavaScriptDialog", {"accept": False})
+
+    async def test_frame_ack_discards_stale_paints_instead_of_replaying_a_backlog(self):
+        self.chrome.streaming = True
+        for n in range(20):
+            self.chrome.latest = f"paint-{n}"
+            self.chrome.flush_frame()
+        self.assertEqual(self.emit.call_count, 3)
+        await self.chrome.handle(dict(command="frame_ack", frame_id=1))
+        self.emit.assert_called_with("viewport_frame", data="paint-19", frame_id=4, tab_id="tab")
+        await self.chrome.handle(dict(command="frame_ack", frame_id=1))
+        self.assertEqual(self.emit.call_count, 4)
+
+    async def test_stable_id_close_never_closes_the_wrong_or_only_tab(self):
+        self.chrome.tabs = {"tab": {}, "other": {}}
+        self.chrome._targets = AsyncMock()
+        self.chrome.call = AsyncMock()
+        await self.chrome.handle(dict(command="close_tab", tab_id="gone", index=0))
+        self.chrome.call.assert_not_awaited()
+        await self.chrome.handle(dict(command="close_tab", tab_id="other", index=0))
+        self.chrome.call.assert_awaited_once_with("Target.closeTarget", {"targetId": "other"})
+        del self.chrome.tabs["other"]
+        await self.chrome.handle(dict(command="close_tab", tab_id="tab"))
+        self.assertEqual(self.chrome.call.await_count, 1)
+
+    async def test_touch_capability_uses_paired_window_without_replaying_card_or_resizing_desktop(self):
+        display = Display(None, None, self.profile)
+        display.viewer = "phone"
+        display._owns_lease = True
+        display.browser = Mock(state=self.profile / "bot-desktop", env={"DISPLAY": ":20"})
+        display.browser.active_browser.return_value = (42, "Chrome")
+        display.browser.is_dialog.return_value = False
+        display.browser.process_id.return_value = 123
+        display.call = AsyncMock()
+        display.owns = Mock(return_value=True)
+        vp = {"width": 393, "height": 720}
+        with patch("hermes_screen.MobileChrome") as cls, patch("hermes_screen.report") as emit:
+            cls.return_value.open = AsyncMock(return_value={"title": "Same tab"})
+            self.assertTrue(await display.open_mobile(vp))
+            cls.return_value.open.assert_awaited_once_with(self.profile / "bot-desktop/browser-profile", 123, vp)
+            emit.assert_called_once_with("opened", mode="touch_v1", held=True, in_use=True, page={"title": "Same tab"})
+            self.assertIsNone(display._original_size)
+            cls.return_value.flush_frame.assert_called_once()
+            cls.return_value.close = AsyncMock()
+            await display.cleanup_native()
+            self.assertIsNone(display.mobile)
+            cls.return_value.close.assert_awaited_once()
+
+    async def test_unavailable_mobile_attachment_keeps_the_existing_desktop_route(self):
+        display = Display(None, None, self.profile)
+        display.browser = Mock(state=self.profile / "bot-desktop")
+        display.browser.active_browser.return_value = (42, "Chrome")
+        display.browser.is_dialog.return_value = False
+        display.browser.process_id.return_value = 123
+        self.assertFalse(await display.open_mobile({"width": 390, "height": 700}))
+        self.assertIsNone(display.mobile)
+
+    async def test_lease_loss_stops_input_before_it_reaches_chrome(self):
+        display = Display(None, None, self.profile)
+        display.mobile = AsyncMock()
+        display._owns_lease = True
+        display.viewer = "phone"
+        display.call = AsyncMock(return_value={"lease": {"holder": "agent"}})
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"command":"type_text","text":"fixture"}\n')
+        reader.feed_eof()
+        with self.assertRaises(ScreenError):
+            await display.input(reader)
+        display.mobile.handle.assert_not_awaited()
+
+    async def test_late_frames_and_focus_changes_are_silent_during_handback(self):
+        display = Display(None, None, self.profile)
+        display.viewer = "phone"
+        display._owns_lease = True
+        display.mobile = self.chrome
+        self.chrome.streaming = True
+
+        async def release(method, **params):
+            self.chrome.latest = "late frame"
+            self.chrome.flush_frame()
+            self.chrome.emit("page_state", page={})
+            return {"lease": {"holder": "agent"}}
+
+        display.call = release
+        await display.release_lease()
+        self.emit.assert_not_called()
+
+    async def test_viewport_tracks_keyboard_and_orientation(self):
+        self.assertEqual(viewport_size({"width": 844, "height": 217}), (844, 217))
+        self.chrome.page = AsyncMock()
+        self.chrome.focus = AsyncMock(return_value=None)
+        await self.chrome.handle(dict(command="resize", viewport={"width": 390, "height": 346}))
+        method, params = self.chrome.page.await_args.args
+        self.assertEqual(method, "Emulation.setDeviceMetricsOverride")
+        self.assertEqual(params["height"], 346)
+        self.assertTrue(params["mobile"])
+
+    @unittest.skipUnless(os.environ.get("RIPTIDE_TEST_CHROME"), "Set RIPTIDE_TEST_CHROME to a Chrome for Testing executable")
+    async def test_real_chrome_restores_the_same_tab_after_detach(self):
+        fixture = self.profile / "index.html"
+        fixture.write_text('<meta name=viewport content="width=device-width,initial-scale=1">'
+                           '<body style="margin:0;height:2500px"><input style="width:300px;height:60px">'
+                           '<input type=password style="width:300px;height:60px">')
+        proc = await asyncio.create_subprocess_exec(
+            os.environ["RIPTIDE_TEST_CHROME"], "--headless", "--no-first-run", "--no-default-browser-check",
+            f"--user-data-dir={self.profile}", "--remote-debugging-port=0", fixture.as_uri(),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        chrome = self.chrome
+
+        async def evaluate(script):
+            result = await chrome.page("Runtime.evaluate", {"expression": script, "returnByValue": True})
+            return result["result"]["value"]
+
+        async def touch(phase, *points):
+            await chrome.handle(dict(command="touch", tab_id=chrome.target, phase=phase,
+                                     points=[dict(id=i, x=x, y=y) for i, (x, y) in enumerate(points)]))
+            await asyncio.sleep(0.03)
+
+        async def attach(pid):
+            async with asyncio.timeout(12):
+                while not self.port.is_file():
+                    await asyncio.sleep(0.1)
+            return await chrome.open(self.profile, pid, {"width": 390, "height": 700})
+
+        try:
+            with self.assertRaises(ChromeError):
+                await attach(proc.pid + 1)
+            await chrome.close()
+            chrome = MobileChrome(self.emit)
+            await attach(proc.pid)
+            target = chrome.target
+            self.assertEqual(await evaluate("[innerWidth,innerHeight,navigator.maxTouchPoints]"), [390, 700, 5])
+            await touch("touchStart", (0.35, 0.04))
+            await touch("touchEnd")
+            field = await chrome.focus()
+            await chrome.handle(dict(command="type_text", text="Tide🌊", focus_token=field["token"]))
+            await chrome.handle(dict(command="press_key", key="Tab", focus_token=field["token"]))
+            password = await chrome.focus()
+            self.assertEqual(password["kind"], "password")
+            await chrome.handle(dict(command="type_text", text="fixture", sensitive=True, focus_token=password["token"]))
+            self.assertNotIn("fixture", str(await chrome.page_state()))
+            await evaluate("document.activeElement.type = 'text'")
+            revealed = await chrome.focus()
+            self.assertNotEqual(revealed["token"], password["token"])
+            await chrome.handle(dict(command="blur", focus_token=revealed["token"]))
+            await touch("touchStart", (0.4, 0.5), (0.6, 0.5))
+            for d in (0.12, 0.16, 0.21, 0.26, 0.32):
+                await touch("touchMove", (0.5 - d, 0.5), (0.5 + d, 0.5))
+            await touch("touchEnd")
+            self.assertGreater(await evaluate("visualViewport.scale"), 1.1)
+            await chrome.close()
+            chrome = MobileChrome(self.emit)
+            await attach(proc.pid)
+            self.assertEqual(chrome.target, target)
+            self.assertEqual(await evaluate("document.querySelector('input').value"), "Tide🌊")
+            self.assertTrue(base64.b64decode(chrome.latest).startswith(b"\xff\xd8"))
+        finally:
+            await chrome.close()
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            await proc.wait()

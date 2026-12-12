@@ -18,6 +18,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import websockets
 
+from mobile_chrome import ChromeError, MobileChrome
 from hermes_browser_webrtc import (
     StealthChromeController,
     X11MJPEGStream,
@@ -367,6 +368,8 @@ class Display:
         self.home = home
         self.browser = None
         self.native_mode = False
+        self.mobile = None
+        self.last_lease_check = 0
         self.controller = None
         self.webrtc = None
         self.mjpeg = None
@@ -427,6 +430,11 @@ class Display:
     async def release_lease(self):
         if not self.viewer or self._released:
             return None, self._owned_before_release
+        if self.mobile:
+            # Quiesce the page before returning control, even if closing the
+            # DevTools socket takes longer than the handback itself.
+            self.mobile.streaming = False
+            self.mobile.emit = lambda *_args, **_fields: None
         had_lease = self._owns_lease or (self.browser is not None and self.browser.window is not None)
         result = await self.call("display.lease.release", viewer_id=self.viewer)
         self._released = True
@@ -454,7 +462,7 @@ class Display:
             }[method])
         return reply["result"]
 
-    async def open(self, *, native_mode=False, viewport=None, initial_url=None):
+    async def open(self, *, native_mode=False, viewport=None, initial_url=None, touch=False):
         self.native_mode = bool(native_mode)
         status = await self.call("display.status")
         if not status.get("running"):
@@ -479,8 +487,10 @@ class Display:
         in_use = lease_result["lease"]["holder"] == "human"
         browser_visible = False
         if owns_lease and self.browser.env is not None:
-            self._original_size = await asyncio.to_thread(root_geometry, self.browser.env)
             min_width = await self.prepare_browser()
+            if touch and await self.open_mobile(viewport):
+                return
+            self._original_size = await asyncio.to_thread(root_geometry, self.browser.env)
             browser_visible = True
             target_w, target_h = mobile_framebuffer_size(
                 (viewport or {}).get("width", 393),
@@ -521,6 +531,29 @@ class Display:
         if self.controller is not None:
             self._poll_task = asyncio.create_task(self._poll_page_state())
 
+    async def open_mobile(self, viewport):
+        active = await self.frame_browser(self.browser.active_browser)
+        if not active or self.browser.is_dialog(active[1]):
+            return False
+        pid = await self.frame_browser(lambda: self.browser.process_id(active[0]))
+        if not pid:
+            return False
+        mobile = MobileChrome(report)
+        self.mobile = mobile
+        try:
+            async with asyncio.timeout(5):
+                page = await mobile.open(self.browser.state / "browser-profile", pid, viewport or {})
+        except (ChromeError, OSError, ValueError, KeyError, TimeoutError, websockets.exceptions.WebSocketException):
+            await mobile.close()
+            self.mobile = None
+            return False
+        await self.check_mobile_lease()
+        mobile.last_state = page
+        report("opened", mode="touch_v1", held=True, in_use=True, page=page)
+        mobile.streaming = True
+        mobile.flush_frame()
+        return True
+
     async def _poll_page_state(self):
         while True:
             try:
@@ -540,7 +573,7 @@ class Display:
             report("page_state", page=state)
 
     async def _handle_browser_input(self, command):
-        if self.controller is None:
+        if self.controller is None or not self._owns_lease or self._released:
             return
         name = command.get("command")
         x11 = self.controller.x11
@@ -664,6 +697,13 @@ class Display:
             await stream.close()
 
     async def output(self):
+        if self.mobile:
+            try:
+                await self.mobile.observe()
+            except ChromeError:
+                if not self._released:
+                    raise ScreenError("The Chrome tab stopped responding. Reconnect or use the desktop view.") from None
+                return
         if self.stream is None:
             # Native mode streams via WebRTC or X11MJPEGStream; wait until cancelled or input closes.
             await asyncio.Future()
@@ -673,13 +713,40 @@ class Display:
                 raise ScreenError("Hermes returned an unexpected screen frame.")
             report("frame", data=base64.b64encode(frame).decode("ascii"))
 
+    async def check_mobile_lease(self):
+        if not self._owns_lease or not self.owns(await self.call("display.status")):
+            self._owns_lease = False
+            self.mobile.streaming = False
+            raise ScreenError("Someone else took control of the browser.")
+        self.last_lease_check = time.monotonic()
+
+    async def next_command(self, reader):
+        # Keep a single reader for gateway replies, including during idle tabs.
+        while self.mobile:
+            try:
+                async with asyncio.timeout(1):
+                    return await reader.readline()
+            except TimeoutError:
+                await self.check_mobile_lease()
+        return await reader.readline()
+
     async def input(self, reader):
-        while line := await reader.readline():
+        while line := await self.next_command(reader):
             command = json.loads(line)
             if not isinstance(command, dict):
                 raise ScreenError("Riptide sent an invalid screen command.")
             name = command.get("command")
-            if name == "frame" and set(command) == {"command", "data"} and self.stream is not None:
+            if self.mobile and name not in ("close", "release"):
+                if name != "frame_ack" or time.monotonic() - self.last_lease_check >= 1:
+                    await self.check_mobile_lease()
+                try:
+                    await self.mobile.handle(command)
+                except (ChromeError, TimeoutError):
+                    # A navigation can replace the focused document mid-gesture.
+                    # Refresh metadata without replaying any user input.
+                    self.mobile.world = None
+                    self.mobile.changed.set()
+            elif name == "frame" and set(command) == {"command", "data"} and self.stream is not None:
                 await self.stream.send(base64.b64decode(command["data"], validate=True))
             elif name == "webrtc_offer" and isinstance(command.get("sdp"), str):
                 await self._start_webrtc(command["sdp"])
@@ -720,6 +787,9 @@ class Display:
                 raise ScreenError("Riptide sent an unsupported screen command.")
 
     async def cleanup_native(self, *, owned_before_release=None):
+        if self.mobile:
+            mobile, self.mobile = self.mobile, None
+            await mobile.close()
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -815,6 +885,7 @@ async def serve(hermes, home):
             try:
                 open_task = asyncio.create_task(display.open(
                     native_mode=native_mode,
+                    touch=opening.get("touch_version") == 1,
                     viewport=opening.get("viewport") if isinstance(opening.get("viewport"), dict) else None,
                     initial_url=opening.get("url") if isinstance(opening.get("url"), str) else None,
                 ))
