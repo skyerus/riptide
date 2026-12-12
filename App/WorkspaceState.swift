@@ -1587,7 +1587,7 @@ final class WorkspaceState {
             return
         }
         showingSettings = false
-        sidebarTab = .threads
+        sidebarTab = tab
         if tab == .inbox { inboxReset += 1 }
         visibleChat = nil
         if !path.isEmpty { path = [] }

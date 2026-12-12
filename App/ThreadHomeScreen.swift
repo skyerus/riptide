@@ -94,10 +94,7 @@ struct ThreadHomeScreen: View {
         let search = WorkspaceSearch(trimmedQuery)
         let filtered = filteredItems(from: allItems, search: search)
 
-        let attentionItems = filtered.filter { $0.shelf == .attention }
-        let workingItems = filtered.filter { $0.shelf == .working }
-        let pinnedItems = filtered.filter { $0.shelf == .pinned }
-        let activeItems = filtered.filter { $0.shelf == .active }
+        let current = filtered.filter { $0.shelf != .settled }
         let settledItems = filtered.filter { $0.shelf == .settled }
 
         let showsSettledRows = settledExpanded || isSearching
@@ -112,14 +109,6 @@ struct ThreadHomeScreen: View {
         let workingCount = agentScopedItems.count { isWorking($0) }
         let pinnedCount = agentScopedItems.count { $0.isPinned || $0.shelf == .pinned }
 
-        let firstShelf: WorkspaceThreadItem.Shelf? = {
-            if !attentionItems.isEmpty { return .attention }
-            if !workingItems.isEmpty { return .working }
-            if !pinnedItems.isEmpty { return .pinned }
-            if !activeItems.isEmpty { return .active }
-            return nil
-        }()
-
         List {
             if showsFilterControls {
                 searchBarRow
@@ -131,30 +120,8 @@ struct ThreadHomeScreen: View {
             } else if filtered.isEmpty {
                 filteredEmptyState
             } else {
-                shelfSection(
-                    title: "Needs you",
-                    items: attentionItems,
-                    tone: .attention,
-                    isFirst: firstShelf == .attention
-                )
-                shelfSection(
-                    title: "Working",
-                    items: workingItems,
-                    tone: .working,
-                    isFirst: firstShelf == .working
-                )
-                shelfSection(
-                    title: "Pinned",
-                    items: pinnedItems,
-                    tone: .pinned,
-                    isFirst: firstShelf == .pinned
-                )
-                shelfSection(
-                    title: "Active",
-                    items: activeItems,
-                    tone: .neutral,
-                    isFirst: firstShelf == .active
-                )
+                // WorkspaceState already sorts attention, active work, pins and recency.
+                ForEach(current) { item in threadRow(item) }
 
                 if !settledItems.isEmpty {
                     settledSection(
@@ -167,7 +134,7 @@ struct ThreadHomeScreen: View {
             }
         }
         .listStyle(.plain)
-        .listSectionSpacing(12)
+        .listSectionSpacing(4)
         .scrollContentBackground(.hidden)
         .background(ChatTheme.background)
         .scrollDismissesKeyboard(.interactively)
@@ -175,7 +142,7 @@ struct ThreadHomeScreen: View {
             settledVisibleCount = Self.settledInitialCount
             hasActiveFilters = filtersActive || isSearching
         }
-        .onChange(of: showingSearch) { _, visible in
+        .onChange(of: showingSearch, initial: true) { _, visible in
             if visible {
                 searchFocused = true
             } else {
@@ -315,26 +282,6 @@ struct ThreadHomeScreen: View {
         .listRowSeparator(.hidden)
     }
 
-    @ViewBuilder
-    private func shelfSection(
-        title: String,
-        items: [WorkspaceThreadItem],
-        tone: ThreadShelfHeader.Tone,
-        isFirst: Bool
-    ) -> some View {
-        if !items.isEmpty {
-            Section {
-                ForEach(items) { item in
-                    threadRow(item)
-                }
-            } header: {
-                ThreadShelfHeader(title: title, tone: tone, isFirst: isFirst)
-                    .sidebarHeaderStyle()
-            }
-            .listSectionSeparator(.hidden)
-        }
-    }
-
     private func settledSection(
         totalCount: Int,
         expanded: Bool,
@@ -423,9 +370,9 @@ struct ThreadHomeScreen: View {
         .accessibilityIdentifier("thread-row-\(item.id.workspace)-\(item.id.chat)")
         .listRowInsets(EdgeInsets(
             top: 10,
-            leading: ChatTheme.gutter,
+            leading: 27,
             bottom: 10,
-            trailing: ChatTheme.gutter
+            trailing: 27
         ))
         .listRowBackground(ChatTheme.background)
         .listRowSeparator(.hidden)
@@ -510,7 +457,7 @@ struct ThreadHomeScreen: View {
             .accessibilityIdentifier("start-first-thread")
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 72)
+        .padding(.vertical, 24)
         .padding(.horizontal, ChatTheme.gutter)
         .listRowInsets(EdgeInsets())
         .listRowBackground(ChatTheme.background)
@@ -708,45 +655,9 @@ private struct FilterPillLabel: View {
     }
 }
 
-private struct ThreadShelfHeader: View {
-    enum Tone {
-        case attention
-        case working
-        case pinned
-        case neutral
-    }
-
-    let title: String
-    let tone: Tone
-    let isFirst: Bool
-
-    var body: some View {
-        HStack(spacing: 5) {
-            if tone == .pinned {
-                RiptideIcon(glyph: .pin, size: 11, weight: 1.6)
-                    .foregroundStyle(ChatTheme.attention)
-            }
-            Text(title)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(titleColor)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-        }
-        .textCase(nil)
-        .padding(.top, isFirst ? 6 : 16)
-        .padding(.bottom, 4)
-    }
-
-    private var titleColor: Color {
-        switch tone {
-        case .attention, .working, .pinned, .neutral: ChatTheme.muted
-        }
-    }
-}
-
 private struct ThreadHomeRow: View {
-    static let avatarSize: CGFloat = 44
-    static let spacing: CGFloat = 14
+    static let avatarSize: CGFloat = 38
+    static let spacing: CGFloat = 16
 
     let item: WorkspaceThreadItem
     let agent: WorkspaceAgent
@@ -761,20 +672,20 @@ private struct ThreadHomeRow: View {
         return false
     }
 
-    private var primaryTitle: String {
-        item.isMainChat ? item.agentName : item.title
+    private var activityTitle: String? {
+        guard let value = item.activityTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
     }
 
-    private var subtitleLine: String? {
-        if item.isMainChat,
-           let activityTitle = item.activityTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !activityTitle.isEmpty {
-            return activityTitle
+    private var primaryTitle: String {
+        item.isMainChat ? (activityTitle ?? item.agentName) : item.title
+    }
+
+    private var subtitleLine: String {
+        if item.isMainChat && activityTitle == nil {
+            return item.preview.flatMap { $0.isEmpty ? nil : $0 } ?? "Main Chat"
         }
-        if let preview = item.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
-            return preview
-        }
-        return item.isMainChat ? nil : item.agentName
+        return item.agentName
     }
 
     private var statusTag: (text: String, color: Color)? {
@@ -805,47 +716,40 @@ private struct ThreadHomeRow: View {
                     avatarBadge
                 }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(primaryTitle)
-                        .font(.body.weight(item.isSettled ? .regular : .medium))
-                        .foregroundStyle(item.isSettled ? ChatTheme.ink.opacity(0.68) : ChatTheme.ink)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 5) {
-                        if let statusTag {
-                            Text(statusTag.text)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(statusTag.color)
-                                .lineLimit(1)
-                        }
-                        if let lastActivityAt = item.lastActivityAt {
-                            if statusTag != nil {
-                                Text("·")
-                                    .font(.caption)
-                                    .foregroundStyle(ChatTheme.muted.opacity(0.6))
-                                    .accessibilityHidden(true)
-                            }
-                            RelativeActivityLabel(date: lastActivityAt)
-                        }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    if item.isPinned { Image(systemName: "pin.fill").font(.caption).accessibilityLabel("Pinned") }
+                    Text(primaryTitle).font(.body.weight(.medium)).lineLimit(1)
                 }
-
-                if let subtitleLine {
-                    Text(subtitleLine)
-                        .font(.subheadline)
-                        .foregroundStyle(item.isSettled ? ChatTheme.muted.opacity(0.65) : ChatTheme.muted)
-                        .lineSpacing(1.5)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
+                .foregroundStyle(ChatTheme.ink)
+                Text(subtitleLine)
+                    .font(.subheadline)
+                    .foregroundStyle(ChatTheme.muted)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if case .working(let start) = item.status {
+                HStack(spacing: 6) {
+                    MoonpoolBars()
+                    if let start {
+                        TimelineView(.periodic(from: .now, by: 1)) { time in
+                            let seconds = Int(max(0, time.date.timeIntervalSince(start)))
+                            Text(Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow)))
+                        }
+                    } else { Text("Working") }
+                }
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(ChatTheme.muted)
+                .accessibilityElement(children: .combine)
+            } else if let statusTag {
+                Text(statusTag.text).font(.footnote.weight(.medium)).foregroundStyle(statusTag.color)
+            } else if item.attentionReason == .followUp {
+                Text("Saved").font(.footnote).foregroundStyle(ChatTheme.sidebarAccent)
+            } else if let lastActivityAt = item.lastActivityAt {
+                RelativeActivityLabel(date: lastActivityAt)
+            }
         }
-        .frame(minHeight: 54)
+        .frame(minHeight: 57)
         .contentShape(Rectangle())
     }
 

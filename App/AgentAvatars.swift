@@ -196,55 +196,12 @@ struct AgentAvatar: View {
     let size: CGFloat
     @Environment(WorkspaceState.self) private var workspace
 
-    // Workspace IDs survive launch and reorder. Swift's hashValue is process-specific.
-    // Restrained dark mineral-obsidian tonal pairs so avatars stay architectural and calm.
-    private static let mineralPalettes: [(top: Color, bottom: Color, ink: Color)] = [
-        (Color(red: 23 / 255, green: 37 / 255, blue: 34 / 255), Color(red: 14 / 255, green: 21 / 255, blue: 20 / 255), Color(red: 130 / 255, green: 232 / 255, blue: 196 / 255)),
-        (Color(red: 26 / 255, green: 31 / 255, blue: 40 / 255), Color(red: 15 / 255, green: 18 / 255, blue: 24 / 255), Color(red: 184 / 255, green: 206 / 255, blue: 232 / 255)),
-        (Color(red: 33 / 255, green: 29 / 255, blue: 39 / 255), Color(red: 19 / 255, green: 17 / 255, blue: 23 / 255), Color(red: 206 / 255, green: 195 / 255, blue: 226 / 255)),
-        (Color(red: 34 / 255, green: 33 / 255, blue: 27 / 255), Color(red: 20 / 255, green: 19 / 255, blue: 16 / 255), Color(red: 222 / 255, green: 210 / 255, blue: 176 / 255)),
-        (Color(red: 24 / 255, green: 34 / 255, blue: 38 / 255), Color(red: 14 / 255, green: 20 / 255, blue: 23 / 255), Color(red: 168 / 255, green: 214 / 255, blue: 224 / 255)),
-        (Color(red: 36 / 255, green: 28 / 255, blue: 31 / 255), Color(red: 21 / 255, green: 16 / 255, blue: 18 / 255), Color(red: 226 / 255, green: 188 / 255, blue: 196 / 255)),
-    ]
-
-    static func mineralPalette(for id: String) -> (top: Color, bottom: Color, ink: Color) {
-        let seed = Array(SHA256.hash(data: Data(id.utf8)).prefix(2))
-        let index = Int(seed[0]) % mineralPalettes.count
-        return mineralPalettes[index]
-    }
-
-    private var palette: (top: Color, bottom: Color, ink: Color) {
-        Self.mineralPalette(for: agent.id)
-    }
-
-    private var gradient: LinearGradient {
-        LinearGradient(
-            colors: [palette.top, palette.bottom],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-    }
-
-    private var initials: String {
-        let words = agent.name.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
-        return words.prefix(2).map { word in
-            String(word.prefix(word.allSatisfy(\.isNumber) ? 2 : 1))
-        }.joined().uppercased()
-    }
-
     var body: some View {
         ZStack {
             if let photo = workspace.avatars.image(for: agent.id) {
                 Image(uiImage: photo).resizable().scaledToFill()
             } else {
-                gradient
-                Text(initials)
-                    .font(.system(size: size * 0.34, weight: .medium))
-                    .tracking(0.3)
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.65)
-                    .padding(.horizontal, size * 0.14)
+                MoonpoolPearl(id: agent.id)
             }
         }
         .frame(width: size, height: size)
@@ -255,9 +212,6 @@ struct AgentAvatar: View {
     }
 }
 
-/// Presence orb used in the Unified Home agent strip.
-/// Stays calm and matte when nothing is required of the user; radiates a soft diffused
-/// backlight glow only when the agent has a response waiting (emerald) or requires approval/input (amber).
 struct AgentEtherealOrb: View {
     let agent: WorkspaceAgent
     let diameter: CGFloat
@@ -265,141 +219,21 @@ struct AgentEtherealOrb: View {
     let needsAttention: Bool
     var hasReplyWaiting: Bool = false
     let isOffline: Bool
-    let isFocused: Bool
-    let phase: Double
-    var animated: Bool = true
 
     @Environment(WorkspaceState.self) private var workspace
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var photo: UIImage? {
-        workspace.avatars.image(for: agent.id)
-    }
-
-    private var palette: (top: Color, bottom: Color, ink: Color) {
-        AgentAvatar.mineralPalette(for: agent.id)
-    }
-
-    private var initials: String {
-        let words = agent.name.split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
-        return words.prefix(2).map { word in
-            String(word.prefix(word.allSatisfy(\.isNumber) ? 2 : 1))
-        }.joined().uppercased()
-    }
-
-    private var glowColor: Color? {
-        if needsAttention { return ChatTheme.attention }
-        if hasReplyWaiting { return ChatTheme.sidebarAccent }
-        return nil
-    }
 
     var body: some View {
-        Group {
-            if animated && !reduceMotion && glowColor != nil {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
-                    orbContent(t: timeline.date.timeIntervalSinceReferenceDate, animate: true)
+        let glow = needsAttention ? ChatTheme.attention : workspace.avatars.auraColor(for: agent.id) ?? ChatTheme.sidebarAccent
+        AgentAvatar(agent: agent, size: diameter)
+            .opacity(isOffline ? 0.55 : 1)
+            .background {
+                if needsAttention || hasReplyWaiting || isWorking {
+                    Circle().fill(glow.opacity(0.44)).blur(radius: diameter * 0.24)
+                        .phaseAnimator(MoonpoolClock.shared.motion ? [false, true] : [false]) { view, pulse in
+                            view.scaleEffect(pulse ? 1.2 : 1)
+                        } animation: { _ in .easeInOut(duration: 1.6) }
                 }
-            } else {
-                orbContent(t: 0, animate: false)
             }
-        }
-        .task(id: agent.id) { workspace.avatars.load(agent.id) }
-        .accessibilityHidden(true)
-    }
-
-    private func orbContent(t: Double, animate: Bool) -> some View {
-        let breathe = animate ? (1.0 + 0.05 * sin(t * 1.45 + phase)) : 1.0
-        let auraRadius = diameter * 0.86
-
-        return ZStack {
-            // Soft optical backlight glow — shown ONLY when a response or approval is waiting
-            if let glowColor {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            stops: [
-                                .init(color: glowColor.opacity(0.36), location: 0.22),
-                                .init(color: glowColor.opacity(0.13), location: 0.60),
-                                .init(color: glowColor.opacity(0.0), location: 1.0),
-                            ],
-                            center: .center,
-                            startRadius: diameter * 0.18,
-                            endRadius: auraRadius
-                        )
-                    )
-                    .frame(width: auraRadius * 2, height: auraRadius * 2)
-                    .scaleEffect(breathe)
-                    .allowsHitTesting(false)
-            }
-
-            // Core: assigned portrait OR calm mineral obsidian monogram circle with subtle optical sheen
-            if let photo {
-                Image(uiImage: photo)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: diameter, height: diameter)
-                    .overlay {
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    stops: [
-                                        .init(color: Color.white.opacity(0.16), location: 0.0),
-                                        .init(color: Color.clear, location: 0.45),
-                                        .init(color: Color.black.opacity(0.24), location: 1.0),
-                                    ],
-                                    center: UnitPoint(x: 0.30, y: 0.24),
-                                    startRadius: 1,
-                                    endRadius: diameter * 0.68
-                                )
-                            )
-                    }
-                    .clipShape(Circle())
-                    .opacity(isOffline ? 0.5 : 1.0)
-                    .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
-            } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [palette.top, palette.bottom],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    if let glowColor {
-                        RadialGradient(
-                            stops: [
-                                .init(color: glowColor.opacity(0.20), location: 0.0),
-                                .init(color: Color.clear, location: 0.85),
-                            ],
-                            center: UnitPoint(x: 0.32, y: 0.28),
-                            startRadius: 0,
-                            endRadius: diameter * 0.65
-                        )
-                    }
-                    Text(initials)
-                        .font(.system(size: diameter * 0.33, weight: .medium))
-                        .tracking(0.3)
-                        .foregroundStyle(
-                            glowColor != nil
-                                ? ChatTheme.ink
-                                : palette.ink.opacity(isOffline ? 0.45 : 0.92)
-                        )
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.65)
-                        .padding(.horizontal, diameter * 0.14)
-                }
-                .frame(width: diameter, height: diameter)
-                .clipShape(Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder(
-                            (glowColor ?? Color.white).opacity(glowColor != nil ? 0.26 : 0.09),
-                            lineWidth: 0.5
-                        )
-                        .allowsHitTesting(false)
-                }
-                .opacity(isOffline ? 0.5 : 1.0)
-            }
-        }
-        .frame(width: diameter + 6, height: diameter + 6)
     }
 }
 
@@ -422,10 +256,7 @@ struct AgentAvatarEditor: View {
                             diameter: 86,
                             isWorking: false,
                             needsAttention: false,
-                            isOffline: false,
-                            isFocused: false,
-                            phase: 0,
-                            animated: false
+                            isOffline: false
                         )
                         Text(agent.name)
                             .font(.headline)

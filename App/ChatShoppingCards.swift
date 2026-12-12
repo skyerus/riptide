@@ -291,7 +291,6 @@ private struct ShoppingShelfSheet: View {
                 ShoppingPhotoLightbox(item: item)
             }
         }
-        .preferredColorScheme(.dark)
     }
 }
 
@@ -695,12 +694,14 @@ private struct ShoppingSafariSheet: UIViewControllerRepresentable {
         config.entersReaderIfAvailable = false
         config.barCollapsingEnabled = true
         let controller = SFSafariViewController(url: url, configuration: config)
-        controller.overrideUserInterfaceStyle = .dark
         controller.preferredBarTintColor = UIColor(ChatTheme.background)
         controller.preferredControlTintColor = UIColor(ChatTheme.sidebarAccent)
         controller.dismissButtonStyle = .done
         return controller
     }
 
-    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {
+        uiViewController.preferredBarTintColor = UIColor(ChatTheme.background)
+        uiViewController.preferredControlTintColor = UIColor(ChatTheme.sidebarAccent)
+    }
 }

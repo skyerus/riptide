@@ -1,5 +1,6 @@
 import mermaid from "mermaid";
 
+const darkMode = window.matchMedia("(prefers-color-scheme: dark)").matches;
 mermaid.initialize({
   startOnLoad: false,
   securityLevel: "strict",
@@ -8,14 +9,14 @@ mermaid.initialize({
   maxEdges: 100,
   htmlLabels: false,
   theme: "base",
-  darkMode: true,
+  darkMode,
   themeVariables: {
-    darkMode: true,
-    background: "#1d1c1e",
-    primaryColor: "#262527",
-    primaryTextColor: "#f2f0f1",
-    primaryBorderColor: "#aea9b1",
-    lineColor: "#aea9b1",
+    darkMode,
+    background: darkMode ? "#0d1822" : "#f5fbfc",
+    primaryColor: darkMode ? "#162733" : "#e3f1f6",
+    primaryTextColor: darkMode ? "#eef7fa" : "#0d293a",
+    primaryBorderColor: darkMode ? "#98b7be" : "#55727e",
+    lineColor: darkMode ? "#98b7be" : "#55727e",
     fontFamily: "-apple-system, sans-serif"
   }
 });

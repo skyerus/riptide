@@ -258,7 +258,7 @@ struct ChatScreen: View {
                 chat
             }
         }
-        .background(ChatTheme.background.ignoresSafeArea())
+        .moonpoolChat(agentID: chatKey.workspace, working: chatState.working, visible: workspace.calls.presentation == nil)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
@@ -267,6 +267,7 @@ struct ChatScreen: View {
                 ThreadHeaderBar(
                     title: title,
                     agentName: agentName,
+                    agent: workspace.agent(chatKey.workspace),
                     connectionStatus: workspace.connectionStatus(for: chatKey.workspace),
                     modelBadge: chatState.modelName,
                     statusLabel: delayedHeaderStatus
@@ -992,23 +993,20 @@ struct ChatScreen: View {
             LazyVStack(alignment: .leading, spacing: 24) {
                 if chat.loaded && chat.transcript.entries.isEmpty && calls.isEmpty {
                     VStack(spacing: 16) {
-                        AgentEtherealOrb(
-                            agent: agent,
-                            diameter: 58,
-                            isWorking: false,
-                            needsAttention: false,
-                            isOffline: false,
-                            isFocused: false,
-                            phase: 0,
-                            animated: false
-                        )
+                        MoonpoolScene(layout: .preview, agentID: agent.id, working: chat.working,
+                                      visible: workspace.calls.presentation == nil)
+                            .frame(height: 228)
+                            .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                         .init(color: .black, location: 0.28)],
+                                                 startPoint: .top, endPoint: .bottom))
+                            .padding(.horizontal, -ChatTheme.gutter)
                         Text("What should \(agentName) work on?")
                             .font(.subheadline)
                             .foregroundStyle(ChatTheme.muted)
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.top, 140)
+                    .padding(.top, 6)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("empty-chat")
                 }
@@ -1048,6 +1046,13 @@ struct ChatScreen: View {
                             }()
                             let hasExplicitBrowserCard = text.contains("```action-card") && text.contains("\"browser\"")
                             VStack(alignment: .leading, spacing: 8) {
+                                if blockIndex > 0 && !entry.isAssistantProgress {
+                                    HStack(spacing: 8) {
+                                        AgentAvatar(agent: agent, size: 24)
+                                        Text(agentName).font(.subheadline.weight(.medium))
+                                    }
+                                    .foregroundStyle(ChatTheme.muted)
+                                }
                                 TranscriptAssistantMessage(
                                     text: text, photos: entry.photos,
                                     streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&

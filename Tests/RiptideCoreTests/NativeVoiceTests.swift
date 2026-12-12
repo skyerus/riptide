@@ -38,6 +38,7 @@ struct NativeVoiceTests {
         ] {
             _ = playback.accept(Data(frame.utf8))
         }
+        #expect(playback.latestCaption == "We chose Friday.")
         #expect(playback.lines == [.init(role: .user, text: "What did we decide?"),
                                    .init(role: .assistant, text: "We chose Friday.")])
     }
@@ -109,6 +110,7 @@ struct NativeVoiceTests {
         transcript.acceptHermesMedia(frame(#"{"type":"turn.done","turn":{"role":"user","id":"a","transcript":"Check the draft."}}"#), listening: true)
         transcript.acceptHermesMedia(frame(#"{"type":"session.input_transcript.delta","delta":"While muted","item_id":"c"}"#), listening: false)
 
+        #expect(transcript.latestCaption == "One moment.")
         #expect(transcript.lines == [.init(role: .user, text: "Check the draft."),
                                      .init(role: .assistant, text: "One moment.")])
     }

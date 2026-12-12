@@ -46,11 +46,17 @@ struct ComposerEditor: UIViewRepresentable {
         view.pasteAttachments = pasteAttachments
         view.accessibilityLabel = prompt
         view.onActivateCitation = onTapCitation
+        view.tintColor = UIColor(ChatTheme.sidebarAccent)
+        if view.textColor != UIColor(ChatTheme.ink), view.markedTextRange == nil {
+            view.textColor = UIColor(ChatTheme.ink)
+        }
 
         let currentSerialized = CitationAttributedTextBuilder.serializeDraft(from: view.attributedText)
         let font = UIFont.preferredFont(forTextStyle: .body)
         let widthBucket = Int(max(160, view.bounds.width) / 24)
-        let needsChipRefresh = AssistantCitation.containsCitation(text) && (view.lastChipWidthBucket != widthBucket || view.lastFontSize != font.pointSize)
+        let needsChipRefresh = AssistantCitation.containsCitation(text) &&
+            (view.lastChipWidthBucket != widthBucket || view.lastFontSize != font.pointSize ||
+             view.lastLightAppearance != ChatTheme.light.isLight)
 
         if (currentSerialized != text || needsChipRefresh), view.markedTextRange == nil {
             let previousVisualOffset = view.selectedRange.location
@@ -66,6 +72,7 @@ struct ComposerEditor: UIViewRepresentable {
             view.attributedText = rendered
             view.lastChipWidthBucket = widthBucket
             view.lastFontSize = font.pointSize
+            view.lastLightAppearance = ChatTheme.light.isLight
             view.restoreBaseTypingAttributes(font: font)
 
             if text.count > previousSerialized.count, text.hasPrefix(previousSerialized) {
@@ -202,6 +209,7 @@ struct ComposerEditor: UIViewRepresentable {
         var onActivateCitation: ((ComposerSelectedCitation) -> Void)?
         var lastChipWidthBucket: Int = 0
         var lastFontSize: CGFloat = 0
+        var lastLightAppearance: Bool?
 
         func restoreBaseTypingAttributes(font: UIFont) {
             typingAttributes = [

@@ -306,41 +306,34 @@ struct ComposerSurface<Field: View, Attachment: View, Options: View, Actions: Vi
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
-        let expanded = showsOptions && !compact
-        let layout = expanded ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
-            : AnyLayout(HStackLayout(alignment: compact ? .center : .bottom, spacing: 8))
-        let attachmentInset: CGFloat = 4 + 44
-        layout {
-            field
-                .font(.body)
-                .foregroundStyle(ChatTheme.ink)
-                .tint(ChatTheme.ink)
-                .padding(.leading, compact ? attachmentInset + 4 : 16)
-                .padding(.trailing, expanded ? 16 : 0)
-                .padding(.vertical, compact ? 0 : expanded ? 9 : 10)
-                .frame(minHeight: 44, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 0) {
-                if showsOptions {
-                    options
-                    if expanded { Spacer(minLength: 4) }
-                }
-                actions
+        let shape = RoundedRectangle(cornerRadius: 29, style: .continuous)
+        VStack(spacing: 1) {
+            HStack(alignment: .bottom, spacing: 2) {
+                if showsOptions { attachment }
+                field
+                    .font(.body)
+                    .foregroundStyle(ChatTheme.ink)
+                    .tint(ChatTheme.accent)
+                    .padding(.leading, showsOptions ? 2 : 10)
+                    .padding(.vertical, 9)
+                    .frame(minHeight: 44, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if compact && showsOptions { options }
+                HStack(spacing: 0) { actions }
             }
-            .padding(.leading, expanded ? attachmentInset : 0)
-            .padding(.trailing, 5)
+            .padding(.horizontal, 6)
+            .padding(.vertical, compact ? 3 : 7)
+            .chatGlass(in: shape, focused: focused)
+            if !compact {
+                HStack(spacing: 1) { options }
+                    .padding(.horizontal, 4)
+                    .frame(maxWidth: .infinity)
+            }
         }
-        .overlay(alignment: .bottomLeading) {
-            // Keep picker state when the editor expands or a turn finishes.
-            if showsOptions { attachment.padding(.leading, 4) }
-        }
-        .padding(.vertical, 3)
-        .chatGlass(in: shape, focused: focused)
         .frame(maxWidth: ChatTheme.readingWidth)
         .padding(.horizontal, ChatTheme.gutter)
         .padding(.top, 4)
-        .padding(.bottom, 10)
+        .padding(.bottom, compact ? 8 : 0)
     }
 }
 
@@ -371,7 +364,7 @@ struct ComposerAction: View {
                 .accessibilityIdentifier(identifier)
         }
 
-        func menu(disabled: Bool) -> some View {
+        @MainActor func menu(disabled: Bool) -> some View {
             Menu {
                 button
             } label: {
@@ -438,7 +431,7 @@ struct ComposerAction: View {
                 .font(.system(size: symbol == "stop.fill" ? 11 : 16, weight: .semibold))
                 .foregroundStyle(disabled ? ChatTheme.muted : ChatTheme.background)
                 .frame(width: 34, height: 34)
-                .background(disabled ? ChatTheme.raised : ChatTheme.ink, in: Circle())
+                .background(disabled ? ChatTheme.inset : ChatTheme.sidebarAccent, in: Circle())
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }

@@ -25,6 +25,19 @@ struct SettingsScreen: View {
     var body: some View {
         List {
             environmentsSection
+            Section {
+                NavigationLink {
+                    AppearanceSettings()
+                } label: {
+                    HStack(spacing: 13) {
+                        Image(systemName: "sun.horizon").frame(width: 22)
+                        Text("Appearance")
+                    }
+                    .foregroundStyle(ChatTheme.ink)
+                }
+                .accessibilityIdentifier("settings-appearance")
+            }
+            .listRowBackground(ChatTheme.surface)
             notificationsSection
             messagingSection
             clientStorageSection

@@ -34,7 +34,8 @@ struct TranscriptUserMessage: View {
         VStack(alignment: .trailing, spacing: 5) {
             TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
             if !text.isEmpty {
-                let bubbleShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+                let bubbleShape = UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22,
+                                                          bottomTrailingRadius: 5, topTrailingRadius: 22, style: .continuous)
                 if let action = ActionCardSubmission.parse(text) {
                     TranscriptActionCardResponseBubble(submission: action, outgoing: true)
                 } else if AssistantCitation.containsCitation(text) {
@@ -43,7 +44,7 @@ struct TranscriptUserMessage: View {
                         CitationMessageBodyView(parsed: parsed, onOpenCitationSource: onOpenCitationSource)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 11)
-                            .background(ChatTheme.raised, in: bubbleShape)
+                            .background(ChatTheme.bubble, in: bubbleShape)
                     } else {
                         Text(ChatLinks.styled(AttributedString(text)))
                             .textSelection(.enabled)
@@ -51,7 +52,7 @@ struct TranscriptUserMessage: View {
                             .foregroundStyle(ChatTheme.ink)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 11)
-                            .background(ChatTheme.raised, in: bubbleShape)
+                            .background(ChatTheme.bubble, in: bubbleShape)
                     }
                 } else {
                     Text(ChatLinks.styled(AttributedString(text)))
@@ -60,7 +61,7 @@ struct TranscriptUserMessage: View {
                         .foregroundStyle(ChatTheme.ink)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
-                        .background(ChatTheme.raised, in: bubbleShape)
+                        .background(ChatTheme.bubble, in: bubbleShape)
                 }
             }
             if let receipt {
@@ -190,7 +191,7 @@ private struct TranscriptActionCardResponseBubble: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(outgoing ? ChatTheme.raised : ChatTheme.surface, in: shape)
+        .background(outgoing ? ChatTheme.bubble : ChatTheme.surface, in: shape)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("action-card-user-response")
     }

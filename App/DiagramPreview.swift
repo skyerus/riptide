@@ -36,6 +36,7 @@ struct DiagramPreview: View {
                 DiagramCanvas(source: source) { height in
                     status = height > 0 ? .ready(height) : .unavailable
                 }
+                .id(ChatTheme.light.isLight)
                 .frame(height: showSource ? 0 : status.height)
                 .opacity(showSource || status == .loading ? 0 : 1)
                 .accessibilityHidden(showSource || status == .loading)
@@ -70,6 +71,7 @@ private struct DiagramCanvas: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.overrideUserInterfaceStyle = ChatTheme.light.isLight ? .light : .dark
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear

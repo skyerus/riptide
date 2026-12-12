@@ -24,16 +24,15 @@ final class T3CodeUXReworkUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_BUSY_INBOX"] = "1"
         app.launch()
 
-        // 1. Verify Unified Home (balanced minimal header, clean agent strip, zero permanent filter wall)
-        XCTAssertFalse(app.buttons["sidebar-inbox"].exists)
-        XCTAssertFalse(app.buttons["sidebar-agents"].exists)
+        // 1. The inbox is the default. Agents and filters open on demand.
+        XCTAssertTrue(app.buttons["sidebar-inbox"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["sidebar-agents"].exists)
         XCTAssertFalse(app.buttons["sidebar-group-chats"].exists)
         XCTAssertTrue(app.buttons["sidebar-settings"].waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.buttons["new-thread-button"].waitForExistence(timeout: 5))
         let searchToggle = app.buttons["threads-search-toggle"]
         XCTAssertTrue(searchToggle.waitForExistence(timeout: 5))
-        let agentStrip = app.scrollViews["agent-grid"]
-        XCTAssertTrue(agentStrip.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.scrollViews["agent-grid"].exists)
         // Filters stay tucked away until requested
         XCTAssertFalse(app.buttons["thread-filter-status-all"].exists)
         // Let busy approvals finish seeding
@@ -53,10 +52,11 @@ final class T3CodeUXReworkUITests: XCTestCase {
         searchToggle.tap()
         XCTAssertTrue(app.buttons["thread-filter-status-all"].waitForNonExistence(timeout: 5))
 
-        // 2. Open Hermes Main Chat straight from the top agent strip -> verify header, composer, context ring, approval
-        let hermesAgent = agentStrip.buttons["sidebar-agent-hermes"]
+        // 2. Open Hermes Main Chat straight from Agents -> verify header, composer, context ring, approval
+        let agentList = app.showAgentGrid()
+        let hermesAgent = agentList.buttons["sidebar-agent-hermes"]
         for _ in 0..<8 where !hermesAgent.isHittable {
-            agentStrip.swipeLeft()
+            agentList.swipeUp()
         }
         XCTAssertTrue(hermesAgent.waitForExistence(timeout: 5), app.debugDescription)
         hermesAgent.tap()
@@ -112,7 +112,7 @@ final class T3CodeUXReworkUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_FIXTURE_REPLY_WAITING"] = "1"
         app.launch()
 
-        let hermes = app.buttons["sidebar-agent-hermes"]
+        let hermes = app.showAgentGrid().buttons["sidebar-agent-hermes"]
         XCTAssertTrue(hermes.waitForExistence(timeout: 10), app.debugDescription)
         hermes.tap()
 

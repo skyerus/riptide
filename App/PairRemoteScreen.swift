@@ -50,6 +50,7 @@ struct PairRemoteScreen: View {
             .disabled(pairing != nil)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
+            .moonpoolList()
             .navigationTitle("Pair remote")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

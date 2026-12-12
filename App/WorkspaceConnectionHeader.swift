@@ -131,9 +131,9 @@ struct WorkspaceConnectionHeader: View {
     private var brandHeader: some View {
         VStack(alignment: centered ? .center : .leading, spacing: 1) {
             HStack(spacing: 9) {
-                RiptideBrandMark(size: 16, color: ChatTheme.sidebarAccent)
+                RiptideBrandMark(size: 21, color: ChatTheme.ink)
                 Text(title)
-                    .font(.title3.weight(.medium))
+                    .font(.title2.weight(.medium))
                     .tracking(-0.3)
                     .foregroundStyle(ChatTheme.ink)
                     .lineLimit(1)

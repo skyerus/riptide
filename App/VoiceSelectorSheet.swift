@@ -244,12 +244,7 @@ struct AgentVoiceSettings: View {
         activeOptions.first { $0.id == focusedVoiceID } ?? activeOptions.first
     }
 
-    private var accentColor: Color {
-        switch selectedHarness {
-        case .antigravity: Color(red: 0.22, green: 0.56, blue: 0.98)
-        case .codex: Color(red: 0.16, green: 0.63, blue: 0.94)
-        }
-    }
+    private var accentColor: Color { ChatTheme.sidebarAccent }
 
     var body: some View {
         NavigationStack {
@@ -465,7 +460,7 @@ struct AgentVoiceSettings: View {
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
-                        .foregroundStyle(isSavedSelection ? ChatTheme.ink : .white)
+                        .foregroundStyle(isSavedSelection ? ChatTheme.ink : ChatTheme.background)
                         .background(
                             isSavedSelection ? ChatTheme.raised : accentColor,
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous)

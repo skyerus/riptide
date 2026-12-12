@@ -127,6 +127,7 @@ private struct CodexProjectList: View {
                 }
             }
         }
+        .moonpoolList()
         .navigationTitle("Projects")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find a project")
@@ -285,6 +286,7 @@ private struct CodexProjectEditor: View {
                 if let failure { Text(failure).foregroundStyle(.secondary) }
             }
             .disabled(saving)
+            .moonpoolList()
             .navigationTitle(edit.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -344,6 +346,7 @@ private struct CodexProjectFolderPicker: View {
                 Text(([root] + components).joined(separator: "/")).textCase(nil)
             }
         }
+        .moonpoolList()
         .navigationTitle("Choose folder")
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {

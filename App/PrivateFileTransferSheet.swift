@@ -61,6 +61,7 @@ struct PrivateFileTransferSheet: View {
                     Section { Text(problem).foregroundStyle(.red) }
                 }
             }
+            .moonpoolList()
             .navigationTitle("Send File to VPS")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

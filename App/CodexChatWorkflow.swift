@@ -149,6 +149,7 @@ struct CodexChatStatusSheet: View {
                     }
                 }
             }
+            .moonpoolList()
             .navigationTitle("Chat Status")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
@@ -225,6 +226,7 @@ struct CodexChatGoalSheet: View {
                 }
                 if let error = session.workflowIssue { Text(error).foregroundStyle(.secondary) }
             }
+            .moonpoolList()
             .navigationTitle("Goal")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(changing) } }
@@ -296,6 +298,7 @@ struct CodexChatReviewSheet: View {
                 }
                 if let error = session.workflowIssue { Text(error).foregroundStyle(.secondary) }
             }
+            .moonpoolList()
             .navigationTitle("Review Changes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

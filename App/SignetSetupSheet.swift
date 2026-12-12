@@ -174,7 +174,7 @@ struct SignetIntegrationSetupSheet: View {
                         HStack(spacing: 8) {
                             if busy {
                                 ProgressView()
-                                    .tint(.black)
+                                    .tint(ChatTheme.background)
                                     .controlSize(.small)
                             } else {
                                 Image(systemName: isReconnecting && mode == .oauth && item.supportsOAuth ? "arrow.clockwise" : "lock.shield.fill")
@@ -183,7 +183,7 @@ struct SignetIntegrationSetupSheet: View {
                             Text(primaryButtonTitle)
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .foregroundStyle(.black)
+                        .foregroundStyle(ChatTheme.background)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(
@@ -545,14 +545,14 @@ struct SignetCustomMCPSheet: View {
                     } label: {
                         HStack(spacing: 8) {
                             if busy {
-                                ProgressView().tint(.black).controlSize(.small)
+                                ProgressView().tint(ChatTheme.background).controlSize(.small)
                             } else {
                                 Image(systemName: "plus.circle.fill")
                             }
                             Text(busy ? "Connecting…" : "Connect MCP Server")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .foregroundStyle(.black)
+                        .foregroundStyle(ChatTheme.background)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(
@@ -806,7 +806,7 @@ struct SignetNewAgentSheet: View {
                         } label: {
                             Text(busy ? "Creating…" : "Create Agent")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.black)
+                                .foregroundStyle(ChatTheme.background)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                                 .background(

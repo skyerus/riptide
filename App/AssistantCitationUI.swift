@@ -3,11 +3,15 @@ import SwiftUI
 import UIKit
 
 enum CitationTheme {
-    /// T3 Code's signature citation accent (`#8a70dd`), tuned for crisp legibility on Riptide's dark surfaces.
+    /// The same violet accent works in inline text attachments and SwiftUI.
     static let accent = Color(red: 138 / 255, green: 112 / 255, blue: 221 / 255)
-    static let foreground = Color(red: 192 / 255, green: 176 / 255, blue: 249 / 255)
+    static let foreground = Color(uiColor: foregroundUI)
     static let accentUI = UIColor(red: 138 / 255, green: 112 / 255, blue: 221 / 255, alpha: 1)
-    static let foregroundUI = UIColor(red: 192 / 255, green: 176 / 255, blue: 249 / 255, alpha: 1)
+    static let foregroundUI = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 192 / 255, green: 176 / 255, blue: 249 / 255, alpha: 1)
+            : UIColor(red: 72 / 255, green: 40 / 255, blue: 136 / 255, alpha: 1)
+    }
     static let pillFillUI = UIColor(red: 138 / 255, green: 112 / 255, blue: 221 / 255, alpha: 0.17)
     static let pillBorderUI = UIColor(red: 138 / 255, green: 112 / 255, blue: 221 / 255, alpha: 0.36)
     static let highlightUI = UIColor(red: 138 / 255, green: 112 / 255, blue: 221 / 255, alpha: 0.28)
@@ -131,7 +135,7 @@ final class WebSourceBadgeAttachment: NSTextAttachment {
         let mediumFont = UIFont.systemFont(ofSize: badgeFont.pointSize, weight: .medium)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: mediumFont,
-            .foregroundColor: UIColor(ChatTheme.ink),
+            .foregroundColor: UIColor.label,
         ]
         let textSize = (label as NSString).size(withAttributes: attributes)
         let horizontalPadding: CGFloat = 6

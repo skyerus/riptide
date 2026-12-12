@@ -103,6 +103,7 @@ struct CodexFollowUpSettings: View {
                     Text("Use Face ID, Touch ID, or your device passcode when granting Codex access from this device.")
                 }
             }
+            .moonpoolList()
             .navigationTitle("Codex settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

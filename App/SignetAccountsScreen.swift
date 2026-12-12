@@ -313,7 +313,7 @@ struct SignetAccountsScreen: View {
                     Task { await resolveEscalation(esc, approve: true) }
                 }
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.black)
+                .foregroundStyle(ChatTheme.background)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(Capsule().fill(ChatTheme.sidebarAccent))
@@ -575,7 +575,7 @@ struct SignetAccountsScreen: View {
                         }
                     }
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(isSecondary ? ChatTheme.sidebarAccent : .black)
+                    .foregroundStyle(isSecondary ? ChatTheme.sidebarAccent : ChatTheme.background)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(
@@ -764,7 +764,7 @@ struct SignetAccountsScreen: View {
                 } label: {
                     Text(savingJudge ? "Saving…" : "Save Judge")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(ChatTheme.background)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ChatTheme.sidebarAccent))

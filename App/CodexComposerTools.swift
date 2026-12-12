@@ -33,6 +33,7 @@ struct CodexComposerToolPicker: View {
                     ProgressView()
                 }
             }
+            .moonpoolList()
             .navigationTitle("Skills and plugins")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

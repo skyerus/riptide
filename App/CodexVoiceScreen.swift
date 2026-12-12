@@ -17,7 +17,10 @@ struct CodexVoiceScreen: View {
 
 @MainActor
 @Observable
-final class CodexVoiceCallModel: VoiceCallControls {
+final class CodexVoiceCallModel: VoiceCallControls, SystemVoiceCall {
+    var liveCaption: String? { nil }
+    func remoteAudioLevel() async -> Float { await media?.remoteAudioLevel() ?? 0 }
+
     let id = UUID()
     let workspaceID: String
     let chat: CodexChatSummary?

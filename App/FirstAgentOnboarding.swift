@@ -7,10 +7,10 @@ struct FirstAgentOnboarding: View {
 
     var body: some View {
         ScrollView {
+            MoonpoolScene(layout: .preview, visible: selection == nil)
+                .frame(height: 274)
             VStack(alignment: .leading, spacing: 28) {
                 VStack(alignment: .leading, spacing: 12) {
-                    RiptideBrandMark(size: 32, color: ChatTheme.sidebarAccent)
-                        .padding(.bottom, 10)
                     Text("Connect your first agent")
                         .font(.system(size: 32, weight: .medium))
                         .tracking(-0.6)
@@ -55,11 +55,12 @@ struct FirstAgentOnboarding: View {
             .foregroundStyle(ChatTheme.ink)
             .frame(maxWidth: 440, alignment: .leading)
             .padding(.horizontal, ChatTheme.gutter + 4)
-            .padding(.top, 44)
+            .padding(.top, 4)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity)
         }
         .background(ChatTheme.background.ignoresSafeArea())
+        .ignoresSafeArea(edges: .top)
         .sheet(item: $selection) { kind in
             PairRemoteScreen(store: remotes, initialKind: kind)
         }

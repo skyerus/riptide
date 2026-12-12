@@ -2,10 +2,7 @@ import RiptideCore
 import SwiftUI
 import UIKit
 
-/// Horizontal living agent presence strip mounted at the top of the Unified Home screen.
-/// Shows each agent as a ringless feathered portrait or pure luminous mist cloud with soft
-/// diffused backlight glow. Single-tap opens Main Chat; long-press exposes Terminal, photo
-/// editing, new thread, and host controls.
+/// The roster keeps urgent work first and the existing per-agent context menus.
 struct AgentGrid: View {
     @Environment(WorkspaceState.self) private var workspace
     @State private var editingPhoto: WorkspaceAgent?
@@ -32,33 +29,29 @@ struct AgentGrid: View {
                 Text(forgetIssue)
                     .font(.footnote)
                     .foregroundStyle(ChatTheme.warning)
-                    .padding(.horizontal, ChatTheme.gutter)
+                    .padding(.horizontal, 27)
                     .padding(.bottom, 6)
             }
 
             if agents.isEmpty {
                 emptyPairBanner
-                    .padding(.horizontal, ChatTheme.gutter)
+                    .padding(.horizontal, 27)
                     .padding(.vertical, 16)
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 20) {
-                        ForEach(Array(agents.enumerated()), id: \.element.id) { index, agent in
-                            stripAgentNode(
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(agents) { agent in
+                            agentRow(
                                 agent: agent,
-                                index: index,
                                 needsAttention: urgent.contains(agent.id),
                                 hasReplyWaiting: replyWaiting.contains(agent.id),
                                 isWorking: working.contains(agent.id)
                             )
                         }
                     }
-                    .padding(.horizontal, ChatTheme.gutter)
-                    .padding(.top, 14)
+                    .padding(.horizontal, 27)
                     .padding(.bottom, 18)
                 }
-                .scrollClipDisabled(true)
-                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("agent-grid")
             }
         }
@@ -94,11 +87,10 @@ struct AgentGrid: View {
         }
     }
 
-    // MARK: - Strip Agent Node
+    // MARK: - Agent row
 
-    private func stripAgentNode(
+    private func agentRow(
         agent: WorkspaceAgent,
-        index: Int,
         needsAttention: Bool,
         hasReplyWaiting: Bool,
         isWorking: Bool
@@ -125,26 +117,22 @@ struct AgentGrid: View {
         return Button {
             workspace.openMainChat(agent.id)
         } label: {
-            VStack(spacing: 8) {
-                AgentEtherealOrb(
-                    agent: agent,
-                    diameter: 54,
-                    isWorking: isWorking,
-                    needsAttention: needsAttention,
-                    hasReplyWaiting: hasReplyWaiting,
-                    isOffline: isOffline,
-                    isFocused: false,
-                    phase: Double(index) * 1.45
-                )
-
-                Text(agent.name)
-                    .font(.system(size: 13, weight: isHighlighted ? .medium : .regular))
-                    .tracking(-0.1)
-                    .foregroundStyle(isHighlighted ? ChatTheme.ink : ChatTheme.muted)
-                    .opacity(isOffline ? 0.55 : 1)
-                    .lineLimit(1)
-                    .frame(width: 64)
+            HStack(spacing: 16) {
+                AgentEtherealOrb(agent: agent, diameter: 38, isWorking: isWorking,
+                                 needsAttention: needsAttention, hasReplyWaiting: hasReplyWaiting,
+                                 isOffline: isOffline)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(agent.name).font(.body.weight(.medium)).foregroundStyle(ChatTheme.ink)
+                    Text(isHighlighted ? summary : (isDemo ? "Demo" : status.statusLabel))
+                        .font(.subheadline).foregroundStyle(needsAttention ? ChatTheme.attention : ChatTheme.muted)
+                }
+                .lineLimit(1)
+                Spacer(minLength: 8)
+                if isWorking { MoonpoolBars() }
+                if isPinned { Image(systemName: "pin.fill").font(.caption) }
+                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(ChatTheme.muted)
             }
+            .frame(minHeight: 77)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

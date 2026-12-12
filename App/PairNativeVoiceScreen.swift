@@ -42,6 +42,7 @@ struct PairNativeVoiceScreen: View {
                 }
                 if let failure { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
             }
+            .moonpoolList()
             .navigationTitle("Pair \(remote.kind.name) voice")
             .navigationBarTitleDisplayMode(.inline)
             .autocorrectionDisabled()
