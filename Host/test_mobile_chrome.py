@@ -572,3 +572,12 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         move_pts = sent[0][1]["touchPoints"]
         self.assertEqual(move_pts, [{"id": 0, "x": 490.0, "y": 553.5}])
         self.assertIsNone(chrome._touch_size)
+
+    async def test_mobile_user_agent_override_uses_chrome_major_and_mobile_metadata(self):
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
+        chrome._chrome_major = "158"
+        params = chrome._mobile_user_agent_params()
+        self.assertIn("Chrome/158.0.0.0 Mobile Safari/537.36", params["userAgent"])
+        self.assertEqual(params["userAgentMetadata"]["platform"], "Android")
+        self.assertTrue(params["userAgentMetadata"]["mobile"])
+        self.assertEqual(params["userAgentMetadata"]["brands"][0]["version"], "158")
