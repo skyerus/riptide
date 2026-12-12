@@ -15,7 +15,7 @@ import tempfile
 HOST = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HOST))
 
-from hermes_chrome_profile import CHROME, SHARED_BROWSER, ChromePolicy, PROFILE, absolute_path, owned_directory, profile_edits
+from hermes_chrome_profile import CHROME, SHARED_BROWSER, ChromePolicy, PROFILE, absolute_path, browser_route, owned_directory, profile_edits
 from ssh_pairing_files import Edit, key_command, lock_keys, read_owned, require
 from update_ssh_release import retire_safari, stage, verify
 
@@ -104,8 +104,17 @@ def activate(args):
         require(count > 0, "No existing restricted Hermes pairings were found.")
         profile_names.update(paired)
         edits = []
+        shared_owner_home = None
+        try:
+            default_route = browser_route(policy.home)
+            if default_route.shared is not None:
+                shared_owner_home = default_route.shared.home.resolve()
+        except (OSError, ValueError):
+            shared_owner_home = None
         for profile in sorted(profile_names):
-            edits.extend(profile_edits(policy.profile_home(profile), skill))
+            prof_home = policy.profile_home(profile)
+            is_warm_owner = shared_owner_home is not None and prof_home.resolve() == shared_owner_home
+            edits.extend(profile_edits(prof_home, skill, keep_warm=is_warm_owner))
         if config.get("chrome") != chrome:
             config["chrome"] = chrome
             edits.append(Edit(manifest, raw, (json.dumps(config, indent=2) + "\n").encode(), manifest_mode))

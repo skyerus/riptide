@@ -133,7 +133,7 @@ class ChromePolicy:
         return ["--hermes-screen", str(home), str(hermes), "--hermes-browser-mcp", str(self.python), str(self.source)]
 
 
-def profile_edits(home, skill_source, chrome=CHROME):
+def profile_edits(home, skill_source, chrome=CHROME, *, keep_warm=False):
     from ruamel.yaml import YAML
 
     owned_directory(home)
@@ -147,9 +147,16 @@ def profile_edits(home, skill_source, chrome=CHROME):
     changed = isinstance(config.get("model"), str)
     if changed:
         config["model"] = {"default": config["model"]} if config["model"] else {}
-    for section, key, value in (("browser", "executable_path", str(chrome)),
-                                ("bot_desktop", "auto_start", True),
-                                ("model", "openai_runtime", "codex_app_server")):
+    desired_settings = [
+        ("browser", "executable_path", str(chrome)),
+        ("bot_desktop", "auto_start", True),
+        ("model", "openai_runtime", "codex_app_server"),
+    ]
+    if keep_warm:
+        # Keep the single shared Chrome desktop warm in standby so opening the
+        # browser from iOS never pays a ~20s cold Xvnc + XFCE + Chrome boot.
+        desired_settings.append(("bot_desktop", "idle_stop_minutes", 0))
+    for section, key, value in desired_settings:
         if config.get(section) is None:
             config[section] = {}
         require(isinstance(config[section], dict), f"Hermes {section} settings must be a mapping.")

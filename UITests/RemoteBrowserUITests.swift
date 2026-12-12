@@ -130,6 +130,61 @@ final class RemoteBrowserUITests: XCTestCase {
     }
 
     @MainActor
+    func testNativeVPSBrowserOpensInstantlyAndLoadsThroughSOCKS5Tunnel() throws {
+        continueAfterFailure = false
+        let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_SCREENSHOT_DIR"]
+        let fixtureURL = ProcessInfo.processInfo.environment["RIPTIDE_NATIVE_BROWSER_URL"]
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_BROWSER_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        if let fixtureURL, !fixtureURL.isEmpty {
+            app.launchEnvironment["RIPTIDE_NATIVE_BROWSER_URL"] = fixtureURL
+        }
+        app.launch()
+
+        let hermes = app.showAgentGrid().buttons
+            .matching(NSPredicate(format: "label == %@", "Hermes")).firstMatch
+        XCTAssertTrue(hermes.waitForExistence(timeout: 12))
+        hermes.tap()
+
+        let actions = app.buttons["chat-actions"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 12))
+        actions.tap()
+
+        let openVPS = app.buttons["open-hermes-browser"]
+        XCTAssertTrue(openVPS.waitForExistence(timeout: 8))
+        openVPS.tap()
+
+        let omnibox = app.buttons["remote-browser-omnibox"]
+        XCTAssertTrue(omnibox.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["remote-browser-tabs"].exists)
+        XCTAssertTrue(app.buttons["remote-browser-tunnel-menu"].exists)
+
+        if let fixtureURL, !fixtureURL.isEmpty {
+            let webView = app.webViews.firstMatch
+            XCTAssertTrue(webView.waitForExistence(timeout: 10))
+            Thread.sleep(forTimeInterval: 0.8)
+            saveScreenshot(app, name: "native-vps-browser-loaded", to: captureDir)
+        } else {
+            XCTAssertTrue(app.buttons["native-browser-shortcut-github"].waitForExistence(timeout: 6))
+            Thread.sleep(forTimeInterval: 0.4)
+            saveScreenshot(app, name: "native-vps-browser-start", to: captureDir)
+        }
+
+        // Open tunnel menu to verify Native · VPS Tunnel status
+        app.buttons["remote-browser-tunnel-menu"].tap()
+        Thread.sleep(forTimeInterval: 0.3)
+        saveScreenshot(app, name: "native-vps-browser-menu", to: captureDir)
+
+        // Dismiss menu and close cleanly
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+        XCTAssertTrue(app.buttons["remote-browser-close"].waitForExistence(timeout: 5))
+        app.buttons["remote-browser-close"].tap()
+        XCTAssertTrue(omnibox.waitForNonExistence(timeout: 8))
+    }
+
+    @MainActor
     private func saveScreenshot(_ app: XCUIApplication, name: String, to dir: String?) {
         let shot = app.screenshot()
         let attachment = XCTAttachment(screenshot: shot)

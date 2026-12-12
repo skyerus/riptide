@@ -19,7 +19,7 @@ from ssh_pairing_files import Edit, key_command, lock_keys, read_owned, require
 
 
 HOST = Path(__file__).resolve().parent
-PAYLOAD = ("ssh_acp.py", "ssh_acp_mux.py", "riptide_acp_daemon.py", "riptide_terminal.py", "hermes_screen.py", "mobile_chrome.py", "hermes_browser_webrtc.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
+PAYLOAD = ("ssh_acp.py", "ssh_acp_mux.py", "riptide_acp_daemon.py", "riptide_terminal.py", "hermes_screen.py", "mobile_chrome.py", "vps_browser_proxy.py", "hermes_browser_webrtc.py", "hermes_groups.py", "hermes_browser_mcp.py", "codex_dictation.py", "antigravity_dictation.py",
            "antigravity_call.py", "antigravity_call_media.py", "antigravity_handoff.py", "agent_usage.py", "purchase_approval.py", "signet_oauth.py",
            "attention_relay.py", "hermes_attention.py", "hermes_reply_feed.py", "hermes_pairing.py", "hermes_ssh_talk.py",
            "agent_pairing_mcp.py", "agent_profile.py", "riptide_demo_media.py", "riptide_ui_mcp.py", "mcp_stdio.py", "mcp_http_bridge.py", "riptide_bridge_server.py",
@@ -105,6 +105,7 @@ def verify(argv, verify_talk=False):
                     "The staged Antigravity call route is unavailable (check aiortc/av in the Hermes Python venv).")
     if "--hermes-screen" in argv:
         require(run("riptide-hermes-screen", "") == "", "The Hermes screen command did not close cleanly.")
+        require(run("riptide-browser-proxy", "") == "", "The VPS browser proxy command did not close cleanly.")
     if "--hermes-browser-mcp" in argv:
         start = argv.index("--hermes-browser-mcp")
         python, source = argv[start + 1:start + 3]

@@ -1077,6 +1077,12 @@ if __name__ == "__main__":
             parser.error("An absolute Hermes profile and launcher are required.")
         adapter = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hermes_groups.py")
         os.execv(sys.executable, [sys.executable, adapter, hermes, os.path.realpath(home)])
+    if requested == "riptide-browser-proxy":
+        if args.hermes_screen is None:
+            sys.exit(1)
+        root = Path(__file__).resolve().parent
+        proxy = str(root / "vps_browser_proxy.py")
+        os.execv(sys.executable, [sys.executable, "-B", proxy])
     if requested == "riptide-hermes-screen":
         if args.hermes_screen is None:
             print(json.dumps({"event": "error", "message": "This SSH pairing has no Hermes screen."}))
@@ -1097,26 +1103,39 @@ if __name__ == "__main__":
         screen_python = sys.executable
         screen_env = os.environ.copy()
         if args.hermes_browser_mcp:
-            import subprocess
             candidate_python = Path(args.hermes_browser_mcp[0])
+            hermes_source = args.hermes_browser_mcp[1]
+            if os.path.isabs(hermes_source) and os.path.isdir(hermes_source):
+                screen_env["RIPTIDE_HERMES_SOURCE"] = hermes_source
             if candidate_python.is_absolute() and os.access(candidate_python, os.X_OK):
                 # Distinct virtual environments can symlink the very same binary.
                 if candidate_python == Path(sys.executable):
                     screen_python = str(candidate_python)
                 else:
-                    try:
-                        probe = subprocess.run(
-                            [str(candidate_python), "-IB", "-c",
-                             "from importlib.util import find_spec; raise SystemExit(not (find_spec('websockets') and find_spec('aiortc') and find_spec('av')))"],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=3,
-                        )
-                        if probe.returncode == 0:
-                            screen_python = str(candidate_python)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
+                    # Fast filesystem site-packages check (~0.5ms) avoids spawning a
+                    # 650ms subprocess probe on every browser open.
+                    venv_root = candidate_python.parent.parent
+                    site_dirs = list(venv_root.glob("lib/python*/site-packages"))
+                    if site_dirs and any(
+                        all((sp / pkg).exists() for pkg in ("websockets", "aiortc", "av"))
+                        for sp in site_dirs
+                    ):
+                        screen_python = str(candidate_python)
+                    else:
+                        import subprocess
+                        try:
+                            probe = subprocess.run(
+                                [str(candidate_python), "-IB", "-c",
+                                 "from importlib.util import find_spec; raise SystemExit(not (find_spec('websockets') and find_spec('aiortc') and find_spec('av')))"],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=3,
+                            )
+                            if probe.returncode == 0:
+                                screen_python = str(candidate_python)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
         openssl_cnf = root / "antigravity-call-openssl.cnf"
         if openssl_cnf.is_file():
             screen_env["OPENSSL_CONF"] = str(openssl_cnf)

@@ -198,7 +198,7 @@ private actor SSHFrameReader {
     }
 }
 
-private final class DeviceAuthentication: NIOSSHClientUserAuthenticationDelegate {
+final class DeviceAuthentication: NIOSSHClientUserAuthenticationDelegate {
     let username: String
     let identity: SSHDeviceIdentity
     var attempted = false
@@ -220,7 +220,7 @@ private final class DeviceAuthentication: NIOSSHClientUserAuthenticationDelegate
     }
 }
 
-private struct PinnedServerAuthentication: NIOSSHClientServerAuthenticationDelegate {
+struct PinnedServerAuthentication: NIOSSHClientServerAuthenticationDelegate {
     let pin: SSHHostPin
 
     func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
@@ -229,7 +229,7 @@ private struct PinnedServerAuthentication: NIOSSHClientServerAuthenticationDeleg
     }
 }
 
-private final class SSHConnectionErrors: ChannelInboundHandler {
+final class SSHConnectionErrors: ChannelInboundHandler {
     typealias InboundIn = Never
 
     func errorCaught(context: ChannelHandlerContext, error: any Error) {

@@ -204,8 +204,9 @@ struct ChromeKeyboard: UIViewRepresentable {
             delegate = self
             textColor = .clear
             tintColor = .clear
-            autocorrectionType = .no
-            autocapitalizationType = .none
+            let isProseField = input.kind == "text" || input.kind == "textarea"
+            autocorrectionType = isProseField ? .default : .no
+            autocapitalizationType = isProseField ? .sentences : .none
             smartDashesType = .no
             smartQuotesType = .no
             isSecureTextEntry = input.isPassword

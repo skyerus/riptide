@@ -310,3 +310,36 @@ class DisplayTests(unittest.IsolatedAsyncioTestCase):
                 events.index("cleanup_native:True"),
             )
             self.assertFalse(marker.exists())
+
+    async def test_open_mobile_retries_when_devtools_port_appears_after_cold_launch(self):
+        from hermes_screen import MobileChrome
+
+        with tempfile.TemporaryDirectory() as tmp:
+            display = Display(None, None, tmp)
+            display.viewer = "phone-cold"
+            display._owns_lease = True
+            display.browser = Mock(
+                state=Path(tmp) / "bot-desktop",
+                is_dialog=Mock(return_value=False),
+                active_browser=Mock(return_value=(0x10, '_NET_WM_PID(CARDINAL) = 4242\n')),
+            )
+            display.check_mobile_lease = AsyncMock()
+            attempts = []
+
+            async def flaky_open(self_mc, profile, pid, viewport):
+                attempts.append(pid)
+                if len(attempts) < 3:
+                    raise FileNotFoundError("DevToolsActivePort not written yet")
+                return {"url": "https://example.com", "title": "Example", "tabs": []}
+
+            with patch.object(MobileChrome, "open", flaky_open), \
+                 patch.object(MobileChrome, "close", AsyncMock()), \
+                 patch.object(MobileChrome, "flush_frame", Mock()), \
+                 patch("hermes_screen.report") as report:
+                ok = await display.open_mobile({"width": 393, "height": 740}, delta=True)
+
+            self.assertTrue(ok)
+            self.assertEqual(len(attempts), 3)
+            opened_calls = [c for c in report.call_args_list if c.args and c.args[0] == "opened"]
+            self.assertEqual(len(opened_calls), 1)
+            self.assertEqual(opened_calls[0].kwargs["mode"], "touch_v1")

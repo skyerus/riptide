@@ -150,6 +150,43 @@ public struct RemoteBrowserFramePatch: Codable, Sendable, Equatable {
     }
 }
 
+public struct RemoteBrowserCookie: Codable, Sendable, Equatable {
+    public let name: String
+    public let value: String
+    public let domain: String
+    public let path: String
+    public let secure: Bool
+    public let httpOnly: Bool
+    public let expires: Double?
+    public let sameSite: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case name, value, domain, path, secure, expires
+        case httpOnly = "http_only"
+        case sameSite = "same_site"
+    }
+
+    public init(
+        name: String,
+        value: String,
+        domain: String,
+        path: String = "/",
+        secure: Bool = false,
+        httpOnly: Bool = false,
+        expires: Double? = nil,
+        sameSite: String? = nil
+    ) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.secure = secure
+        self.httpOnly = httpOnly
+        self.expires = expires
+        self.sameSite = sameSite
+    }
+}
+
 public struct RemoteBrowserCommand: Encodable, Sendable {
     public let command: String
     public var mode: String?
@@ -181,6 +218,8 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
     public var elapsed: Double?
     public var dialogID: String?
     public var accept: Bool?
+    public var urls: [String]?
+    public var cookies: [RemoteBrowserCookie]?
 
     private enum CodingKeys: String, CodingKey {
         case command, mode, viewport, url, sdp, x, y, dx, dy
@@ -196,7 +235,7 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
         case frameID = "frame_id"
         case focusToken = "focus_token"
         case dialogID = "dialog_id"
-        case accept
+        case accept, urls, cookies
     }
 
     public init(
@@ -298,9 +337,10 @@ public struct RemoteBrowserEvent: Decodable, Sendable {
     public let page: RemoteBrowserPageState?
     public let url: String?
     public let message: String?
+    public let cookies: [RemoteBrowserCookie]?
 
     private enum CodingKeys: String, CodingKey {
-        case event, mode, data, cached, patches, sdp, state, held, dialog
+        case event, mode, data, cached, patches, sdp, state, held, dialog, cookies
         case frameID = "frame_id"
         case tabID = "tab_id"
         case srcW = "src_w"

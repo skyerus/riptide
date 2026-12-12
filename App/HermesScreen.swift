@@ -3,13 +3,28 @@ import SwiftUI
 import UIKit
 @preconcurrency import WebRTC
 
+enum BrowserEngineMode: Equatable {
+    case nativeWebKit
+    case sharedChrome
+}
+
 struct HermesScreen: View {
     let remote: RemoteProfile?
     let credential: String
     let customTransport: (any JSONMessageTransport)?
+    let customNativeTunnel: VPSBrowserTunnel?
+    let nativeWorkspaceID: UUID
+    let initialURL: URL?
     let onDismissToChat: () -> Void
     let onDoneNotifyAgent: () -> Void
 
+    @State private var engineMode: BrowserEngineMode
+    @State private var nativeBrowser: NativeVPSBrowserSession
+    @State private var nativeGeneration = UUID()
+    @State private var pendingNativeURL: URL?
+    @State private var pendingNativeCookies: [RemoteBrowserCookie] = []
+    @State private var pendingChromeURL: String?
+    @State private var pendingChromeCookies: [RemoteBrowserCookie] = []
     @State private var browser = RemoteBrowserConnection()
     @State private var isEditingAddress = false
     @State private var addressDraft = ""
@@ -32,14 +47,22 @@ struct HermesScreen: View {
     init(
         remote: RemoteProfile,
         credential: String,
+        initialMode: BrowserEngineMode = .nativeWebKit,
+        initialURL: URL? = nil,
         onDismissToChat: @escaping () -> Void = {},
         onDoneNotifyAgent: @escaping () -> Void = {}
     ) {
         self.remote = remote
         self.credential = credential
         self.customTransport = nil
+        self.customNativeTunnel = nil
+        self.nativeWorkspaceID = remote.id
+        self.initialURL = initialURL
         self.onDismissToChat = onDismissToChat
         self.onDoneNotifyAgent = onDoneNotifyAgent
+        _engineMode = State(initialValue: initialMode)
+        _nativeBrowser = State(initialValue: NativeVPSBrowserSession(workspaceID: remote.id))
+        _pendingNativeURL = State(initialValue: initialURL)
     }
 
     init(
@@ -47,11 +70,49 @@ struct HermesScreen: View {
         onDismissToChat: @escaping () -> Void = {},
         onDoneNotifyAgent: @escaping () -> Void = {}
     ) {
+        let fixtureID = UUID(uuidString: "00000000-0000-4000-8000-00000000B001")!
         self.remote = nil
         self.credential = ""
         self.customTransport = transport
+        self.customNativeTunnel = nil
+        self.nativeWorkspaceID = fixtureID
+        self.initialURL = nil
         self.onDismissToChat = onDismissToChat
         self.onDoneNotifyAgent = onDoneNotifyAgent
+        _engineMode = State(initialValue: .sharedChrome)
+        _nativeBrowser = State(initialValue: NativeVPSBrowserSession(workspaceID: fixtureID))
+    }
+
+    init(
+        nativeTunnel: VPSBrowserTunnel,
+        workspaceID: UUID = UUID(uuidString: "00000000-0000-4000-8000-00000000B002")!,
+        initialURL: URL? = nil,
+        onDismissToChat: @escaping () -> Void = {},
+        onDoneNotifyAgent: @escaping () -> Void = {}
+    ) {
+        self.remote = nil
+        self.credential = ""
+        self.customTransport = nil
+        self.customNativeTunnel = nativeTunnel
+        self.nativeWorkspaceID = workspaceID
+        self.initialURL = initialURL
+        self.onDismissToChat = onDismissToChat
+        self.onDoneNotifyAgent = onDoneNotifyAgent
+        _engineMode = State(initialValue: .nativeWebKit)
+        _nativeBrowser = State(initialValue: NativeVPSBrowserSession(workspaceID: workspaceID))
+        _pendingNativeURL = State(initialValue: initialURL)
+    }
+
+    private var activePageState: RemoteBrowserPageState {
+        engineMode == .nativeWebKit ? nativeBrowser.pageState : browser.page
+    }
+
+    private var canSwitchToSharedChrome: Bool {
+        remote != nil || customTransport != nil
+    }
+
+    private var canSwitchToNative: Bool {
+        remote != nil || customNativeTunnel != nil
     }
 
     var body: some View {
@@ -59,71 +120,27 @@ struct HermesScreen: View {
             Color(uiColor: .systemBackground)
                 .ignoresSafeArea()
 
-            if let error = browser.error {
+            if engineMode == .nativeWebKit, let error = nativeBrowser.error {
+                errorState(error)
+            } else if engineMode == .sharedChrome, let error = browser.error {
                 errorState(error)
             } else {
                 VStack(spacing: 0) {
                     topProgressStrip
 
-                    // Full-bleed mobile viewport surface
-                    GeometryReader { proxy in
-                        ZStack {
-                            if browser.usesTouch {
-                                BrowserTouchSurface(browser: browser)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .clipped()
-                            } else {
-                                RemoteBrowserSurfaceView(
-                                    videoTrack: browser.videoTrack,
-                                    fallbackImage: browser.fallbackImage,
-                                    isInteractive: browser.isInteractive,
-                                    frameSize: browser.fallbackImage?.size ?? browser.frameSize,
-                                    onTap: { point in
-                                        showTapPulse(at: point, in: proxy.size)
-                                        browser.tap(x: point.x, y: point.y)
-                                    },
-                                    onLongPress: { point in
-                                        browser.longPress(x: point.x, y: point.y)
-                                    },
-                                    onScroll: { point, delta in
-                                        browser.scroll(x: point.x, y: point.y, dx: delta.x, dy: delta.y)
-                                    },
-                                    onPullToRefresh: {
-                                        browser.reload()
-                                    }
-                                )
-                                .accessibilityIdentifier("remote-browser-surface")
-                            }
-
-                            if let tapIndicator {
-                                Circle()
-                                    .fill(Color.accentColor.opacity(0.24))
-                                    .overlay {
-                                        Circle().strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1.5)
-                                    }
-                                    .frame(width: 34, height: 34)
-                                    .position(tapIndicator)
-                                    .allowsHitTesting(false)
-                                    .transition(.scale.combined(with: .opacity))
-                            }
-
-                            if !browser.hasVideoFrame {
-                                connectingOverlay
-                            }
-                        }
-                        .onAppear {
-                            viewportSize = proxy.size
-                        }
-                        .onChange(of: proxy.size) { _, newSize in
-                            viewportSize = newSize
-                        }
+                    if engineMode == .nativeWebKit {
+                        nativeViewportArea
+                    } else {
+                        sharedChromeViewportArea
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if browser.usesTouch, showKeyboardBar, let input = browser.page.focusedInput {
+                    if engineMode == .sharedChrome, browser.usesTouch, showKeyboardBar, let input = browser.page.focusedInput {
                         touchKeyboardBar(input)
-                    } else if showKeyboardBar && !browser.usesTouch {
+                    } else if engineMode == .sharedChrome, showKeyboardBar && !browser.usesTouch {
                         nativeKeyboardInputBar
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if engineMode == .nativeWebKit && nativeBrowser.chromeCollapsed && !isEditingAddress {
+                        collapsedNativeBottomBar
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else {
                         mobileChromeBottomBar
@@ -135,8 +152,11 @@ struct HermesScreen: View {
         .onChange(of: browser.dialog) { _, dialog in
             promptAnswer = dialog?.initial ?? ""
         }
+        .onChange(of: nativeBrowser.dialog?.id) { _, _ in
+            promptAnswer = nativeBrowser.dialog?.initial ?? ""
+        }
         .alert(browser.dialog?.title ?? "Website message",
-               isPresented: Binding(get: { browser.dialog != nil }, set: { _ in }),
+               isPresented: Binding(get: { engineMode == .sharedChrome && browser.dialog != nil }, set: { _ in }),
                presenting: browser.dialog) { dialog in
             if dialog.kind == "prompt" {
                 TextField("Response", text: $promptAnswer)
@@ -150,18 +170,45 @@ struct HermesScreen: View {
         } message: { dialog in
             Text(dialog.message)
         }
+        .alert(nativeBrowser.dialog?.title ?? "Website message",
+               isPresented: Binding(get: { engineMode == .nativeWebKit && nativeBrowser.dialog != nil }, set: { _ in }),
+               presenting: nativeBrowser.dialog) { dialog in
+            if dialog.kind == "prompt" {
+                TextField("Response", text: $promptAnswer)
+            }
+            if dialog.kind != "alert" {
+                Button("Cancel", role: .cancel) { nativeBrowser.resolveDialog(accept: false) }
+            }
+            Button("OK") {
+                nativeBrowser.resolveDialog(accept: true, text: dialog.kind == "prompt" ? promptAnswer : nil)
+            }
+        } message: { dialog in
+            Text(dialog.message)
+        }
         .sheet(isPresented: $showTabSwitcher) {
             RemoteBrowserTabSwitcherSheet(
-                tabs: browser.page.tabs,
+                tabs: activePageState.tabs,
                 onSelect: { tab in
-                    browser.switchTab(tab)
+                    if engineMode == .nativeWebKit {
+                        nativeBrowser.switchTab(id: tab.id)
+                    } else {
+                        browser.switchTab(tab)
+                    }
                     showTabSwitcher = false
                 },
                 onCloseTab: { tab in
-                    browser.closeTab(tab)
+                    if engineMode == .nativeWebKit {
+                        nativeBrowser.closeTab(id: tab.id)
+                    } else {
+                        browser.closeTab(tab)
+                    }
                 },
                 onNewTab: {
-                    browser.newTab()
+                    if engineMode == .nativeWebKit {
+                        _ = nativeBrowser.openNewTab(url: nil)
+                    } else {
+                        browser.newTab()
+                    }
                     showTabSwitcher = false
                     beginAddressEditing(newTab: true)
                 }
@@ -173,6 +220,7 @@ struct HermesScreen: View {
             BrowserActivitySheet(url: item.url)
         }
         .onChange(of: browser.page.focusedInput) { _, focused in
+            guard engineMode == .sharedChrome else { return }
             if browser.usesTouch {
                 showKeyboardBar = focused?.token != nil && !isEditingAddress
                 return
@@ -187,11 +235,31 @@ struct HermesScreen: View {
             focusKeyboardField()
         }
         .task(id: viewportSize) {
-            guard browser.usesTouch, viewportSize.width > 0, viewportSize.height > 0 else { return }
+            guard engineMode == .sharedChrome, browser.usesTouch, viewportSize.width > 0, viewportSize.height > 0 else { return }
             do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
             browser.resize(to: viewportSize, scale: displayScale)
         }
-        .task(id: browser.id) {
+        .task(id: nativeTaskKey) {
+            guard engineMode == .nativeWebKit else { return }
+            let tunnel: VPSBrowserTunnel
+            if let customNativeTunnel {
+                tunnel = customNativeTunnel
+            } else if let remote, let sshTunnel = remote.makeVPSBrowserTunnel(credential: credential) {
+                tunnel = sshTunnel
+            } else {
+                if canSwitchToSharedChrome {
+                    engineMode = .sharedChrome
+                }
+                return
+            }
+            let url = pendingNativeURL
+            let cookies = pendingNativeCookies
+            pendingNativeURL = nil
+            pendingNativeCookies = []
+            await nativeBrowser.start(tunnel: tunnel, initialURL: url, seedCookies: cookies)
+        }
+        .task(id: sharedChromeTaskKey) {
+            guard engineMode == .sharedChrome else { return }
             let transport: any JSONMessageTransport
             if let customTransport {
                 transport = customTransport
@@ -211,8 +279,117 @@ struct HermesScreen: View {
                 height: max(160, Int(round(size.height))),
                 scale: displayScale
             )
-            await browser.run(transport, viewport: viewport, preferTouch: !desktopRequested)
+            let handoffURL = pendingChromeURL
+            let handoffCookies = pendingChromeCookies
+            pendingChromeURL = nil
+            pendingChromeCookies = []
+            await browser.run(
+                transport,
+                viewport: viewport,
+                preferTouch: !desktopRequested,
+                handoffURL: handoffURL,
+                handoffCookies: handoffCookies
+            )
         }
+    }
+
+    private var nativeTaskKey: String {
+        engineMode == .nativeWebKit ? "native-\(nativeGeneration.uuidString)" : "inactive"
+    }
+
+    private var sharedChromeTaskKey: String {
+        engineMode == .sharedChrome ? "chrome-\(browser.id.uuidString)" : "inactive"
+    }
+
+    // MARK: - Viewport Areas
+
+    private var nativeViewportArea: some View {
+        ZStack {
+            if let tab = nativeBrowser.activeTab, !tab.url.isEmpty {
+                NativeVPSWebViewContainer(webView: tab.webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("native-browser-webview")
+            } else if !nativeBrowser.isStarting {
+                NativeBrowserStartView(
+                    onOpenURL: { url in nativeBrowser.navigate(to: url) },
+                    onSwitchToSharedChrome: canSwitchToSharedChrome ? { switchToSharedChrome() } : nil
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if nativeBrowser.isStarting {
+                ZStack {
+                    Color(uiColor: .systemBackground)
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.regular)
+                        Text("Connecting VPS tunnel…")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("remote-browser-status")
+                    }
+                    .padding(24)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var sharedChromeViewportArea: some View {
+        // Full-bleed mobile viewport surface
+        GeometryReader { proxy in
+            ZStack {
+                if browser.usesTouch {
+                    BrowserTouchSurface(browser: browser)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                } else {
+                    RemoteBrowserSurfaceView(
+                        videoTrack: browser.videoTrack,
+                        fallbackImage: browser.fallbackImage,
+                        isInteractive: browser.isInteractive,
+                        frameSize: browser.fallbackImage?.size ?? browser.frameSize,
+                        onTap: { point in
+                            showTapPulse(at: point, in: proxy.size)
+                            browser.tap(x: point.x, y: point.y)
+                        },
+                        onLongPress: { point in
+                            browser.longPress(x: point.x, y: point.y)
+                        },
+                        onScroll: { point, delta in
+                            browser.scroll(x: point.x, y: point.y, dx: delta.x, dy: delta.y)
+                        },
+                        onPullToRefresh: {
+                            browser.reload()
+                        }
+                    )
+                    .accessibilityIdentifier("remote-browser-surface")
+                }
+
+                if let tapIndicator {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.24))
+                        .overlay {
+                            Circle().strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1.5)
+                        }
+                        .frame(width: 34, height: 34)
+                        .position(tapIndicator)
+                        .allowsHitTesting(false)
+                        .transition(.scale.combined(with: .opacity))
+                }
+
+                if !browser.hasVideoFrame {
+                    connectingOverlay
+                }
+            }
+            .onAppear {
+                viewportSize = proxy.size
+            }
+            .onChange(of: proxy.size) { _, newSize in
+                viewportSize = newSize
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Top Progress Strip
@@ -221,7 +398,17 @@ struct HermesScreen: View {
         ZStack(alignment: .leading) {
             Color(uiColor: .systemBackground)
                 .frame(height: 2)
-            if browser.isLoading {
+            if engineMode == .nativeWebKit {
+                if let tab = nativeBrowser.activeTab, tab.isLoading {
+                    GeometryReader { geo in
+                        Capsule()
+                            .fill(ChatTheme.sidebarAccent)
+                            .frame(width: max(24, geo.size.width * max(0.12, tab.estimatedProgress)), height: 2)
+                            .animation(.easeOut(duration: 0.18), value: tab.estimatedProgress)
+                    }
+                    .frame(height: 2)
+                }
+            } else if browser.isLoading {
                 GeometryReader { geo in
                     Capsule()
                         .fill(ChatTheme.sidebarAccent)
@@ -230,6 +417,45 @@ struct HermesScreen: View {
                 }
                 .frame(height: 2)
             }
+        }
+    }
+
+    // MARK: - Collapsed Native Bottom Bar (Safari-style scroll collapse)
+
+    private var collapsedNativeBottomBar: some View {
+        Button {
+            withAnimation(.snappy(duration: 0.22)) {
+                nativeBrowser.switchTab(id: nativeBrowser.activeTabID ?? "")
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(nativeBrowser.tunnelConnected ? Color.green : Color.orange)
+                    .frame(width: 5, height: 5)
+                if activePageState.isSecure {
+                    Image(systemName: "lock.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(activePageState.displayHost)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color(uiColor: .separator).opacity(0.4), lineWidth: 0.5)
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Divider().opacity(0.45)
         }
     }
 
@@ -260,10 +486,21 @@ struct HermesScreen: View {
                 Text(message)
             } actions: {
                 Button("Reconnect") {
-                    browser = RemoteBrowserConnection()
+                    if engineMode == .nativeWebKit {
+                        nativeBrowser = NativeVPSBrowserSession(workspaceID: nativeWorkspaceID)
+                        nativeGeneration = UUID()
+                    } else {
+                        browser = RemoteBrowserConnection()
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                if remote != nil && !desktopRequested {
+                if engineMode == .nativeWebKit && canSwitchToSharedChrome {
+                    Button("Open Agent Chrome") { switchToSharedChrome() }
+                        .buttonStyle(.bordered)
+                } else if engineMode == .sharedChrome && canSwitchToNative {
+                    Button("Use Native Browser") { switchToNativeBrowser() }
+                        .buttonStyle(.bordered)
+                } else if remote != nil && !desktopRequested {
                     Button("Show Desktop") { switchLayout() }
                         .buttonStyle(.bordered)
                 }
@@ -455,17 +692,37 @@ struct HermesScreen: View {
             // Tappable Chrome-style omnibox pill
             HStack(spacing: 7) {
                 Menu {
-                    Label(browser.transportBadgeLabel, systemImage: browser.usesWebRTC ? "bolt.horizontal.fill" : "network")
-                    if remote != nil {
-                        Button(desktopRequested ? "Use Phone Layout" : "Show Desktop", systemImage: desktopRequested ? "iphone" : "desktopcomputer") {
-                            switchLayout()
+                    if engineMode == .nativeWebKit {
+                        Label("Native · VPS Tunnel", systemImage: "bolt.shield.fill")
+                        if canSwitchToSharedChrome {
+                            Button("Switch to Agent Chrome", systemImage: "rectangle.connected.to.line.below") {
+                                switchToSharedChrome()
+                            }
+                        }
+                    } else {
+                        Label(browser.transportBadgeLabel, systemImage: browser.usesWebRTC ? "bolt.horizontal.fill" : "network")
+                        if canSwitchToNative {
+                            Button("Switch to Native Browser", systemImage: "iphone") {
+                                switchToNativeBrowser()
+                            }
+                        }
+                        if remote != nil {
+                            Button(desktopRequested ? "Use Phone Layout" : "Show Desktop", systemImage: desktopRequested ? "iphone" : "desktopcomputer") {
+                                switchLayout()
+                            }
                         }
                     }
                     Divider()
-                    Button("Zoom In", systemImage: "plus.magnifyingglass") { browser.zoom("in") }
-                    Button("Zoom Out", systemImage: "minus.magnifyingglass") { browser.zoom("out") }
-                    Button("Reset Zoom", systemImage: "1.magnifyingglass") { browser.zoom("reset") }
-                    if let currentURL = URL(string: browser.page.url), !browser.page.url.isEmpty {
+                    Button("Zoom In", systemImage: "plus.magnifyingglass") {
+                        if engineMode == .nativeWebKit { nativeBrowser.adjustZoom("in") } else { browser.zoom("in") }
+                    }
+                    Button("Zoom Out", systemImage: "minus.magnifyingglass") {
+                        if engineMode == .nativeWebKit { nativeBrowser.adjustZoom("out") } else { browser.zoom("out") }
+                    }
+                    Button("Reset Zoom", systemImage: "1.magnifyingglass") {
+                        if engineMode == .nativeWebKit { nativeBrowser.adjustZoom("reset") } else { browser.zoom("reset") }
+                    }
+                    if let currentURL = URL(string: activePageState.url), !activePageState.url.isEmpty {
                         Divider()
                         Button("Copy URL", systemImage: "doc.on.doc") {
                             UIPasteboard.general.string = currentURL.absoluteString
@@ -477,9 +734,9 @@ struct HermesScreen: View {
                 } label: {
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(browser.isInteractive ? Color.green : Color.orange)
+                            .fill((engineMode == .nativeWebKit ? nativeBrowser.tunnelConnected : browser.isInteractive) ? Color.green : Color.orange)
                             .frame(width: 6, height: 6)
-                        Image(systemName: browser.page.isSecure ? "lock.fill" : "globe")
+                        Image(systemName: activePageState.isSecure ? "lock.fill" : "globe")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
@@ -490,9 +747,9 @@ struct HermesScreen: View {
                 Button {
                     beginAddressEditing()
                 } label: {
-                    Text(browser.page.displayHost)
+                    Text(engineMode == .nativeWebKit && activePageState.url.isEmpty ? "Search or enter website" : activePageState.displayHost)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(engineMode == .nativeWebKit && activePageState.url.isEmpty ? .secondary : .primary)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -500,9 +757,13 @@ struct HermesScreen: View {
                 .accessibilityIdentifier("remote-browser-omnibox")
 
                 Button {
-                    browser.reload()
+                    if engineMode == .nativeWebKit {
+                        nativeBrowser.reloadOrStop()
+                    } else {
+                        browser.reload()
+                    }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Image(systemName: engineMode == .nativeWebKit && nativeBrowser.activeTab?.isLoading == true ? "xmark" : "arrow.clockwise")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 28, height: 28)
@@ -569,18 +830,18 @@ struct HermesScreen: View {
 
     private var chromeNavigationRow: some View {
         HStack(spacing: 0) {
-            chromeToolbarButton(systemImage: "chevron.left", label: "Back", id: "remote-browser-back", enabled: browser.page.canGoBack) {
-                browser.goBack()
+            chromeToolbarButton(systemImage: "chevron.left", label: "Back", id: "remote-browser-back", enabled: activePageState.canGoBack) {
+                if engineMode == .nativeWebKit { nativeBrowser.goBack() } else { browser.goBack() }
             }
 
-            chromeToolbarButton(systemImage: "chevron.right", label: "Forward", id: "remote-browser-forward", enabled: browser.page.canGoForward) {
-                browser.goForward()
+            chromeToolbarButton(systemImage: "chevron.right", label: "Forward", id: "remote-browser-forward", enabled: activePageState.canGoForward) {
+                if engineMode == .nativeWebKit { nativeBrowser.goForward() } else { browser.goForward() }
             }
 
-            if browser.usesTouch {
+            if engineMode == .nativeWebKit || browser.usesTouch {
                 chromeToolbarButton(systemImage: "square.and.arrow.up", label: "Share", id: "remote-browser-share",
-                                    enabled: browser.page.url.hasPrefix("http")) {
-                    if let url = URL(string: browser.page.url) { shareURL = IdentifiableBrowserURL(url: url) }
+                                    enabled: activePageState.url.hasPrefix("http")) {
+                    if let url = URL(string: activePageState.url) { shareURL = IdentifiableBrowserURL(url: url) }
                 }
             } else {
                 chromeToolbarButton(
@@ -602,7 +863,7 @@ struct HermesScreen: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.85), lineWidth: 1.6)
                         .frame(width: 22, height: 22)
-                    Text("\(max(1, browser.page.tabs.count))")
+                    Text("\(max(1, activePageState.tabs.count))")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
                 }
@@ -611,7 +872,7 @@ struct HermesScreen: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("remote-browser-tabs")
-            .accessibilityLabel("Tabs (\(max(1, browser.page.tabs.count)))")
+            .accessibilityLabel("Tabs (\(max(1, activePageState.tabs.count)))")
 
             // Quiet close button (returns to chat without auto-sending)
             chromeToolbarButton(systemImage: "xmark", label: "Close", id: "remote-browser-close", enabled: true) {
@@ -667,7 +928,8 @@ struct HermesScreen: View {
 
     private func beginAddressEditing(newTab: Bool = false) {
         dismissKeyboardBar()
-        addressDraft = newTab || browser.page.url == "about:blank" ? "" : browser.page.url
+        let currentURL = activePageState.url
+        addressDraft = newTab || currentURL == "about:blank" ? "" : currentURL
         isEditingAddress = true
         Task { @MainActor in
             addressFocused = true
@@ -679,7 +941,11 @@ struct HermesScreen: View {
         isEditingAddress = false
         addressFocused = false
         guard let normalized = RemoteBrowserAddressFormatter.normalizedInput(draft) else { return }
-        browser.navigate(to: normalized)
+        if engineMode == .nativeWebKit {
+            nativeBrowser.navigate(to: normalized)
+        } else {
+            browser.navigate(to: normalized)
+        }
     }
 
     private func toggleKeyboardBar() {
@@ -743,6 +1009,39 @@ struct HermesScreen: View {
         }
     }
 
+    private func switchToSharedChrome() {
+        guard !isClosing, canSwitchToSharedChrome else { return }
+        isClosing = true
+        dismissKeyboardBar()
+        let currentURL = nativeBrowser.activeTab?.url ?? ""
+        Task { @MainActor in
+            let cookies = currentURL.hasPrefix("http") ? await nativeBrowser.exportCookies(for: currentURL) : []
+            await nativeBrowser.stop()
+            pendingChromeURL = currentURL.hasPrefix("http") ? currentURL : nil
+            pendingChromeCookies = cookies
+            browser = RemoteBrowserConnection()
+            engineMode = .sharedChrome
+            isClosing = false
+        }
+    }
+
+    private func switchToNativeBrowser() {
+        guard !isClosing, canSwitchToNative else { return }
+        isClosing = true
+        dismissKeyboardBar()
+        let currentURL = browser.page.url
+        Task { @MainActor in
+            let cookies = currentURL.hasPrefix("http") ? await browser.fetchCookies(for: [currentURL]) : []
+            await browser.closeSession(gracePeriod: .seconds(2))
+            pendingNativeURL = currentURL.hasPrefix("http") ? URL(string: currentURL) : nil
+            pendingNativeCookies = cookies
+            nativeBrowser = NativeVPSBrowserSession(workspaceID: nativeWorkspaceID)
+            nativeGeneration = UUID()
+            engineMode = .nativeWebKit
+            isClosing = false
+        }
+    }
+
     private func switchLayout() {
         guard !isClosing else { return }
         isClosing = true
@@ -760,7 +1059,11 @@ struct HermesScreen: View {
         isClosing = true
         dismissKeyboardBar()
         Task { @MainActor in
-            await browser.closeSession()
+            if engineMode == .nativeWebKit {
+                await nativeBrowser.stop()
+            } else {
+                await browser.closeSession()
+            }
             onDismissToChat()
             dismiss()
         }
@@ -771,7 +1074,11 @@ struct HermesScreen: View {
         isClosing = true
         dismissKeyboardBar()
         Task { @MainActor in
-            await browser.closeSession()
+            if engineMode == .nativeWebKit {
+                await nativeBrowser.stop()
+            } else {
+                await browser.closeSession()
+            }
             onDoneNotifyAgent()
             dismiss()
         }
@@ -820,6 +1127,9 @@ final class RemoteBrowserConnection {
     @ObservationIgnored private var loadingResetTask: Task<Void, Never>?
     @ObservationIgnored private var closeGraceTask: Task<Void, Never>?
     @ObservationIgnored private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var cookieWaiters: [CheckedContinuation<[RemoteBrowserCookie], Never>] = []
+    @ObservationIgnored private var pendingHandoffURL: String?
+    @ObservationIgnored private var pendingHandoffCookies: [RemoteBrowserCookie] = []
     @ObservationIgnored private var closing = false
     @ObservationIgnored private var receivedReleaseEvent = false
     @ObservationIgnored private var closed = false
@@ -838,7 +1148,15 @@ final class RemoteBrowserConnection {
         }
     }
 
-    func run(_ transport: any JSONMessageTransport, viewport: RemoteBrowserViewport, preferTouch: Bool) async {
+    func run(
+        _ transport: any JSONMessageTransport,
+        viewport: RemoteBrowserViewport,
+        preferTouch: Bool,
+        handoffURL: String? = nil,
+        handoffCookies: [RemoteBrowserCookie] = []
+    ) async {
+        self.pendingHandoffURL = handoffURL
+        self.pendingHandoffCookies = handoffCookies
         let (commands, sender) = AsyncStream.makeStream(of: RemoteBrowserCommand.self, bufferingPolicy: .bufferingOldest(256))
         let (frames, frameSink) = AsyncStream.makeStream(of: RemoteBrowserEvent.self, bufferingPolicy: .bufferingOldest(16))
         self.sender = sender
@@ -975,6 +1293,17 @@ final class RemoteBrowserConnection {
             return
         }
         switch event.event {
+        case "status":
+            if let message = event.message, !message.isEmpty {
+                statusMessage = message
+            }
+        case "cookies":
+            let received = event.cookies ?? []
+            let waiters = cookieWaiters
+            cookieWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume(returning: received)
+            }
         case "opened":
             isReady = true
             isInteractive = event.held == true
@@ -989,6 +1318,16 @@ final class RemoteBrowserConnection {
                 fail("Another device has control of Chrome. Reconnect when it’s free.")
             } else if usesTouch {
                 statusMessage = "Opening Chrome…"
+                if !pendingHandoffCookies.isEmpty {
+                    var cmd = RemoteBrowserCommand(command: "set_cookies")
+                    cmd.cookies = pendingHandoffCookies
+                    pendingHandoffCookies = []
+                    send(cmd)
+                }
+                if let handoffURL = pendingHandoffURL, !handoffURL.isEmpty {
+                    pendingHandoffURL = nil
+                    navigate(to: handoffURL)
+                }
             } else if event.webrtcSupported == true {
                 statusMessage = "Starting WebRTC stream…"
                 await startWebRTC()
@@ -1191,6 +1530,29 @@ final class RemoteBrowserConnection {
         send(RemoteBrowserCommand(command: "zoom", direction: direction))
     }
 
+    func fetchCookies(for urls: [String]) async -> [RemoteBrowserCookie] {
+        guard usesTouch, isInteractive, !closed, !closing, !urls.isEmpty else { return [] }
+        var cmd = RemoteBrowserCommand(command: "get_cookies")
+        cmd.urls = urls
+        send(cmd)
+        return await withCheckedContinuation { continuation in
+            cookieWaiters.append(continuation)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1.5))
+                self?.resumeCookieWaiters(with: [])
+            }
+        }
+    }
+
+    private func resumeCookieWaiters(with cookies: [RemoteBrowserCookie]) {
+        guard !cookieWaiters.isEmpty else { return }
+        let waiters = cookieWaiters
+        cookieWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: cookies)
+        }
+    }
+
     func closeSession(gracePeriod: Duration = .milliseconds(500)) async {
         guard !closed else { return }
         if closing {
@@ -1285,6 +1647,7 @@ final class RemoteBrowserConnection {
         loadingResetTask?.cancel()
         loadingResetTask = nil
         resumeReleaseWaiters()
+        resumeCookieWaiters(with: [])
         webrtcMedia?.close()
         webrtcMedia = nil
         frameSink?.finish()
