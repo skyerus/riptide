@@ -367,7 +367,7 @@ async def attach(hermes, home):
 
 
 class Display:
-    MOBILE_LEASE_CHECK_INTERVAL = 2.0
+    MOBILE_LEASE_CHECK_INTERVAL = 0.25
 
     def __init__(self, gateway, endpoint, home):
         self.gateway = gateway
@@ -560,8 +560,7 @@ class Display:
             await mobile.close()
             self.mobile = None
             return False
-        if self.last_lease_check == 0 or time.monotonic() - self.last_lease_check >= self.MOBILE_LEASE_CHECK_INTERVAL:
-            await self.check_mobile_lease()
+        await self.check_mobile_lease()
         mobile.last_state = page
         report("opened", mode="touch_v1", held=True, in_use=True, page=page)
         mobile.streaming = True
@@ -738,7 +737,7 @@ class Display:
         # Keep a single reader for gateway replies, including during idle tabs.
         while self.mobile:
             try:
-                async with asyncio.timeout(2.5):
+                async with asyncio.timeout(1):
                     return await reader.readline()
             except TimeoutError:
                 await self.check_mobile_lease()
@@ -751,13 +750,12 @@ class Display:
                 raise ScreenError("Riptide sent an invalid screen command.")
             name = command.get("command")
             if self.mobile and name not in ("close", "release"):
-                now = time.monotonic()
-                is_continuation = name == "frame_ack" or (
-                    name == "touch" and command.get("phase") in ("touchMove", "touchEnd", "touchCancel")
-                )
-                if (self.last_lease_check == 0
-                        or (not is_continuation and now - self.last_lease_check >= self.MOBILE_LEASE_CHECK_INTERVAL)
-                        or now - self.last_lease_check >= self.MOBILE_LEASE_CHECK_INTERVAL * 1.5):
+                # Never reuse a lease check for typing, taps, navigation or a
+                # dialog answer. Only coalesce samples within an active drag.
+                continuing_drag = (name == "touch" and command.get("phase") == "touchMove"
+                                   and self.mobile.touching)
+                if (not (name == "frame_ack" or continuing_drag)
+                        or time.monotonic() - self.last_lease_check >= self.MOBILE_LEASE_CHECK_INTERVAL):
                     await self.check_mobile_lease()
                 try:
                     await self.mobile.handle(command)

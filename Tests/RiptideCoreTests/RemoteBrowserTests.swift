@@ -137,6 +137,10 @@ struct RemoteBrowserTests {
         )
         let out1 = try #require(await compositor.apply(kfEvent))
         #expect(out1.size == CGSize(width: 16, height: 24))
+        let invalid = try decoder.decode(RemoteBrowserEvent.self, from: Data(
+            #"{"event":"viewport_frame","tab_id":"tab-a","scroll_dy":9223372036854775807}"#.utf8
+        ))
+        #expect(await compositor.apply(invalid) == nil)
         #expect(pixelRGB(out1.image, x: 4, y: 2) == (255, 0, 0))
         #expect(pixelRGB(out1.image, x: 4, y: 10) == (0, 255, 0))
         #expect(pixelRGB(out1.image, x: 4, y: 20) == (0, 0, 255))

@@ -1100,7 +1100,8 @@ if __name__ == "__main__":
             import subprocess
             candidate_python = Path(args.hermes_browser_mcp[0])
             if candidate_python.is_absolute() and os.access(candidate_python, os.X_OK):
-                if candidate_python.resolve() == Path(sys.executable).resolve():
+                # Distinct virtual environments can symlink the very same binary.
+                if candidate_python == Path(sys.executable):
                     screen_python = str(candidate_python)
                 else:
                     try:

@@ -6,6 +6,7 @@ import contextlib
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -130,6 +131,7 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         display.mobile = AsyncMock()
         display._owns_lease = True
         display.viewer = "phone"
+        display.last_lease_check = time.monotonic()
         display.call = AsyncMock(return_value={"lease": {"holder": "agent"}})
         reader = asyncio.StreamReader()
         reader.feed_data(b'{"command":"type_text","text":"fixture"}\n')
@@ -181,9 +183,33 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         reader.feed_data(b'{"command":"touch","tab_id":"tab","phase":"touchEnd","points":[]}\n')
         reader.feed_eof()
         await display.input(reader)
-        # Only 1 initial lease check across the entire 31-event gesture!
-        self.assertEqual(display.call.await_count, 1)
+        # Check both ends of a short gesture, without blocking each move.
+        self.assertEqual(display.call.await_count, 2)
         self.assertEqual(display.mobile.handle.await_count, 31)
+
+    async def test_delayed_focus_event_cannot_authorize_input_to_another_field(self):
+        self.chrome._observer_installed = True
+        self.chrome._cached_focus = {"token": "old", "kind": "email"}
+        self.chrome.focus = AsyncMock(return_value={"token": "new", "kind": "email"})
+        self.chrome.page = AsyncMock()
+        await self.chrome.handle(dict(command="type_text", text="test", focus_token="old"))
+        self.chrome.page.assert_not_awaited()
+
+    async def test_host_cache_matches_the_six_most_recently_drawn_iphone_tabs(self):
+        self.chrome.streaming = True
+        for tid in "abcdefag":
+            self.chrome.target = tid
+            self.chrome._encoder()
+            self.chrome.latest = {"data": "frame"}
+            self.chrome.flush_frame()
+            await self.chrome.handle(dict(command="frame_ack", frame_id=self.chrome.frame_id))
+        self.assertEqual(list(self.chrome._client_cached_tabs), list("cdefag"))
+        self.assertNotIn("b", self.chrome._encoders)
+
+    def test_no_webp_support_uses_original_stream(self):
+        with patch("mobile_chrome.Image", None):
+            chrome = MobileChrome(self.emit, delta=True)
+            self.assertFalse(chrome.delta)
 
     def test_pid_extracted_directly_from_browser_details_without_extra_xprop(self):
         details = 'WM_CLASS(STRING) = "google-chrome", "Google-chrome"\n_NET_WM_PID(CARDINAL) = 4242\n'
@@ -312,6 +338,7 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.15)
 
     @unittest.skipUnless(os.environ.get("RIPTIDE_TEST_CHROME"), "Set RIPTIDE_TEST_CHROME to a Chrome for Testing executable")
+    @unittest.skipUnless(Image is not None, "Pillow with WebP required")
     async def test_real_chrome_delta_mode_preserves_isolation_and_caches_tabs(self):
         fixture = self.profile / "delta.html"
         fixture.write_text(
@@ -355,6 +382,22 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
             cached_frames = [f for ev, f in emitted if ev == "viewport_frame" and f.get("cached")]
             self.assertEqual(len(cached_frames), 1)
             self.assertEqual(cached_frames[0]["tab_id"], orig_tab)
+
+            # Once the original canvas has fallen out of the phone's cache,
+            # a tab switch needs a complete frame even if the page is static.
+            for _ in range(7):
+                for fid in list(chrome.in_flight):
+                    await chrome.handle(dict(command="frame_ack", frame_id=fid))
+                await chrome.handle(dict(command="new_tab"))
+                self.assertLessEqual(len(chrome._sessions), 6)
+            self.assertNotIn(orig_tab, chrome._client_cached_tabs)
+            for fid in list(chrome.in_flight):
+                await chrome.handle(dict(command="frame_ack", frame_id=fid))
+            emitted.clear()
+            await chrome.handle(dict(command="switch_tab", tab_id=orig_tab))
+            restored = next(f for ev, f in emitted if ev == "viewport_frame" and f["tab_id"] == orig_tab)
+            self.assertIn("data", restored)
+            self.assertEqual((await chrome.page_state())["title"], "Initial Title")
         finally:
             await chrome.close()
             with contextlib.suppress(ProcessLookupError):

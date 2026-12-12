@@ -15,7 +15,9 @@ import websockets
 import websockets.exceptions
 
 try:
-    from PIL import Image, ImageChops
+    from PIL import Image, ImageChops, features
+    if not features.check("webp") or not hasattr(Image, "Resampling"):
+        Image = ImageChops = None
 except ImportError:
     Image = ImageChops = None
 
@@ -584,11 +586,12 @@ class FrameDeltaEncoder:
 
 
 class MobileChrome:
-    FRAME_MIN_INTERVAL = 1.0 / 32.0
+    FRAME_MIN_INTERVAL = 1.0 / 60.0
+    MAX_CACHED_TABS = 6  # RemoteBrowserFrameCompositor's per-connection limit
 
     def __init__(self, emit, *, delta=False):
         self.emit = emit
-        self.delta = bool(delta)
+        self.delta = bool(delta and Image is not None)
         self.socket = self.reader = None
         self.sequence = 0
         self.pending = {}
@@ -616,7 +619,7 @@ class MobileChrome:
         self._discovering_targets = False
         self._sessions = {}  # target_id -> warm session metadata
         self._encoders = {}  # target_id -> FrameDeltaEncoder
-        self._client_cached_tabs = set()
+        self._client_cached_tabs = {}
         self._observer_installed = False
         self._cached_focus = None
         self._doc_hidden = False
@@ -725,10 +728,17 @@ class MobileChrome:
                         self.tabs.pop(tid, None)
                         self._sessions.pop(tid, None)
                         self._encoders.pop(tid, None)
-                        self._client_cached_tabs.discard(tid)
                         self.changed.set()
                     continue
                 if not self.session or message.get("sessionId") != self.session:
+                    # Redirects can complete in background tabs. The previous
+                    # document's canvas, input token and isolated world are stale.
+                    if method == "Page.frameNavigated" and not params.get("frame", {}).get("parentId"):
+                        for tid, warm in self._sessions.items():
+                            if warm["session"] == message.get("sessionId"):
+                                warm.update(world=None, observer=False, navigated=True)
+                                self._encoders.pop(tid, None)
+                                break
                     continue
                 if method == "Page.screencastFrame":
                     await self._send("Page.screencastFrameAck", {"sessionId": params["sessionId"]}, self.session)
@@ -737,6 +747,9 @@ class MobileChrome:
                         if self.delta:
                             enc = self._encoder()
                             if data == enc.prev_raw_b64:
+                                # A newer paint can undo an unsent change while
+                                # the phone is still acknowledging older frames.
+                                self._pending_sc = None
                                 continue
                             self._pending_sc = data
                             self.last_frame = time.monotonic()
@@ -749,7 +762,8 @@ class MobileChrome:
                             self.flush_frame()
                             if self.refinement is None or self.refinement.done():
                                 self.refinement = asyncio.create_task(self._sharpen())
-                elif method == "Runtime.bindingCalled" and params.get("name") == "__riptideFocus":
+                elif (method == "Runtime.bindingCalled" and params.get("name") == "__riptideFocus"
+                      and self.world is not None and params.get("executionContextId") == self.world):
                     with contextlib.suppress(ValueError, TypeError):
                         obs = json.loads(params.get("payload", "{}"))
                         if isinstance(obs, dict):
@@ -852,6 +866,16 @@ class MobileChrome:
 
         self._pace_task = asyncio.create_task(later())
 
+    def _remember_frame(self):
+        # Mirror the phone's LRU in wire order. Closed tabs still occupy a
+        # slot on the phone until another frame displaces them.
+        self._client_cached_tabs.pop(self.target, None)
+        self._client_cached_tabs[self.target] = None
+        if len(self._client_cached_tabs) > self.MAX_CACHED_TABS:
+            evicted = next(iter(self._client_cached_tabs))
+            del self._client_cached_tabs[evicted]
+            self._encoders.pop(evicted, None)
+
     def flush_frame(self, *, immediate=False):
         # Cap outstanding frames independently of input. Under congestion, keep
         # only the latest raw paint and encode deltas only when emitting so the
@@ -865,7 +889,7 @@ class MobileChrome:
             self.in_flight.add(self.frame_id)
             self._last_emit_time = time.monotonic()
             if isinstance(payload, dict):
-                self._client_cached_tabs.add(self.target)
+                self._remember_frame()
                 self.emit("viewport_frame", frame_id=self.frame_id, tab_id=self.target, **payload)
             else:
                 self.emit("viewport_frame", data=payload, frame_id=self.frame_id, tab_id=self.target)
@@ -885,7 +909,7 @@ class MobileChrome:
             self.frame_id += 1
             self.in_flight.add(self.frame_id)
             self._last_emit_time = now
-            self._client_cached_tabs.add(self.target)
+            self._remember_frame()
             self.emit("viewport_frame", frame_id=self.frame_id, tab_id=self.target, **payload)
             if (self.refinement is None or self.refinement.done()) and enc.needs_sharpen():
                 self.refinement = asyncio.create_task(self._sharpen())
@@ -982,6 +1006,7 @@ class MobileChrome:
         old_target = self.target
         if not old_session and not self.context:
             self.context = self.tabs[target].get("browserContextId")
+            self.tabs = {t: info for t, info in self.tabs.items() if self._accept_target(info)}
         if self.refinement:
             self.refinement.cancel()
             await asyncio.gather(self.refinement, return_exceptions=True)
@@ -991,17 +1016,20 @@ class MobileChrome:
             await asyncio.gather(self._pace_task, return_exceptions=True)
             self._pace_task = None
         if old_session and old_target != target:
-            if old_target in self._sessions:
-                self._sessions[old_target]["focus"] = self._cached_focus
-                self._sessions[old_target]["title"] = self._cached_title
-                self._sessions[old_target]["history"] = self._history
-                self._sessions[old_target]["history_dirty"] = self._history_dirty
             # Keep the previous tab warm while the user holds the lease; just stop its screencast.
             with contextlib.suppress(ChromeError, TimeoutError):
                 await self.call("Page.stopScreencast", {}, session=old_session)
 
-        warm = self._sessions.get(target)
+        warm = self._sessions.pop(target, None)
         is_warm = warm is not None and warm.get("session") == session
+        if is_warm:
+            self._sessions[target] = warm
+        elif len(self._sessions) >= self.MAX_CACHED_TABS:
+            evicted = next(iter(self._sessions))
+            stale = self._sessions.pop(evicted)
+            self._encoders.pop(evicted, None)
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.call("Target.detachFromTarget", {"sessionId": stale["session"]})
         self.session = session
         self.target = target
         self.world = warm.get("world") if is_warm else None
@@ -1010,13 +1038,9 @@ class MobileChrome:
         self.latest = None
         self._pending_sc = None
         self._doc_hidden = False
-        self._cached_focus = warm.get("focus") if is_warm else None
-        self._cached_title = (warm.get("title") if is_warm else None) or self.tabs.get(target, {}).get("title")
-        if is_warm and "history" in warm:
-            self._history = warm["history"]
-            self._history_dirty = bool(warm.get("history_dirty", False))
-        else:
-            self._history_dirty = True
+        self._cached_focus = None
+        self._cached_title = self.tabs.get(target, {}).get("title")
+        self._history_dirty = True
 
         if not is_warm:
             self._sessions[target] = {"session": session, "viewport": self.viewport, "world": None, "observer": False}
@@ -1046,13 +1070,14 @@ class MobileChrome:
                 warm["viewport"] = self.viewport
                 ops.append(self._resize())
                 self._encoder(target).reset()
-                self._client_cached_tabs.discard(target)
+                self._pending_sc = None
             await asyncio.gather(*ops)
             if not self._observer_installed:
                 await self._install_observer()
-            if self.delta and target in self._client_cached_tabs and not needs_resize:
-                # Instant 0ms tab flip on iOS using its cached 2x tab canvas!
-                # Any background change will arrive as a compact delta on the next screencast paint.
+            await self.focus()
+            navigated = warm.pop("navigated", False)
+            if self.delta and target in self._client_cached_tabs and not needs_resize and not navigated:
+                # Display the previous canvas while the next paint arrives.
                 self.latest = {"cached": True}
                 self.flush_frame(immediate=True)
             else:
@@ -1181,12 +1206,9 @@ class MobileChrome:
                 self.changed.set()
 
     async def _keyboard(self, cmd):
-        # Always run a live CDP focus check for sensitive password input or when the
-        # isolated-world observer is not installed; use the live push cache for normal typing.
-        if cmd.get("sensitive") or not self._observer_installed:
-            field = await self.focus()
-        else:
-            field = self._cached_focus
+        # Observers drive the keyboard UI, but a queued keystroke or paste
+        # must still be bound to the live field, including after a tab switch.
+        field = await self.focus()
         if (not field or not field.get("token") or field["token"] != cmd.get("focus_token")
                 or (cmd.get("sensitive") and field.get("kind") != "password")):
             self.changed.set()
@@ -1205,12 +1227,15 @@ class MobileChrome:
                     self.changed.set()
         elif cmd.get("key") in KEYS:
             key, code = KEYS[cmd["key"]]
-            count = cmd.get("count", 1)
+            count = cmd.get("count", 1) if key == "Backspace" else 1
             if type(count) is not int or not 1 <= count <= 64:
                 count = 1
             args = {"key": key, "code": key, "windowsVirtualKeyCode": code,
                     "modifiers": 8 if cmd.get("modifiers") == ["Shift"] else 0}
-            for _ in range(count):
+            for i in range(count):
+                if i and (await self.focus() or {}).get("token") != field["token"]:
+                    self.changed.set()
+                    break
                 down = dict(args, type="keyDown")
                 if key == "Enter":
                     down["text"] = "\r"
@@ -1247,7 +1272,8 @@ class MobileChrome:
                 if self.viewport != size:
                     self.viewport = size
                     self._encoder().reset()
-                    self._client_cached_tabs.discard(self.target)
+                    self._pending_sc = None
+                    self.latest = None
                     if self.target in self._sessions:
                         self._sessions[self.target]["viewport"] = size
                     await self._resize()
@@ -1290,7 +1316,6 @@ class MobileChrome:
                     if len(self.tabs) > 1:
                         warm = self._sessions.pop(target, None)
                         self._encoders.pop(target, None)
-                        self._client_cached_tabs.discard(target)
                         if warm and target != self.target:
                             with contextlib.suppress(ChromeError):
                                 await self.call("Target.detachFromTarget", {"sessionId": warm["session"]})

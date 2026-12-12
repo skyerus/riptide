@@ -105,6 +105,19 @@ public actor RemoteBrowserFrameCompositor {
 
     public func apply(_ event: RemoteBrowserEvent) -> Output? {
         let key = event.tabID ?? "__default__"
+        // Reject malformed geometry before converting offsets or touching
+        // the existing canvas. A partial patch would corrupt later frames.
+        let width = event.srcW ?? canvases[key]?.width ?? 4096
+        let height = event.srcH ?? canvases[key]?.height ?? 4096
+        guard (1...4096).contains(width), (1...4096).contains(height),
+              (-height...height).contains(event.scrollDY ?? 0),
+              (0...height).contains(event.scrollTop ?? 0),
+              (0...height).contains(event.scrollBottom ?? height) else { return nil }
+        for patch in event.patches ?? [] {
+            guard (1...width).contains(patch.w), (1...height).contains(patch.h),
+                  (0...(width - patch.w)).contains(patch.x),
+                  (0...(height - patch.h)).contains(patch.y) else { return nil }
+        }
 
         // 1. Instant cached tab reuse (zero pixel decode).
         if event.cached == true, let canvas = canvases[key] {

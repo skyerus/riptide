@@ -96,7 +96,9 @@ struct BrowserTouchSurface: UIViewRepresentable {
                 startEdgeTouch()
             }
             // Match Chrome's 60Hz compositor cadence instead of oversampling at 90Hz.
-            guard time - lastMove >= 1.0 / 60 else { return }
+            // Allow for sampling jitter on 60 Hz phones so a slightly early
+            // sample doesn't cut a smooth scroll down to 30 Hz.
+            guard time - lastMove >= 1.0 / 60 - 0.001 else { return }
             let points = currentPoints(origin: nil)
             if points.count == lastSentPoints.count {
                 let moved = zip(points, lastSentPoints).contains {
@@ -246,9 +248,11 @@ struct ChromeKeyboard: UIViewRepresentable {
         @objc private func commit() {
             guard markedTextRange == nil, let text, committed != text else { return }
             let common = zip(committed, text).prefix(while: { $0 == $1 }).count
-            let deletions = committed.count - common
-            if deletions > 0 {
-                browser.pressKey("BackSpace", count: deletions > 1 ? deletions : nil, focus: input.token)
+            var deletions = committed.count - common
+            while deletions > 0 {
+                let batch = min(deletions, 64)
+                browser.pressKey("BackSpace", count: batch > 1 ? batch : nil, focus: input.token)
+                deletions -= batch
             }
             let added = String(text.dropFirst(common))
             if !added.isEmpty {
