@@ -524,3 +524,51 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         stills = [f for ev, f in emitted if ev == "viewport_frame"]
         self.assertEqual(len(stills), 1)
         self.assertEqual(base64.b64decode(stills[0]["data"]), b"FAKEWEBP2X")
+
+    async def test_touch_maps_normalized_points_to_css_visual_viewport_for_scaled_pages(self):
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
+        chrome.session = "sess-1"
+        chrome.target = "tab-1"
+        chrome.viewport = (393, 740)
+        chrome._observer_installed = True
+        calls = []
+
+        async def fake_page(method, params=None):
+            calls.append((method, params or {}))
+            if method == "Page.getLayoutMetrics":
+                # Desktop-width page (like Google Search) scaled out to 0.401 on a 393x740 phone.
+                return {"cssVisualViewport": {"clientWidth": 980.0, "clientHeight": 1845.0, "scale": 0.401}}
+            return {}
+
+        chrome.page = fake_page
+        sent = []
+
+        async def fake_send(method, params, session=None):
+            sent.append((method, params))
+
+        chrome._send = fake_send
+
+        await chrome.handle({
+            "command": "touch", "tab_id": "tab-1", "phase": "touchStart",
+            "points": [{"id": 0, "x": 0.5, "y": 0.4}], "elapsed": 0.0,
+        })
+        await chrome.handle({
+            "command": "touch", "tab_id": "tab-1", "phase": "touchMove",
+            "points": [{"id": 0, "x": 0.5, "y": 0.3}], "elapsed": 0.02,
+        })
+        await chrome.handle({
+            "command": "touch", "tab_id": "tab-1", "phase": "touchEnd",
+            "points": [], "elapsed": 0.06,
+        })
+
+        # Page.getLayoutMetrics queried once at touchStart (not during touchMove).
+        self.assertEqual([m for m, _ in calls], [
+            "Page.getLayoutMetrics",
+            "Input.dispatchTouchEvent",
+            "Input.dispatchTouchEvent",
+        ])
+        start_pts = calls[1][1]["touchPoints"]
+        self.assertEqual(start_pts, [{"id": 0, "x": 490.0, "y": 738.0}])
+        move_pts = sent[0][1]["touchPoints"]
+        self.assertEqual(move_pts, [{"id": 0, "x": 490.0, "y": 553.5}])
+        self.assertIsNone(chrome._touch_size)
