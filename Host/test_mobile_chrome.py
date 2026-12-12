@@ -413,6 +413,7 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         chrome.target = "tab-1"
         chrome.viewport = (393, 740)
         chrome.streaming = True
+        chrome._observer_installed = True
         calls = []
 
         async def fake_page(method, params=None):
@@ -436,3 +437,58 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(chrome.webrtc_sink)
         restarted = [p for m, p in calls if m == "Page.startScreencast"][-1]
         self.assertEqual(restarted["format"], "png" if Image is not None else "jpeg")
+
+    async def test_webrtc_navigation_and_resize_rearms_screencast_and_emits_crisp_still(self):
+        emitted = []
+        sink_frames = []
+        resizes = []
+        chrome = MobileChrome(lambda ev, **f: emitted.append((ev, f)), delta=True)
+        chrome.session = "sess-1"
+        chrome.target = "tab-1"
+        chrome.viewport = (393, 740)
+        chrome.streaming = True
+        chrome._observer_installed = True
+        calls = []
+
+        async def fake_page(method, params=None):
+            calls.append((method, params or {}))
+            if method == "Page.captureScreenshot":
+                fmt = (params or {}).get("format", "webp")
+                payload = b"FAKEWEBP" if fmt == "webp" else b"FAKEJPEG"
+                return {"data": base64.b64encode(payload).decode("ascii")}
+            return {}
+
+        chrome.page = fake_page
+        await chrome.attach_webrtc(sink_frames.append, on_resize=lambda w, h: resizes.append((w, h)))
+        self.assertEqual(sink_frames, [b"FAKEJPEG"])
+
+        # Resize in WebRTC mode updates MobileWebRTCSession dimensions, re-arms screencast,
+        # and emits a crisp 2x WebP still over SSH so iOS swaps cleanly without stacking.
+        calls.clear()
+        emitted.clear()
+        sink_frames.clear()
+        await chrome.handle({"command": "resize", "viewport": {"width": 414, "height": 760}})
+        self.assertEqual(resizes, [(828, 1520)])
+        self.assertEqual(sink_frames, [b"FAKEWEBP"])
+        still_events = [f for ev, f in emitted if ev == "viewport_frame"]
+        self.assertEqual(len(still_events), 1)
+        self.assertEqual(base64.b64decode(still_events[0]["data"]), b"FAKEWEBP")
+        self.assertIn("Page.stopScreencast", [m for m, _ in calls])
+        self.assertIn("Page.startScreencast", [m for m, _ in calls])
+
+        # Navigating (e.g. chrome://newtab -> google.com/search?q=gmail) schedules a
+        # screencast re-arm + crisp 2x WebP still so cross-process swaps never freeze.
+        calls.clear()
+        emitted.clear()
+        sink_frames.clear()
+        chrome._webrtc_motion_sent = True
+        await chrome.handle({"command": "navigate", "url": "gmail"})
+        nav_call = [p for m, p in calls if m == "Page.navigate"][-1]
+        self.assertEqual(nav_call["url"], "https://www.google.com/search?q=gmail")
+        self.assertIsNotNone(chrome._nav_refresh_task)
+        await chrome._nav_refresh_task
+        self.assertFalse(chrome._webrtc_motion_sent)
+        self.assertEqual(sink_frames, [b"FAKEWEBP"])
+        self.assertEqual(len([f for ev, f in emitted if ev == "viewport_frame"]), 1)
+        self.assertIn("Page.stopScreencast", [m for m, _ in calls])
+        self.assertIn("Page.startScreencast", [m for m, _ in calls])

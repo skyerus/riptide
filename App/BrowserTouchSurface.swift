@@ -42,6 +42,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
         private weak var attachedTrack: RTCVideoTrack?
         private var videoFrameSize: CGSize = .zero
         private var hasRenderedWebRTCFrame = false
+        private var isShowingVideo = false
 
         private var fingers: [UITouch: Int] = [:]
         private var startedAt: TimeInterval = 0
@@ -85,8 +86,8 @@ struct BrowserTouchSurface: UIViewRepresentable {
             videoView.videoContentMode = .scaleAspectFit
             videoView.backgroundColor = .clear
             videoView.isUserInteractionEnabled = false
-            videoView.isHidden = true
             contentContainer.addSubview(videoView)
+            setShowingVideo(false)
 
             frameProxy = WebRTCFrameProxy { [weak self] size in
                 self?.handleWebRTCFrameArrival(size: size)
@@ -109,12 +110,23 @@ struct BrowserTouchSurface: UIViewRepresentable {
             videoView.frame = contentContainer.bounds
         }
 
+        /// Keep imageView (crisp 2x Retina WebP still) and videoView (60fps H.264 motion)
+        /// strictly mutually exclusive so they can never stack or double-render.
+        private func setShowingVideo(_ showVideo: Bool) {
+            isShowingVideo = showVideo
+            videoView.isHidden = !showVideo
+            imageView.isHidden = showVideo
+        }
+
         private var activeContentSize: CGSize? {
-            if hasRenderedWebRTCFrame && videoFrameSize.width > 0 && videoFrameSize.height > 0 {
+            if isShowingVideo && videoFrameSize.width > 0 && videoFrameSize.height > 0 {
                 return videoFrameSize
             }
             if let size = imageView.image?.size, size.width > 0, size.height > 0 {
                 return size
+            }
+            if hasRenderedWebRTCFrame && videoFrameSize.width > 0 && videoFrameSize.height > 0 {
+                return videoFrameSize
             }
             if browser.frameSize.width > 0 && browser.frameSize.height > 0 {
                 return browser.frameSize
@@ -131,20 +143,26 @@ struct BrowserTouchSurface: UIViewRepresentable {
             attachedTrack = track
             hasRenderedWebRTCFrame = false
             videoFrameSize = .zero
+            setShowingVideo(false)
             if let track {
                 track.add(videoView)
                 if let frameProxy { track.add(frameProxy) }
-            } else {
-                videoView.isHidden = true
             }
         }
 
+        /// Switch instantaneously to the 60fps H.264 Metal surface during active scrolling or page animation.
+        func showMotionVideoIfReady() {
+            guard browser.usesWebRTC, hasRenderedWebRTCFrame else { return }
+            setShowingVideo(true)
+        }
+
         /// Direct UIKit frame update bypassing SwiftUI body invalidation on every frame.
+        /// Displays the razor-sharp 2x Retina WebP still once stationary (and hides H.264 video).
         func displayFrame(_ cgImage: CGImage, tabID: String?) {
             self.tabID = tabID
             imageView.image = UIImage(cgImage: cgImage)
-            if !hasRenderedWebRTCFrame {
-                videoView.isHidden = true
+            if fingers.isEmpty || !isShowingVideo {
+                setShowingVideo(false)
             }
             settlePredictiveOffsetOnFrame()
         }
@@ -155,7 +173,10 @@ struct BrowserTouchSurface: UIViewRepresentable {
             }
             if !hasRenderedWebRTCFrame {
                 hasRenderedWebRTCFrame = true
-                videoView.isHidden = false
+                // Only reveal WebRTC immediately if we don't already have a crisp 2x still displayed.
+                if imageView.image == nil {
+                    setShowingVideo(true)
+                }
             }
             if let currentTab = browser.frameTabID ?? browser.page.tabs.first(where: \.active)?.id {
                 self.tabID = currentTab
@@ -203,6 +224,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
             if fingers.count > 1 {
                 edge = nil
                 resetPredictiveOffsetAnimated()
+                showMotionVideoIfReady()
             }
             if edge == nil { send("touchStart", at: first.timestamp) }
         }
@@ -227,6 +249,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
                 lastDragY = pt.y
                 if !isPredictiveScrolling && abs(totalDY) > 5 && abs(totalDY) > abs(totalDX) * 1.35 {
                     isPredictiveScrolling = true
+                    showMotionVideoIfReady()
                 }
                 if isPredictiveScrolling && abs(stepDY) > 0.1 {
                     let raw = predictedOffsetY + stepDY * 0.72

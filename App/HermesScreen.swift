@@ -142,8 +142,12 @@ struct HermesScreen: View {
             focusKeyboardField()
         }
         .task(id: viewportSize) {
-            guard browser.usesTouch, viewportSize.width > 0, viewportSize.height > 0 else { return }
-            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            // Never resize Chrome while editing the native address bar — opening the omnibox
+            // keyboard only shrinks the local container temporarily and shouldn't squish the page.
+            guard browser.usesTouch, !isEditingAddress, !addressFocused,
+                  viewportSize.width > 0, viewportSize.height > 0 else { return }
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard !isEditingAddress, !addressFocused else { return }
             browser.resize(to: viewportSize, scale: displayScale)
         }
         .task(id: browser.id) {
@@ -1155,7 +1159,9 @@ final class RemoteBrowserConnection {
         case "webrtc_error":
             fallbackFromWebRTC()
         case "stream_mode":
-            if event.mode == "mjpeg" || event.mode == "delta_webp" {
+            if event.mode == "webrtc_motion" {
+                touchSurface?.showMotionVideoIfReady()
+            } else if event.mode == "mjpeg" || event.mode == "delta_webp" {
                 usesWebRTC = false
             }
         case "viewport_frame":
@@ -1245,6 +1251,7 @@ final class RemoteBrowserConnection {
         webrtcFallbackTask = nil
         webrtcMedia?.close()
         webrtcMedia = nil
+        videoTrack = nil
         usesWebRTC = false
         send(RemoteBrowserCommand(command: "start_fallback_stream"))
     }

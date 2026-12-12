@@ -859,23 +859,63 @@ class MobileWebRTCSession:
     def _decode_yuv(self, encoded_bytes):
         import av
 
+        target_w, target_h = self.width, self.height
+        target_aspect = target_w / max(1, target_h)
         with av.open(io.BytesIO(encoded_bytes)) as container:
             for raw in container.decode(video=0):
-                w = max(320, raw.width - (raw.width % 2))
-                h = max(320, raw.height - (raw.height % 2))
-                # Match the decoded frame's exact aspect/resolution (even-aligned for yuv420p/H.264).
-                return raw.reformat(width=w, height=h, format="yuv420p")
+                if raw.width <= 0 or raw.height <= 0:
+                    return None
+                frame_aspect = raw.width / raw.height
+                # Discard malformed transient CDP screencast frames (e.g. 786x335 right
+                # after startScreencast) whose aspect deviates wildly from the viewport.
+                if not (0.65 <= frame_aspect / target_aspect <= 1.55):
+                    return None
+                # Lock output dimensions to (self.width, self.height) so libx264 never
+                # resets mid-stream or produces mismatched letterboxed frames.
+                return raw.reformat(width=target_w, height=target_h, format="yuv420p")
         return None
 
     async def start(self, offer_sdp):
+        import av
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
         from aiortc.codecs import h264 as _h264
         from aiortc.mediastreams import MediaStreamError
         from av import VideoFrame
 
-        # Raise H.264 target bitrate so 2x mobile UI text stays sharp during fast scrolling.
-        _h264.DEFAULT_BITRATE = max(getattr(_h264, "DEFAULT_BITRATE", 1_000_000), 3_500_000)
-        _h264.MAX_BITRATE = max(getattr(_h264, "MAX_BITRATE", 3_000_000), 6_000_000)
+        # Raise H.264 bitrate + Level 4.1 so 2x portrait frames (e.g. 786x1480 @ 60fps,
+        # >3600 macroblocks) stay spec-compliant for Apple VideoToolbox and crisp in motion.
+        _h264.MIN_BITRATE = max(getattr(_h264, "MIN_BITRATE", 500_000), 2_500_000)
+        _h264.DEFAULT_BITRATE = max(getattr(_h264, "DEFAULT_BITRATE", 1_000_000), 4_500_000)
+        _h264.MAX_BITRATE = max(getattr(_h264, "MAX_BITRATE", 3_000_000), 8_000_000)
+        _h264.MAX_FRAME_RATE = max(getattr(_h264, "MAX_FRAME_RATE", 30), 60)
+        if not getattr(_h264.H264Encoder, "_riptide_level41_patched", False):
+            orig_encode_frame = _h264.H264Encoder._encode_frame
+
+            def _encode_frame_level41(enc_self, frame, force_keyframe):
+                if enc_self.codec is not None and (
+                    frame.width != enc_self.codec.width
+                    or frame.height != enc_self.codec.height
+                    or abs(enc_self.target_bitrate - enc_self.codec.bit_rate) / max(1, enc_self.codec.bit_rate) > 0.1
+                ):
+                    enc_self.codec = None
+                if enc_self.codec is None:
+                    enc_self.codec = av.CodecContext.create("libx264", "w")
+                    enc_self.codec.width = frame.width
+                    enc_self.codec.height = frame.height
+                    enc_self.codec.bit_rate = enc_self.target_bitrate
+                    enc_self.codec.pix_fmt = "yuv420p"
+                    enc_self.codec.framerate = Fraction(_h264.MAX_FRAME_RATE, 1)
+                    enc_self.codec.time_base = Fraction(1, _h264.MAX_FRAME_RATE)
+                    enc_self.codec.options = {
+                        "level": "41",
+                        "preset": "veryfast",
+                        "tune": "zerolatency",
+                    }
+                    enc_self.codec.profile = "Baseline"
+                return orig_encode_frame(enc_self, frame, force_keyframe)
+
+            _h264.H264Encoder._encode_frame = _encode_frame_level41
+            _h264.H264Encoder._riptide_level41_patched = True
 
         session = self
         min_interval = 1.0 / self.fps

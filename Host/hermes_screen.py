@@ -769,7 +769,7 @@ class Display:
             try:
                 answer_sdp = await session.start(offer_sdp)
                 self.webrtc = session
-                await self.mobile.attach_webrtc(session.push_frame)
+                await self.mobile.attach_webrtc(session.push_frame, on_resize=session.resize)
                 report("webrtc_answer", sdp=answer_sdp, width=width, height=height)
             except Exception as exc:
                 await session.close()
