@@ -208,12 +208,19 @@ final class AgentChatsUITests: XCTestCase {
         let originalPrompt = prompt.frame
         let originalReply = reply.frame
         capture(app, as: "Timestamps hidden")
+
+        // Swipe left (with slight vertical drift) to reveal timestamps and hold so scroll-lock and spring-back are exercised.
         let start = prompt.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
-        let end = start.withOffset(CGVector(dx: -140, dy: 0))
-        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 3)
+        let end = start.withOffset(CGVector(dx: -140, dy: -16))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 2)
 
         let restored = NSPredicate { _, _ in
-            abs(prompt.frame.minX - originalPrompt.minX) <= 1 && abs(reply.frame.minY - originalReply.minY) <= 1
+            abs(prompt.frame.minX - originalPrompt.minX) <= 1 &&
+                abs(prompt.frame.minY - originalPrompt.minY) <= 1 &&
+                abs(prompt.frame.height - originalPrompt.height) <= 1 &&
+                abs(reply.frame.minX - originalReply.minX) <= 1 &&
+                abs(reply.frame.minY - originalReply.minY) <= 1 &&
+                abs(reply.frame.height - originalReply.height) <= 1
         }
         wait(for: [XCTNSPredicateExpectation(predicate: restored, object: nil)], timeout: 3)
         XCTAssertFalse(app.buttons["jump-to-latest"].exists)
