@@ -10,6 +10,13 @@ struct WorkspaceNavigation: View {
     @State private var switcherSelection: WorkspaceRoute?
     @State private var newThreadFromSwitcher = false
 
+    // Settings and the switcher share a presenter with Notifications.
+    private func presentRequestedAlerts() {
+        guard workspace.alertsRequested else { return }
+        workspace.alertsRequested = false
+        workspace.showingAlerts = true
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let call = workspace.calls.active, workspace.calls.presentation == nil, !call.finished {
@@ -60,8 +67,9 @@ struct WorkspaceNavigation: View {
             } else if let tab = workspace.sidebarRequested {
                 workspace.sidebarRequested = nil
                 workspace.showSidebar(tab)
+            } else {
+                presentRequestedAlerts()
             }
-            else if workspace.alertsRequested { workspace.alertsRequested = false; workspace.showingAlerts = true }
         }) {
             WorkspaceSwitcher(
                 select: { route in
@@ -91,7 +99,7 @@ struct WorkspaceNavigation: View {
             }
             .environment(workspace)
         }
-        .sheet(isPresented: $workspace.showingSettings) {
+        .sheet(isPresented: $workspace.showingSettings, onDismiss: presentRequestedAlerts) {
             NavigationStack {
                 SettingsScreen()
                     .navigationTitle("Settings")

@@ -159,7 +159,8 @@ struct SettingsScreen: View {
     private var notificationsSection: some View {
         Section {
             Button {
-                workspace.showingAlerts = true
+                workspace.alertsRequested = true
+                workspace.showingSettings = false
             } label: {
                 HStack(spacing: 12) {
                     settingsRowLabel("Notifications", glyph: .bell)
