@@ -2,6 +2,7 @@ import CryptoKit
 import ImageIO
 import Observation
 import PhotosUI
+import RiptideCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -194,21 +195,22 @@ private enum AvatarPhotoError: Error { case unreadable }
 struct AgentAvatar: View {
     let agent: WorkspaceAgent
     let size: CGFloat
-    @Environment(WorkspaceState.self) private var workspace
+    var working = false
+    @Environment(AgentAvatarStore.self) private var avatars
 
     var body: some View {
-        ZStack {
-            if let photo = workspace.avatars.image(for: agent.id) {
-                Image(uiImage: photo).resizable().scaledToFill()
-            } else {
-                MoonpoolPearl(id: agent.id)
+        let photo = avatars.image(for: agent.id)
+        MoonpoolPearl(id: agent.id, photo: photo, working: working)
+            .frame(width: size, height: size)
+            .overlay { Circle().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.5) }
+            .background {
+                if photo != nil {
+                    Circle().fill(Color(moonpool: MoonpoolIdentity(agent.id).tint).opacity(0.39))
+                        .blur(radius: size * 0.14)
+                }
             }
-        }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
-        .overlay { Circle().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.5) }
-        .task(id: agent.id) { workspace.avatars.load(agent.id) }
-        .accessibilityHidden(true)
+            .task(id: agent.id) { avatars.load(agent.id) }
+            .accessibilityHidden(true)
     }
 }
 
@@ -224,7 +226,7 @@ struct AgentEtherealOrb: View {
 
     var body: some View {
         let glow = needsAttention ? ChatTheme.attention : workspace.avatars.auraColor(for: agent.id) ?? ChatTheme.sidebarAccent
-        AgentAvatar(agent: agent, size: diameter)
+        AgentAvatar(agent: agent, size: diameter, working: isWorking)
             .opacity(isOffline ? 0.55 : 1)
             .background {
                 if needsAttention || hasReplyWaiting || isWorking {

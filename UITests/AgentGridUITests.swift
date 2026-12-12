@@ -7,6 +7,7 @@ final class AgentGridUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launchEnvironment["RIPTIDE_BUSY_WORKSPACE"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_ASSISTANT_PROGRESS"] = "1"
         continueAfterFailure = false
         app.launch()
 
@@ -41,7 +42,8 @@ final class AgentGridUITests: XCTestCase {
         capture(app, "agents-photo-editor")
         let choose = app.buttons["choose-agent-photo"]
         let hasSeededPhoto = ProcessInfo.processInfo.environment["RIPTIDE_AVATAR_PHOTO_SEEDED"] == "1"
-        let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH %@", "Photo,")).firstMatch
+        let label = ProcessInfo.processInfo.environment["RIPTIDE_AVATAR_PHOTO_LABEL"] ?? "Photo,"
+        let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH %@", label)).firstMatch
         choose.tap()
         if hasSeededPhoto { XCTAssertTrue(photo.waitForExistence(timeout: 12), app.debugDescription) }
         let close = app.buttons["Cancel"]
@@ -56,7 +58,15 @@ final class AgentGridUITests: XCTestCase {
         guard hasSeededPhoto else { return }
         choose.tap()
         XCTAssertTrue(photo.waitForExistence(timeout: 12), app.debugDescription)
-        photo.tap()
+        if photo.isHittable {
+            photo.tap()
+        } else {
+            // The system Photos process can expose visible cells without an XCTest hit point.
+            let frame = photo.frame
+            XCTAssertTrue(app.frame.contains(frame) && !frame.isEmpty)
+            app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        }
         let reset = app.buttons["reset-agent-photo"]
         XCTAssertTrue(reset.waitForExistence(timeout: 10), app.debugDescription)
         capture(app, "agents-custom-photo")
@@ -64,14 +74,37 @@ final class AgentGridUITests: XCTestCase {
         XCTAssertTrue(hermes.isHittable)
         capture(app, "agents-grid-customized")
 
+        // Reopen the saved portrait directly in a call, before visiting the roster.
         app.terminate()
+        app.launchEnvironment["RIPTIDE_MOONPOOL_CALL"] = "1"
+        app.launchEnvironment["RIPTIDE_MOONPOOL_THINKING"] = "1"
         app.launch()
+        let minimize = app.buttons["minimize-voice-call"]
+        XCTAssertTrue(minimize.waitForExistence(timeout: 10))
+        capture(app, "agents-portrait-thinking")
+        minimize.tap()
+        app.openAgentMainChat("hermes")
+        app.openSideChats()
+        app.buttons["new-chat"].tap()
+        XCTAssertTrue(app.staticTexts["empty-chat"].waitForExistence(timeout: 8))
+        capture(app, "agents-portrait-ready")
+        let field = app.descendants(matching: .any)["chat-composer"]
+        field.tap()
+        field.typeText("Check the workspace")
+        app.buttons["send-message"].tap()
+        let stop = app.buttons["stop-reply"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 6))
+        capture(app, "agents-portrait-working")
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 15))
+        capture(app, "agents-portrait-reply")
+        app.navigationBars.buttons.firstMatch.tap()
         _ = app.showAgentGrid()
         openPhotoEditor()
         XCTAssertTrue(reset.exists)
         reset.tap()
         XCTAssertTrue(reset.waitForNonExistence(timeout: 5))
         XCTAssertEqual(app.buttons["choose-agent-photo"].label, "Choose photo")
+        capture(app, "agents-portrait-removed")
     }
 
     @MainActor

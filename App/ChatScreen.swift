@@ -268,6 +268,7 @@ struct ChatScreen: View {
                     title: title,
                     agentName: agentName,
                     agent: workspace.agent(chatKey.workspace),
+                    working: chatState.working,
                     connectionStatus: workspace.connectionStatus(for: chatKey.workspace),
                     modelBadge: chatState.modelName,
                     statusLabel: delayedHeaderStatus
@@ -1048,7 +1049,8 @@ struct ChatScreen: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 if blockIndex > 0 && !entry.isAssistantProgress {
                                     HStack(spacing: 8) {
-                                        AgentAvatar(agent: agent, size: 24)
+                                        AgentAvatar(agent: agent, size: 24,
+                                                    working: chat.working && chat.transcript.latestAssistantEntryID == entry.id)
                                         Text(agentName).font(.subheadline.weight(.medium))
                                     }
                                     .foregroundStyle(ChatTheme.muted)

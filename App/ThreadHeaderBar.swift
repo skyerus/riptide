@@ -4,6 +4,7 @@ struct ThreadHeaderBar: View {
     let title: String
     let agentName: String
     var agent: WorkspaceAgent? = nil
+    var working = false
     var connectionStatus: HeaderConnectionStatus = .connected
     var modelBadge: String? = nil
     var statusLabel: String? = nil
@@ -56,7 +57,7 @@ struct ThreadHeaderBar: View {
 
     var body: some View {
         let content = HStack(spacing: 8) {
-            if let agent { AgentAvatar(agent: agent, size: 29) }
+            if let agent { AgentAvatar(agent: agent, size: 29, working: working) }
             VStack(alignment: .leading, spacing: 1.5) {
                 Text(displayTitle)
                     .font(.headline.weight(.semibold))

@@ -79,8 +79,21 @@ float3 filaments(float3 p, float4 shape, float flow, float3 tint, float3 accent,
     return first + second;
 }
 
+// Both renderers use the orb's local coordinates. Keep the centre clear and
+// feather the portrait into the moving light before reaching the glass rim.
+float3 portraitGlass(float3 orb, float3 photo, float2 q, float3 tint, float activity) {
+    float r = length(q);
+    float edge = smoothstep(.48, .97, r);
+    float clarity = (1. - edge) * mix(.98, .47, activity);
+    float3 glass = mix(orb, photo, clarity);
+    float glint = gauss(length((q - float2(-.47, .67)) * float2(5., 8.)));
+    glass += mix(tint, float3(1.), .78) * (.42 * glint + .31 * gauss((r - .98) * 57.));
+    return saturate(glass + .18 * activity * orb * (1. - glass));
+}
+
 [[ stitchable ]] half4 moonpoolPearl(float2 position, half4 source, float diameter,
-                                    float4 tint, float4 accent, float4 shape, float flow) {
+                                    float4 tint, float4 accent, float4 shape, float flow,
+                                    float hasPortrait, float activity) {
     float2 q = (2. * position / max(1., diameter) - 1.) * float2(1., -1.);
     float r = length(q);
     float z = sqrt(saturate(1. - r * r));
@@ -90,11 +103,15 @@ float3 filaments(float3 p, float4 shape, float flow, float3 tint, float3 accent,
     body += .58 * filaments(float3(p, 0.), shape, flow, tint.rgb, accent.rgb) * smoothstep(0., .58, z);
     body += .36 * gauss(r * 2.4) + .35 * gauss((r - .94) * 25.);
     body += .58 * gauss(length(q - float2(-.38, .61)) * 4.7);
+    if (hasPortrait > 0.) {
+        body = portraitGlass(saturate(body), float3(source.rgb), q, tint.rgb, activity);
+    }
     return half4(half3(saturate(body)), 1.h) * source.a;
 }
 
 struct Scene {
-    texture2d<float> sky, sunrise, noon, sunset, field;
+    texture2d<float> sky, sunrise, noon, sunset, field, portrait;
+    bool hasPortrait;
     float4 weights, hit;
     float3 floorColor, tint;
     float2 drag, origin;
@@ -269,6 +286,10 @@ struct Scene {
         body = mix(body, tonal, litDay * .35 * gauss((d - .94) * 25.));
         float3 shoulder = max(float3(0.), body - .67);
         body = min(float3(.67), body) + .36 * (1. - exp(-shoulder * 3.1));
+        if (hasPortrait) {
+            float3 photo = portrait.sample(skySampler, .5 + q * float2(.5, -.5)).rgb;
+            body = portraitGlass(body, photo, q, tint, max(thought, voice * .72));
+        }
         return mix(col, body, 1. - smoothstep(.99, 1.012, d));
     }
     float4 shade(float2 px) {
@@ -303,12 +324,14 @@ struct Scene {
 fragment float4 moonpoolFragment(float4 pixel [[position]], constant Uniforms &u [[buffer(0)]],
                                  texture2d<float> sky [[texture(0)]], texture2d<float> sunrise [[texture(1)]],
                                  texture2d<float> noon [[texture(2)]], texture2d<float> sunset [[texture(3)]],
-                                 texture2d<float> field [[texture(4)]]) {
+                                 texture2d<float> field [[texture(4)]], texture2d<float> portrait [[texture(5)]]) {
     Scene scene = {sky,
                    sunrise,
                    noon,
                    sunset,
                    field,
+                   portrait,
+                   u.accent.w > 0.,
                    u.weights,
                    u.touch,
                    u.floor.xyz,

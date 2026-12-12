@@ -16,7 +16,7 @@ final class MoonpoolCallFixture: VoiceCallControls {
     let connectedAt: Date? = .now.addingTimeInterval(-12)
     var finished = false
     var displayStatus: String { finished ? "Call ended" : muted ? "Microphone off" : "Connected" }
-    let isThinking = false
+    let isThinking = ProcessInfo.processInfo.environment["RIPTIDE_MOONPOOL_THINKING"] == "1"
     var muted = false
     let canMute = true
     var audioRoute = VoiceCallAudioRoute()
