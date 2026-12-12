@@ -623,8 +623,7 @@ class Display:
                 await asyncio.sleep(0.15)
         await self.check_mobile_lease()
         mobile.last_state = page
-        extra = {"webrtc_supported": True} if webrtc_available() else {}
-        report("opened", mode="touch_v1", held=True, in_use=True, page=page, **extra)
+        report("opened", mode="touch_v1", held=True, in_use=True, page=page)
         mobile.streaming = True
         mobile.flush_frame()
         return True
@@ -743,38 +742,11 @@ class Display:
             self.mobile.changed.set()
 
     async def _start_webrtc(self, offer_sdp):
+        if self.mobile is not None:
+            report("webrtc_error", message="Mobile touch mode uses ordered Delta-WebP streaming.")
+            return
         if not webrtc_available():
             report("webrtc_error", message="WebRTC dependencies are unavailable on this host.")
-            return
-        if self.mobile is not None:
-            await self._stop_streams()
-            vw, vh = self.mobile.viewport or (393, 740)
-            width = min(1200, vw * 2)
-            height = min(1600, vh * 2)
-            width -= width % 2
-            height -= height % 2
-
-            def on_mobile_webrtc_state(state):
-                report("webrtc_state", state=state)
-                if state in ("failed", "closed", "disconnected") and self.mobile is not None:
-                    asyncio.create_task(self.mobile.detach_webrtc())
-
-            session = MobileWebRTCSession(
-                width,
-                height,
-                fps=60,
-                on_input=self._handle_mobile_command,
-                on_state_change=on_mobile_webrtc_state,
-            )
-            try:
-                answer_sdp = await session.start(offer_sdp)
-                self.webrtc = session
-                await self.mobile.attach_webrtc(session.push_frame, on_resize=session.resize)
-                report("webrtc_answer", sdp=answer_sdp, width=width, height=height)
-            except Exception as exc:
-                await session.close()
-                await self.mobile.detach_webrtc()
-                report("webrtc_error", message=str(exc) or "Could not negotiate WebRTC stream.")
             return
         if self.browser is None or self.browser.env is None:
             report("webrtc_error", message="No display available for WebRTC.")
