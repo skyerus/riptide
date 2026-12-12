@@ -550,7 +550,7 @@ class FrameDeltaEncoder:
         if self.unsharp_bbox is None or self.src_size is None:
             return False
         w, h = self.src_size
-        return self.unsharp_area >= w * h * 0.12
+        return self.unsharp_area >= w * h * 0.025
 
     def encode_sharpen_still(self, still_b64):
         """Crop only the unsharp 2x region when smaller than 65% of the viewport."""
@@ -831,7 +831,7 @@ class MobileChrome:
             self.changed.set()
 
     def _schedule_navigation_refresh(self):
-        if not self.webrtc_active:
+        if not self.session:
             return
         if self._nav_refresh_task and not self._nav_refresh_task.done():
             self._nav_refresh_task.cancel()
@@ -839,13 +839,16 @@ class MobileChrome:
 
     async def _refresh_after_navigation(self):
         # Cross-process navigations (e.g. chrome://newtab -> https://google.com) can pause
-        # Chrome's CDP screencast. Re-arm screencast and push a crisp 2x still after paint.
+        # Chrome's CDP screencast. If no fresh screencast paint arrived, re-arm it and push a crisp 2x still.
+        started = time.monotonic()
         await asyncio.sleep(0.18)
-        if not self.session or not self.webrtc_active:
+        if not self.session or not self.streaming:
+            return
+        if not self.webrtc_active and self.last_frame >= started + 0.04:
             return
         with contextlib.suppress(ChromeError, TimeoutError, websockets.exceptions.WebSocketException):
             async with self.lock:
-                if not self.session or not self.webrtc_active:
+                if not self.session or not self.streaming:
                     return
                 with contextlib.suppress(ChromeError, TimeoutError):
                     await self.page("Page.stopScreencast")
@@ -854,11 +857,11 @@ class MobileChrome:
                 await self._still(sharpen=False)
 
     async def _sharpen(self):
-        # Screencast paints and H.264 motion frames are softer than a native 2x still.
-        # Once scrolling/motion settles, emit one crisp 2x WebP still so reading text is razor-sharp.
+        # Screencast paints are 1x for low latency during motion. Once scrolling/motion
+        # settles, emit one crisp 2x WebP still/patch so reading text is razor-sharp.
         while True:
             paint = self.last_frame
-            await asyncio.sleep(0.24)
+            await asyncio.sleep(0.20)
             if paint == self.last_frame and not self.touching:
                 break
         if not self.webrtc_active and self.delta and not self._encoder().needs_sharpen():
@@ -1060,9 +1063,10 @@ class MobileChrome:
                 "maxHeight": max_h - (max_h % 2),
             }
         if self.delta and Image is not None:
-            # Lossless PNG over localhost loopback eliminates JPEG 8x8 block phase noise
-            # so scroll CopyRect matching is bit-exact and patches are ~50x-100x smaller.
-            return {"format": "png", "everyNthFrame": 1, "maxWidth": min(1200, w * 2), "maxHeight": min(1600, h * 2)}
+            # 1x lossless PNG over localhost cuts Chrome PNG + Pillow diff/WebP encode
+            # latency ~4x during scrolling while preserving bit-exact Scroll-CopyRect;
+            # _sharpen() patches the 2x Retina canvas 200ms after motion settles.
+            return {"format": "png", "everyNthFrame": 1, "maxWidth": max(240, min(600, w)), "maxHeight": max(160, min(900, h))}
         return {"format": "jpeg", "quality": 82, "everyNthFrame": 1, "maxWidth": 1200, "maxHeight": 1400}
 
     async def attach_webrtc(self, sink, *, on_resize=None):

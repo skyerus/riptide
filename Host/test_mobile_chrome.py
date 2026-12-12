@@ -492,3 +492,35 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([f for ev, f in emitted if ev == "viewport_frame"]), 1)
         self.assertIn("Page.stopScreencast", [m for m, _ in calls])
         self.assertIn("Page.startScreencast", [m for m, _ in calls])
+
+    async def test_delta_mode_uses_1x_screencast_and_rearms_after_stalled_navigation(self):
+        emitted = []
+        chrome = MobileChrome(lambda ev, **f: emitted.append((ev, f)), delta=True)
+        chrome.session = "sess-1"
+        chrome.target = "tab-1"
+        chrome.viewport = (393, 740)
+        chrome.streaming = True
+        chrome._observer_installed = True
+        calls = []
+
+        async def fake_page(method, params=None):
+            calls.append((method, params or {}))
+            if method == "Page.captureScreenshot":
+                return {"data": base64.b64encode(b"FAKEWEBP2X").decode("ascii")}
+            return {}
+
+        chrome.page = fake_page
+        params = chrome._screencast_params()
+        if Image is not None:
+            self.assertEqual(params["format"], "png")
+            self.assertEqual(params["maxWidth"], 393)
+            self.assertEqual(params["maxHeight"], 740)
+
+        await chrome.handle({"command": "navigate", "url": "gmail"})
+        self.assertIsNotNone(chrome._nav_refresh_task)
+        await chrome._nav_refresh_task
+        self.assertIn("Page.stopScreencast", [m for m, _ in calls])
+        self.assertIn("Page.startScreencast", [m for m, _ in calls])
+        stills = [f for ev, f in emitted if ev == "viewport_frame"]
+        self.assertEqual(len(stills), 1)
+        self.assertEqual(base64.b64decode(stills[0]["data"]), b"FAKEWEBP2X")

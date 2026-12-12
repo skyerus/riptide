@@ -906,8 +906,7 @@ final class RemoteBrowserConnection {
     }
 
     var transportBadgeLabel: String {
-        if usesTouch && usesWebRTC { return "Shared Chrome · WebRTC" }
-        if usesTouch { return "Shared Chrome · Touch" }
+        if usesTouch { return "Shared Chrome" }
         if usesWebRTC { return "VPS Chrome · WebRTC" }
         return "VPS Chrome · Tunnel"
     }
@@ -1127,11 +1126,6 @@ final class RemoteBrowserConnection {
                     pendingHandoffURL = nil
                     navigate(to: handoffURL)
                 }
-                if event.webrtcSupported == true {
-                    Task { @MainActor [weak self] in
-                        await self?.startWebRTC()
-                    }
-                }
             } else if event.webrtcSupported == true {
                 statusMessage = "Starting WebRTC stream…"
                 await startWebRTC()
@@ -1159,9 +1153,7 @@ final class RemoteBrowserConnection {
         case "webrtc_error":
             fallbackFromWebRTC()
         case "stream_mode":
-            if event.mode == "webrtc_motion" {
-                touchSurface?.showMotionVideoIfReady()
-            } else if event.mode == "mjpeg" || event.mode == "delta_webp" {
+            if event.mode == "mjpeg" || event.mode == "delta_webp" {
                 usesWebRTC = false
             }
         case "viewport_frame":
@@ -1435,8 +1427,9 @@ final class RemoteBrowserConnection {
 
     private func sendInput(_ command: RemoteBrowserCommand) {
         guard isInteractive, !closed, !closing else { return }
-        // Prefer low-latency WebRTC DataChannel when connected; fall back seamlessly to SSH JSON.
-        if usesWebRTC, let encoded = try? JSONEncoder().encode(command),
+        // Mobile touch_v1 always uses strict FIFO ordered SSH delivery so tap/scroll
+        // phases never race out of order; desktop X11 WebRTC uses its DataChannel.
+        if !usesTouch, usesWebRTC, let encoded = try? JSONEncoder().encode(command),
            webrtcMedia?.sendInput(encoded) == true {
             return
         }
