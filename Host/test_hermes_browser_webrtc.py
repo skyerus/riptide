@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for Host/hermes_browser_webrtc.py and native browser screen helpers."""
 
+import sys
+import types
 import unittest
 from unittest.mock import patch
 
 from hermes_browser_webrtc import (
+    MobileWebRTCSession,
     StealthChromeController,
     _write_yuv420p_frame,
     mobile_framebuffer_size,
@@ -108,6 +111,45 @@ class BrowserWebRTCHelperTests(unittest.TestCase):
         self.assertEqual(len(state["tabs"]), 2)
         self.assertEqual(state["focused_input"]["kind"], "password")
         self.assertEqual(state["focused_input"]["label"], "Enter your password")
+
+    def test_mobile_webrtc_decode_yuv_rejects_malformed_aspect_and_locks_size(self):
+        session = MobileWebRTCSession(786, 1480)
+        reformatted = []
+
+        class FakeFrame:
+            def __init__(self, width, height):
+                self.width = width
+                self.height = height
+
+            def reformat(self, *, width, height, format):
+                reformatted.append((width, height, format))
+                return (width, height, format)
+
+        class FakeContainer:
+            def __init__(self, frame):
+                self._frame = frame
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def decode(self, video=0):
+                return [self._frame]
+
+        fake_av = types.SimpleNamespace()
+        # Transient squished frame (786x335 vs 786x1480 viewport) must be discarded.
+        fake_av.open = lambda buf: FakeContainer(FakeFrame(786, 335))
+        with patch.dict(sys.modules, {"av": fake_av}):
+            self.assertIsNone(session._decode_yuv(b"fake"))
+        self.assertEqual(reformatted, [])
+
+        # Valid portrait frame is locked to exact (786, 1480) yuv420p dimensions.
+        fake_av.open = lambda buf: FakeContainer(FakeFrame(786, 1478))
+        with patch.dict(sys.modules, {"av": fake_av}):
+            out = session._decode_yuv(b"fake")
+        self.assertEqual(out, (786, 1480, "yuv420p"))
 
     def test_riptide_ui_mcp_builds_browser_action_card(self):
         result = build_card_payload({

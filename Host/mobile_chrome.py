@@ -627,7 +627,10 @@ class MobileChrome:
         self._history = (False, False)
         self._history_dirty = True
         self.webrtc_sink = None
+        self.webrtc_resize = None
         self.webrtc_active = False
+        self._webrtc_motion_sent = False
+        self._nav_refresh_task = None
 
     def _encoder(self, target_id=None):
         tid = target_id or self.target
@@ -658,10 +661,10 @@ class MobileChrome:
 
     async def close(self):
         self.streaming = False
-        for task in (self.refinement, self._pace_task, self.reader):
+        for task in (self.refinement, self._pace_task, self._nav_refresh_task, self.reader):
             if task:
                 task.cancel()
-        tasks = [t for t in (self.refinement, self._pace_task, self.reader) if t]
+        tasks = [t for t in (self.refinement, self._pace_task, self._nav_refresh_task, self.reader) if t]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if self.socket:
@@ -750,6 +753,11 @@ class MobileChrome:
                             with contextlib.suppress(ValueError):
                                 self.webrtc_sink(base64.b64decode(data))
                             self.last_frame = time.monotonic()
+                            if not self._webrtc_motion_sent:
+                                self._webrtc_motion_sent = True
+                                self.emit("stream_mode", mode="webrtc_motion")
+                            if self.refinement is None or self.refinement.done():
+                                self.refinement = asyncio.create_task(self._sharpen())
                             continue
                         if self.delta:
                             enc = self._encoder()
@@ -810,6 +818,9 @@ class MobileChrome:
                         if self.target in self._sessions:
                             self._sessions[self.target]["world"] = None
                             self._sessions[self.target]["observer"] = False
+                        self._schedule_navigation_refresh()
+                    elif method == "Page.frameStoppedLoading":
+                        self._schedule_navigation_refresh()
                     elif method == "Page.navigatedWithinDocument":
                         self._history_dirty = True
                     self.changed.set()
@@ -819,15 +830,38 @@ class MobileChrome:
                     future.set_exception(ChromeError("Chrome disconnected"))
             self.changed.set()
 
+    def _schedule_navigation_refresh(self):
+        if not self.webrtc_active:
+            return
+        if self._nav_refresh_task and not self._nav_refresh_task.done():
+            self._nav_refresh_task.cancel()
+        self._nav_refresh_task = asyncio.create_task(self._refresh_after_navigation())
+
+    async def _refresh_after_navigation(self):
+        # Cross-process navigations (e.g. chrome://newtab -> https://google.com) can pause
+        # Chrome's CDP screencast. Re-arm screencast and push a crisp 2x still after paint.
+        await asyncio.sleep(0.18)
+        if not self.session or not self.webrtc_active:
+            return
+        with contextlib.suppress(ChromeError, TimeoutError, websockets.exceptions.WebSocketException):
+            async with self.lock:
+                if not self.session or not self.webrtc_active:
+                    return
+                with contextlib.suppress(ChromeError, TimeoutError):
+                    await self.page("Page.stopScreencast")
+                with contextlib.suppress(ChromeError, TimeoutError):
+                    await self.page("Page.startScreencast", self._screencast_params())
+                await self._still(sharpen=False)
+
     async def _sharpen(self):
-        # Screencast paints are often at 1x. Replace newly painted regions with a
-        # sharp 2x WebP patch/still once motion settles, skipping tiny caret/scrollbar updates.
+        # Screencast paints and H.264 motion frames are softer than a native 2x still.
+        # Once scrolling/motion settles, emit one crisp 2x WebP still so reading text is razor-sharp.
         while True:
             paint = self.last_frame
             await asyncio.sleep(0.24)
             if paint == self.last_frame and not self.touching:
                 break
-        if self.delta and not self._encoder().needs_sharpen():
+        if not self.webrtc_active and self.delta and not self._encoder().needs_sharpen():
             return
         with contextlib.suppress(ChromeError, TimeoutError, websockets.exceptions.WebSocketException):
             await self._still(sharpen=True)
@@ -838,12 +872,18 @@ class MobileChrome:
         self.capturing = True
         try:
             if self.webrtc_active and self.webrtc_sink is not None:
-                still = await self.page("Page.captureScreenshot", {
-                    "format": "jpeg", "quality": 90, "fromSurface": True, "captureBeyondViewport": False,
+                # Keep both the 2x Retina idle still (over SSH) and the WebRTC H.264
+                # reference frame synchronized so reading is razor-sharp and scroll start is instant.
+                still_webp = await self.page("Page.captureScreenshot", {
+                    "format": "webp", "quality": 86, "fromSurface": True, "captureBeyondViewport": False,
                 })
-                data = still.get("data", "")
-                if session == self.session and data and len(data) < 2_000_000:
-                    self.webrtc_sink(base64.b64decode(data))
+                webp_data = still_webp.get("data", "")
+                if session == self.session and webp_data and len(webp_data) < 2_000_000:
+                    raw_webp = base64.b64decode(webp_data)
+                    self.webrtc_sink(raw_webp)
+                    self._webrtc_motion_sent = False
+                    self.latest = {"data": webp_data}
+                    self.flush_frame(immediate=True)
             elif self.delta:
                 still = await self.page("Page.captureScreenshot", {
                     "format": "webp", "quality": 82, "fromSurface": True, "captureBeyondViewport": False,
@@ -1025,11 +1065,13 @@ class MobileChrome:
             return {"format": "png", "everyNthFrame": 1, "maxWidth": min(1200, w * 2), "maxHeight": min(1600, h * 2)}
         return {"format": "jpeg", "quality": 82, "everyNthFrame": 1, "maxWidth": 1200, "maxHeight": 1400}
 
-    async def attach_webrtc(self, sink):
-        """Route live CDP screencast frames directly to WebRTC (H.264) instead of SSH patches."""
+    async def attach_webrtc(self, sink, *, on_resize=None):
+        """Route live CDP screencast frames directly to WebRTC (H.264) while keeping crisp 2x idle stills."""
         async with self.lock:
             self.webrtc_sink = sink
+            self.webrtc_resize = on_resize
             self.webrtc_active = True
+            self._webrtc_motion_sent = False
             self._pending_sc = None
             self.latest = None
             if self.refinement:
@@ -1053,7 +1095,9 @@ class MobileChrome:
         async with self.lock:
             was_active = self.webrtc_active
             self.webrtc_sink = None
+            self.webrtc_resize = None
             self.webrtc_active = False
+            self._webrtc_motion_sent = False
             if not was_active or not self.session:
                 return
             self._encoder().reset()
@@ -1342,13 +1386,12 @@ class MobileChrome:
                         self._sessions[self.target]["viewport"] = size
                     await self._resize()
                     if self.webrtc_active and self.webrtc_sink is not None:
+                        if self.webrtc_resize is not None:
+                            w, h = size
+                            self.webrtc_resize(min(1200, w * 2), min(1600, h * 2))
                         with contextlib.suppress(ChromeError, TimeoutError):
                             await self.page("Page.stopScreencast")
-                            still = await self.page("Page.captureScreenshot", {
-                                "format": "jpeg", "quality": 90, "fromSurface": True, "captureBeyondViewport": False,
-                            })
-                            if still.get("data"):
-                                self.webrtc_sink(base64.b64decode(still["data"]))
+                            await self._still(sharpen=False)
                             await self.page("Page.startScreencast", self._screencast_params())
                     if (self._cached_focus if self._observer_installed else await self.focus()):
                         await self.page("Runtime.evaluate", {
@@ -1376,6 +1419,7 @@ class MobileChrome:
                 if url:
                     self._history_dirty = True
                     await self.page("Page.navigate", {"url": url})
+                    self._schedule_navigation_refresh()
             elif name in ("new_tab", "switch_tab", "close_tab"):
                 if not self._discovering_targets:
                     await self._targets()
