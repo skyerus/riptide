@@ -601,6 +601,7 @@ class MobileChrome:
         self.viewport = None
         self.touching = False
         self.touch_start = 0
+        self._touch_size = None
         self.last_state = None
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
@@ -1147,6 +1148,7 @@ class MobileChrome:
         self.world = warm.get("world") if is_warm else None
         self._observer_installed = bool(warm.get("observer")) if is_warm else False
         self.touching = False
+        self._touch_size = None
         self.latest = None
         self._pending_sc = None
         self._doc_hidden = False
@@ -1283,6 +1285,23 @@ class MobileChrome:
                     break
         raise ChromeError("The active Chrome tab is unavailable")
 
+    async def _touch_viewport(self):
+        # Input.dispatchTouchEvent expects CSS visual-viewport coordinates. On desktop-width
+        # pages (e.g. Google Search with scale=0.40, clientWidth=980) or pinch-zoomed pages,
+        # cssVisualViewport.clientWidth/Height differs from self.viewport; using self.viewport
+        # directly misses taps by 2-3x.
+        with contextlib.suppress(ChromeError, TimeoutError, KeyError, TypeError, ValueError):
+            metrics = await self.page("Page.getLayoutMetrics")
+            if isinstance(metrics, dict):
+                vv = metrics.get("cssVisualViewport")
+                if isinstance(vv, dict):
+                    cw, ch = vv.get("clientWidth"), vv.get("clientHeight")
+                    if (isinstance(cw, (int, float)) and isinstance(ch, (int, float))
+                            and not isinstance(cw, bool) and not isinstance(ch, bool)
+                            and cw > 0 and ch > 0):
+                        return float(cw), float(ch)
+        return self.viewport
+
     async def _touch(self, command):
         phase = command.get("phase")
         points = command.get("points")
@@ -1292,18 +1311,21 @@ class MobileChrome:
             return
         if not isinstance(points, list) or len(points) > 5 or bool(points) != (phase in ("touchStart", "touchMove")):
             return
-        mapped = []
         for point in points:
             if not isinstance(point, dict) or type(point.get("id")) is not int or not all(
                     type(point.get(k)) in (int, float) and 0 <= point[k] <= 1 for k in ("x", "y")):
                 return
-            mapped.append({"id": point["id"], "x": point["x"] * self.viewport[0],
-                           "y": point["y"] * self.viewport[1]})
-        if not self.touching:
-            self.touch_start = time.time()
         elapsed = command.get("elapsed", 0)
         if type(elapsed) not in (int, float) or not 0 <= elapsed <= 3600:
             return
+        if not self.touching:
+            self.touch_start = time.time()
+            self._touch_size = await self._touch_viewport()
+        tw, th = self._touch_size or self.viewport
+        mapped = [
+            {"id": point["id"], "x": point["x"] * tw, "y": point["y"] * th}
+            for point in points
+        ]
         self.touching = bool(mapped)
         payload = {"type": phase, "touchPoints": mapped, "timestamp": self.touch_start + elapsed}
         if phase == "touchMove":
@@ -1313,6 +1335,7 @@ class MobileChrome:
         else:
             await self.page("Input.dispatchTouchEvent", payload)
         if not self.touching:
+            self._touch_size = None
             # Isolated-world focusin/title listeners push state automatically when installed.
             if not self._observer_installed:
                 self.changed.set()
