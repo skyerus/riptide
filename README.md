@@ -220,14 +220,11 @@ For a paired profile without a Bot Screen route, pass `--hermes-screen /absolute
 
 Install `Host/hermes-browser-handoff/SKILL.md` under the profile’s `skills/riptide-browser-handoff/` and reopen the paired chat. Codex App Server uses Chrome through Hermes’s Linux computer-use driver. Its browser tools are scoped to the paired profile and follow the Bot Screen control lease. Chrome input uses Codex’s configured approval reviewer. The sign-in handoff uses the Riptide browser card.
 
-In Riptide, choose **Chat actions → Open Hermes browser** or open the browser from the agent’s handoff card. Tap **Take over** to sign in directly in Chrome. Riptide fits the desktop to the phone and provides a keyboard and Password AutoFill. Tap **Hand back** to restore agent control and resume the chat. If the connection drops, reopen the browser and take over again. The adapter streams the existing desktop over the paired SSH connection using [noVNC 1.7.0](https://github.com/novnc/noVNC/tree/v1.7.0).
+Choose **Chat actions → Open VPS browser** or tap the browser card. Riptide takes control of the active Chrome tab. The card URL is a description of where the agent stopped. Opening it leaves the page, sign-in and any half-completed form in place. **Done** hands control back and tells the chat to continue. **Close** returns without sending a message.
 
-The connector keeps the desktop active while a handoff is pending and checks
-that the same Chrome process is still available after handback. It does not
-restart an unavailable browser or claim that a one-time credential survived.
-Bot Screen copies into the remote desktop clipboard, not into Riptide chat.
-For credential setup, use the handoff skill's private transfer and verification
-workflow rather than copying a token into chat or a tool argument.
+On a matching host, the paired SSH adapter connects to the existing Chrome process through the profile’s loopback DevTools socket. While the phone holds the lease, Chrome renders the page at the phone’s size and handles touch gestures, including pinch and momentum. Tap a field to type directly with the iPhone keyboard. The adapter sends committed text to Chrome without putting it on the desktop clipboard. The page still runs on the VPS, so responsiveness depends on the network.
+
+Use the menu beside the address and choose **Show Desktop** for an operating-system dialog or a control outside the page. **Use Phone Layout** reconnects to the same Chrome session. Hosts without touch support keep the WebRTC or SSH desktop stream and its manual keyboard. If the connection drops, reopen the browser. For credential setup, follow the handoff skill’s private transfer and verification workflow.
 
 #### Share one existing Chrome desktop among trusted agents
 
@@ -255,14 +252,14 @@ Adding a target to that manifest carries the same desktop access as adding
 it to `members`. Use explicit members for sharing with selected profiles.
 
 On reconnect, listed Riptide pairings use that same desktop for browser
-capture, reviewed input, and the phone's **Open Hermes browser** handoff. The
+capture, reviewed input, and the phone's **Open VPS browser** handoff. The
 desktop's human control lease applies to all members, and input must follow
 the latest capture across agents.
 Before opening a sign-in page, agents call `computer_use(action="status")` to
 read the current route and whether a shared desktop is configured without
 opening Chrome. If the route changes, the old connector requires a reconnect
 before browser use. Verify the requested Chrome profile on that desktop.
-Check **Open Hermes browser** from two listed pairings and confirm you see the
+Check **Open VPS browser** from two listed pairings and confirm you see the
 same tab; take control from one and confirm agent capture is blocked until
 handback. To revoke a profile's shared desktop access, remove it from all
 configured membership sources and reconnect the affected chats. Remove

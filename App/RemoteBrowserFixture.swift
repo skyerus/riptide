@@ -5,6 +5,22 @@ import UIKit
 
 /// Local simulator fixture transport that emulates the VPS mobile Chrome protocol with rendered mobile pages.
 actor RemoteBrowserFixtureTransport: JSONMessageTransport {
+    static func make(initialURL: URL?) -> any JSONMessageTransport {
+        #if targetEnvironment(simulator)
+        if let endpoint = ProcessInfo.processInfo.environment["RIPTIDE_BROWSER_TEST_SSH"] {
+            let fields = endpoint.split(separator: " ").map(String.init)
+            if fields.count == 3, let port = UInt16(fields[1]),
+               let remote = RemoteProfile(kind: .hermes, name: "Browser test",
+                                          address: "ssh://\(fields[0])@127.0.0.1:\(port)", workspace: "/fixture",
+                                          mainSessionID: "fixture", sshHostFingerprint: fields[2]),
+               let transport = remote.makeHermesScreenTransport(credential: SSHDeviceIdentity().privateCredential) {
+                return transport
+            }
+        }
+        #endif
+        return RemoteBrowserFixtureTransport(initialURL: initialURL)
+    }
+
     let incoming: AsyncThrowingStream<Data, Error>
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
     private var pages: [FixturePage]

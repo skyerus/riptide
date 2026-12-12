@@ -54,7 +54,7 @@ When `cua_driver: "available"`, legacy pixel-only `computer_use(action="capture"
 
 When a task reaches a password, two-factor code, CAPTCHA, or other manual step, leave Chrome on that page and pass the browser to the user naturally in your reply—there is no blocking handoff tool. If `present_ui_card` is available, include a non-blocking `kind: "browser"` card (`title`, `subtitle`, and current `url`) verbatim in your message and end your turn; otherwise simply tell the user what to complete in the browser (Riptide attaches a direct Open Browser control to browser turns automatically). Once the user replies or taps Done in the browser, observe Chrome again and continue.
 
-The user enters credentials directly in the native in-app browser (with iOS Keychain AutoFill). Keep credentials out of chat, tool inputs, and stored notes.
+Leave the intended tab active. Opening a card attaches to the current Chrome tab without replaying its URL. The user types directly into Chrome with the phone keyboard. Keep credentials out of chat, tool inputs, and stored notes.
 
 For a one-time API token, prepare the approved private VM destination and
 provider-specific verifier before generating it. Use the portal's Copy control

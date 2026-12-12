@@ -87,13 +87,10 @@ final class HermesSSHUITests: XCTestCase {
         let openButton = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'action-card-open-browser-' OR identifier == 'message-open-vps-browser'")).firstMatch
         XCTAssertTrue(openButton.waitForExistence(timeout: 15))
         openButton.tap()
-        let keyboard = app.buttons["remote-browser-keyboard"]
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 30))
-        keyboard.tap()
-        let textField = app.textFields["remote-browser-text-field"]
-        XCTAssertTrue(textField.waitForExistence(timeout: 10))
-        textField.typeText("riptide831")
-        app.buttons["remote-browser-send-input"].tap()
+        let input = app.textFields["browser-live-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 30))
+        app.typeText("riptide831")
+        app.buttons["Hide keyboard"].tap()
         app.buttons["remote-browser-done"].tap()
         XCTAssertTrue(app.buttons["remote-browser-done"].waitForNonExistence(timeout: 12))
     }

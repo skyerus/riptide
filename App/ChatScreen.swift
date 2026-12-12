@@ -444,8 +444,7 @@ struct ChatScreen: View {
             #if DEBUG
             if session.isFixture {
                 HermesScreen(
-                    transport: RemoteBrowserFixtureTransport(initialURL: session.initialURL),
-                    initialURL: session.initialURL,
+                    transport: RemoteBrowserFixtureTransport.make(initialURL: session.sourceCard?.browserURL),
                     onDismissToChat: onDismissToChat,
                     onDoneNotifyAgent: onDoneNotifyAgent
                 )
@@ -453,7 +452,6 @@ struct ChatScreen: View {
                 HermesScreen(
                     remote: remote,
                     credential: session.credential,
-                    initialURL: session.initialURL,
                     onDismissToChat: onDismissToChat,
                     onDoneNotifyAgent: onDoneNotifyAgent
                 )
@@ -463,7 +461,6 @@ struct ChatScreen: View {
                 HermesScreen(
                     remote: remote,
                     credential: session.credential,
-                    initialURL: session.initialURL,
                     onDismissToChat: onDismissToChat,
                     onDoneNotifyAgent: onDoneNotifyAgent
                 )
@@ -823,7 +820,6 @@ struct ChatScreen: View {
         let remote: RemoteProfile?
         let credential: String
         let chatID: String
-        let initialURL: URL?
         let sourceCard: ActionCard?
         let isFixture: Bool
     }
@@ -846,7 +842,6 @@ struct ChatScreen: View {
     private func openBrowser(
         _ remote: RemoteProfile,
         credential: String,
-        initialURL: URL? = nil,
         sourceCard: ActionCard? = nil
     ) {
         composerFocused = false
@@ -854,19 +849,17 @@ struct ChatScreen: View {
             remote: remote,
             credential: credential,
             chatID: model.selectedID,
-            initialURL: initialURL,
             sourceCard: sourceCard,
             isFixture: false
         )
     }
 
-    private func openFixtureBrowser(initialURL: URL? = nil, sourceCard: ActionCard? = nil) {
+    private func openFixtureBrowser(sourceCard: ActionCard? = nil) {
         composerFocused = false
         activeBrowserSession = RemoteBrowserSessionRequest(
             remote: nil,
             credential: "",
             chatID: model.selectedID,
-            initialURL: initialURL,
             sourceCard: sourceCard,
             isFixture: true
         )
@@ -874,9 +867,9 @@ struct ChatScreen: View {
 
     private func openBrowserFromCard(_ card: ActionCard) {
         if let remote = voiceRemote, remote.canOpenHermesScreen, let credential = remoteStore?.bearer(for: remote) {
-            openBrowser(remote, credential: credential, initialURL: card.browserURL, sourceCard: card)
+            openBrowser(remote, credential: credential, sourceCard: card)
         } else if canOpenFixtureBrowser {
-            openFixtureBrowser(initialURL: card.browserURL, sourceCard: card)
+            openFixtureBrowser(sourceCard: card)
         }
     }
 

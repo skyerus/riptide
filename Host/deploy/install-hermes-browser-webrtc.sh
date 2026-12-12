@@ -16,5 +16,5 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-r
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 python3 -m venv "$scratch/pip"
-"$scratch/pip/bin/python" -m pip --python "$hermes_python" install --only-binary=:all: -r "$requirements" websockets
-"$hermes_python" -IB -c 'import aiortc, av, websockets'
+"$scratch/pip/bin/python" -m pip --python "$hermes_python" install --only-binary=:all: -r "$requirements" websockets Pillow
+"$hermes_python" -IB -c 'import aiortc, av, websockets, PIL'
