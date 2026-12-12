@@ -5,7 +5,14 @@ import SwiftUI
 /// Renders the real call surface in UI tests without starting CallKit or a peer connection.
 @MainActor @Observable
 final class MoonpoolCallFixture: VoiceCallControls {
-    let name = "Hermes"
+    let agentID: String
+    let name: String
+
+    init(agentID: String, name: String) {
+        self.agentID = agentID
+        self.name = name
+    }
+
     let connectedAt: Date? = .now.addingTimeInterval(-12)
     var finished = false
     var displayStatus: String { finished ? "Call ended" : muted ? "Microphone off" : "Connected" }

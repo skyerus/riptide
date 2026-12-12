@@ -32,11 +32,11 @@ struct WorkspaceNavigation: View {
         )) { presentation in
             switch presentation {
             case .codex(let call):
-                CodexVoiceScreen(call: call, agent: workspace.agent(call.workspaceID)) {
+                CodexVoiceScreen(call: call) {
                     workspace.calls.presentation = nil
                 }
             case .native(let call):
-                AgentCallScreen(call: call, agent: workspace.agent(call.locator.workspace), context: nil,
+                AgentCallScreen(call: call, agentID: call.locator.workspace, context: nil,
                                 accessibilityPrefix: "native-voice", minimize: { workspace.calls.presentation = nil }) {
                     call.approvals()
                 }

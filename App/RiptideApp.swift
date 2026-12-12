@@ -23,11 +23,6 @@ struct RiptideApp: App {
         let environment = ProcessInfo.processInfo.environment
         let namespace = environment["RIPTIDE_FIXTURE_NAMESPACE"].flatMap(UUID.init(uuidString:))
         let demos = environment["RIPTIDE_DEMO"] == "1" || (namespace != nil && environment["RIPTIDE_DEMO"] != "0")
-        #if targetEnvironment(simulator)
-        if namespace != nil && demos && environment["RIPTIDE_MOONPOOL_CALL"] == "1" {
-            _callFixture = State(initialValue: MoonpoolCallFixture())
-        }
-        #endif
         let historyDelay: Duration = environment["RIPTIDE_DELAYED_CHAT_HISTORY"] == "1" ? .seconds(14) : .zero
         var targets = AgentTarget.demos
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
@@ -54,6 +49,12 @@ struct RiptideApp: App {
         if showAntigravityDemo {
             targets.insert(AgentTarget(id: "antigravity", name: "Hermes", mainSessionID: "demo-antigravity-main", cwd: "/demo"), at: 0)
         }
+        #if targetEnvironment(simulator)
+        if namespace != nil && demos && environment["RIPTIDE_MOONPOOL_CALL"] == "1",
+           let target = targets.first(where: { $0.id == (environment["RIPTIDE_MOONPOOL_AGENT"] ?? "hermes") }) {
+            _callFixture = State(initialValue: MoonpoolCallFixture(agentID: target.id, name: target.name))
+        }
+        #endif
         let base = demos ? targets.map { Self.makeDemo($0, namespace: namespace, historyDelay: historyDelay) } : []
         let busy = demos && namespace != nil && environment["RIPTIDE_BUSY_WORKSPACE"] == "1"
         roster = base + (busy ? (1...12).map { index in
@@ -89,7 +90,7 @@ struct RiptideApp: App {
                 get: { callFixture != nil }, set: { if !$0 { callFixture = nil } }
             )) {
                 if let callFixture {
-                    AgentCallScreen(call: callFixture, agent: workspace.agent("hermes"), context: nil,
+                    AgentCallScreen(call: callFixture, agentID: callFixture.agentID, context: nil,
                                     accessibilityPrefix: "native-voice", minimize: { self.callFixture = nil }) {
                         EmptyView()
                     }

@@ -40,7 +40,7 @@ struct MoonpoolScene: View {
         let lighting = ChatTheme.light
         let motion = MoonpoolClock.shared.motion && !reduceMotion
         let configuration = SceneConfiguration(
-            layout: layout, light: lighting, identity: MoonpoolIdentity(agentID),
+            layout: layout, light: lighting, identity: agentID.map(MoonpoolIdentity.init),
             working: working, speech: speech, motion: motion,
             running: visible && appeared && phase == .active
         )
@@ -82,54 +82,47 @@ struct MoonpoolScene: View {
     }
 }
 
-struct MoonpoolIdentity {
-    let tint: SIMD3<Float>
-    let hue: Double
-    let tilt: Double
+private extension MoonpoolIdentity {
+    var shape: SIMD4<Float> { [Float(pattern.rawValue), tilt, variation, phase] }
 
-    init(_ id: String?) {
-        // Stable across launches and independent of agent name or list order.
-        let hash = id?.utf8.reduce(UInt32(2166136261)) { ($0 ^ UInt32($1)) &* 16777619 }
-        tilt = Double(((hash ?? 0) >> 8) % 53) - 26
-        switch (hash ?? 0) % 6 {
-        case 1: tint = [0.83, 0.74, 1]; hue = 53
-        case 2: tint = [1, 0.84, 0.57]; hue = 184
-        case 3: tint = [0.5, 1, 0.76]; hue = -35
-        case 4: tint = [1, 0.7, 0.89]; hue = 129
-        case 5: tint = [0.69, 0.84, 1]; hue = 19
-        default: tint = [0.6, 0.94, 0.94]; hue = 0
-        }
+    func pearl(diameter: CGFloat, elapsed: Float) -> Shader {
+        ShaderLibrary.moonpoolPearl(
+            .float(diameter), .float4(tint.x, tint.y, tint.z, 1),
+            .float4(accent.x, accent.y, accent.z, 1), .float4(shape.x, shape.y, shape.z, shape.w),
+            .float(elapsed * 0.64 * speed + phase)
+        )
     }
 }
 
-/// A lightweight optical treatment for long lists. Custom photos take precedence.
+/// The small avatars sample the same light field as the full scene, with one
+/// slice instead of a 3D ray per pixel. No per-row Metal view or texture set.
 struct MoonpoolPearl: View {
     let id: String?
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static let epoch = Date()
+
     var body: some View {
-        let identity = MoonpoolIdentity(id)
-        GeometryReader { proxy in
-            let w = proxy.size.width
-            ZStack {
-                Circle().fill(RadialGradient(colors: [.white, Color(red: 0.39, green: 0.81, blue: 0.94),
-                    Color(red: 0.12, green: 0.26, blue: 0.39), Color(red: 0.32, green: 0.58, blue: 0.75)],
-                    center: UnitPoint(x: 0.38, y: 0.34), startRadius: 0, endRadius: w * 0.69))
-                Ellipse().fill(LinearGradient(stops: [.init(color: .white, location: 0),
-                                                       .init(color: .cyan.opacity(0.38), location: 0.10),
-                                                       .init(color: .indigo.opacity(0.10), location: 0.46),
-                                                       .init(color: .clear, location: 1)],
-                                              startPoint: .top, endPoint: .bottom))
-                    .frame(width: 1.55 * w, height: w * 0.9)
-                    .offset(y: w * 0.36)
-                    .rotationEffect(.degrees(identity.tilt))
-                Ellipse().stroke(Color.white.opacity(0.55), lineWidth: 0.65)
-                    .frame(width: w * 1.5, height: w * 0.8)
-                    .offset(y: -0.39 * w).rotationEffect(.degrees(-identity.tilt * 0.8))
+        let identity = id.map(MoonpoolIdentity.init)
+        if let identity, MoonpoolRenderer.shared != nil {
+            let clock = MoonpoolClock.shared
+            let animate = clock.motion && !reduceMotion && phase == .active && !clock.lowPower
+            GeometryReader { proxy in
+                TimelineView(.animation(minimumInterval: 1 / 12, paused: !animate)) { context in
+                    let elapsed = animate ? Float(context.date.timeIntervalSince(Self.epoch)) : 0
+                    Circle().fill(.white)
+                        .colorEffect(identity.pearl(diameter: proxy.size.width, elapsed: elapsed))
+                }
             }
-            .frame(width: w, height: w)
-            .clipShape(Circle())
-            .overlay { Circle().strokeBorder(LinearGradient(colors: [.white.opacity(0.85), .white.opacity(0.13)],
-                                                            startPoint: .top, endPoint: .bottom), lineWidth: 0.85) }
-            .hueRotation(.degrees(identity.hue))
+        } else {
+            GeometryReader { proxy in
+                Circle().fill(RadialGradient(
+                    colors: [.white, Color(moonpool: identity?.tint ?? [0.22, 0.92, 0.98]),
+                             Color(moonpool: identity?.accent ?? [0.51, 0.43, 1]), .black],
+                    center: UnitPoint(x: 0.38, y: 0.34), startRadius: 0,
+                    endRadius: proxy.size.width * 0.82
+                ))
+            }
         }
     }
 }
@@ -137,7 +130,7 @@ struct MoonpoolPearl: View {
 private struct SceneConfiguration {
     let layout: MoonpoolScene.Layout
     let light: MoonpoolLight
-    let identity: MoonpoolIdentity
+    let identity: MoonpoolIdentity?
     let working: Bool
     let speech: Float
     let motion: Bool
@@ -145,7 +138,7 @@ private struct SceneConfiguration {
 }
 
 private struct MoonpoolUniforms {
-    var weights, floor, geometry, animation, touch, color, viewport: SIMD4<Float>
+    var weights, floor, geometry, animation, touch, color, viewport, shape, accent: SIMD4<Float>
 }
 
 @MainActor
@@ -271,28 +264,32 @@ private final class PoolView: MTKView {
         amplitude += (configuration.speech - amplitude) * easing
         flow += dt * (0.64 + thinking * 1.25 + amplitude * 0.87)
         hit.z = configuration.motion ? min(10, hit.z + dt) : 10
+        let identity = configuration.identity
         let t = elapsed
+        let breath = t * (identity?.breathingRate ?? 1.58) + (identity?.phase ?? 0)
+        let currentFlow = flow * (identity?.speed ?? 1) + (identity?.phase ?? 0)
         let light = configuration.light
         let weights = light.weights
         let shift = sin((Float(light.minute) / 720 - 0.5) * .pi)
         let key = SIMD3<Float>(0.6, 0.94, 0.94) * weights.x + SIMD3<Float>(1, 0.78, 0.51) * weights.y
             + SIMD3<Float>(0.5, 0.84, 1) * weights.z + SIMD3<Float>(1, 0.5, 0.27) * weights.w
-        let identity = configuration.identity
-        let blend: Float = (identity.hue == 0 ? 0.91 : 0.24) * (1 - weights.x)
-        let tint = identity.tint + (key - identity.tint) * blend
+        let pigment: SIMD3<Float> = identity?.tint ?? [0.6, 0.94, 0.94]
+        let tint = pigment + (key - pigment) * (identity == nil ? 0.91 : 0.12) * (1 - weights.x)
         var g = configuration.layout.geometry
         let h = Float(configuration.layout.height)
         // Match physical radii even on compact phones, rotation and split layouts.
         let width = h * Float(drawableSize.width / drawableSize.height)
         g.z *= width / 390
         g.y *= min(1, width / 390)
-        g.y *= 1 + 0.024 * sin(t * 1.58) + 0.056 * amplitude - 0.095 * thinking
+        g.y *= 1 + 0.024 * sin(breath) + 0.056 * amplitude - 0.095 * thinking
         g.y *= 1 + 0.026 * sin(t * 6) * thinking + 0.09 * exp(-4 * hit.z) * sin(13 * hit.z)
-        g.w += sin(t * 1.11) * g.y * 0.045 - 3.5 * shift * (1 - weights.x)
+        g.w += sin(breath * 0.7) * g.y * 0.045 - 3.5 * shift * (1 - weights.x)
         let viewport = SIMD4<Float>(width / Float(drawableSize.width), h / Float(drawableSize.height), drag.x, drag.y)
         var uniforms = MoonpoolUniforms(
             weights: weights, floor: SIMD4(light.ground, width), geometry: g,
-            animation: [t, flow, thinking, amplitude], touch: hit, color: SIMD4(tint, shift), viewport: viewport
+            animation: [t, currentFlow, thinking, amplitude], touch: hit,
+            color: SIMD4(tint, shift), viewport: viewport,
+            shape: identity?.shape ?? [-1, 0, 0, 0], accent: SIMD4(identity?.accent ?? tint, 1)
         )
         renderer.render(&uniforms, in: self)
     }

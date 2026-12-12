@@ -6,11 +6,10 @@ import SwiftUI
 
 struct CodexVoiceScreen: View {
     let call: CodexVoiceCallModel
-    let agent: WorkspaceAgent?
     let minimize: () -> Void
 
     var body: some View {
-        AgentCallScreen(call: call, agent: agent, context: call.chat?.title ?? "Temporary call",
+        AgentCallScreen(call: call, agentID: call.workspaceID, context: call.chat?.title ?? "Temporary call",
                         accessibilityPrefix: "codex-voice", minimize: minimize) { EmptyView() }
     }
 }

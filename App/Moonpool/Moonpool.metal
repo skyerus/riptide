@@ -3,7 +3,7 @@ using namespace metal;
 
 // Layout is shared with MoonpoolUniforms. y increases towards the viewer's feet.
 struct Uniforms {
-    float4 weights, floor, geometry, animation, touch, color, viewport;
+    float4 weights, floor, geometry, animation, touch, color, viewport, shape, accent;
 };
 
 vertex float4 moonpoolVertex(uint id [[vertex_id]]) {
@@ -15,6 +15,84 @@ constexpr sampler repeatSampler(coord::normalized, address::repeat, filter::line
 constexpr sampler skySampler(coord::normalized, address::clamp_to_edge, filter::linear);
 constant float TAU = 6.28318530718;
 
+float2x2 turn(float a) { return float2x2(float2(cos(a), sin(a)), float2(-sin(a), cos(a))); }
+float gauss(float d) { return exp(-d * d); }
+
+// A cross section of the emissive volume, also used by SwiftUI's tiny avatars.
+// shape = (pattern, resting tilt, variation, phase). Branches are uniform per draw.
+float3 filaments(float3 p, float4 shape, float flow, float3 tint, float3 accent, bool fine = false) {
+    float a = shape.z;
+    float t = flow + p.z * (.36 + .51 * a);
+    float u = p.x * (3.8 + 2.6 * a);
+    float primary, secondary;
+    switch (int(shape.x)) {
+        case 0: { // Curtain of rippling silk
+            float wave = .22 * sin(u - t) + .08 * cos(1.63 * u + t);
+            primary = p.y - wave;
+            secondary = primary - .09 - .10 * sin(u * 1.4 + t);
+            break;
+        }
+        case 1: { // Two curved arms winding towards the centre
+            float r = length(p.xy);
+            float2 arm = turn((4.4 + 2.8 * a) * r - t) * p.xy;
+            primary = arm.y + .045 * sin(t * 2. + r * 6.);
+            secondary = arm.y - .11 - .08 * sin(r * 9. - t);
+            float side = smoothstep(-.25, .25, arm.x);
+            float3 base = tint;
+            tint = mix(base, accent, side);
+            accent = mix(accent, base, side);
+            break;
+        }
+        case 2: { // Two strands passing in front of one another
+            float wave = (.18 + .12 * a) * sin(u - t);
+            primary = p.y - wave;
+            secondary = p.y + wave - .055 * cos(t + p.z);
+            break;
+        }
+        case 3: { // Nested, independently precessing rings
+            float2 inner = turn(.56 * sin(t) + .75) * p.xy;
+            float2 outer = turn(-.38 * cos(t * .78)) * p.xy;
+            primary = length(outer * float2(.88, 1.3 + .36 * a)) - .49 - .042 * sin(t);
+            secondary = length(inner * float2(1., 1.63)) - .36 + .052 * cos(t);
+            break;
+        }
+        default: { // Breathing petals
+            float angle = atan2(p.y, p.x + 1e-6);
+            float petals = 3. + floor(a * 4.);
+            float r = length(p.xy);
+            float wave = petals * angle - t * 1.62;
+            primary = r - .36 - (.11 + .04 * sin(t)) * cos(wave);
+            secondary = r - .31 - .12 * cos(wave + 1.35 + .52 * cos(t));
+            break;
+        }
+    }
+    if (fine) {
+        // Filaments come into focus at the midpoint of the refracted ray.
+        float fringe = .5 + .5 * cos(169. * primary + 2. * sin(5. * p.x + t) + shape.w);
+        float3 one = mix(tint, float3(1.), .58) * gauss(primary * 57.);
+        float3 two = mix(accent, float3(1.), .46) * gauss(secondary * 65.);
+        return .65 * one + .58 * two + tint * .23 * fringe * gauss(primary * 11.);
+    }
+    // A narrow highlight on each strand sits inside a wider coloured glow.
+    float3 first = mix(tint, float3(1.), .33) * gauss(primary * 27.) + tint * .61 * gauss(primary * 9.);
+    float3 second = mix(accent, float3(1.), .24) * gauss(secondary * 31.) + accent * .68 * gauss(secondary * 11.);
+    return first + second;
+}
+
+[[ stitchable ]] half4 moonpoolPearl(float2 position, half4 source, float diameter,
+                                    float4 tint, float4 accent, float4 shape, float flow) {
+    float2 q = (2. * position / max(1., diameter) - 1.) * float2(1., -1.);
+    float r = length(q);
+    float z = sqrt(saturate(1. - r * r));
+    float3 pigment = mix(tint.rgb, accent.rgb, .34 - .32 * q.y);
+    float3 body = pigment * (.36 + .43 * z - .20 * q.y) + .055;
+    float2 p = turn(shape.y + .14 * sin(flow * .52)) * q * .72;
+    body += .58 * filaments(float3(p, 0.), shape, flow, tint.rgb, accent.rgb) * smoothstep(0., .58, z);
+    body += .36 * gauss(r * 2.4) + .35 * gauss((r - .94) * 25.);
+    body += .58 * gauss(length(q - float2(-.38, .61)) * 4.7);
+    return half4(half3(saturate(body)), 1.h) * source.a;
+}
+
 struct Scene {
     texture2d<float> sky, sunrise, noon, sunset, field;
     float4 weights, hit;
@@ -22,14 +100,14 @@ struct Scene {
     float2 drag, origin;
     float solarHeight, horizon, radius, time, flow, thought, voice;
     float litDay, heat, nightWeight, width;
+    float4 shape;
+    float3 accent;
 
     float3 clouds(float2 uv) {
         return sky.sample(skySampler, uv).rgb * weights.r + sunrise.sample(skySampler, uv).rgb * weights.g +
                noon.sample(skySampler, uv).rgb * weights.b + sunset.sample(skySampler, uv).rgb * weights.a;
     }
     float sq(float x) { return x * x; }
-    float2x2 turn(float a) { return float2x2(float2(cos(a), sin(a)), float2(-sin(a), cos(a))); }
-    float gauss(float d) { return exp(-d * d); }
     float noise(float2 uv) { return field.sample(repeatSampler, (uv + .5) / 256.).r; }
     float sparkle(float2 uv, float rad) {
         float2 a = floor(uv);
@@ -76,6 +154,7 @@ struct Scene {
                    smoothstep(.8, 1.65, depth));
     }
     float3 orb(float2 xy, float3 behind) {
+        bool personal = shape.x >= 0.;
         float r = length(xy);
         float wave = .012 + .027 * voice + .009 * thought;
         float warp = 1. + wave * (sin(xy.x * 3.2 + flow) * cos(xy.y * 4.4 + flow * .74) +
@@ -111,11 +190,20 @@ struct Scene {
         albedo += float3(.12, .14, .22) * gauss((n.y - .6) * 2.) * .46;
         albedo *= 1. - .37 * gauss((d - .91) * 12.);
         body = mix(body, albedo, 1. - nightWeight);
+        if (personal) {
+            float3 glass = mix(tint, accent, .46 - .43 * n.y);
+            body = mix(body, glass * (.18 + .34 * n.z - .14 * n.y) + .014, .82);
+        }
         float caustic = pow(max(0., dot(internal, normalize(float3(.22, .53, 1.)))), 7.);
         body += tint * caustic * (.46 - .23 * litDay);
         float roll = .16 * sin(.54 * flow) + .27 * drag.x;
         float2x2 tilt = turn(.25 + roll), yaw = turn(.41 * flow + drag.x),
                  pitch = turn(.22 * sin(.63 * flow) + drag.y);
+        if (personal) {
+            tilt = turn(shape.y + .14 * sin(flow * .52) + .27 * drag.x);
+            yaw = turn(.13 * sin(.57 * flow) + drag.x);
+            pitch = turn(.13 * cos(.38 * flow) + drag.y);
+        }
         float3 p = n;
         p.xy = tilt * p.xy;
         p.yz = pitch * p.yz;
@@ -132,6 +220,13 @@ struct Scene {
             float f = (float(k) + .35) / 15.;
             float3 a = p + (dp * chord) * f;
             float lens = max(0., 1. - dot(a, a));
+            float rho = length(a - float3(.05 * sin(flow), .045 * cos(flow), .0));
+            core += exp(-rho * rho * (11. + 9. * thought)) * lens;
+            if (personal) {
+                float3 threads = filaments(a, shape, flow, tint, accent);
+                light += threads * (.023 + .046 * lens);
+                continue;
+            }
             float u = 2.8 * a.x + 2.6 * a.z - flow * .74;
             float b = 3.5 * a.z - 2.9 * a.x + flow * .61;
             float h = a.y + (.175 + .07 * voice) * sin(u) + .115 * sin(b) + .075 * sin(b * .68 + u * 1.2) +
@@ -143,11 +238,14 @@ struct Scene {
             float3 milky = mix(dusk, tint, smoothstep(-.38, .31, a.z));
             light += milky * (ribbon + .88 * band) * (.066 + .047 * lens);
             veil += lens * gauss((h - .15) / .4);
-            float rho = length(a - float3(.05 * sin(flow), .045 * cos(flow), .0));
-            core += exp(-rho * rho * (11. + 9. * thought)) * lens;
+        }
+        if (personal) {
+            float3 focus = p + dp * (.5 * chord);
+            light += filaments(focus, shape, flow, tint, accent, true) * smoothstep(0., .5, n.z);
         }
         body += light * (.84 - .15 * litDay + .25 * voice) + tint * veil * .018;
-        body += mix(tint, float3(.94, 1., 1.), .57) * core * (.235 + .10 * voice + .02 * thought);
+        body += mix(tint, float3(.94, 1., 1.), .57) * core *
+                ((personal ? .096 : .235) + .10 * voice + .02 * thought);
         float3 reflectDir = reflect(view, n);
         float fres = pow(1. - n.z, 2.15);
         // Softboxes, moving caustic arcs and a narrow prismatic edge.
@@ -226,6 +324,6 @@ fragment float4 moonpoolFragment(float4 pixel [[position]], constant Uniforms &u
                    u.animation.w,
                    u.weights.g + u.weights.b,
                    u.weights.g + u.weights.a,
-                   u.weights.r, u.floor.w};
+                   u.weights.r, u.floor.w, u.shape, u.accent.rgb};
     return scene.shade(pixel.xy * u.viewport.xy);
 }

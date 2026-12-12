@@ -9,12 +9,15 @@ final class MoonpoolClock {
     static let automatic = -1
     private(set) var light = MoonpoolLight(at: .now)
     private(set) var motion = true
+    private(set) var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     func update(minute: Int, motion: Bool) {
         let selected = (0..<1440).contains(minute) ? minute : Self.automatic
         let newValue = selected == Self.automatic ? MoonpoolLight(at: .now) : MoonpoolLight(minute: selected)
         if newValue != light { light = newValue }
         if self.motion != motion { self.motion = motion }
+        let saving = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if lowPower != saving { lowPower = saving }
     }
 }
 
@@ -31,6 +34,9 @@ struct MoonpoolAppearance: ViewModifier {
             .onChange(of: minute, initial: true) { refresh() }
             .onChange(of: motion) { refresh() }
             .onChange(of: reduceMotion) { refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+                refresh()
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                 refresh()
             }

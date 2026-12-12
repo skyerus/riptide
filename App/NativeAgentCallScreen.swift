@@ -24,7 +24,7 @@ protocol VoiceCallControls: AnyObject {
 
 struct AgentCallScreen<Call: VoiceCallControls, Approvals: View>: View {
     let call: Call
-    let agent: WorkspaceAgent?
+    let agentID: String
     let context: String?
     let accessibilityPrefix: String
     let minimize: () -> Void
@@ -47,7 +47,7 @@ struct AgentCallScreen<Call: VoiceCallControls, Approvals: View>: View {
             let compact = height < 470 || size.isAccessibilitySize
             ZStack(alignment: .top) {
                 if !compact {
-                    MoonpoolScene(layout: .call, agentID: agent?.id, working: call.isThinking, speech: energy)
+                    MoonpoolScene(layout: .call, agentID: agentID, working: call.isThinking, speech: energy)
                         .frame(height: (height + top) * 0.755)
                         .offset(y: -top)
                 }
