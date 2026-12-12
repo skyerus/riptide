@@ -443,27 +443,15 @@ struct ChatScreen: View {
             }
             #if DEBUG
             if session.isFixture {
-                if session.sourceCard == nil {
-                    let envURL = ProcessInfo.processInfo.environment["RIPTIDE_NATIVE_BROWSER_URL"].flatMap(URL.init(string:))
-                    HermesScreen(
-                        nativeTunnel: VPSBrowserTunnel.makeLocalDirect(),
-                        initialURL: envURL,
-                        onDismissToChat: onDismissToChat,
-                        onDoneNotifyAgent: onDoneNotifyAgent
-                    )
-                } else {
-                    HermesScreen(
-                        transport: RemoteBrowserFixtureTransport.make(initialURL: session.sourceCard?.browserURL),
-                        onDismissToChat: onDismissToChat,
-                        onDoneNotifyAgent: onDoneNotifyAgent
-                    )
-                }
+                HermesScreen(
+                    transport: RemoteBrowserFixtureTransport.make(initialURL: session.sourceCard?.browserURL),
+                    onDismissToChat: onDismissToChat,
+                    onDoneNotifyAgent: onDoneNotifyAgent
+                )
             } else if let remote = session.remote {
                 HermesScreen(
                     remote: remote,
                     credential: session.credential,
-                    initialMode: session.sourceCard != nil ? .sharedChrome : .nativeWebKit,
-                    initialURL: session.sourceCard?.browserURL,
                     onDismissToChat: onDismissToChat,
                     onDoneNotifyAgent: onDoneNotifyAgent
                 )
@@ -473,8 +461,6 @@ struct ChatScreen: View {
                 HermesScreen(
                     remote: remote,
                     credential: session.credential,
-                    initialMode: session.sourceCard != nil ? .sharedChrome : .nativeWebKit,
-                    initialURL: session.sourceCard?.browserURL,
                     onDismissToChat: onDismissToChat,
                     onDoneNotifyAgent: onDoneNotifyAgent
                 )

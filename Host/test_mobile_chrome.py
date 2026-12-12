@@ -404,3 +404,35 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
                 proc.terminate()
             await proc.wait()
             await asyncio.sleep(0.15)
+
+    async def test_attach_and_detach_webrtc_switches_screencast_to_jpeg_sink(self):
+        emitted = []
+        sink_frames = []
+        chrome = MobileChrome(lambda ev, **f: emitted.append((ev, f)), delta=True)
+        chrome.session = "sess-1"
+        chrome.target = "tab-1"
+        chrome.viewport = (393, 740)
+        chrome.streaming = True
+        calls = []
+
+        async def fake_page(method, params=None):
+            calls.append((method, params or {}))
+            if method == "Page.captureScreenshot":
+                return {"data": base64.b64encode(b"FAKEJPEG").decode("ascii")}
+            return {}
+
+        chrome.page = fake_page
+        await chrome.attach_webrtc(sink_frames.append)
+        self.assertTrue(chrome.webrtc_active)
+        self.assertEqual(sink_frames, [b"FAKEJPEG"])
+        start_call = [p for m, p in calls if m == "Page.startScreencast"][-1]
+        self.assertEqual(start_call["format"], "jpeg")
+        self.assertEqual(start_call["maxWidth"] % 2, 0)
+        self.assertEqual(start_call["maxHeight"] % 2, 0)
+
+        calls.clear()
+        await chrome.detach_webrtc()
+        self.assertFalse(chrome.webrtc_active)
+        self.assertIsNone(chrome.webrtc_sink)
+        restarted = [p for m, p in calls if m == "Page.startScreencast"][-1]
+        self.assertEqual(restarted["format"], "png" if Image is not None else "jpeg")

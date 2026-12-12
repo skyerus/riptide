@@ -2,9 +2,12 @@ import CoreGraphics
 import RiptideCore
 import SwiftUI
 import UIKit
+@preconcurrency import WebRTC
 
 /// Touch coordinates belong to the displayed page, including while Chrome
 /// resizes for the software keyboard or the phone changes orientation.
+/// Supports Metal hardware-accelerated WebRTC video (60fps H.264) layered over
+/// the instant initial/fallback image, plus 0ms predictive vertical scrolling.
 struct BrowserTouchSurface: UIViewRepresentable {
     let browser: RemoteBrowserConnection
 
@@ -16,19 +19,30 @@ struct BrowserTouchSurface: UIViewRepresentable {
 
     func updateUIView(_ view: TouchView, context: Context) {
         browser.attachTouchSurface(view)
+        view.setVideoTrack(browser.videoTrack)
         view.isUserInteractionEnabled = browser.isInteractive
     }
 
     static func dismantleUIView(_ view: TouchView, coordinator: ()) {
         view.cancelGesture()
+        view.setVideoTrack(nil)
         view.browser.detachTouchSurface(view)
     }
 
-    final class TouchView: UIImageView {
+    final class TouchView: UIView {
         let browser: RemoteBrowserConnection
         var tabID: String? {
             willSet { if newValue != tabID { cancelGesture() } }
         }
+
+        private let contentContainer = UIView()
+        private let imageView = UIImageView()
+        private let videoView = RTCMTLVideoView()
+        private var frameProxy: WebRTCFrameProxy?
+        private weak var attachedTrack: RTCVideoTrack?
+        private var videoFrameSize: CGSize = .zero
+        private var hasRenderedWebRTCFrame = false
+
         private var fingers: [UITouch: Int] = [:]
         private var startedAt: TimeInterval = 0
         private var lastMove: TimeInterval = 0
@@ -37,10 +51,18 @@ struct BrowserTouchSurface: UIViewRepresentable {
         private var edge: UIRectEdge?
         private var edgeStart = CGPoint.zero
 
+        // 0ms predictive vertical scroll state (shifts displayed frame immediately
+        // on finger drag, then resets cleanly as Chrome's real frames arrive).
+        private var dragStartPoint = CGPoint.zero
+        private var lastDragY: CGFloat = 0
+        private var isPredictiveScrolling = false
+        private var predictedOffsetY: CGFloat = 0
+
         init(browser: RemoteBrowserConnection) {
             self.browser = browser
             super.init(frame: .zero)
-            contentMode = .scaleAspectFit
+            backgroundColor = .systemBackground
+            clipsToBounds = true
             isMultipleTouchEnabled = true
             isUserInteractionEnabled = true
             accessibilityIdentifier = "remote-browser-surface"
@@ -49,6 +71,26 @@ struct BrowserTouchSurface: UIViewRepresentable {
             accessibilityTraits = [.allowsDirectInteraction]
             setContentCompressionResistancePriority(.defaultLow, for: .vertical)
             setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+            contentContainer.backgroundColor = .systemBackground
+            contentContainer.clipsToBounds = true
+            contentContainer.isUserInteractionEnabled = false
+            addSubview(contentContainer)
+
+            imageView.contentMode = .scaleAspectFit
+            imageView.backgroundColor = .clear
+            imageView.isUserInteractionEnabled = false
+            contentContainer.addSubview(imageView)
+
+            videoView.videoContentMode = .scaleAspectFit
+            videoView.backgroundColor = .clear
+            videoView.isUserInteractionEnabled = false
+            videoView.isHidden = true
+            contentContainer.addSubview(videoView)
+
+            frameProxy = WebRTCFrameProxy { [weak self] size in
+                self?.handleWebRTCFrameArrival(size: size)
+            }
         }
 
         @available(*, unavailable)
@@ -58,19 +100,96 @@ struct BrowserTouchSurface: UIViewRepresentable {
             CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
         }
 
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            // Update bounds/center without clobbering an active predictive transform.
+            contentContainer.bounds = CGRect(origin: .zero, size: bounds.size)
+            contentContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            imageView.frame = contentContainer.bounds
+            videoView.frame = contentContainer.bounds
+        }
+
+        private var activeContentSize: CGSize? {
+            if hasRenderedWebRTCFrame && videoFrameSize.width > 0 && videoFrameSize.height > 0 {
+                return videoFrameSize
+            }
+            if let size = imageView.image?.size, size.width > 0, size.height > 0 {
+                return size
+            }
+            if browser.frameSize.width > 0 && browser.frameSize.height > 0 {
+                return browser.frameSize
+            }
+            return nil
+        }
+
+        func setVideoTrack(_ track: RTCVideoTrack?) {
+            guard attachedTrack !== track else { return }
+            if let old = attachedTrack {
+                old.remove(videoView)
+                if let frameProxy { old.remove(frameProxy) }
+            }
+            attachedTrack = track
+            hasRenderedWebRTCFrame = false
+            videoFrameSize = .zero
+            if let track {
+                track.add(videoView)
+                if let frameProxy { track.add(frameProxy) }
+            } else {
+                videoView.isHidden = true
+            }
+        }
+
         /// Direct UIKit frame update bypassing SwiftUI body invalidation on every frame.
         func displayFrame(_ cgImage: CGImage, tabID: String?) {
             self.tabID = tabID
-            self.image = UIImage(cgImage: cgImage)
+            imageView.image = UIImage(cgImage: cgImage)
+            if !hasRenderedWebRTCFrame {
+                videoView.isHidden = true
+            }
+            settlePredictiveOffsetOnFrame()
+        }
+
+        private func handleWebRTCFrameArrival(size: CGSize) {
+            if size.width > 0 && size.height > 0 {
+                videoFrameSize = size
+            }
+            if !hasRenderedWebRTCFrame {
+                hasRenderedWebRTCFrame = true
+                videoView.isHidden = false
+            }
+            if let currentTab = browser.frameTabID ?? browser.page.tabs.first(where: \.active)?.id {
+                self.tabID = currentTab
+            }
+            settlePredictiveOffsetOnFrame()
+        }
+
+        private func settlePredictiveOffsetOnFrame() {
+            guard predictedOffsetY != 0 else { return }
+            // Chrome just delivered a real frame covering the scroll. Clear the
+            // predictive shift immediately so the real pixels take over with zero jump.
+            predictedOffsetY = 0
+            contentContainer.transform = .identity
+        }
+
+        private func resetPredictiveOffsetAnimated() {
+            isPredictiveScrolling = false
+            guard predictedOffsetY != 0 else { return }
+            predictedOffsetY = 0
+            UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                self.contentContainer.transform = .identity
+            }
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard let first = touches.first, let size = image?.size, size.width > 0, size.height > 0 else { return }
+            guard let first = touches.first, let size = activeContentSize else { return }
             if fingers.isEmpty {
                 pageRect = RemoteBrowserViewport.contentRect(for: size, in: bounds)
                 let point = first.location(in: self)
                 guard pageRect.contains(point) else { return }
                 edgeStart = point
+                dragStartPoint = point
+                lastDragY = point.y
+                isPredictiveScrolling = false
                 if point.x < 16 && browser.page.canGoBack { edge = .left }
                 if point.x > bounds.width - 16 && browser.page.canGoForward { edge = .right }
                 startedAt = first.timestamp
@@ -81,7 +200,10 @@ struct BrowserTouchSurface: UIViewRepresentable {
             for touch in touches where fingers.count < 5 {
                 fingers[touch] = fingers.count
             }
-            if fingers.count > 1 { edge = nil }
+            if fingers.count > 1 {
+                edge = nil
+                resetPredictiveOffsetAnimated()
+            }
             if edge == nil { send("touchStart", at: first.timestamp) }
         }
 
@@ -95,6 +217,34 @@ struct BrowserTouchSurface: UIViewRepresentable {
                 guard hypot(inward, vertical) >= 8, vertical > inward else { return }
                 startEdgeTouch()
             }
+
+            // 0ms client-side predictive vertical scroll on single-finger drags.
+            if fingers.count == 1, let single = fingers.keys.first {
+                let pt = single.location(in: self)
+                let totalDX = pt.x - dragStartPoint.x
+                let totalDY = pt.y - dragStartPoint.y
+                let stepDY = pt.y - lastDragY
+                lastDragY = pt.y
+                if !isPredictiveScrolling && abs(totalDY) > 5 && abs(totalDY) > abs(totalDX) * 1.35 {
+                    isPredictiveScrolling = true
+                }
+                if isPredictiveScrolling && abs(stepDY) > 0.1 {
+                    let raw = predictedOffsetY + stepDY * 0.72
+                    // Soft resistance past 48pt, hard cap at 84pt to avoid blank borders.
+                    let limit: CGFloat = 84
+                    let clamped: CGFloat
+                    if abs(raw) <= 48 {
+                        clamped = raw
+                    } else {
+                        let excess = abs(raw) - 48
+                        let damped = 48 + min(limit - 48, excess * 0.35)
+                        clamped = raw >= 0 ? damped : -damped
+                    }
+                    predictedOffsetY = clamped
+                    contentContainer.transform = CGAffineTransform(translationX: 0, y: clamped)
+                }
+            }
+
             // Match Chrome's 60Hz compositor cadence instead of oversampling at 90Hz.
             // Allow for sampling jitter on 60 Hz phones so a slightly early
             // sample doesn't cut a smooth scroll down to 30 Hz.
@@ -135,6 +285,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
             fingers.removeAll()
             lastSentPoints.removeAll(keepingCapacity: true)
             edge = nil
+            resetPredictiveOffsetAnimated()
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -148,6 +299,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
             edge = nil
             fingers.removeAll()
             lastSentPoints.removeAll(keepingCapacity: true)
+            resetPredictiveOffsetAnimated()
         }
 
         private func currentPoints(origin: CGPoint?) -> [RemoteBrowserTouch] {
@@ -160,7 +312,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
         }
 
         private func send(_ phase: String, at time: TimeInterval, origin: CGPoint? = nil, precomputed: [RemoteBrowserTouch]? = nil) {
-            guard let tabID else { return }
+            guard let activeTabID = tabID ?? browser.frameTabID ?? browser.page.tabs.first(where: \.active)?.id else { return }
             let points: [RemoteBrowserTouch]
             if phase == "touchEnd" || phase == "touchCancel" {
                 points = []
@@ -169,7 +321,26 @@ struct BrowserTouchSurface: UIViewRepresentable {
                 lastSentPoints = points
             }
             let elapsed = (max(0, time - startedAt) * 1_000).rounded() / 1_000
-            browser.touch(phase, tab: tabID, points: points, elapsed: elapsed)
+            browser.touch(phase, tab: activeTabID, points: points, elapsed: elapsed)
+        }
+    }
+}
+
+private final class WebRTCFrameProxy: NSObject, RTCVideoRenderer, @unchecked Sendable {
+    private let onFrame: @MainActor (CGSize) -> Void
+
+    init(onFrame: @escaping @MainActor (CGSize) -> Void) {
+        self.onFrame = onFrame
+    }
+
+    func setSize(_ size: CGSize) {}
+
+    func renderFrame(_ frame: RTCVideoFrame?) {
+        guard let frame else { return }
+        let size = CGSize(width: CGFloat(frame.width), height: CGFloat(frame.height))
+        let callback = onFrame
+        Task { @MainActor in
+            callback(size)
         }
     }
 }
@@ -200,13 +371,19 @@ struct ChromeKeyboard: UIViewRepresentable {
         init(browser: RemoteBrowserConnection, input: RemoteBrowserFocusedInput) {
             self.browser = browser
             self.input = input
-            super.init(frame: .zero)
+            super.init(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
             delegate = self
             textColor = .clear
             tintColor = .clear
             let isProseField = input.kind == "text" || input.kind == "textarea"
-            autocorrectionType = isProseField ? .default : .no
-            autocapitalizationType = isProseField ? .sentences : .none
+            let loweredLabel = input.label.lowercased()
+            let isOTP = loweredLabel.contains("code") || loweredLabel.contains("otp")
+                || loweredLabel.contains("2fa") || loweredLabel.contains("verification")
+                || loweredLabel.contains("pin")
+            let isUsername = loweredLabel.contains("user") || loweredLabel.contains("login")
+                || loweredLabel.contains("account")
+            autocorrectionType = (isProseField && !isOTP && !isUsername) ? .default : .no
+            autocapitalizationType = (isProseField && !isOTP && !isUsername) ? .sentences : .none
             smartDashesType = .no
             smartQuotesType = .no
             isSecureTextEntry = input.isPassword
@@ -217,10 +394,15 @@ struct ChromeKeyboard: UIViewRepresentable {
             case "password": textContentType = .password
             case "email": keyboardType = .emailAddress; textContentType = .emailAddress
             case "url": keyboardType = .URL; textContentType = .URL
-            case "number": keyboardType = .decimalPad
-            case "tel": keyboardType = .phonePad
+            case "number": keyboardType = .decimalPad; if isOTP { textContentType = .oneTimeCode }
+            case "tel": keyboardType = .phonePad; textContentType = .telephoneNumber
             case "search": keyboardType = .webSearch; returnKeyType = .search
-            default: break
+            default:
+                if isOTP {
+                    textContentType = .oneTimeCode
+                } else if isUsername {
+                    textContentType = .username
+                }
             }
             addTarget(self, action: #selector(commit), for: .editingChanged)
         }

@@ -130,17 +130,13 @@ final class RemoteBrowserUITests: XCTestCase {
     }
 
     @MainActor
-    func testNativeVPSBrowserOpensInstantlyAndLoadsThroughSOCKS5Tunnel() throws {
+    func testChatMenuOpensUnifiedSharedBrowserDirectly() throws {
         continueAfterFailure = false
         let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_SCREENSHOT_DIR"]
-        let fixtureURL = ProcessInfo.processInfo.environment["RIPTIDE_NATIVE_BROWSER_URL"]
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_FIXTURE_BROWSER_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
-        if let fixtureURL, !fixtureURL.isEmpty {
-            app.launchEnvironment["RIPTIDE_NATIVE_BROWSER_URL"] = fixtureURL
-        }
         app.launch()
 
         let hermes = app.showAgentGrid().buttons
@@ -156,28 +152,20 @@ final class RemoteBrowserUITests: XCTestCase {
         XCTAssertTrue(openVPS.waitForExistence(timeout: 8))
         openVPS.tap()
 
+        // Goes straight into the single Shared Chrome browser with zero dual-browser split
         let omnibox = app.buttons["remote-browser-omnibox"]
-        XCTAssertTrue(omnibox.waitForExistence(timeout: 8))
+        XCTAssertTrue(omnibox.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["native-browser-open-shared-chrome"].exists)
         XCTAssertTrue(app.buttons["remote-browser-tabs"].exists)
-        XCTAssertTrue(app.buttons["remote-browser-tunnel-menu"].exists)
+        XCTAssertTrue(app.buttons["remote-browser-done"].exists)
+        Thread.sleep(forTimeInterval: 0.5)
+        saveScreenshot(app, name: "unified-shared-chrome", to: captureDir)
 
-        if let fixtureURL, !fixtureURL.isEmpty {
-            let webView = app.webViews.firstMatch
-            XCTAssertTrue(webView.waitForExistence(timeout: 10))
-            Thread.sleep(forTimeInterval: 0.8)
-            saveScreenshot(app, name: "native-vps-browser-loaded", to: captureDir)
-        } else {
-            XCTAssertTrue(app.buttons["native-browser-shortcut-github"].waitForExistence(timeout: 6))
-            Thread.sleep(forTimeInterval: 0.4)
-            saveScreenshot(app, name: "native-vps-browser-start", to: captureDir)
-        }
-
-        // Open tunnel menu to verify Native · VPS Tunnel status
+        // Open tunnel menu to confirm single-mode Chrome status
         app.buttons["remote-browser-tunnel-menu"].tap()
         Thread.sleep(forTimeInterval: 0.3)
-        saveScreenshot(app, name: "native-vps-browser-menu", to: captureDir)
+        saveScreenshot(app, name: "unified-shared-chrome-menu", to: captureDir)
 
-        // Dismiss menu and close cleanly
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
         XCTAssertTrue(app.buttons["remote-browser-close"].waitForExistence(timeout: 5))
         app.buttons["remote-browser-close"].tap()
