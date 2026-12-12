@@ -106,7 +106,7 @@ struct ThreadHomeScreen: View {
             return item.id.workspace == selectedAgentID
         }
         let needsCount = agentScopedItems.count { isNeedsYou($0) }
-        let workingCount = agentScopedItems.count { isWorking($0) }
+        let workingCount = agentScopedItems.count(where: \.isWorking)
         let pinnedCount = agentScopedItems.count { $0.isPinned || $0.shelf == .pinned }
 
         List {
@@ -200,12 +200,6 @@ struct ThreadHomeScreen: View {
             || item.status == .input
     }
 
-    private func isWorking(_ item: WorkspaceThreadItem) -> Bool {
-        if item.shelf == .working { return true }
-        if let status = item.status, case .working = status { return true }
-        return false
-    }
-
     private func matchesStatus(_ item: WorkspaceThreadItem) -> Bool {
         switch statusFilter {
         case .all:
@@ -213,7 +207,7 @@ struct ThreadHomeScreen: View {
         case .needsYou:
             return isNeedsYou(item)
         case .working:
-            return isWorking(item)
+            return item.isWorking
         case .pinned:
             return item.isPinned || item.shelf == .pinned
         }
@@ -711,7 +705,7 @@ private struct ThreadHomeRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: Self.spacing) {
-            AgentAvatar(agent: agent, size: Self.avatarSize)
+            AgentAvatar(agent: agent, size: Self.avatarSize, working: item.isWorking)
                 .overlay(alignment: .bottomTrailing) {
                     avatarBadge
                 }

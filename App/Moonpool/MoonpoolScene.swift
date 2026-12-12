@@ -32,6 +32,7 @@ struct MoonpoolScene: View {
     var working = false
     var speech: Float = 0
     var visible = true
+    @Environment(AgentAvatarStore.self) private var avatars
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
@@ -39,16 +40,19 @@ struct MoonpoolScene: View {
     var body: some View {
         let lighting = ChatTheme.light
         let motion = MoonpoolClock.shared.motion && !reduceMotion
+        // Conversation backgrounds draw only sky and water behind the title.
+        let portraitID = layout == .conversation ? nil : agentID
+        let photo = portraitID.flatMap { avatars.image(for: $0) }
         let configuration = SceneConfiguration(
             layout: layout, light: lighting, identity: agentID.map(MoonpoolIdentity.init),
-            working: working, speech: speech, motion: motion,
+            photo: photo, working: working, speech: speech, motion: motion,
             running: visible && appeared && phase == .active
         )
         ZStack {
             if let renderer = MoonpoolRenderer.shared {
                 MetalScene(renderer: renderer, configuration: configuration)
             } else {
-                fallback(lighting)
+                fallback(lighting, photo: photo)
             }
             LinearGradient(stops: [
                 .init(color: ChatTheme.veil.opacity(layout == .conversation ? 0.7 : (lighting.isLight ? 0.35 : 0.58)), location: 0),
@@ -60,11 +64,14 @@ struct MoonpoolScene: View {
         }
         .clipped()
         .accessibilityHidden(true)
+        .task(id: portraitID) {
+            if let portraitID { avatars.load(portraitID) }
+        }
         .onAppear { appeared = true }
         .onDisappear { appeared = false }
     }
 
-    private func fallback(_ light: MoonpoolLight) -> some View {
+    private func fallback(_ light: MoonpoolLight, photo: UIImage?) -> some View {
         let g = layout.geometry
         return GeometryReader { proxy in
             let y = proxy.size.height / layout.height
@@ -74,7 +81,8 @@ struct MoonpoolScene: View {
                 Color(moonpool: light.ground)
                 LinearGradient(colors: [ChatTheme.veil, ChatTheme.sidebarAccent.opacity(0.42)],
                                startPoint: .top, endPoint: .bottom).frame(height: horizon)
-                MoonpoolPearl(id: agentID).frame(width: diameter, height: diameter)
+                MoonpoolPearl(id: agentID, photo: photo, working: working)
+                    .frame(width: diameter, height: diameter)
                     .shadow(color: ChatTheme.sidebarAccent.opacity(0.5), radius: 18)
                     .position(x: CGFloat(g.z) * proxy.size.width / 390, y: CGFloat(g.w) * y)
             }
@@ -85,11 +93,11 @@ struct MoonpoolScene: View {
 private extension MoonpoolIdentity {
     var shape: SIMD4<Float> { [Float(pattern.rawValue), tilt, variation, phase] }
 
-    func pearl(diameter: CGFloat, elapsed: Float) -> Shader {
+    func pearl(diameter: CGFloat, elapsed: Float, hasPortrait: Bool, activity: Double) -> Shader {
         ShaderLibrary.moonpoolPearl(
             .float(diameter), .float4(tint.x, tint.y, tint.z, 1),
             .float4(accent.x, accent.y, accent.z, 1), .float4(shape.x, shape.y, shape.z, shape.w),
-            .float(elapsed * 0.64 * speed + phase)
+            .float(elapsed * 0.64 * speed + phase), .float(hasPortrait ? 1 : 0), .float(activity)
         )
     }
 }
@@ -98,6 +106,8 @@ private extension MoonpoolIdentity {
 /// slice instead of a 3D ray per pixel. No per-row Metal view or texture set.
 struct MoonpoolPearl: View {
     let id: String?
+    var photo: UIImage?
+    var working = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let epoch = Date()
@@ -110,8 +120,9 @@ struct MoonpoolPearl: View {
             GeometryReader { proxy in
                 TimelineView(.animation(minimumInterval: 1 / 12, paused: !animate)) { context in
                     let elapsed = animate ? Float(context.date.timeIntervalSince(Self.epoch)) : 0
-                    Circle().fill(.white)
-                        .colorEffect(identity.pearl(diameter: proxy.size.width, elapsed: elapsed))
+                    PearlSurface(identity: identity, photo: photo, diameter: proxy.size.width,
+                                 elapsed: elapsed, activity: working ? 1 : 0)
+                        .animation(animate ? .easeInOut(duration: 0.38) : nil, value: working)
                 }
             }
         } else {
@@ -122,8 +133,44 @@ struct MoonpoolPearl: View {
                     center: UnitPoint(x: 0.38, y: 0.34), startRadius: 0,
                     endRadius: proxy.size.width * 0.82
                 ))
+                .overlay {
+                    if let photo {
+                        Image(uiImage: photo).resizable()
+                            .mask(RadialGradient(colors: [.black, .clear], center: .center,
+                                                 startRadius: proxy.size.width * 0.27,
+                                                 endRadius: proxy.size.width * 0.49))
+                            .opacity(working ? 0.5 : 1)
+                    }
+                }
             }
         }
+    }
+}
+
+/// SwiftUI supplies the square avatar pixels directly to the colour shader.
+/// Interpolate activity independently of the moving strands.
+private struct PearlSurface: View, Animatable {
+    let identity: MoonpoolIdentity
+    let photo: UIImage?
+    let diameter: CGFloat
+    let elapsed: Float
+    nonisolated var activity: Double
+
+    nonisolated var animatableData: Double {
+        get { activity }
+        set { activity = newValue }
+    }
+
+    var body: some View {
+        Group {
+            if let photo {
+                Image(uiImage: photo).resizable()
+            } else {
+                Color.white
+            }
+        }
+        .colorEffect(identity.pearl(diameter: diameter, elapsed: elapsed, hasPortrait: photo != nil, activity: activity))
+        .clipShape(Circle())
     }
 }
 
@@ -131,6 +178,7 @@ private struct SceneConfiguration {
     let layout: MoonpoolScene.Layout
     let light: MoonpoolLight
     let identity: MoonpoolIdentity?
+    let photo: UIImage?
     let working: Bool
     let speech: Float
     let motion: Bool
@@ -181,13 +229,15 @@ private final class MoonpoolRenderer {
         textures = maps + [field]
     }
 
-    func render(_ uniforms: inout MoonpoolUniforms, in view: MTKView) {
+    func render(_ uniforms: inout MoonpoolUniforms, portrait: MTLTexture?, in view: MTKView) {
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let command = queue.makeCommandBuffer(), let encoder = command.makeRenderCommandEncoder(descriptor: pass)
         else { return }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MoonpoolUniforms>.stride, index: 0)
         for (i, texture) in textures.enumerated() { encoder.setFragmentTexture(texture, index: i) }
+        // Metal requires a bound resource even when the portrait branch is off.
+        encoder.setFragmentTexture(portrait ?? textures[0], index: textures.count)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         command.present(drawable)
@@ -209,7 +259,12 @@ private struct MetalScene: UIViewRepresentable {
 
 private final class PoolView: MTKView {
     private let renderer: MoonpoolRenderer
-    var configuration: SceneConfiguration
+    private var portrait: MTLTexture?
+    var configuration: SceneConfiguration {
+        didSet {
+            if oldValue.photo !== configuration.photo { updatePortrait() }
+        }
+    }
     private var last: CFTimeInterval = 0
     private var elapsed: Float = 0
     private var flow: Float = 0
@@ -227,6 +282,14 @@ private final class PoolView: MTKView {
         isPaused = true
         isAccessibilityElement = false
         colorPixelFormat = .bgra8Unorm
+        updatePortrait()
+    }
+
+    // Keep the texture local to this scene, uploading only on a photo change.
+    private func updatePortrait() {
+        portrait = configuration.photo?.cgImage.flatMap {
+            try? MTKTextureLoader(device: renderer.device).newTexture(cgImage: $0, options: [.SRGB: false])
+        }
     }
 
     required init(coder: NSCoder) { fatalError("PoolView is created in SwiftUI") }
@@ -289,9 +352,9 @@ private final class PoolView: MTKView {
             weights: weights, floor: SIMD4(light.ground, width), geometry: g,
             animation: [t, currentFlow, thinking, amplitude], touch: hit,
             color: SIMD4(tint, shift), viewport: viewport,
-            shape: identity?.shape ?? [-1, 0, 0, 0], accent: SIMD4(identity?.accent ?? tint, 1)
+            shape: identity?.shape ?? [-1, 0, 0, 0], accent: SIMD4(identity?.accent ?? tint, portrait == nil ? 0 : 1)
         )
-        renderer.render(&uniforms, in: self)
+        renderer.render(&uniforms, portrait: portrait, in: self)
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {

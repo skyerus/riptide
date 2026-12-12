@@ -21,7 +21,7 @@ struct AgentGrid: View {
             let hasReply = item.hasUnread || item.attentionReason == .reply || item.attentionReason == .followUp
             return (hasReply && !item.isSettled) ? item.id.workspace : nil
         })
-        let working = activeWorkingWorkspaces()
+        let working = activeWorkingWorkspaces().union(items.compactMap { $0.isWorking ? $0.id.workspace : nil })
         let agents = orderedAgents(from: workspace.rosterAgents(), urgent: urgent, replyWaiting: replyWaiting, working: working)
 
         VStack(alignment: .leading, spacing: 0) {

@@ -97,6 +97,7 @@ struct RiptideApp: App {
                 }
             }
             #endif
+            .environment(workspace.avatars)
             .modifier(MoonpoolAppearance())
             .defaultAppStorage(preferences)
             .task {

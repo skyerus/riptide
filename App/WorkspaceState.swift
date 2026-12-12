@@ -30,6 +30,11 @@ struct WorkspaceThreadItem: Identifiable, Equatable {
     let queuedCount: Int
     let attentionReason: AttentionReason?
     let shelf: Shelf
+
+    var isWorking: Bool {
+        if case .working = status { return true }
+        return shelf == .working
+    }
 }
 
 struct WorkspaceRoute: Hashable {
