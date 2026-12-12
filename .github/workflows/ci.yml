@@ -20,7 +20,11 @@ jobs:
       ci_ref: bd5114a59fff26f0646cf779a9b70738688f82f1
       forbidden_files: "*.pbxproj"
       block_screenshots: true
-      allow_media_paths: "App/Assets.xcassets/,docs/,.agents/skills/"
+      # Moonpool loads these four sky textures directly from the app bundle.
+      allow_media_paths: >-
+        App/Assets.xcassets/,docs/,.agents/skills/,
+        App/Moonpool/moonpool-dawn.webp,App/Moonpool/moonpool-day.webp,
+        App/Moonpool/moonpool-sky.webp,App/Moonpool/moonpool-sunset.webp
       require_agents_md: true
       pr_media_labels: "flagship,launch"
       pr_ui_screenshot_paths: "App/"
