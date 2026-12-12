@@ -1,3 +1,4 @@
+import CoreGraphics
 import RiptideCore
 import SwiftUI
 import UIKit
@@ -8,17 +9,19 @@ struct BrowserTouchSurface: UIViewRepresentable {
     let browser: RemoteBrowserConnection
 
     func makeUIView(context: Context) -> TouchView {
-        TouchView(browser: browser)
+        let view = TouchView(browser: browser)
+        browser.attachTouchSurface(view)
+        return view
     }
 
     func updateUIView(_ view: TouchView, context: Context) {
-        view.image = browser.fallbackImage
-        view.tabID = browser.frameTabID
+        browser.attachTouchSurface(view)
         view.isUserInteractionEnabled = browser.isInteractive
     }
 
     static func dismantleUIView(_ view: TouchView, coordinator: ()) {
         view.cancelGesture()
+        view.browser.detachTouchSurface(view)
     }
 
     final class TouchView: UIImageView {
@@ -29,6 +32,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
         private var fingers: [UITouch: Int] = [:]
         private var startedAt: TimeInterval = 0
         private var lastMove: TimeInterval = 0
+        private var lastSentPoints: [RemoteBrowserTouch] = []
         private var pageRect = CGRect.zero
         private var edge: UIRectEdge?
         private var edgeStart = CGPoint.zero
@@ -54,6 +58,12 @@ struct BrowserTouchSurface: UIViewRepresentable {
             CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
         }
 
+        /// Direct UIKit frame update bypassing SwiftUI body invalidation on every frame.
+        func displayFrame(_ cgImage: CGImage, tabID: String?) {
+            self.tabID = tabID
+            self.image = UIImage(cgImage: cgImage)
+        }
+
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard let first = touches.first, let size = image?.size, size.width > 0, size.height > 0 else { return }
             if fingers.isEmpty {
@@ -65,6 +75,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
                 if point.x > bounds.width - 16 && browser.page.canGoForward { edge = .right }
                 startedAt = first.timestamp
                 lastMove = 0
+                lastSentPoints.removeAll(keepingCapacity: true)
             }
             if !fingers.isEmpty && edge != nil { startEdgeTouch() }
             for touch in touches where fingers.count < 5 {
@@ -84,9 +95,17 @@ struct BrowserTouchSurface: UIViewRepresentable {
                 guard hypot(inward, vertical) >= 8, vertical > inward else { return }
                 startEdgeTouch()
             }
-            guard time - lastMove >= 1.0 / 90 else { return }
+            // Match Chrome's 60Hz compositor cadence instead of oversampling at 90Hz.
+            guard time - lastMove >= 1.0 / 60 else { return }
+            let points = currentPoints(origin: nil)
+            if points.count == lastSentPoints.count {
+                let moved = zip(points, lastSentPoints).contains {
+                    abs($0.x - $1.x) >= 0.0008 || abs($0.y - $1.y) >= 0.0008
+                }
+                if !moved { return }
+            }
             lastMove = time
-            send("touchMove", at: time)
+            send("touchMove", at: time, precomputed: points)
         }
 
         // Only reserve inward horizontal swipes for history. Deliver the
@@ -112,6 +131,7 @@ struct BrowserTouchSurface: UIViewRepresentable {
                 send("touchEnd", at: touch.timestamp)
             }
             fingers.removeAll()
+            lastSentPoints.removeAll(keepingCapacity: true)
             edge = nil
         }
 
@@ -125,17 +145,29 @@ struct BrowserTouchSurface: UIViewRepresentable {
             }
             edge = nil
             fingers.removeAll()
+            lastSentPoints.removeAll(keepingCapacity: true)
         }
 
-        private func send(_ phase: String, at time: TimeInterval, origin: CGPoint? = nil) {
+        private func currentPoints(origin: CGPoint?) -> [RemoteBrowserTouch] {
+            fingers.map { touch, id in
+                let p = origin ?? touch.location(in: self)
+                let nx = (((p.x - pageRect.minX) / pageRect.width) * 10_000).rounded() / 10_000
+                let ny = (((p.y - pageRect.minY) / pageRect.height) * 10_000).rounded() / 10_000
+                return RemoteBrowserTouch(id: id, x: nx, y: ny)
+            }.sorted { $0.id < $1.id }
+        }
+
+        private func send(_ phase: String, at time: TimeInterval, origin: CGPoint? = nil, precomputed: [RemoteBrowserTouch]? = nil) {
             guard let tabID else { return }
-            let points: [RemoteBrowserTouch] = phase == "touchEnd" || phase == "touchCancel" ? [] :
-                fingers.map { touch, id in
-                    let p = origin ?? touch.location(in: self)
-                    return RemoteBrowserTouch(id: id, x: (p.x - pageRect.minX) / pageRect.width,
-                                              y: (p.y - pageRect.minY) / pageRect.height)
-                }.sorted { $0.id < $1.id }
-            browser.touch(phase, tab: tabID, points: points, elapsed: max(0, time - startedAt))
+            let points: [RemoteBrowserTouch]
+            if phase == "touchEnd" || phase == "touchCancel" {
+                points = []
+            } else {
+                points = precomputed ?? currentPoints(origin: origin)
+                lastSentPoints = points
+            }
+            let elapsed = (max(0, time - startedAt) * 1_000).rounded() / 1_000
+            browser.touch(phase, tab: tabID, points: points, elapsed: elapsed)
         }
     }
 }
@@ -214,10 +246,14 @@ struct ChromeKeyboard: UIViewRepresentable {
         @objc private func commit() {
             guard markedTextRange == nil, let text, committed != text else { return }
             let common = zip(committed, text).prefix(while: { $0 == $1 }).count
-            for _ in committed.dropFirst(common) {
-                browser.pressKey("BackSpace", focus: input.token)
+            let deletions = committed.count - common
+            if deletions > 0 {
+                browser.pressKey("BackSpace", count: deletions > 1 ? deletions : nil, focus: input.token)
             }
-            browser.typeText(String(text.dropFirst(common)), sensitive: input.isPassword, focus: input.token)
+            let added = String(text.dropFirst(common))
+            if !added.isEmpty {
+                browser.typeText(added, sensitive: input.isPassword, focus: input.token)
+            }
             committed = text
         }
     }

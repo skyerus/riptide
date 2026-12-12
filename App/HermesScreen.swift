@@ -201,9 +201,9 @@ struct HermesScreen: View {
                 browser.fail("This workspace needs a paired SSH device key to open the VPS browser.")
                 return
             }
-            // Wait a brief tick for GeometryReader to report the real viewport size.
+            // Wait at most one layout tick for GeometryReader when viewportSize is unset.
             if viewportSize.width < 100 {
-                try? await Task.sleep(for: .milliseconds(60))
+                try? await Task.sleep(for: .milliseconds(16))
             }
             let size = viewportSize.width >= 100 ? viewportSize : UIScreen.main.bounds.size
             let viewport = RemoteBrowserViewport(
@@ -792,6 +792,7 @@ final class RemoteBrowserConnection {
     private(set) var page = RemoteBrowserPageState()
     private(set) var videoTrack: RTCVideoTrack?
     private(set) var fallbackImage: UIImage?
+    private(set) var hasTouchFrame = false
     private(set) var usesWebRTC = false
     private(set) var usesTouch = false
     private(set) var dialog: RemoteBrowserDialog?
@@ -799,7 +800,7 @@ final class RemoteBrowserConnection {
     private(set) var frameSize = CGSize.zero
 
     var hasVideoFrame: Bool {
-        videoTrack != nil || fallbackImage != nil
+        videoTrack != nil || fallbackImage != nil || hasTouchFrame
     }
 
     var transportBadgeLabel: String {
@@ -809,6 +810,11 @@ final class RemoteBrowserConnection {
     }
 
     @ObservationIgnored private var sender: AsyncStream<RemoteBrowserCommand>.Continuation?
+    @ObservationIgnored private var frameSink: AsyncStream<RemoteBrowserEvent>.Continuation?
+    @ObservationIgnored private let compositor = RemoteBrowserFrameCompositor()
+    @ObservationIgnored private weak var touchSurface: BrowserTouchSurface.TouchView?
+    @ObservationIgnored private var latestTouchImage: CGImage?
+    @ObservationIgnored private var latestTouchTabID: String?
     @ObservationIgnored private var webrtcMedia: BrowserWebRTCMedia?
     @ObservationIgnored private var webrtcFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var loadingResetTask: Task<Void, Never>?
@@ -818,19 +824,37 @@ final class RemoteBrowserConnection {
     @ObservationIgnored private var receivedReleaseEvent = false
     @ObservationIgnored private var closed = false
 
+    func attachTouchSurface(_ view: BrowserTouchSurface.TouchView) {
+        let isNew = touchSurface !== view
+        touchSurface = view
+        if isNew, let img = latestTouchImage {
+            view.displayFrame(img, tabID: latestTouchTabID)
+        }
+    }
+
+    func detachTouchSurface(_ view: BrowserTouchSurface.TouchView) {
+        if touchSurface === view {
+            touchSurface = nil
+        }
+    }
+
     func run(_ transport: any JSONMessageTransport, viewport: RemoteBrowserViewport, preferTouch: Bool) async {
         let (commands, sender) = AsyncStream.makeStream(of: RemoteBrowserCommand.self, bufferingPolicy: .bufferingOldest(256))
+        let (frames, frameSink) = AsyncStream.makeStream(of: RemoteBrowserEvent.self, bufferingPolicy: .bufferingOldest(16))
         self.sender = sender
+        self.frameSink = frameSink
         send(RemoteBrowserCommand(
             command: "open",
             mode: "native",
             viewport: viewport,
             // The card describes an existing tab. Never replay a one-time URL.
-            touchVersion: preferTouch ? 1 : nil
+            touchVersion: preferTouch ? 1 : nil,
+            frameEncoding: preferTouch ? "delta_webp" : nil
         ))
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { await self.read(transport) }
-            group.addTask { await self.write(commands, to: transport) }
+            group.addTask { await self.readStream(transport, frameSink: frameSink) }
+            group.addTask { await self.writeStream(commands, to: transport) }
+            group.addTask { await self.consumeFrames(frames) }
             group.addTask {
                 do { try await Task.sleep(for: .seconds(35)) } catch { return }
                 await self.checkReadiness()
@@ -843,44 +867,94 @@ final class RemoteBrowserConnection {
             }
         }
         teardown()
+        await compositor.clear()
         await transport.close()
     }
 
-    private func read(_ transport: any JSONMessageTransport) async {
+    private nonisolated func readStream(
+        _ transport: any JSONMessageTransport,
+        frameSink: AsyncStream<RemoteBrowserEvent>.Continuation
+    ) async {
+        let decoder = JSONDecoder()
+        var touchMode = false
         do {
             for try await raw in transport.incoming {
-                if closed { break }
-                let event = try JSONDecoder().decode(RemoteBrowserEvent.self, from: raw)
-                await handle(event)
-                if closing && event.event == "released" { break }
+                let event = try decoder.decode(RemoteBrowserEvent.self, from: raw)
+                if event.event == "opened" {
+                    touchMode = event.mode == "touch_v1"
+                }
+                if event.event == "viewport_frame", touchMode {
+                    frameSink.yield(event)
+                    continue
+                }
+                let shouldStop = await self.handleControlEvent(event)
+                if shouldStop { break }
             }
-            if !Task.isCancelled && !closed && !closing {
-                fail("The VPS browser connection closed.")
-            }
+            await self.finishReadStream(errorMessage: nil)
         } catch {
+            await self.finishReadStream(errorMessage: error.localizedDescription)
+        }
+    }
+
+    private func handleControlEvent(_ event: RemoteBrowserEvent) async -> Bool {
+        if closed { return true }
+        await handle(event)
+        return closed || (closing && event.event == "released")
+    }
+
+    private func finishReadStream(errorMessage: String?) {
+        if let errorMessage {
             if !Task.isCancelled && !closed && !closing {
-                fail(error.localizedDescription)
+                fail(errorMessage)
             }
+        } else if !Task.isCancelled && !closed && !closing {
+            fail("The VPS browser connection closed.")
         }
         if closing {
             resumeReleaseWaiters()
         }
     }
 
-    private func write(_ commands: AsyncStream<RemoteBrowserCommand>, to transport: any JSONMessageTransport) async {
+    private func consumeFrames(_ frames: AsyncStream<RemoteBrowserEvent>) async {
+        for await event in frames {
+            if closed || closing { break }
+            let output = await compositor.apply(event)
+            if let id = event.frameID, !closing, !closed {
+                send(RemoteBrowserCommand(command: "frame_ack", frameID: id))
+            }
+            guard let output, !closing, !closed else { continue }
+            latestTouchImage = output.image
+            latestTouchTabID = output.tabID
+            touchSurface?.displayFrame(output.image, tabID: output.tabID)
+            if !hasTouchFrame {
+                hasTouchFrame = true
+            }
+            if isLoading {
+                isLoading = false
+            }
+        }
+    }
+
+    private nonisolated func writeStream(
+        _ commands: AsyncStream<RemoteBrowserCommand>,
+        to transport: any JSONMessageTransport
+    ) async {
+        let encoder = JSONEncoder()
         do {
             for await command in commands {
-                if closed { break }
-                if closing && !usesTouch && command.command != "close" { continue }
-                try await transport.send(JSONEncoder().encode(command))
+                try await transport.send(encoder.encode(command))
                 if command.command == "close" { break }
             }
         } catch {
-            if closing {
-                resumeReleaseWaiters()
-            } else if !Task.isCancelled && !closed {
-                fail(error.localizedDescription)
-            }
+            await self.handleWriteError(error.localizedDescription)
+        }
+    }
+
+    private func handleWriteError(_ message: String) {
+        if closing {
+            resumeReleaseWaiters()
+        } else if !Task.isCancelled && !closed {
+            fail(message)
         }
     }
 
@@ -1074,8 +1148,8 @@ final class RemoteBrowserConnection {
         sendInput(RemoteBrowserCommand(command: "type_text", text: text, sensitive: sensitive, focusToken: focus))
     }
 
-    func pressKey(_ key: String, modifiers: [String]? = nil, focus: String? = nil) {
-        sendInput(RemoteBrowserCommand(command: "press_key", key: key, modifiers: modifiers, focusToken: focus))
+    func pressKey(_ key: String, count: Int? = nil, modifiers: [String]? = nil, focus: String? = nil) {
+        sendInput(RemoteBrowserCommand(command: "press_key", key: key, count: count, modifiers: modifiers, focusToken: focus))
     }
 
     func navigate(to url: String) {
@@ -1213,8 +1287,12 @@ final class RemoteBrowserConnection {
         resumeReleaseWaiters()
         webrtcMedia?.close()
         webrtcMedia = nil
+        frameSink?.finish()
+        frameSink = nil
         sender?.finish()
         sender = nil
+        latestTouchImage = nil
+        latestTouchTabID = nil
     }
 }
 

@@ -1100,19 +1100,22 @@ if __name__ == "__main__":
             import subprocess
             candidate_python = Path(args.hermes_browser_mcp[0])
             if candidate_python.is_absolute() and os.access(candidate_python, os.X_OK):
-                try:
-                    probe = subprocess.run(
-                        [str(candidate_python), "-IB", "-c",
-                         "from importlib.util import find_spec; raise SystemExit(not (find_spec('websockets') and find_spec('aiortc') and find_spec('av')))"],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=3,
-                    )
-                    if probe.returncode == 0:
-                        screen_python = str(candidate_python)
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                if candidate_python.resolve() == Path(sys.executable).resolve():
+                    screen_python = str(candidate_python)
+                else:
+                    try:
+                        probe = subprocess.run(
+                            [str(candidate_python), "-IB", "-c",
+                             "from importlib.util import find_spec; raise SystemExit(not (find_spec('websockets') and find_spec('aiortc') and find_spec('av')))"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                        )
+                        if probe.returncode == 0:
+                            screen_python = str(candidate_python)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
         openssl_cnf = root / "antigravity-call-openssl.cnf"
         if openssl_cnf.is_file():
             screen_env["OPENSSL_CONF"] = str(openssl_cnf)

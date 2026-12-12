@@ -100,10 +100,11 @@ async def run(args):
                 def emit(event, **fields):
                     process.stdout.write(json.dumps({"event": event, **fields}) + "\n")
 
-                mobile = MobileChrome(emit)
+                mobile = None
                 try:
                     request = json.loads(await process.stdin.readline())
                     assert request["touch_version"] == 1 and "url" not in request
+                    mobile = MobileChrome(emit, delta=request.get("frame_encoding") == "delta_webp")
                     state = await mobile.open(profile, chrome.pid, request["viewport"])
                     emit("opened", mode="touch_v1", held=True, page=state)
                     mobile.streaming = True
@@ -120,7 +121,8 @@ async def run(args):
                         observer.cancel()
                         await asyncio.gather(observer, return_exceptions=True)
                 finally:
-                    await mobile.close()
+                    if mobile is not None:
+                        await mobile.close()
                     process.exit(0)
 
             stop = asyncio.Event()

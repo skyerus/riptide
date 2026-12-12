@@ -272,18 +272,38 @@ private final class ACPExecChannel: ChannelInboundHandler {
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let packet = unwrapInboundIn(data)
         guard packet.type == .channel, case .byteBuffer(let bytes) = packet.data else { return }
-        let chunks = bytes.readableBytesView.split(separator: 10, omittingEmptySubsequences: false)
-        for (index, chunk) in chunks.enumerated() {
-            guard partialFrame.readableBytes + chunk.count <= maximumFrameBytes else {
-                errorCaught(context: context, error: SSHACPError.invalidFrame)
-                return
+        bytes.withUnsafeReadableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            let total = raw.count
+            while offset < total {
+                let remaining = total - offset
+                let start = base.advanced(by: offset)
+                let newlinePtr = memchr(start, 10, remaining)
+                let chunkLen = newlinePtr.map { start.distance(to: $0) } ?? remaining
+                guard partialFrame.readableBytes + chunkLen <= maximumFrameBytes else {
+                    errorCaught(context: context, error: SSHACPError.invalidFrame)
+                    return
+                }
+                if newlinePtr == nil {
+                    partialFrame.writeBytes(UnsafeRawBufferPointer(start: start, count: chunkLen))
+                    return
+                }
+                if partialFrame.readableBytes == 0 {
+                    if chunkLen > 0 {
+                        let frame = Data(bytes: start, count: chunkLen)
+                        context.fireChannelRead(wrapInboundOut(frame))
+                    }
+                } else {
+                    if chunkLen > 0 {
+                        partialFrame.writeBytes(UnsafeRawBufferPointer(start: start, count: chunkLen))
+                    }
+                    let frame = Data(partialFrame.readableBytesView)
+                    partialFrame.clear()
+                    context.fireChannelRead(wrapInboundOut(frame))
+                }
+                offset += chunkLen + 1
             }
-            partialFrame.writeBytes(chunk)
-            guard index < chunks.count - 1 else { return }
-            guard partialFrame.readableBytes > 0 else { continue }
-            let frame = Data(partialFrame.readableBytesView)
-            partialFrame.clear()
-            context.fireChannelRead(wrapInboundOut(frame))
         }
     }
 

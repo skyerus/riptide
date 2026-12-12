@@ -134,6 +134,22 @@ public struct RemoteBrowserTouch: Codable, Sendable, Equatable {
     }
 }
 
+public struct RemoteBrowserFramePatch: Codable, Sendable, Equatable {
+    public let x: Int
+    public let y: Int
+    public let w: Int
+    public let h: Int
+    public let data: String
+
+    public init(x: Int, y: Int, w: Int, h: Int, data: String) {
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.data = data
+    }
+}
+
 public struct RemoteBrowserCommand: Encodable, Sendable {
     public let command: String
     public var mode: String?
@@ -151,11 +167,13 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
     public var text: String?
     public var sensitive: Bool?
     public var key: String?
+    public var count: Int?
     public var modifiers: [String]?
     public var tabID: String?
     public var index: Int?
     public var direction: String?
     public var touchVersion: Int?
+    public var frameEncoding: String?
     public var frameID: Int?
     public var focusToken: String?
     public var phase: String?
@@ -170,10 +188,11 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
         case fromY = "from_y"
         case toX = "to_x"
         case toY = "to_y"
-        case text, sensitive, key, modifiers
+        case text, sensitive, key, count, modifiers
         case tabID = "tab_id"
         case index, direction, phase, points, elapsed
         case touchVersion = "touch_version"
+        case frameEncoding = "frame_encoding"
         case frameID = "frame_id"
         case focusToken = "focus_token"
         case dialogID = "dialog_id"
@@ -197,11 +216,13 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
         text: String? = nil,
         sensitive: Bool? = nil,
         key: String? = nil,
+        count: Int? = nil,
         modifiers: [String]? = nil,
         tabID: String? = nil,
         index: Int? = nil,
         direction: String? = nil,
         touchVersion: Int? = nil,
+        frameEncoding: String? = nil,
         frameID: Int? = nil,
         focusToken: String? = nil,
         phase: String? = nil,
@@ -224,11 +245,13 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
         self.text = text
         self.sensitive = sensitive
         self.key = key
+        self.count = count
         self.modifiers = modifiers
         self.tabID = tabID
         self.index = index
         self.direction = direction
         self.touchVersion = touchVersion
+        self.frameEncoding = frameEncoding
         self.frameID = frameID
         self.focusToken = focusToken
         self.phase = phase
@@ -254,6 +277,14 @@ public struct RemoteBrowserEvent: Decodable, Sendable {
     public let tabID: String?
     public let mode: String?
     public let data: String?
+    public let cached: Bool?
+    public let srcW: Int?
+    public let srcH: Int?
+    public let scrollDX: Int?
+    public let scrollDY: Int?
+    public let scrollTop: Int?
+    public let scrollBottom: Int?
+    public let patches: [RemoteBrowserFramePatch]?
     public let sdp: String?
     public let state: String?
     public let held: Bool?
@@ -269,9 +300,15 @@ public struct RemoteBrowserEvent: Decodable, Sendable {
     public let message: String?
 
     private enum CodingKeys: String, CodingKey {
-        case event, mode, data, sdp, state, held, dialog
+        case event, mode, data, cached, patches, sdp, state, held, dialog
         case frameID = "frame_id"
         case tabID = "tab_id"
+        case srcW = "src_w"
+        case srcH = "src_h"
+        case scrollDX = "scroll_dx"
+        case scrollDY = "scroll_dy"
+        case scrollTop = "scroll_top"
+        case scrollBottom = "scroll_bottom"
         case inUse = "in_use"
         case browserVisible = "browser_visible"
         case webrtcSupported = "webrtc_supported"
