@@ -272,6 +272,21 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         return sshTransport(credential: credential, command: "riptide-hermes-screen")
     }
 
+    public func makeVPSBrowserTunnel(credential: String) -> VPSBrowserTunnel? {
+        guard canOpenHermesScreen,
+              let sshHostFingerprint,
+              let endpoint = RemotePairingFields.sshEndpoint(address),
+              let pin = SSHHostPin(sshHostFingerprint),
+              let identity = SSHDeviceIdentity(privateCredential: credential) else { return nil }
+        return VPSBrowserTunnel(
+            host: endpoint.host,
+            port: endpoint.port,
+            username: endpoint.username,
+            identity: identity,
+            pin: pin
+        )
+    }
+
     public var canOpenTerminal: Bool { kind.chatProtocol == .acpV1 && sshHostFingerprint != nil }
 
     public func makeTerminalTransport(credential: String) -> (any JSONMessageTransport)? {

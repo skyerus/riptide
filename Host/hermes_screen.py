@@ -343,7 +343,44 @@ def report(event, **fields):
     print(json.dumps({"event": event, **fields}, separators=(",", ":")), flush=True)
 
 
+def _attach_direct(home):
+    """Fast in-process gateway attach (~0.1s) bypassing full Hermes CLI boot (~6-7s)."""
+    source = os.environ.get("RIPTIDE_HERMES_SOURCE")
+    if not source or not os.path.isabs(source) or not os.path.isdir(source):
+        return None
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    try:
+        from hermes_cli.gateway_client import gateway_ws_target
+        from hermes_cli.gateway_runtime_attach import attach_gateway
+    except Exception:
+        return None
+    try:
+        attached = attach_gateway(Path(home), start=False, timeout=5.0)
+    except Exception:
+        return None
+    if not getattr(attached, "ticket", None):
+        return None
+    receipt = getattr(attached, "receipt", None)
+    ep_info = getattr(receipt, "endpoint", None)
+    if ep_info is None or getattr(ep_info, "profile_id", None) != home:
+        return None
+    url, protocols = gateway_ws_target(ep_info, attached.ticket)
+    endpoint = urlsplit(url)
+    if (endpoint.scheme != "ws" or endpoint.hostname not in {"127.0.0.1", "::1"}
+            or endpoint.username is not None or endpoint.path != "/api/ws"
+            or endpoint.query or endpoint.fragment):
+        return None
+    return endpoint, protocols
+
+
 async def attach(hermes, home):
+    try:
+        direct = await asyncio.wait_for(asyncio.to_thread(_attach_direct, home), timeout=5)
+    except TimeoutError:
+        direct = None
+    if direct is not None:
+        return direct
     proc = await asyncio.create_subprocess_exec(
         hermes, "gateway", "attach", "--json",
         env={**os.environ, "HERMES_HOME": home}, stdout=asyncio.subprocess.PIPE,
@@ -476,6 +513,7 @@ class Display:
         self.native_mode = bool(native_mode)
         status = await self.call("display.status")
         if not status.get("running"):
+            report("status", message="Starting VPS desktop…")
             await self.call("display.start")
         view = await self.call("display.observe")
         self.viewer = view["viewer_id"]
@@ -498,6 +536,8 @@ class Display:
         browser_visible = False
         if owns_lease and self.browser.env is not None:
             self.last_lease_check = time.monotonic()
+            if await self.frame_browser(self.browser.active_browser) is None:
+                report("status", message="Opening Chrome…")
             min_width = await self.prepare_browser()
             if touch and await self.open_mobile(viewport, delta=delta):
                 return
@@ -551,15 +591,33 @@ class Display:
             pid = await self.frame_browser(lambda: self.browser.process_id(active[0]))
         if not pid:
             return False
-        mobile = MobileChrome(report, delta=delta)
-        self.mobile = mobile
-        try:
-            async with asyncio.timeout(5):
-                page = await mobile.open(self.browser.state / "browser-profile", pid, viewport or {})
-        except (ChromeError, OSError, ValueError, KeyError, TimeoutError, websockets.exceptions.WebSocketException):
-            await mobile.close()
-            self.mobile = None
-            return False
+        deadline = asyncio.get_running_loop().time() + 8.0
+        profile = self.browser.state / "browser-profile"
+        page = None
+        announced_wait = False
+        while True:
+            mobile = MobileChrome(report, delta=delta)
+            self.mobile = mobile
+            remaining = max(0.5, deadline - asyncio.get_running_loop().time())
+            try:
+                async with asyncio.timeout(min(5.0, remaining)):
+                    page = await mobile.open(profile, pid, viewport or {})
+                break
+            except (ChromeError, OSError, ValueError, KeyError, TimeoutError,
+                    websockets.exceptions.WebSocketException) as exc:
+                await mobile.close()
+                self.mobile = None
+                # On a cold Chrome launch, the X11 window appears before DevToolsActivePort
+                # is written or listening. Retry briefly before falling back to X11.
+                retryable = isinstance(exc, (FileNotFoundError, ConnectionRefusedError, OSError)) or (
+                    isinstance(exc, ChromeError) and "paired window" in str(exc)
+                )
+                if not retryable or asyncio.get_running_loop().time() + 0.2 >= deadline:
+                    return False
+                if not announced_wait:
+                    announced_wait = True
+                    report("status", message="Connecting to Chrome tab…")
+                await asyncio.sleep(0.15)
         await self.check_mobile_lease()
         mobile.last_state = page
         report("opened", mode="touch_v1", held=True, in_use=True, page=page)

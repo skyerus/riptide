@@ -67,4 +67,5 @@ jobs:
             test_riptide_ui_mcp \
             test_signet_oauth \
             test_update_hermes_harnesses \
-            test_update_ssh_release
+            test_update_ssh_release \
+            test_vps_browser_proxy

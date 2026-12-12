@@ -578,7 +578,7 @@ class FrameDeltaEncoder:
                 "src_h": ch,
                 "patches": [{
                     "x": cx0, "y": cy0, "w": cx1 - cx0, "h": cy1 - cy0,
-                    "data": _encode_webp_b64(still_img.crop((cx0, cy0, cx1, cy1)), quality=78),
+                    "data": _encode_webp_b64(still_img.crop((cx0, cy0, cx1, cy1)), quality=84),
                 }],
             }
         except Exception:
@@ -832,7 +832,7 @@ class MobileChrome:
         try:
             if self.delta:
                 still = await self.page("Page.captureScreenshot", {
-                    "format": "webp", "quality": 70, "fromSurface": True, "captureBeyondViewport": False,
+                    "format": "webp", "quality": 82, "fromSurface": True, "captureBeyondViewport": False,
                 })
                 data = still["data"]
                 if session == self.session and len(data) < 2_000_000:
@@ -1325,6 +1325,63 @@ class MobileChrome:
                     warm = self._sessions.get(target)
                     session = warm["session"] if warm else await self._attach(target)
                     await self._select(target, session)
+            elif name == "get_cookies":
+                raw_urls = command.get("urls")
+                urls = [
+                    u for u in (raw_urls if isinstance(raw_urls, list) else [])
+                    if isinstance(u, str) and urlsplit(u).scheme.lower() in ("http", "https") and urlsplit(u).netloc
+                ][:8]
+                if not urls and self.target in self.tabs:
+                    cur = self.tabs[self.target].get("url", "")
+                    if urlsplit(cur).scheme.lower() in ("http", "https") and urlsplit(cur).netloc:
+                        urls = [cur]
+                cookies = []
+                if urls:
+                    result = await self.page("Network.getCookies", {"urls": urls})
+                    for item in (result.get("cookies") or [])[:256]:
+                        if not isinstance(item, dict) or not item.get("name") or not item.get("domain"):
+                            continue
+                        cookies.append({
+                            "name": str(item["name"])[:256],
+                            "value": str(item.get("value", ""))[:4096],
+                            "domain": str(item["domain"])[:256],
+                            "path": str(item.get("path") or "/")[:512],
+                            "secure": bool(item.get("secure", False)),
+                            "http_only": bool(item.get("httpOnly", False)),
+                            "expires": float(item["expires"]) if isinstance(item.get("expires"), (int, float)) and item["expires"] > 0 else None,
+                            "same_site": item.get("sameSite") if item.get("sameSite") in ("Strict", "Lax", "None") else None,
+                        })
+                self.emit("cookies", cookies=cookies, url=urls[0] if urls else None)
+                return
+            elif name == "set_cookies":
+                raw_cookies = command.get("cookies")
+                if isinstance(raw_cookies, list):
+                    sanitized = []
+                    for item in raw_cookies[:256]:
+                        if not isinstance(item, dict):
+                            continue
+                        cname = item.get("name")
+                        cval = item.get("value", "")
+                        domain = item.get("domain")
+                        if not isinstance(cname, str) or not cname or not isinstance(cval, str) or not isinstance(domain, str) or not domain:
+                            continue
+                        entry = {
+                            "name": cname[:256],
+                            "value": cval[:4096],
+                            "domain": domain[:256],
+                            "path": str(item.get("path") or "/")[:512],
+                            "secure": bool(item.get("secure", False)),
+                            "httpOnly": bool(item.get("http_only", False)),
+                        }
+                        if isinstance(item.get("expires"), (int, float)) and item["expires"] > 0:
+                            entry["expires"] = float(item["expires"])
+                        if item.get("same_site") in ("Strict", "Lax", "None"):
+                            entry["sameSite"] = item["same_site"]
+                        sanitized.append(entry)
+                    if sanitized:
+                        await self.page("Network.setCookies", {"cookies": sanitized})
+                self.emit("cookies_applied", count=len(raw_cookies) if isinstance(raw_cookies, list) else 0)
+                return
             elif name == "zoom":
                 if command.get("direction") == "reset":
                     await self.page("Emulation.resetPageScaleFactor")

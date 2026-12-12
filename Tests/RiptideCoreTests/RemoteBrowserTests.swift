@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import NIOCore
+import NIOPosix
 import RiptideCore
 import Testing
 import UniformTypeIdentifiers
@@ -231,5 +233,136 @@ struct RemoteBrowserTests {
         let cgY = -(image.height - 1 - y)
         ctx.draw(image, in: CGRect(x: -x, y: cgY, width: image.width, height: image.height))
         return (rgba[0], rgba[1], rgba[2])
+    }
+
+    @Test func decodesStatusAndCookiesEvents() throws {
+        let status = try JSONDecoder().decode(
+            RemoteBrowserEvent.self,
+            from: Data(#"{"event":"status","message":"Starting VPS desktop…"}"#.utf8)
+        )
+        #expect(status.event == "status")
+        #expect(status.message == "Starting VPS desktop…")
+
+        let cookieJSON = """
+        {
+          "event": "cookies",
+          "url": "https://github.com/login",
+          "cookies": [
+            {"name": "session_id", "value": "abc123", "domain": ".github.com", "path": "/", "secure": true, "http_only": true, "same_site": "Lax"}
+          ]
+        }
+        """
+        let cookiesEvent = try JSONDecoder().decode(RemoteBrowserEvent.self, from: Data(cookieJSON.utf8))
+        #expect(cookiesEvent.cookies?.count == 1)
+        #expect(cookiesEvent.cookies?.first?.name == "session_id")
+        #expect(cookiesEvent.cookies?.first?.httpOnly == true)
+    }
+
+    @Test func socks5TunnelRelaysTCPTrafficEndToEnd() async throws {
+        let group = MultiThreadedEventLoopGroup.singleton
+        final class EchoServerHandler: ChannelInboundHandler {
+            typealias InboundIn = ByteBuffer
+            func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+                var buf = unwrapInboundIn(data)
+                if let text = buf.readString(length: buf.readableBytes) {
+                    let out = context.channel.allocator.buffer(string: "OK:" + text)
+                    context.writeAndFlush(NIOAny(out), promise: nil)
+                }
+            }
+        }
+        let targetServer = try await ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { ch in
+                ch.eventLoop.makeCompletedFuture {
+                    try ch.pipeline.syncOperations.addHandler(EchoServerHandler())
+                }
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        let targetPort = try #require(targetServer.localAddress?.port)
+
+        let tunnel = VPSBrowserTunnel.makeLocalDirect()
+        let proxyPort = try await tunnel.start()
+
+        do {
+            let received = group.next().makePromise(of: Data.self)
+            final class SOCKS5ProbeHandler: ChannelInboundHandler {
+                typealias InboundIn = ByteBuffer
+                let targetPort: UInt16
+                let received: EventLoopPromise<Data>
+                var step = 0
+                var buf: [UInt8] = []
+
+                init(targetPort: UInt16, received: EventLoopPromise<Data>) {
+                    self.targetPort = targetPort
+                    self.received = received
+                }
+
+                func channelActive(context: ChannelHandlerContext) {
+                    var greeting = context.channel.allocator.buffer(capacity: 3)
+                    greeting.writeBytes([0x05, 0x01, 0x00])
+                    context.writeAndFlush(NIOAny(greeting), promise: nil)
+                }
+
+                func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+                    var incoming = unwrapInboundIn(data)
+                    if let bytes = incoming.readBytes(length: incoming.readableBytes) {
+                        buf.append(contentsOf: bytes)
+                    }
+                    if step == 0, buf.count >= 2 {
+                        guard buf[0] == 0x05 && buf[1] == 0x00 else {
+                            received.fail(URLError(.badServerResponse))
+                            context.close(promise: nil)
+                            return
+                        }
+                        buf.removeFirst(2)
+                        step = 1
+                        var req = context.channel.allocator.buffer(capacity: 10)
+                        req.writeBytes([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1])
+                        req.writeInteger(targetPort, endianness: .big)
+                        context.writeAndFlush(NIOAny(req), promise: nil)
+                    } else if step == 1, buf.count >= 10 {
+                        guard buf[0] == 0x05 && buf[1] == 0x00 else {
+                            received.fail(URLError(.cannotConnectToHost))
+                            context.close(promise: nil)
+                            return
+                        }
+                        buf.removeFirst(10)
+                        step = 2
+                        let payload = context.channel.allocator.buffer(string: "hello-socks5")
+                        context.writeAndFlush(NIOAny(payload), promise: nil)
+                    } else if step == 2, buf.count >= 15 {
+                        received.succeed(Data(buf))
+                        context.close(promise: nil)
+                    }
+                }
+
+                func errorCaught(context: ChannelHandlerContext, error: any Error) {
+                    received.fail(error)
+                    context.close(promise: nil)
+                }
+            }
+
+            let client = try await ClientBootstrap(group: group)
+                .channelInitializer { ch in
+                    ch.eventLoop.makeCompletedFuture {
+                        try ch.pipeline.syncOperations.addHandler(
+                            SOCKS5ProbeHandler(targetPort: UInt16(targetPort), received: received)
+                        )
+                    }
+                }
+                .connect(host: "127.0.0.1", port: Int(proxyPort))
+                .get()
+
+            let reply = try await received.futureResult.get()
+            #expect(String(data: reply, encoding: .utf8) == "OK:hello-socks5")
+            try? await client.close().get()
+        } catch {
+            await tunnel.stop()
+            try? await targetServer.close().get()
+            throw error
+        }
+        await tunnel.stop()
+        try? await targetServer.close().get()
     }
 }
