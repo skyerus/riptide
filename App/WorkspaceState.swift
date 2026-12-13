@@ -556,10 +556,7 @@ final class WorkspaceState {
         @MainActor
         func shouldWarm(_ model: AgentChatModel) -> Bool {
             guard skipIfConnected else { return true }
-            switch model.connectionPhase {
-            case .connected, .connecting: return false
-            case .idle, .reconnecting, .offline: return true
-            }
+            return model.needsWarmConnect
         }
         let primaryTask: Task<Void, Never>? = shouldWarm(primary)
             ? Task { @MainActor in
@@ -605,12 +602,8 @@ final class WorkspaceState {
             guard let bearer = remotes.bearer(for: profile),
                   let model = configuredModel(profile, bearer: bearer) else { continue }
             model.setSceneActive(sceneIsActive)
-            switch model.connectionPhase {
-            case .connected, .connecting:
-                continue
-            case .idle, .reconnecting, .offline:
-                pending.append((profile, bearer, model))
-            }
+            guard model.needsWarmConnect else { continue }
+            pending.append((profile, bearer, model))
         }
         guard !pending.isEmpty else { return }
         if !initialConnectGraceElapsed && connectGraceTask == nil {
@@ -665,24 +658,20 @@ final class WorkspaceState {
                         return
                     }
                     self.connectedHosts.remove(hostKey)
-                    if case .connected = primary.model.connectionPhase {
-                        // Already connected.
-                    } else {
+                    if primary.model.needsWarmConnect {
                         await primary.model.warmUp()
                     }
                     guard !Task.isCancelled, !siblings.isEmpty else { return }
                     if await SSHHostPool.shared.isMuxSupported(for: hostKey) {
                         await self.runConcurrently(siblings) { sibling in
-                            switch sibling.connectionPhase {
-                            case .connected, .connecting: return
-                            case .idle, .reconnecting, .offline: await sibling.warmUp()
-                            }
+                            guard sibling.needsWarmConnect else { return }
+                            await sibling.warmUp()
                         }
                     } else {
                         for sibling in siblings {
                             try? await Task.sleep(for: .milliseconds(150))
                             guard !Task.isCancelled else { return }
-                            if case .connected = sibling.connectionPhase { continue }
+                            guard sibling.needsWarmConnect else { continue }
                             await sibling.warmUp()
                         }
                     }
@@ -691,7 +680,7 @@ final class WorkspaceState {
             for model in standalone {
                 tasks.append(Task { @MainActor in
                     guard !Task.isCancelled else { return }
-                    if case .connected = model.connectionPhase { return }
+                    guard model.needsWarmConnect else { return }
                     await model.warmUp()
                 })
             }

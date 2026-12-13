@@ -638,9 +638,28 @@ public final class AgentChatModel {
             if case .connected = connectionPhase {
                 hasConnectedOnce = true
             }
+            if connectionPhase != .connecting {
+                coordinatedConnectPending = false
+            }
         }
     }
     @ObservationIgnored public private(set) var hasConnectedOnce = false
+    @ObservationIgnored private var coordinatedConnectPending = false
+
+    /// Whether a coordinated workspace connect still needs to call `warmUp()` on this model.
+    /// Returns `true` when disconnected or when `markCoordinatedConnectPending()` moved a
+    /// cold-open model into `.connecting` ahead of the shared host handshake before any
+    /// actual `warmUp()` / `open()` started.
+    public var needsWarmConnect: Bool {
+        switch connectionPhase {
+        case .connected:
+            return false
+        case .connecting:
+            return coordinatedConnectPending
+        case .idle, .reconnecting, .offline:
+            return true
+        }
+    }
     public private(set) var lastSyncedAt: Date?
     public private(set) var localSender: String?
     public private(set) var jobsSnapshot: AgentJobsSnapshot?
@@ -942,6 +961,7 @@ public final class AgentChatModel {
 
     public func warmUp() async {
         guard !Task.isCancelled else { return }
+        coordinatedConnectPending = false
         hydrateCachedTranscript(for: target.mainSessionID)
         if selectedID != target.mainSessionID {
             hydrateCachedTranscript(for: selectedID)
@@ -1076,6 +1096,8 @@ public final class AgentChatModel {
         switch connectionPhase {
         case .offline, .reconnecting:
             await reconnectNow()
+        case .connecting where coordinatedConnectPending && makeClient != nil:
+            await reconnectNow()
         case .idle where makeClient != nil && (connectionInUse || autoReconnectActive):
             await reconnectNow()
         case .idle, .connecting, .connected:
@@ -1091,9 +1113,21 @@ public final class AgentChatModel {
         reconnectTask = nil
         autoReconnectActive = true
         if !connectionPhase.isConnected {
+            let canMarkPending: Bool
+            switch connectionPhase {
+            case .idle, .offline:
+                canMarkPending = true
+            case .connecting:
+                canMarkPending = coordinatedConnectPending
+            case .reconnecting, .connected:
+                canMarkPending = false
+            }
             connectionPhase = (hasConnectedOnce || reconnectAttempt > 0)
                 ? .reconnecting(attempt: max(1, reconnectAttempt))
                 : .connecting
+            if canMarkPending && connectionPhase == .connecting {
+                coordinatedConnectPending = true
+            }
         }
     }
 
@@ -1513,6 +1547,7 @@ public final class AgentChatModel {
         expireIdleConnection()
         guard let connection = client ?? catalogRefresh?.client ?? makeClient?() else { return nil }
         client = connection
+        coordinatedConnectPending = false
         if !connectionPhase.isConnected && !connectionPhase.isConnectingOrReconnecting {
             connectionPhase = .connecting
         }
