@@ -30,24 +30,9 @@ struct ChatJobCardView: View {
         return card.status
     }
 
-    private var effectiveSchedule: String {
-        liveJob?.schedule.displayWithTimezone ?? card.scheduleWithTimezone
-    }
-
-    private var effectiveCron: String? {
-        liveJob?.schedule.expr ?? card.cron
-    }
-
-    private var effectivePrompt: String? {
-        liveJob?.prompt ?? card.prompt
-    }
-
-    private var effectiveDeliver: String? {
-        liveJob?.deliver ?? card.deliver
-    }
-
     private var effectiveNextRunDate: Date? {
-        liveJob?.nextRunAt ?? card.nextRunDate
+        if let job = liveJob, job.schedule.displayWithTimezone == card.scheduleWithTimezone { return job.nextRunAt }
+        return card.nextRunDate
     }
 
     private var canMutateLive: Bool {
@@ -76,47 +61,24 @@ struct ChatJobCardView: View {
         }
     }
 
-    private var borderColor: Color {
-        switch card.action {
-        case .created, .resumed:
-            ChatTheme.sidebarAccent.opacity(0.32)
-        case .updated:
-            ChatTheme.attention.opacity(0.34)
-        case .removed:
-            ChatTheme.warning.opacity(0.32)
-        case .paused, .triggered:
-            ChatTheme.border
-        }
-    }
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        VStack(alignment: .leading, spacing: 12) {
-            topStrip
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(liveJob?.name ?? card.name)
-                    .font(.subheadline.weight(.semibold))
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                JobLight(color: badgeTint)
+                Text(card.action.badgeLabel).font(.caption.weight(.semibold)).foregroundStyle(badgeTint)
+                Spacer()
+                if effectiveStatus != card.status {
+                    Text("Now \(effectiveStatus.label.lowercased())").font(.caption).foregroundStyle(ChatTheme.muted)
+                }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(card.name)
+                    .font(.headline).tracking(-0.4)
                     .foregroundStyle(ChatTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(effectiveSchedule)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(effectiveStatus == .paused || effectiveStatus == .removed ? ChatTheme.muted : ChatTheme.sidebarAccent)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-
-                    if let cron = effectiveCron, !cron.isEmpty, cron != effectiveSchedule {
-                        Text(cron)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(ChatTheme.muted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
+                if !card.changes.contains(where: \.isSchedule) {
+                    Text(card.scheduleWithTimezone)
+                        .font(.subheadline).foregroundStyle(ChatTheme.sidebarAccent)
                 }
             }
 
@@ -124,118 +86,67 @@ struct ChatJobCardView: View {
                 changesDiffSection
             }
 
-            if let note = card.note {
-                Text(note)
-                    .font(.footnote)
-                    .foregroundStyle(ChatTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let prompt = effectivePrompt, !prompt.isEmpty {
+            if let note = card.note { Text(note).font(.footnote).foregroundStyle(ChatTheme.muted) }
+            if let prompt = card.prompt, !prompt.isEmpty, !card.changes.contains(where: { $0.field.lowercased() == "prompt" }) {
                 promptSection(prompt)
             }
-
-            if hasMetaStrip {
-                metaStrip
+            if effectiveStatus != .paused && effectiveStatus != .removed {
+                if let date = effectiveNextRunDate {
+                    Text(AgentJobFormatters.nextRunShort(date, timezone: liveJob?.schedule.timezone ?? card.timezone))
+                        .font(.footnote).foregroundStyle(ChatTheme.muted)
+                } else if let next = card.nextRun {
+                    Text("Next \(next)").font(.footnote).foregroundStyle(ChatTheme.muted)
+                }
             }
-
-            if let mutationError {
-                Text(mutationError)
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if canMutateLive || onOpenJobs != nil {
-                footerControls
+            if let mutationError { Text(mutationError).font(.footnote).foregroundStyle(ChatTheme.warning) }
+            if canMutateLive || canRunNowLive || onOpenJobs != nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 7) { controls }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { controls }
+                }
             }
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChatTheme.surface, in: shape)
-        .overlay {
-            shape
-                .strokeBorder(borderColor, lineWidth: 0.5)
-                .allowsHitTesting(false)
+        .background {
+            shape.fill(ChatTheme.surface.opacity(0.94))
+            shape.fill(RadialGradient(colors: [badgeTint.opacity(0.12), .clear], center: .topLeading,
+                                      startRadius: 0, endRadius: 210))
+            shape.strokeBorder(badgeTint.opacity(0.23), lineWidth: 0.5)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("job-card-\(card.jobID)-\(card.action.rawValue)")
     }
 
-    private var topStrip: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(badgeTint)
-                    .frame(width: 6, height: 6)
-                Text(card.action.badgeLabel)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(badgeTint)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(badgeTint.opacity(0.14), in: Capsule())
-
-            Spacer(minLength: 8)
-
-            if liveStatusDiffers {
-                Text(effectiveStatus == .paused ? "Now paused" : effectiveStatus == .removed ? "Removed" : "Active")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(effectiveStatus == .removed ? ChatTheme.warning : ChatTheme.muted)
-            } else {
-                RiptideIcon(glyph: .jobs, size: 14, weight: 1.5)
-                    .foregroundStyle(ChatTheme.muted.opacity(0.85))
-            }
-        }
-    }
-
-    private var liveStatusDiffers: Bool {
-        if card.action == .removed { return false }
-        return effectiveStatus != card.status
+    private var scheduleChangeLabel: String {
+        guard let zone = card.timezone?.split(separator: "/").last else { return "Schedule" }
+        return "Schedule · " + zone.replacingOccurrences(of: "_", with: " ")
     }
 
     private var changesDiffSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(card.changes.enumerated()), id: \.element.id) { index, change in
-                if index > 0 {
-                    Rectangle()
-                        .fill(ChatTheme.sidebarDivider)
-                        .frame(height: 0.5)
-                        .padding(.vertical, 8)
-                }
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(card.changes) { change in
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(change.field)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ChatTheme.muted)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(change.before)
-                            .font(.caption)
-                            .foregroundStyle(ChatTheme.muted)
-                            .strikethrough(true, color: ChatTheme.muted.opacity(0.75))
-                            .lineLimit(2)
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(ChatTheme.attention)
-                            .accessibilityHidden(true)
-                        Text(change.after)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(ChatTheme.ink)
-                            .lineLimit(2)
+                    Text(change.isSchedule ? scheduleChangeLabel : change.field)
+                        .font(.caption.weight(.medium)).foregroundStyle(ChatTheme.muted)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(change.beforeSummary).foregroundStyle(ChatTheme.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "arrow.right").font(.caption)
+                            .foregroundStyle(badgeTint).accessibilityLabel("changed to")
+                        Text(change.afterSummary).foregroundStyle(ChatTheme.ink).fontWeight(.medium)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .font(.subheadline)
                     .fixedSize(horizontal: false, vertical: true)
                 }
+
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ChatTheme.raised.opacity(0.7), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(ChatTheme.border.opacity(0.7), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
+        .padding(12)
+        .background(ChatTheme.veil.opacity(0.36), in: RoundedRectangle(cornerRadius: 14))
     }
+
 
     private func promptSection(_ prompt: String) -> some View {
         let isLong = prompt.count > 110 || prompt.contains("\n")
@@ -258,121 +169,29 @@ struct ChatJobCardView: View {
         }
     }
 
-    private var hasMetaStrip: Bool {
-        effectiveNextRunDate != nil || card.nextRun != nil || effectiveDeliver != nil || !card.skills.isEmpty
-    }
-
-    private var metaStrip: some View {
-        HStack(spacing: 10) {
-            if effectiveStatus != .paused && effectiveStatus != .removed {
-                if let date = effectiveNextRunDate {
-                    Label(AgentJobFormatters.nextRunShort(date), systemImage: "clock")
-                        .font(.caption)
-                        .foregroundStyle(ChatTheme.muted)
-                        .lineLimit(1)
-                } else if let rawNext = card.nextRun {
-                    Label(rawNext, systemImage: "clock")
-                        .font(.caption)
-                        .foregroundStyle(ChatTheme.muted)
-                        .lineLimit(1)
-                }
+    @ViewBuilder private var controls: some View {
+        if canMutateLive {
+            let paused = effectiveStatus == .paused
+            let action: AgentJobMutationAction = paused ? .resume : .pause
+            JobPill(title: paused ? "Resume" : "Pause", symbol: paused ? "play" : "pause", busy: busyAction == action) {
+                performMutation(action)
             }
-            if let deliver = effectiveDeliver {
-                Label(deliver, systemImage: "paperplane")
-                    .font(.caption)
-                    .foregroundStyle(ChatTheme.muted)
-                    .lineLimit(1)
-            }
-            if let firstSkill = card.skills.first {
-                let extra = card.skills.count > 1 ? " +\(card.skills.count - 1)" : ""
-                Text("\(firstSkill)\(extra)")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(ChatTheme.muted)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(ChatTheme.raised, in: Capsule())
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
+            .disabled(busyAction != nil)
+            .accessibilityIdentifier("job-card-toggle-\(card.jobID)")
         }
-        .labelStyle(CompactIconLabelStyle())
-    }
-
-    private var footerControls: some View {
-        HStack(spacing: 8) {
-            if canMutateLive {
-                let isPaused = effectiveStatus == .paused
-                let action: AgentJobMutationAction = isPaused ? .resume : .pause
-                Button {
-                    performMutation(action)
-                } label: {
-                    HStack(spacing: 5) {
-                        if busyAction == action {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        Text(isPaused ? "Resume" : "Pause")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(isPaused ? ChatTheme.sidebarAccent : ChatTheme.ink)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 32)
-                    .background(ChatTheme.raised, in: Capsule())
-                    .overlay { Capsule().strokeBorder(ChatTheme.border, lineWidth: 0.5) }
-                }
-                .buttonStyle(.plain)
-                .disabled(busyAction != nil)
-                .accessibilityIdentifier("job-card-toggle-\(card.jobID)")
+        if canRunNowLive && effectiveStatus != .paused {
+            JobPill(title: runFeedback ? "Triggered" : "Run now", symbol: runFeedback ? "checkmark" : "play", busy: busyAction == .run) {
+                performMutation(.run)
             }
-
-            if canRunNowLive && effectiveStatus != .paused {
-                Button {
-                    performMutation(.run)
-                } label: {
-                    HStack(spacing: 5) {
-                        if busyAction == .run {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: runFeedback ? "checkmark" : "bolt.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        Text(runFeedback ? "Triggered" : "Run now")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(runFeedback ? ChatTheme.sidebarAccent : ChatTheme.ink)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 32)
-                    .background(ChatTheme.raised, in: Capsule())
-                    .overlay { Capsule().strokeBorder(ChatTheme.border, lineWidth: 0.5) }
-                }
-                .buttonStyle(.plain)
-                .disabled(busyAction != nil)
-                .accessibilityIdentifier("job-card-run-\(card.jobID)")
-            }
-
-            Spacer(minLength: 4)
-
-            if let onOpenJobs {
-                Button {
-                    onOpenJobs(effectiveStatus == .removed ? nil : card.jobID)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("All jobs")
-                            .font(.caption.weight(.medium))
-                        RiptideIcon(glyph: .chevronRight, size: 10, weight: 1.7)
-                    }
-                    .foregroundStyle(ChatTheme.muted)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            .disabled(busyAction != nil)
+            .accessibilityIdentifier("job-card-run-\(card.jobID)")
+        }
+        if let onOpenJobs {
+            JobPill(title: "All jobs", symbol: "clock") { onOpenJobs(effectiveStatus == .removed ? nil : card.jobID) }
                 .accessibilityIdentifier("job-card-open-all-\(card.jobID)")
-            }
         }
-        .padding(.top, 2)
     }
+
 
     private func performMutation(_ action: AgentJobMutationAction) {
         guard let model, busyAction == nil else { return }
@@ -394,42 +213,61 @@ struct ChatJobCardView: View {
     }
 }
 
-private struct CompactIconLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon
-                .font(.system(size: 10, weight: .medium))
-            configuration.title
+struct JobLight: View {
+    let color: Color
+
+    var body: some View {
+        Circle().fill(color).frame(width: 6, height: 6)
+            .background { Circle().fill(color.opacity(0.2)).frame(width: 13, height: 13).blur(radius: 2) }
+            .accessibilityHidden(true)
+    }
+}
+
+struct JobPill: View {
+    let title: String
+    let symbol: String
+    var busy = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if busy {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: symbol).font(.caption)
+                }
+                Text(title).font(.footnote.weight(.medium))
+            }
+            .foregroundStyle(ChatTheme.ink)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 34)
+            .chatGlass(in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
     }
 }
 
 enum AgentJobFormatters {
-    static func nextRunShort(_ date: Date, now: Date = .now) -> String {
-        let delta = date.timeIntervalSince(now)
-        if delta <= 60 { return "Due now" }
-        if delta < 3600 {
-            let mins = max(1, Int((delta / 60).rounded()))
-            return "in \(mins)m"
-        }
-        if delta < 86_400 {
-            let hours = Int(delta / 3600)
-            let mins = Int((delta.truncatingRemainder(dividingBy: 3600)) / 60)
-            return mins >= 10 ? "in \(hours)h \(mins)m" : "in \(hours)h"
-        }
+    static func nextRunShort(_ date: Date, timezone: String? = nil, now: Date = .now) -> String {
+        if date.timeIntervalSince(now) < 60 { return "Due now" }
+        var calendar = Calendar.current
+        calendar.timeZone = timezone.flatMap(TimeZone.init(identifier:)) ?? .current
         let formatter = DateFormatter()
-        formatter.dateFormat = "EEE HH:mm"
-        return formatter.string(from: date)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "h:mm a"
+        let time = formatter.string(from: date)
+        if calendar.isDate(date, inSameDayAs: now) { return "Next today at \(time)" }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
+            return "Next tomorrow at \(time)"
+        }
+        formatter.dateFormat = "EEE, MMM d"
+        return "Next \(formatter.string(from: date)) at \(time)"
     }
 
-    static func relativePast(_ date: Date, now: Date = .now) -> String {
-        let delta = max(0, now.timeIntervalSince(date))
-        if delta < 60 { return "Just now" }
-        if delta < 3600 { return "\(Int(delta / 60))m ago" }
-        if delta < 86_400 { return "\(Int(delta / 3600))h ago" }
-        let days = Int(delta / 86_400)
-        return days == 1 ? "Yesterday" : "\(days)d ago"
-    }
 
     static func absoluteDateTime(_ date: Date) -> String {
         let formatter = DateFormatter()

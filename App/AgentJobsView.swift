@@ -62,14 +62,14 @@ struct WorkspaceJobsView: View {
                 Text(actionError)
                     .font(.footnote)
                     .foregroundStyle(ChatTheme.warning)
-                    .listRowBackground(ChatTheme.background)
+                    .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 4, leading: 27, bottom: 4, trailing: 27))
             }
 
-            if totalJobsCount > 0 && pausedJobsCount > 0 && activeJobsCount > 0 {
+            if totalJobsCount > 0 && (pausedJobsCount > 0 || filter != .all) {
                 filterRow
-                    .listRowBackground(ChatTheme.background)
+                    .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 2, leading: 27, bottom: 10, trailing: 27))
             }
@@ -77,12 +77,12 @@ struct WorkspaceJobsView: View {
             if populated.isEmpty {
                 if anyLoading {
                     loadingState
-                        .listRowBackground(ChatTheme.background)
+                        .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 12, leading: 27, bottom: 12, trailing: 27))
                 } else {
                     emptyState
-                        .listRowBackground(ChatTheme.background)
+                        .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 20, leading: 27, bottom: 20, trailing: 27))
                 }
@@ -94,7 +94,7 @@ struct WorkspaceJobsView: View {
                             JobSummaryRow(job: job) {
                                 selectedTarget = SelectedJobTarget(agent: entry.agent, model: entry.model, jobID: job.id)
                             }
-                            .listRowBackground(ChatTheme.background)
+                            .listRowBackground(Color.clear)
                             .listRowSeparatorTint(ChatTheme.sidebarDivider)
                             .listRowInsets(EdgeInsets(top: 0, leading: 27, bottom: 0, trailing: 27))
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -113,7 +113,7 @@ struct WorkspaceJobsView: View {
                             }
                         }
                     } header: {
-                        agentSectionHeader(agent: entry.agent, activeCount: jobs.count { !$0.isPaused }, totalCount: jobs.count)
+                        agentSectionHeader(agent: entry.agent, jobCount: jobs.count)
                             .textCase(nil)
                     }
                 }
@@ -122,7 +122,7 @@ struct WorkspaceJobsView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(ChatTheme.background)
-        .contentMargins(.bottom, 84, for: .scrollContent)
+        .contentMargins(.bottom, 100, for: .scrollContent)
         .accessibilityIdentifier("workspace-jobs-list")
         .refreshable {
             await refreshAll()
@@ -165,64 +165,56 @@ struct WorkspaceJobsView: View {
     }
 
     private var filterRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 22) {
             ForEach(StatusFilter.allCases) { item in
                 let selected = filter == item
-                let count: Int = {
-                    switch item {
-                    case .all: totalJobsCount
-                    case .active: activeJobsCount
-                    case .paused: pausedJobsCount
-                    }
-                }()
+                let count = item == .all ? totalJobsCount : (item == .active ? activeJobsCount : pausedJobsCount)
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) { filter = item }
+                    filter = item
                 } label: {
-                    Text("\(item.rawValue) · \(count)")
-                        .font(.caption.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? ChatTheme.background : ChatTheme.muted)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 30)
-                        .background(selected ? ChatTheme.ink : ChatTheme.surface, in: Capsule())
-                        .overlay {
-                            if !selected {
-                                Capsule().strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                            }
-                        }
+                    HStack(spacing: 5) {
+                        Text(item.rawValue).font(.subheadline.weight(selected ? .semibold : .regular))
+                        Text(count, format: .number).font(.caption.monospacedDigit())
+                    }
+                    .foregroundStyle(selected ? ChatTheme.sidebarAccent : ChatTheme.muted)
+                    .frame(minHeight: 44)
+                    .overlay(alignment: .bottom) {
+                        if selected { Capsule().fill(ChatTheme.sidebarAccent).frame(height: 1.5) }
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("jobs-filter-\(item.rawValue.lowercased())")
             }
-            Spacer(minLength: 0)
         }
     }
 
-    private func agentSectionHeader(agent: WorkspaceAgent, activeCount: Int, totalCount: Int) -> some View {
+    private func agentSectionHeader(agent: WorkspaceAgent, jobCount: Int) -> some View {
         HStack(spacing: 10) {
-            AgentAvatar(agent: agent, size: 22, working: false)
+            AgentAvatar(agent: agent, size: 30)
             Text(agent.name)
-                .font(.subheadline.weight(.semibold))
+                .font(.headline).tracking(-0.3)
                 .foregroundStyle(ChatTheme.ink)
-            Text(activeCount == totalCount ? "\(totalCount)" : "\(activeCount)/\(totalCount)")
+            Text(jobCount, format: .number)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(ChatTheme.muted)
-            Spacer(minLength: 8)
+            Spacer()
             Button {
                 workspace.openMainChatWithDraft(agent.id, draft: "Schedule a new job to ")
             } label: {
                 Image(systemName: "plus")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ChatTheme.muted)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                    .font(.footnote.weight(.medium))
+                    .frame(width: 30, height: 30)
+                    .chatGlass(in: Circle())
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
+            .foregroundStyle(ChatTheme.muted)
             .accessibilityLabel("New job for \(agent.name)")
             .accessibilityIdentifier("jobs-new-for-\(agent.id)")
         }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 7)
-        .background(ChatTheme.background)
+        .padding(.vertical, 3)
     }
 
     private var loadingState: some View {
@@ -246,7 +238,7 @@ struct WorkspaceJobsView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ChatTheme.ink)
             }
-            Text("Ask any agent in chat to schedule a cron or recurring task.")
+            Text("Tell an agent what to do and when.")
                 .font(.footnote)
                 .foregroundStyle(ChatTheme.muted)
         }
@@ -334,14 +326,14 @@ struct AgentJobsSheet: View {
                     ContentUnavailableView {
                         Label("No scheduled jobs", systemImage: "clock")
                     } description: {
-                        Text("Ask \(agentName) in chat to schedule a cron or recurring task.")
+                        Text("Tell \(agentName) what to do and when.")
                     } actions: {
                         if let onEditInChat {
                             Button("Schedule in chat") {
                                 dismiss()
                                 onEditInChat("Schedule a new job to ")
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .tint(ChatTheme.sidebarAccent)
                         }
                     }
@@ -352,16 +344,16 @@ struct AgentJobsSheet: View {
                                 Text(loadError)
                                     .font(.footnote)
                                     .foregroundStyle(ChatTheme.warning)
-                                    .listRowBackground(ChatTheme.surface)
+                                    .listRowBackground(Color.clear)
                             }
                         }
 
                         Section {
                             ForEach(jobs) { job in
-                                JobSummaryRow(job: job, highlighted: job.id == highlightedJobID) {
+                                JobSummaryRow(job: job) {
                                     selectedJobID = job.id
                                 }
-                                .listRowBackground(ChatTheme.surface)
+                                .listRowBackground(Color.clear)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     if model.jobsSnapshot?.canMutate != false {
                                         Button("Delete", role: .destructive) {
@@ -378,14 +370,21 @@ struct AgentJobsSheet: View {
                                 }
                             }
                         } header: {
-                            let active = jobs.count { !$0.isPaused }
-                            Text(active == jobs.count ? "\(jobs.count) active" : "\(active) active · \(jobs.count - active) paused")
-                                .textCase(nil)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(ChatTheme.muted)
+                            HStack(spacing: 12) {
+                                MoonpoolPearl(id: model.target.id).frame(width: 38, height: 38)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(agentName).font(.title3.weight(.medium)).tracking(-0.4)
+                                        .foregroundStyle(ChatTheme.ink)
+                                    Text("\(jobs.count) scheduled \(jobs.count == 1 ? "job" : "jobs")")
+                                        .font(.subheadline).foregroundStyle(ChatTheme.muted)
+                                }
+                            }
+                            .textCase(nil)
+                            .padding(.vertical, 9)
                         }
                     }
-                    .listStyle(.insetGrouped)
+                    .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .refreshable {
                         await refresh()
@@ -393,7 +392,7 @@ struct AgentJobsSheet: View {
                 }
             }
             .background(ChatTheme.background)
-            .navigationTitle("\(agentName) Jobs")
+            .navigationTitle("Scheduled jobs")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -438,7 +437,8 @@ struct AgentJobsSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .moonpoolColorScheme()
+        .presentationDetents([.large, .medium])
         .presentationDragIndicator(.visible)
         .accessibilityIdentifier("agent-jobs-sheet")
         .task {
@@ -505,7 +505,6 @@ struct AgentJobsSheet: View {
 /// Shared job row used in both WorkspaceJobsView and AgentJobsSheet.
 private struct JobSummaryRow: View {
     let job: AgentJob
-    var highlighted: Bool = false
     let onTap: () -> Void
 
     private var statusColor: Color {
@@ -517,67 +516,32 @@ private struct JobSummaryRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(alignment: .top, spacing: 12) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                    .padding(.top, 6)
-
-                VStack(alignment: .leading, spacing: 4) {
+                JobLight(color: statusColor)
+                    .padding(.top, 7)
+                VStack(alignment: .leading, spacing: 5) {
                     Text(job.name)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(job.isPaused ? ChatTheme.muted : ChatTheme.ink)
-                        .lineLimit(2)
-
-                    HStack(spacing: 6) {
-                        Text(job.schedule.displayWithTimezone)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(job.isPaused ? ChatTheme.muted : ChatTheme.ink.opacity(0.76))
-                            .lineLimit(1)
-                            .layoutPriority(1)
-
-                        if job.schedule.kind == .cron, let expr = job.schedule.expr, expr != job.schedule.display {
-                            Text(expr)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(ChatTheme.muted)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(ChatTheme.raised, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
+                        .font(.body.weight(.medium)).tracking(-0.2)
+                        .foregroundStyle(ChatTheme.ink)
+                    Text(job.schedule.displayWithTimezone)
+                        .font(.subheadline)
+                        .foregroundStyle(ChatTheme.muted)
+                    if job.hasLastRunFailure {
+                        Text("Last run failed").foregroundStyle(ChatTheme.warning)
+                    } else if job.status != .active || job.isPaused {
+                        Text(job.isPaused && job.status == .active ? "Paused" : job.status.label)
+                    } else if let next = job.nextRunAt {
+                        Text(AgentJobFormatters.nextRunShort(next, timezone: job.schedule.timezone))
                     }
-
-                    HStack(spacing: 8) {
-                        if job.hasLastRunFailure {
-                            Text("Last run failed")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(ChatTheme.warning)
-                        } else if job.isPaused {
-                            Text("Paused")
-                                .font(.caption)
-                                .foregroundStyle(ChatTheme.muted)
-                        } else if let next = job.nextRunAt {
-                            Text("Next \(AgentJobFormatters.nextRunShort(next))")
-                                .font(.caption)
-                                .foregroundStyle(ChatTheme.muted)
-                        }
-
-                        if let last = job.lastRunAt, !job.hasLastRunFailure {
-                            Text("· Ran \(AgentJobFormatters.relativePast(last))")
-                                .font(.caption)
-                                .foregroundStyle(ChatTheme.muted.opacity(0.85))
-                        }
-                    }
-                    .lineLimit(1)
                 }
-
+                .font(.caption)
+                .foregroundStyle(ChatTheme.muted)
                 Spacer(minLength: 8)
 
                 RiptideIcon(glyph: .chevronRight, size: 12, weight: 1.6)
                     .foregroundStyle(ChatTheme.muted.opacity(0.7))
                     .padding(.top, 5)
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, 14)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -613,6 +577,7 @@ struct JobDetailSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .moonpoolColorScheme()
     }
 }
 
@@ -637,264 +602,133 @@ private struct JobDetailContent: View {
     private var canRunNow: Bool { model.jobsSnapshot?.canRunNow ?? false }
 
     var body: some View {
-        List {
-            if let errorMessage {
-                Section {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(ChatTheme.warning)
-                        .listRowBackground(ChatTheme.surface)
-                }
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 10) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
-                        let color: Color = currentJob.hasLastRunFailure ? ChatTheme.warning
-                            : (currentJob.isPaused ? ChatTheme.muted : ChatTheme.sidebarAccent)
-                        Circle().fill(color).frame(width: 8, height: 8)
+                        JobLight(color: statusColor)
                         Text(currentJob.status.label)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(color)
-                        Spacer(minLength: 8)
-                        if let expr = currentJob.schedule.expr {
-                            Text(expr)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(ChatTheme.muted)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(ChatTheme.raised, in: Capsule())
-                        }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(statusColor)
                     }
-
-                    Text(currentJob.schedule.displayWithTimezone)
-                        .font(.headline.weight(.semibold))
+                    Text(currentJob.name)
+                        .font(.title2.weight(.semibold)).tracking(-0.7)
                         .foregroundStyle(ChatTheme.ink)
-
+                    Text(currentJob.schedule.displayWithTimezone)
+                        .font(.title3).tracking(-0.4)
+                        .foregroundStyle(ChatTheme.sidebarAccent)
                     if let next = currentJob.nextRunAt, !currentJob.isPaused {
-                        Text("Next run \(AgentJobFormatters.nextRunShort(next)) · \(AgentJobFormatters.absoluteDateTime(next))")
-                            .font(.footnote)
-                            .foregroundStyle(ChatTheme.muted)
-                    }
-
-                    if let completed = currentJob.repeatCompleted {
-                        let repeatLabel = currentJob.repeatTimes.map { "\(completed) of \($0) runs completed" }
-                            ?? "\(completed) \(completed == 1 ? "run" : "runs") completed"
-                        Text(repeatLabel)
-                            .font(.caption)
-                            .foregroundStyle(ChatTheme.muted)
+                        Text(AgentJobFormatters.nextRunShort(next, timezone: currentJob.schedule.timezone))
+                            .font(.subheadline)
                     }
                 }
-                .padding(.vertical, 4)
-                .listRowBackground(ChatTheme.surface)
-
                 actionsBar
-                    .listRowBackground(ChatTheme.surface)
-            }
-
-            if let prompt = currentJob.prompt, !prompt.isEmpty {
-                Section {
-                    Text(prompt)
-                        .font(.subheadline)
-                        .foregroundStyle(ChatTheme.ink.opacity(0.92))
-                        .textSelection(.enabled)
-                        .lineSpacing(3)
-                        .padding(.vertical, 2)
-                        .listRowBackground(ChatTheme.surface)
-                } header: {
-                    Text("Prompt")
-                        .textCase(nil)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(ChatTheme.muted)
+                if let errorMessage { Text(errorMessage).foregroundStyle(ChatTheme.warning) }
+                if let prompt = currentJob.prompt, !prompt.isEmpty {
+                    detailSection("Instructions") {
+                        Text(prompt).font(.body).foregroundStyle(ChatTheme.ink)
+                            .textSelection(.enabled).lineSpacing(3)
+                    }
                 }
-            }
-
-            if currentJob.lastRunAt != nil || currentJob.lastError != nil || currentJob.lastOutputPreview != nil {
-                Section {
-                    if let last = currentJob.lastRunAt {
-                        LabeledContent("Last run") {
-                            Text(AgentJobFormatters.relativePast(last))
-                                .foregroundStyle(ChatTheme.muted)
+                if currentJob.lastRunAt != nil || currentJob.lastError != nil || currentJob.lastOutputPreview != nil || currentJob.repeatCompleted != nil {
+                    detailSection("Activity") {
+                        if let last = currentJob.lastRunAt {
+                            LabeledContent("Last run", value: AgentJobFormatters.absoluteDateTime(last))
                         }
-                        .listRowBackground(ChatTheme.surface)
-                    }
-                    if let status = currentJob.lastStatus {
-                        LabeledContent("Result") {
-                            Text(status)
-                                .foregroundStyle(currentJob.hasLastRunFailure ? ChatTheme.warning : ChatTheme.sidebarAccent)
+                        if let result = currentJob.lastStatus {
+                            LabeledContent("Result", value: result)
+                                .foregroundStyle(currentJob.hasLastRunFailure ? ChatTheme.warning : ChatTheme.ink)
                         }
-                        .listRowBackground(ChatTheme.surface)
-                    }
-                    if let err = currentJob.lastError {
-                        Text(err)
-                            .font(.footnote)
-                            .foregroundStyle(ChatTheme.warning)
-                            .listRowBackground(ChatTheme.surface)
-                    }
-                    if let preview = currentJob.lastOutputPreview {
-                        Text(preview)
-                            .font(.footnote)
-                            .foregroundStyle(ChatTheme.ink.opacity(0.84))
-                            .textSelection(.enabled)
-                            .listRowBackground(ChatTheme.surface)
-                    }
-                } header: {
-                    Text("Last Run")
-                        .textCase(nil)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(ChatTheme.muted)
-                }
-            }
-
-            Section {
-                LabeledContent("Agent", value: agentName)
-                    .listRowBackground(ChatTheme.surface)
-                if let deliver = currentJob.deliver {
-                    LabeledContent("Delivery", value: deliver)
-                        .listRowBackground(ChatTheme.surface)
-                }
-                if !currentJob.skills.isEmpty {
-                    LabeledContent("Skills", value: currentJob.skills.joined(separator: ", "))
-                        .listRowBackground(ChatTheme.surface)
-                }
-                if let modelName = currentJob.model {
-                    LabeledContent("Model", value: modelName)
-                        .listRowBackground(ChatTheme.surface)
-                }
-                if let script = currentJob.script {
-                    LabeledContent("Script", value: script)
-                        .listRowBackground(ChatTheme.surface)
-                }
-                LabeledContent("Job ID") {
-                    Text(currentJob.id)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(ChatTheme.muted)
-                        .textSelection(.enabled)
-                }
-                .listRowBackground(ChatTheme.surface)
-            } header: {
-                Text("Details")
-                    .textCase(nil)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(ChatTheme.muted)
-            }
-
-            if canMutate {
-                Section {
-                    Button(role: .destructive) {
-                        confirmingDelete = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "trash")
-                            Text("Delete Job")
+                        if let count = currentJob.repeatCompleted {
+                            LabeledContent("Completed runs", value: currentJob.repeatTimes.map { "\(count) of \($0)" } ?? "\(count)")
                         }
+                        if let error = currentJob.lastError { Text(error).foregroundStyle(ChatTheme.warning) }
+                        if let preview = currentJob.lastOutputPreview { Text(preview).textSelection(.enabled) }
+                    }
+                }
+                if let delivery = currentJob.deliver { LabeledContent("Delivery", value: delivery) }
+                if canMutate {
+                    Button("Delete job", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                         .foregroundStyle(ChatTheme.warning)
-                    }
-                    .disabled(busyAction != nil)
-                    .listRowBackground(ChatTheme.surface)
-                    .accessibilityIdentifier("job-detail-delete")
+                        .disabled(busyAction != nil)
+                        .accessibilityIdentifier("job-detail-delete")
                 }
+                DisclosureGroup("Technical details") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        LabeledContent("Job ID", value: currentJob.id)
+                        if let expr = currentJob.schedule.expr { LabeledContent("Schedule expression", value: expr) }
+                        if !currentJob.skills.isEmpty { LabeledContent("Skills", value: currentJob.skills.joined(separator: ", ")) }
+                        if let name = currentJob.model { LabeledContent("Model", value: name) }
+                        if let script = currentJob.script { LabeledContent("Script", value: script) }
+                    }
+                    .textSelection(.enabled)
+                    .padding(.top, 12)
+                }
+                .tint(ChatTheme.muted)
             }
+            .font(.subheadline)
+            .foregroundStyle(ChatTheme.muted)
+            .frame(maxWidth: ChatTheme.readingWidth, alignment: .leading)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 24)
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(ChatTheme.background)
-        .navigationTitle(currentJob.name)
+        .background {
+            ChatTheme.background.ignoresSafeArea()
+            RadialGradient(colors: [ChatTheme.sidebarAccent.opacity(0.09), .clear],
+                           center: .topLeading, startRadius: 8, endRadius: 260)
+                .ignoresSafeArea()
+        }
+        .navigationTitle(agentName)
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("job-detail-screen")
-        .confirmationDialog(
-            "Delete \"\(currentJob.name)\"?",
-            isPresented: $confirmingDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Job", role: .destructive) {
-                runAction(.delete)
-            }
+        .confirmationDialog("Delete \"\(currentJob.name)\"?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete Job", role: .destructive) { runAction(.delete) }
         } message: {
             Text("Removes this scheduled job from \(agentName).")
         }
     }
 
-    private var actionsBar: some View {
-        HStack(spacing: 8) {
-            if canMutate {
-                let isPaused = currentJob.isPaused
-                let action: AgentJobMutationAction = isPaused ? .resume : .pause
-                Button {
-                    runAction(action)
-                } label: {
-                    HStack(spacing: 5) {
-                        if busyAction == action {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: isPaused ? "play.fill" : "pause.fill")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        Text(isPaused ? "Resume" : "Pause")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 38)
-                    .foregroundStyle(isPaused ? ChatTheme.background : ChatTheme.ink)
-                    .background(isPaused ? ChatTheme.sidebarAccent : ChatTheme.raised, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(busyAction != nil)
-                .accessibilityIdentifier("job-detail-toggle")
-            }
-
-            if canRunNow && !currentJob.isPaused {
-                Button {
-                    runAction(.run)
-                } label: {
-                    HStack(spacing: 5) {
-                        if busyAction == .run {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: runFeedback ? "checkmark" : "bolt.fill")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        Text(runFeedback ? "Triggered" : "Run now")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 38)
-                    .foregroundStyle(runFeedback ? ChatTheme.sidebarAccent : ChatTheme.ink)
-                    .background(ChatTheme.raised, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(busyAction != nil)
-                .accessibilityIdentifier("job-detail-run")
-            }
-
-            Button {
-                onEditInChat(currentJob.editDraftPrompt)
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "bubble.left")
-                        .font(.caption2.weight(.semibold))
-                    Text("Edit in chat")
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 38)
-                .foregroundStyle(ChatTheme.ink)
-                .background(ChatTheme.raised, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("job-detail-edit-chat")
-        }
-        .padding(.vertical, 4)
+    private var statusColor: Color {
+        currentJob.hasLastRunFailure ? ChatTheme.warning : (currentJob.isPaused ? ChatTheme.muted : ChatTheme.sidebarAccent)
     }
+
+    private func detailSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Rectangle().fill(ChatTheme.sidebarDivider).frame(height: 0.5)
+                .padding(.bottom, 4)
+            Text(title).font(.footnote.weight(.semibold))
+            content()
+        }
+    }
+
+    private var actionsBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { controls }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 8) { controls }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        if canMutate {
+            let paused = currentJob.isPaused
+            let action: AgentJobMutationAction = paused ? .resume : .pause
+            JobPill(title: paused ? "Resume" : "Pause", symbol: paused ? "play" : "pause", busy: busyAction == action) {
+                runAction(action)
+            }
+            .disabled(busyAction != nil)
+            .accessibilityIdentifier("job-detail-toggle")
+        }
+        if canRunNow && !currentJob.isPaused {
+            JobPill(title: runFeedback ? "Triggered" : "Run now", symbol: runFeedback ? "checkmark" : "play", busy: busyAction == .run) {
+                runAction(.run)
+            }
+            .disabled(busyAction != nil)
+            .accessibilityIdentifier("job-detail-run")
+        }
+        JobPill(title: "Edit in chat", symbol: "bubble.left") { onEditInChat(currentJob.editDraftPrompt) }
+            .accessibilityIdentifier("job-detail-edit-chat")
+    }
+
 
     private func runAction(_ action: AgentJobMutationAction) {
         guard busyAction == nil else { return }

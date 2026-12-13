@@ -17,13 +17,30 @@ import ssh_acp
 
 class AgentJobsUnitTest(unittest.TestCase):
     def test_describe_cron_expression(self):
-        self.assertEqual(agent_jobs.describe_cron_expression("0 9 * * *"), "Daily at 09:00")
-        self.assertEqual(agent_jobs.describe_cron_expression("30 8 * * 1-5"), "Weekdays at 08:30")
-        self.assertEqual(agent_jobs.describe_cron_expression("0 10 * * 1"), "Mondays at 10:00")
+        self.assertEqual(agent_jobs.describe_cron_expression("0 9 * * *"), "Every day at 9:00 AM")
+        self.assertEqual(agent_jobs.describe_cron_expression("30 8 * * 1-5"), "Weekdays at 8:30 AM")
+        self.assertEqual(agent_jobs.describe_cron_expression("0 10 * * 1"), "Every Monday at 10:00 AM")
         self.assertEqual(agent_jobs.describe_cron_expression("*/15 * * * *"), "Every 15 minutes")
         self.assertEqual(agent_jobs.describe_cron_expression("0 */2 * * *"), "Every 2 hours")
-        self.assertEqual(agent_jobs.describe_cron_expression("0 9 1 * *"), "Monthly on the 1st at 09:00")
-        self.assertEqual(agent_jobs.describe_cron_expression("0 12 * * 0,6"), "Weekends at 12:00")
+        self.assertEqual(agent_jobs.describe_cron_expression("0 9 1 * *"), "1st of every month at 9:00 AM")
+        self.assertEqual(agent_jobs.describe_cron_expression("0 12 * * 0,6"), "Weekends at 12:00 PM")
+
+    def test_schedule_wording_across_runtimes(self):
+        examples = [
+            ("0 18 * * FRI", "Every Friday at 6:00 PM"),
+            ("0 9 * * SAT-SUN", "Weekends at 9:00 AM"),
+            ("0 9 L * *", "Last day of every month at 9:00 AM"),
+            ("0 9 * * MON#2", "2nd Monday of every month at 9:00 AM"),
+            ("every 4h", "Every 4 hours"),
+            ("Every Friday after lunch", "Every Friday after lunch"),
+            ("Weekdays at 8:30 AM", "Weekdays at 8:30 AM"),
+            ("in 30m", "Once in 30 minutes"),
+            ({"kind": "every", "everyMs": 14_400_000}, "Every 4 hours"),
+            ({"kind": "at", "at": "2027-06-01T07:30:00Z", "tz": "Europe/London"}, "Once on Jun 1, 2027 at 8:30 AM"),
+        ]
+        for schedule, expected in examples:
+            with self.subTest(schedule=schedule):
+                self.assertEqual(agent_jobs._normalize_schedule(schedule, {})["display"], expected)
 
     def test_read_and_normalize_hermes_jobs_and_output_preview(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,7 +73,7 @@ class AgentJobsUnitTest(unittest.TestCase):
             job = jobs[0]
             self.assertEqual(job["id"], "job_abc123")
             self.assertEqual(job["name"], "Morning GitHub digest")
-            self.assertEqual(job["schedule"]["display"], "Weekdays at 09:00")
+            self.assertEqual(job["schedule"]["display"], "Weekdays at 9:00 AM")
             self.assertEqual(job["schedule"]["expr"], "0 9 * * 1-5")
             self.assertEqual(job["schedule"]["timezone"], "Europe/London")
             self.assertEqual(job["deliver"], "Main Chat")
@@ -125,8 +142,8 @@ class AgentJobsUnitTest(unittest.TestCase):
         self.assertEqual(updated[0]["event"], "updated")
         fields = [c["field"] for c in updated[0]["changes"]]
         self.assertEqual(fields, ["Schedule", "Prompt"])
-        self.assertEqual(updated[0]["changes"][0]["before"], "Daily at 09:00 (UTC)")
-        self.assertEqual(updated[0]["changes"][0]["after"], "Daily at 08:30 (Europe/London)")
+        self.assertEqual(updated[0]["changes"][0]["before"], "Every day at 9:00 AM · UTC")
+        self.assertEqual(updated[0]["changes"][0]["after"], "Every day at 8:30 AM · London")
 
         # Paused & Resumed
         paused_job = {**base, "enabled": False, "status": "paused"}
@@ -179,7 +196,7 @@ class AgentJobsUnitTest(unittest.TestCase):
         self.assertEqual(created["job_id"], "cron_9am")
         self.assertTrue(created["card_block"].startswith("```job-card\n"))
         payload = json.loads(created["card_block"].removeprefix("```job-card\n").removesuffix("\n```"))
-        self.assertEqual(payload["schedule"], "Weekdays at 09:00")
+        self.assertEqual(payload["schedule"], "Weekdays at 9:00 AM")
         self.assertEqual(payload["cron"], "0 9 * * 1-5")
         self.assertEqual(payload["status"], "active")
 

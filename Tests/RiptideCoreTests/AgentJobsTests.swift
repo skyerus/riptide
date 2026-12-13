@@ -22,7 +22,7 @@ struct AgentJobsTests {
         #expect(created != nil)
         #expect(created?.jobID == "cron_01")
         #expect(created?.action == .created)
-        #expect(created?.scheduleWithTimezone == "Weekdays at 09:00 · London")
+        #expect(created?.scheduleWithTimezone == "Weekdays at 9:00 AM · London")
         #expect(created?.cron == "0 9 * * 1-5")
         #expect(created?.skills == ["github-ops"])
 
@@ -46,6 +46,29 @@ struct AgentJobsTests {
 
         #expect(JobCard(jsonSource: "{}") == nil)
         #expect(JobCard(jsonSource: "{\"name\":\"Missing schedule\"}") == nil)
+    }
+
+    @Test func rawSchedulesReadTheSameInRowsCardsAndEdits() {
+        let examples = [
+            "30 8 * * 1-5": "Weekdays at 8:30 AM",
+            "0 9 * * *": "Every day at 9:00 AM",
+            "0 10 * * 1": "Every Monday at 10:00 AM",
+            "0 18 * * FRI": "Every Friday at 6:00 PM",
+            "0 9 1 * *": "1st of every month at 9:00 AM",
+            "*/15 * * * *": "Every 15 minutes",
+            "0 */4 * * *": "Every 4 hours",
+            "0 9 L * *": "Last day of every month at 9:00 AM",
+            "0 9 * * MON#2": "2nd Monday of every month at 9:00 AM",
+            "every 4h": "Every 4 hours",
+            "in 30m": "Once in 30 minutes",
+            "2027-01-04": "Once on January 4, 2027",
+            "0 9 1 JAN,JUN *": "1st in January, June at 9:00 AM",
+        ]
+        for (raw, expected) in examples {
+            #expect(AgentJobSchedule(display: raw).humanReadableSummary == expected)
+            #expect(JobCard(id: "1", jobID: "1", name: "Briefing", schedule: raw).humanScheduleSummary == expected)
+            #expect(AgentJobChangeField(field: "Schedule", before: raw, after: expected).beforeSummary == expected)
+        }
     }
 
     @Test func fixtureTransportListsAndMutatesScheduledJobs() async throws {

@@ -26,6 +26,172 @@ public enum AgentJobScheduleKind: String, Codable, Equatable, Hashable, Sendable
     case once
 }
 
+/// Display-only interpretation. Scheduling and timezone rules remain owned by the agent.
+private enum ScheduleText {
+    static let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    static let months = ["", "January", "February", "March", "April", "May", "June", "July", "August",
+                         "September", "October", "November", "December"]
+
+    static func clock(_ hour: Int, _ minute: Int) -> String {
+        "\(hour % 12 == 0 ? 12 : hour % 12):\(String(format: "%02d", minute)) \(hour < 12 ? "AM" : "PM")"
+    }
+
+    static func values(_ field: String, _ bounds: ClosedRange<Int>, names: [String] = []) -> [Int]? {
+        func number(_ text: Substring) -> Int? {
+            Int(text) ?? names.firstIndex { !$0.isEmpty && $0.prefix(3).lowercased() == text.lowercased() }
+        }
+        var result = Set<Int>()
+        for item in field.split(separator: ",", omittingEmptySubsequences: false) {
+            let stepParts = item.split(separator: "/", omittingEmptySubsequences: false)
+            guard let span = stepParts.first, stepParts.count <= 2,
+                  let step = stepParts.count == 2 ? Int(stepParts[1]) : 1, step > 0 else { return nil }
+            var first = bounds.lowerBound
+            var last = bounds.upperBound
+            if span != "*" && span != "?" {
+                let range = span.split(separator: "-", omittingEmptySubsequences: false)
+                guard let start = range.first.flatMap(number), range.count <= 2 else { return nil }
+                first = start
+                if range.count == 2 {
+                    guard let end = number(range[1]) else { return nil }
+                    last = bounds == 0...7 && start > 0 && range[1].lowercased() == "sun" ? 7 : end
+                } else if stepParts.count == 1 {
+                    last = start
+                }
+            }
+            guard bounds.contains(first), bounds.contains(last), first <= last else { return nil }
+            result.formUnion(stride(from: first, through: last, by: min(step, bounds.count)))
+        }
+        return result.isEmpty ? nil : result.sorted()
+    }
+
+    static func ordinal(_ value: Int) -> String {
+        let suffix = (11...13).contains(value) ? "th" : [1: "st", 2: "nd", 3: "rd"][value % 10] ?? "th"
+        return "\(value)\(suffix)"
+    }
+
+    static func specialMonthDay(_ field: String) -> String? {
+        if field == "L" { return "Last day" }
+        if field == "LW" { return "Last weekday" }
+        if field.hasSuffix("W"), let day = Int(field.dropLast()), (1...31).contains(day) {
+            return "Weekday nearest the \(ordinal(day))"
+        }
+        return nil
+    }
+
+    static func specialWeekday(_ field: String) -> String? {
+        guard let match = field.wholeMatch(of: /([A-Z]{3}|[0-7])(?:#([1-5])|L)/),
+              let day = values(String(match.1), 0...7, names: days)?.first else { return nil }
+        let position = match.2.flatMap { Int($0) }.map(ordinal) ?? "Last"
+        return "\(position) \(days[day])"
+    }
+
+    static func cron(_ raw: String) -> String? {
+        let fields = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard fields.count >= 5, fields.prefix(2).allSatisfy({ field in
+            field.uppercased().allSatisfy { $0.isNumber || "*/?,-HR()".contains($0) }
+        }) else { return nil }
+        let monthDay = specialMonthDay(fields[2].uppercased())
+        let weekday = specialWeekday(fields[4].uppercased())
+        guard let minutes = values(fields[0], 0...59), let hours = values(fields[1], 0...23),
+              let dates = values(monthDay == nil ? fields[2] : "*", 1...31), let selectedMonths = values(fields[3], 1...12, names: months),
+              let weekdays = values(weekday == nil ? fields[4] : "*", 0...7, names: days) else { return "Custom schedule" }
+        let suffix = fields.dropFirst(5).joined(separator: " ")
+        guard suffix.isEmpty || suffix.hasPrefix("(") || suffix.hasPrefix("·") else { return "Custom schedule" }
+
+        var calendarParts: [String] = []
+        if !["*", "?"].contains(fields[2]) {
+            let day = monthDay ?? dates.map(ordinal).joined(separator: ", ")
+            calendarParts.append(day + (selectedMonths.count == 12 ? " of every month" : ""))
+        }
+        if let weekday {
+            calendarParts.append(weekday + (selectedMonths.count == 12 ? " of every month" : ""))
+        } else if !["*", "?"].contains(fields[4]) {
+            switch Set(weekdays.map { $0 % 7 }).sorted() {
+            case [1, 2, 3, 4, 5]: calendarParts.append("Weekdays")
+            case [0, 6]: calendarParts.append("Weekends")
+            case let indices: calendarParts.append("Every " + indices.map { days[$0] }.joined(separator: ", "))
+            }
+        }
+        var calendar = calendarParts.joined(separator: " or ")
+        if selectedMonths.count < 12 {
+            calendar = (calendar.isEmpty ? "Every day" : calendar) + " in " + selectedMonths.map { months[$0] }.joined(separator: ", ")
+        }
+        let hourStep = fields[1].hasPrefix("*/") ? Int(fields[1].dropFirst(2)) : nil
+        let uniformHours = hourStep.map { $0 > 0 && 24 % $0 == 0 } ?? false
+        let rhythm: String
+        if hours.count * minutes.count <= 6 && !uniformHours {
+            let times = hours.flatMap { hour in minutes.map { clock(hour, $0) } }
+            rhythm = (calendar.isEmpty ? "Every day" : calendar) + " at " + times.joined(separator: ", ")
+        } else {
+            var frequency: String
+            var addHours = hours.count < 24
+            if minutes.count == 60 {
+                frequency = "Every minute"
+            } else if minutes.count == 1 && (hours.count == 24 || uniformHours) {
+                frequency = hours.count == 24 ? "Every hour" : "Every \(hourStep ?? 1) hours"
+                if let minute = minutes.first, minute > 0 { frequency += " at \(minute) past the hour" }
+                addHours = false
+            } else if fields[0].hasPrefix("*/"), let step = Int(fields[0].dropFirst(2)), step > 0 && 60 % step == 0 {
+                frequency = "Every \(step) minutes"
+            } else {
+                frequency = "At " + minutes.map(String.init).joined(separator: ", ") + " past the hour"
+            }
+            if addHours {
+                if let start = hours.first, let end = hours.last, end > start, end - start + 1 == hours.count {
+                    frequency += " from \(clock(start, 0)) through \(clock(end, 59))"
+                } else {
+                    frequency += " during the " + hours.map { clock($0, 0) }.joined(separator: ", ") + (hours.count == 1 ? " hour" : " hours")
+                }
+            }
+            rhythm = calendar.isEmpty ? frequency : "\(frequency) · \(calendar)"
+        }
+        return suffix.isEmpty ? rhythm : "\(rhythm) \(suffix)"
+    }
+
+    static func summary(_ raw: String, kind: AgentJobScheduleKind, timezone: String?) -> String {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let result = cron(value) { return result }
+        let lower = value.lowercased()
+        let aliases = ["@hourly": "Every hour", "@daily": "Every day at midnight", "@midnight": "Every day at midnight",
+                       "@weekly": "Every Sunday at midnight", "@monthly": "1st of every month at midnight",
+                       "@yearly": "Every January 1 at midnight", "@annually": "Every January 1 at midnight", "@reboot": "At startup"]
+        if lower.hasPrefix("@") { return aliases[lower] ?? "Custom schedule" }
+        if let match = lower.wholeMatch(of: /(?:(every|once in|in)\s+)?(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)/) {
+            let count = String(match.2)
+            let unit = ["s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"][String(match.3.prefix(1))]!
+            let delay = match.1 == "in" || match.1 == "once in" || (match.1 == nil && kind != .interval)
+            if count == "1" { return delay ? "Once in 1 \(unit)" : "Every \(unit)" }
+            return (delay ? "Once in " : "Every ") + "\(count) \(unit)s"
+        }
+        let iso = value.replacingOccurrences(of: "Once · ", with: "")
+        // An unzoned one-shot already expresses the wall time chosen by the agent.
+        if let date = iso.wholeMatch(of: /(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?)?/),
+           let month = Int(date.2), (1...12).contains(month), let day = Int(date.3), (1...31).contains(day) {
+            let label = "Once on \(months[month]) \(day), \(date.1)"
+            if let hour = date.4.flatMap({ Int($0) }), let minute = date.5.flatMap({ Int($0) }),
+               (0...23).contains(hour), (0...59).contains(minute) {
+                return "\(label) at \(clock(hour, minute))"
+            }
+            return label
+        }
+        let timestamp = iso.replacing(/(T\d{2}:\d{2})(Z|[+-]\d{2}:?\d{2})$/) { "\($0.1):00\($0.2)" }
+        if let date = AgentJob.parseDate(timestamp) {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = timezone.flatMap(TimeZone.init(identifier:)) ?? .current
+            formatter.dateFormat = "MMM d, yyyy 'at' h:mm a"
+            return "Once on " + formatter.string(from: date)
+        }
+        if let match = value.firstMatch(of: /\b([01]?\d|2[0-3]):([0-5]\d)\b/),
+           !lower.contains(" am"), !lower.contains(" pm"),
+           let hour = Int(match.1), let minute = Int(match.2) {
+            return value.replacingCharacters(in: match.range, with: clock(hour, minute))
+                .replacingOccurrences(of: "Daily at ", with: "Every day at ")
+        }
+        return value.isEmpty ? "Scheduled" : value
+    }
+}
+
 public struct AgentJobSchedule: Codable, Equatable, Hashable, Sendable {
     public let kind: AgentJobScheduleKind
     public let display: String
@@ -40,6 +206,10 @@ public struct AgentJobSchedule: Codable, Equatable, Hashable, Sendable {
     }
 
     init?(wire: JSON) {
+        if let raw = wire.string {
+            self.init(display: raw, expr: raw)
+            return
+        }
         guard case .object = wire else { return nil }
         let kindRaw = wire["kind"]?.string?.lowercased() ?? "cron"
         let kind = AgentJobScheduleKind(rawValue: kindRaw) ?? .cron
@@ -58,11 +228,20 @@ public struct AgentJobSchedule: Codable, Equatable, Hashable, Sendable {
         )
     }
 
-    public var displayWithTimezone: String {
-        guard let timezone, !timezone.isEmpty, !display.localizedCaseInsensitiveContains(timezone) else {
-            return display
+    public var humanReadableSummary: String {
+        if let expr, !expr.isEmpty, expr != display {
+            let summary = ScheduleText.summary(expr, kind: kind, timezone: timezone)
+            if summary != "Custom schedule", summary != expr || display == "Scheduled" { return summary }
         }
-        return "\(display) · \(Self.shortTimezone(timezone))"
+        return ScheduleText.summary(display, kind: kind, timezone: timezone)
+    }
+
+    public var displayWithTimezone: String {
+        let summary = humanReadableSummary
+        guard let timezone, !timezone.isEmpty else { return summary }
+        let city = Self.shortTimezone(timezone)
+        guard !summary.localizedCaseInsensitiveContains(timezone), !summary.hasSuffix(" · \(city)") else { return summary }
+        return "\(summary) · \(city)"
     }
 
     private static func shortTimezone(_ raw: String) -> String {
@@ -228,6 +407,10 @@ public struct AgentJobChangeField: Identifiable, Codable, Equatable, Hashable, S
         self.before = before
         self.after = after
     }
+
+    public var isSchedule: Bool { ["schedule", "cron", "schedule expression"].contains(field.lowercased()) }
+    public var beforeSummary: String { isSchedule ? AgentJobSchedule(display: before).humanReadableSummary : before }
+    public var afterSummary: String { isSchedule ? AgentJobSchedule(display: after).humanReadableSummary : after }
 
     init?(wire: JSON) {
         guard let field = wire["field"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !field.isEmpty,
@@ -515,13 +698,12 @@ public struct JobCard: Identifiable, Equatable, Hashable, Sendable {
         )
     }
 
-    public var scheduleWithTimezone: String {
-        guard let timezone, !timezone.isEmpty, !schedule.localizedCaseInsensitiveContains(timezone) else {
-            return schedule
-        }
-        let short = timezone.split(separator: "/").last.map { $0.replacingOccurrences(of: "_", with: " ") } ?? timezone
-        return "\(schedule) · \(short)"
+    private var jobSchedule: AgentJobSchedule {
+        AgentJobSchedule(display: schedule, expr: cron, timezone: timezone)
     }
+
+    public var humanScheduleSummary: String { jobSchedule.humanReadableSummary }
+    public var scheduleWithTimezone: String { jobSchedule.displayWithTimezone }
 
     public var nextRunDate: Date? {
         AgentJob.parseDate(nextRun)

@@ -19,6 +19,7 @@ import re
 import stat
 import tempfile
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 JOBS_LIST = "_riptide/jobs/list"
 JOBS_MUTATE = "_riptide/jobs/mutate"
@@ -32,35 +33,6 @@ _MAX_JOBS_COUNT = 200
 _MAX_OUTPUT_PREVIEW = 480
 _POLL_INTERVAL_SECONDS = 0.75
 _CLI_TIMEOUT_SECONDS = 15.0
-
-_WEEKDAYS = {
-    "0": "Sun",
-    "7": "Sun",
-    "1": "Mon",
-    "2": "Tue",
-    "3": "Wed",
-    "4": "Thu",
-    "5": "Fri",
-    "6": "Sat",
-    "sun": "Sun",
-    "mon": "Mon",
-    "tue": "Tue",
-    "wed": "Wed",
-    "thu": "Thu",
-    "fri": "Fri",
-    "sat": "Sat",
-}
-
-_WEEKDAYS_PLURAL = {
-    "Sun": "Sundays",
-    "Mon": "Mondays",
-    "Tue": "Tuesdays",
-    "Wed": "Wednesdays",
-    "Thu": "Thursdays",
-    "Fri": "Fridays",
-    "Sat": "Saturdays",
-}
-
 
 @dataclass(frozen=True)
 class JobsConfig:
@@ -122,86 +94,117 @@ def _ordinal(day: int) -> str:
     return f"{day}{suffix}"
 
 
-def _format_hhmm(hour_str: str, minute_str: str) -> str | None:
-    if not (hour_str.isdigit() and minute_str.isdigit()):
-        return None
-    hour, minute = int(hour_str), int(minute_str)
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return None
-    return f"{hour:02d}:{minute:02d}"
+_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+_MONTHS = ["", "January", "February", "March", "April", "May", "June", "July", "August",
+           "September", "October", "November", "December"]
+
+
+def _clock(hour: int, minute: int) -> str:
+    return f"{hour % 12 or 12}:{minute:02d} {'AM' if hour < 12 else 'PM'}"
+
+
+def _cron_values(field, low, high, names=()):
+    """Expand one bounded field, including named ranges, lists and steps."""
+    aliases = {name[:3].lower(): i for i, name in reversed(list(enumerate(names))) if name}
+
+    def number(token):
+        return aliases[token] if token in aliases else int(token)
+
+    values = set()
+    for item in field.lower().split(","):
+        span, slash, step_text = item.partition("/")
+        step = int(step_text) if slash else 1
+        if span in ("*", "?"):
+            first, last = low, high
+        else:
+            start, dash, end = span.partition("-")
+            first = number(start)
+            last = number(end) if dash else (high if slash else first)
+            if names is _DAYS and first > 0 and end == "sun":
+                last = 7
+        if step < 1 or not low <= first <= last <= high:
+            raise ValueError("Invalid schedule field")
+        values.update(range(first, last + 1, step))
+    return sorted(values)
 
 
 def describe_cron_expression(expr: str) -> str:
-    """Turn a standard 5-field cron expression into concise human-readable text."""
-    parts = expr.strip().split()
-    if len(parts) != 5:
+    aliases = {"@hourly": "Every hour", "@daily": "Every day at midnight", "@midnight": "Every day at midnight",
+               "@weekly": "Every Sunday at midnight", "@monthly": "1st of every month at midnight",
+               "@yearly": "Every January 1 at midnight", "@annually": "Every January 1 at midnight",
+               "@reboot": "At startup"}
+    if expr.strip().startswith("@"):
+        return aliases.get(expr.strip().lower(), "Custom schedule")
+    fields = expr.strip().split()
+    # The chat adapter also passes five-word natural-language schedules here.
+    if len(fields) < 5 or not all(re.fullmatch(r"[\d*/?,HR()\-]+", field, re.I) for field in fields[:2]):
         return expr.strip()
-    minute, hour, dom, month, dow = parts
+    if len(fields) != 5:
+        return "Custom schedule"
+    try:
+        mins = _cron_values(fields[0], 0, 59)
+        hours = _cron_values(fields[1], 0, 23)
+        month_day = {"L": "Last day", "LW": "Last weekday"}.get(fields[2].upper())
+        nearest = re.fullmatch(r"(\d{1,2})W", fields[2], re.I)
+        if nearest and 1 <= int(nearest[1]) <= 31:
+            month_day = f"Weekday nearest the {_ordinal(int(nearest[1]))}"
+        dates = _cron_values("*" if month_day else fields[2], 1, 31)
+        months = _cron_values(fields[3], 1, 12, _MONTHS)
+        weekday = re.fullmatch(r"([A-Z]{3}|[0-7])(?:#([1-5])|L)", fields[4], re.I)
+        days = sorted({day % 7 for day in _cron_values(weekday[1] if weekday else fields[4], 0, 7, _DAYS)})
+    except (ValueError, KeyError):
+        return "Custom schedule"
 
-    if minute == "*" and hour == "*" and dom == "*" and month == "*" and dow == "*":
-        return "Every minute"
-    if minute.startswith("*/") and hour == "*" and dom == "*" and month == "*" and dow == "*":
-        step = minute[2:]
-        if step.isdigit() and int(step) > 0:
-            n = int(step)
-            return "Every minute" if n == 1 else f"Every {n} minutes"
-    if minute.isdigit() and hour == "*" and dom == "*" and month == "*" and dow == "*":
-        m = int(minute)
-        return "Every hour" if m == 0 else f"Hourly at :{m:02d}"
-    if minute.isdigit() and hour.startswith("*/") and dom == "*" and month == "*" and dow == "*":
-        step = hour[2:]
-        if step.isdigit() and int(step) > 0:
-            n = int(step)
-            m = int(minute)
-            base = "Every hour" if n == 1 else f"Every {n} hours"
-            return base if m == 0 else f"{base} at :{m:02d}"
+    calendar_parts = []
+    if fields[2] not in ("*", "?"):
+        date_label = month_day or ", ".join(map(_ordinal, dates))
+        calendar_parts.append(date_label + (" of every month" if len(months) == 12 else ""))
+    if fields[4] not in ("*", "?"):
+        if weekday:
+            position = _ordinal(int(weekday[2])) if weekday[2] else "Last"
+            calendar_parts.append(f"{position} {_DAYS[days[0]]}" + (" of every month" if len(months) == 12 else ""))
+        elif days == [1, 2, 3, 4, 5]:
+            calendar_parts.append("Weekdays")
+        elif days == [0, 6]:
+            calendar_parts.append("Weekends")
+        else:
+            calendar_parts.append("Every " + ", ".join(_DAYS[day] for day in days))
+    calendar = " or ".join(calendar_parts)
+    if len(months) < 12:
+        calendar = (calendar or "Every day") + " in " + ", ".join(_MONTHS[m] for m in months)
 
-    hhmm = _format_hhmm(hour, minute)
-    if hhmm is not None and month == "*":
-        if dom == "*" and dow == "*":
-            return f"Daily at {hhmm}"
-        if dom == "*" and dow.lower() in ("1-5", "mon-fri"):
-            return f"Weekdays at {hhmm}"
-        if dom == "*" and dow.lower() in ("0,6", "6,0", "sat,sun", "sun,sat"):
-            return f"Weekends at {hhmm}"
-        if dom == "*":
-            key = dow.lower()
-            if key in _WEEKDAYS:
-                return f"{_WEEKDAYS_PLURAL[_WEEKDAYS[key]]} at {hhmm}"
-            if "," in key:
-                days = [_WEEKDAYS.get(d.strip()) for d in key.split(",")]
-                if all(days) and len(days) <= 4:
-                    return f"{', '.join(days)} at {hhmm}"
-        if dom.isdigit() and dow == "*":
-            day_num = int(dom)
-            if 1 <= day_num <= 31:
-                return f"Monthly on the {_ordinal(day_num)} at {hhmm}"
-
-    return expr.strip()
+    hour_step = re.fullmatch(r"\*/(\d+)", fields[1])
+    uniform_hours = hour_step and int(hour_step[1]) <= 24 and 24 % int(hour_step[1]) == 0
+    if len(hours) * len(mins) <= 6 and not uniform_hours:
+        times = ", ".join(_clock(h, m) for h in hours for m in mins)
+        return f"{calendar or 'Every day'} at {times}"
+    if len(mins) == 60:
+        rhythm = "Every minute"
+    elif len(mins) == 1 and (len(hours) == 24 or uniform_hours):
+        rhythm = "Every hour" if len(hours) == 24 else f"Every {int(fields[1][2:])} hours"
+        if mins[0]:
+            rhythm += f" at {mins[0]} past the hour"
+        hours = list(range(24))
+    elif fields[0].startswith("*/") and fields[0][2:].isdigit() and 60 % int(fields[0][2:]) == 0:
+        rhythm = f"Every {int(fields[0][2:])} minutes"
+    else:
+        rhythm = "At " + ", ".join(map(str, mins)) + " past the hour"
+    if len(hours) < 24:
+        if len(hours) > 1 and hours[-1] - hours[0] + 1 == len(hours):
+            rhythm += f" from {_clock(hours[0], 0)} through {_clock(hours[-1], 59)}"
+        else:
+            rhythm += " during the " + ", ".join(_clock(h, 0) for h in hours) + (" hour" if len(hours) == 1 else " hours")
+    return f"{rhythm} · {calendar}" if calendar else rhythm
 
 
 def _describe_interval(expr: str) -> str:
-    cleaned = expr.strip()
-    lower = cleaned.lower()
-    if lower.startswith("every "):
-        rest = cleaned[6:].strip()
-        m = re.fullmatch(r"(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)", rest, re.IGNORECASE)
-        if m:
-            n = int(m.group(1))
-            unit = m.group(2).lower()
-            if unit.startswith("s"):
-                return "Every second" if n == 1 else f"Every {n} seconds"
-            if unit.startswith("m"):
-                return "Every minute" if n == 1 else f"Every {n} minutes"
-            if unit.startswith("h"):
-                return "Every hour" if n == 1 else f"Every {n} hours"
-            if unit.startswith("d"):
-                return "Every day" if n == 1 else f"Every {n} days"
-        return f"Every {rest}"
-    m = re.fullmatch(r"(\d+)\s*(m|h|d|s)", lower)
-    if m:
-        return _describe_interval(f"every {m.group(1)}{m.group(2)}")
-    return cleaned
+    match = re.fullmatch(r"(?:every )?(\d+)\s*(s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:ou)?rs?|h|days?|d|weeks?|w)",
+                         expr.strip(), re.IGNORECASE)
+    if not match:
+        return expr.strip()
+    n = int(match[1])
+    unit = {"s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"}[match[2][0].lower()]
+    return f"Every {unit}" if n == 1 else f"Every {n} {unit}s"
 
 
 def _normalize_schedule(raw_schedule: Any, raw_job: dict[str, Any]) -> dict[str, Any]:
@@ -236,12 +239,26 @@ def _normalize_schedule(raw_schedule: Any, raw_job: dict[str, Any]) -> dict[str,
         lower = expr.lower()
         if lower.startswith("every "):
             kind = "interval"
-        elif "T" in expr and len(expr) >= 16:
+        elif re.match(r"^\d{4}-\d{2}-\d{2}(?:[ T]|$)", expr):
             kind = "once"
-        elif len(expr.split()) == 5:
+        elif expr.startswith("@") or (len(expr.split()) == 5 and re.fullmatch(r"[\d*/?,\-]+", expr.split()[0])):
             kind = "cron"
-        else:
+        elif lower.startswith(("in ", "once in ")) or re.fullmatch(r"\d+\s*[a-z]+", lower):
             kind = "delay"
+        else:
+            kind = "interval"
+            display = expr
+
+    if isinstance(raw_schedule, dict) and not expr and raw_schedule.get("kind") == "every":
+        milliseconds = raw_schedule.get("everyMs")
+        if isinstance(milliseconds, int) and milliseconds > 0:
+            kind = "interval"
+            for size, unit in ((86400000, "d"), (3600000, "h"), (60000, "m"), (1000, "s")):
+                if milliseconds % size == 0:
+                    expr = f"every {milliseconds // size}{unit}"
+                    break
+            else:
+                expr = f"Every {milliseconds} milliseconds"
 
     if tz is None:
         tz = _clean_text(raw_job.get("timezone") or raw_job.get("tz"), 80)
@@ -251,18 +268,33 @@ def _normalize_schedule(raw_schedule: Any, raw_job: dict[str, Any]) -> dict[str,
     elif kind not in ("cron", "interval", "delay", "once"):
         kind = "cron" if len(expr.split()) == 5 else "interval"
 
-    if not display or display == expr:
-        if kind == "cron" and expr:
-            display = describe_cron_expression(expr)
-        elif kind == "interval" and expr:
-            display = _describe_interval(expr)
-        elif kind == "delay" and expr:
-            display = f"Once in {expr}"
-        elif kind == "once" and expr:
-            ts = _normalize_timestamp(expr)
-            display = f"Once · {ts}" if ts else f"Once · {expr}"
-        else:
-            display = expr or "Scheduled"
+    source = expr or display or ""
+    cron_description = describe_cron_expression(source)
+    if cron_description != source:
+        kind = "cron"
+    if kind == "cron":
+        display = cron_description if cron_description != source else (display or source or "Scheduled")
+    elif kind == "interval":
+        display = _describe_interval(source) if source else (display or "Recurring schedule")
+    elif kind == "delay":
+        duration = re.sub(r"^(?:once in |in )", "", source, flags=re.I)
+        interval = _describe_interval("every " + duration).removeprefix("Every ")
+        if interval in ("minute", "day", "second", "hour", "week"):
+            interval = "1 " + interval
+        display = f"Once in {interval}" if interval else (display or "One-time job")
+    elif kind == "once" and source:
+        try:
+            when = datetime.fromisoformat(source.replace("Z", "+00:00"))
+            if tz and when.tzinfo:
+                when = when.astimezone(ZoneInfo(tz))
+            if not tz and when.tzinfo:
+                tz = when.tzname()
+            display = f"Once on {when:%b} {when.day}, {when.year}"
+            if len(source) > 10:
+                display += f" at {_clock(when.hour, when.minute)}"
+        except (ValueError, ZoneInfoNotFoundError):
+            display = display or "One-time job"
+    display = display or "Scheduled"
 
     result: dict[str, Any] = {
         "kind": kind,
@@ -568,11 +600,13 @@ def list_jobs(config: JobsConfig) -> dict[str, Any]:
 
 
 def _schedule_summary(job: dict[str, Any]) -> str:
-    sched = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
-    display = sched.get("display") or sched.get("expr") or ""
+    sched = _normalize_schedule(job.get("schedule"), job)
+    display = sched["display"]
     tz = sched.get("timezone")
     if tz and tz not in display:
-        return f"{display} ({tz})"
+        city = tz.rsplit("/", 1)[-1].replace("_", " ")
+        if not display.endswith(" · " + city):
+            return f"{display} · {city}"
     return display
 
 

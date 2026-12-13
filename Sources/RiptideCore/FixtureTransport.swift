@@ -1664,10 +1664,19 @@ public actor FixtureTransport: ACPTransport {
         ]
     }
 
+    private static func nextLondonMorning(hour: Int, minute: Int, weekdaysOnly: Bool = false) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/London")!
+        var next = calendar.nextDate(after: .now, matching: DateComponents(hour: hour, minute: minute), matchingPolicy: .nextTime)!
+        while weekdaysOnly && calendar.isDateInWeekend(next) {
+            next = calendar.date(byAdding: .day, value: 1, to: next)!
+        }
+        return ISO8601DateFormatter().string(from: next)
+    }
+
     private static func defaultFixtureJobs(for targetID: String) -> [JSON] {
         let iso = ISO8601DateFormatter()
         let inFourHours = iso.string(from: Date.now.addingTimeInterval(4 * 3600 + 18 * 60))
-        let tomorrowMorning = iso.string(from: Date.now.addingTimeInterval(18 * 3600))
         let inTwoHours = iso.string(from: Date.now.addingTimeInterval(2 * 3600 + 5 * 60))
         let threeHoursAgo = iso.string(from: Date.now.addingTimeInterval(-3 * 3600))
         let yesterday = iso.string(from: Date.now.addingTimeInterval(-22 * 3600))
@@ -1688,7 +1697,7 @@ public actor FixtureTransport: ACPTransport {
                     ],
                     "status": "active",
                     "enabled": .boolean(true),
-                    "nextRunAt": .string(tomorrowMorning),
+                    "nextRunAt": .string(nextLondonMorning(hour: 8, minute: 30, weekdaysOnly: true)),
                     "lastRunAt": .string(yesterday),
                     "lastStatus": "ok",
                     "lastOutputPreview": "2 PRs awaiting review in riptide, 1 client email from Sarah, zero Slack alerts.",
@@ -1770,7 +1779,7 @@ public actor FixtureTransport: ACPTransport {
                     ],
                     "status": "active",
                     "enabled": .boolean(true),
-                    "nextRunAt": .string(tomorrowMorning),
+                    "nextRunAt": .string(nextLondonMorning(hour: 9, minute: 0)),
                     "lastRunAt": .string(yesterday),
                     "lastStatus": "ok",
                     "lastOutputPreview": "Prepared 3 X reply drafts and 1 launch clip pitch.",
@@ -1801,7 +1810,7 @@ public actor FixtureTransport: ACPTransport {
               "timezone": "Europe/London",
               "status": "active",
               "deliver": "Main Chat",
-              "next_run": "2026-12-14T09:00:00Z",
+              "next_run": "\(nextLondonMorning(hour: 9, minute: 0))",
               "prompt": "Check open GitHub PRs awaiting review and unread VIP Gmail threads from overnight. Send a concise bulleted summary.",
               "skills": ["github-ops", "gmail-triage"]
             }
@@ -1825,7 +1834,7 @@ public actor FixtureTransport: ACPTransport {
               "timezone": "Europe/London",
               "status": "active",
               "deliver": "Main Chat",
-              "next_run": "2026-12-14T08:30:00Z",
+              "next_run": "\(nextLondonMorning(hour: 8, minute: 30, weekdaysOnly: true))",
               "prompt": "Check open GitHub PRs awaiting review, unread VIP Gmail threads, and Slack mentions from overnight. Send a concise bulleted summary.",
               "changes": [
                 {

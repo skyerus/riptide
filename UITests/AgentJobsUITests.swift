@@ -54,7 +54,7 @@ final class AgentJobsUITests: XCTestCase {
         let editedCard = app.descendants(matching: .any)["job-card-job_morning_brief-updated"].firstMatch
         XCTAssertTrue(editedCard.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.staticTexts["Edited"].waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(app.staticTexts["Weekdays at 08:30 · London"].exists || app.staticTexts["Weekdays at 08:30"].exists, app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Weekdays at 8:30 AM · London"].exists || app.staticTexts["Weekdays at 8:30 AM"].exists, app.debugDescription)
         Thread.sleep(forTimeInterval: 0.5)
         capture(app, as: "03-chat-job-cards-created-edited")
 
