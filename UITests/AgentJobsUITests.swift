@@ -99,8 +99,35 @@ final class AgentJobsUITests: XCTestCase {
         XCTAssertTrue(editedCard.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.staticTexts["Edited"].waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.staticTexts["Weekdays at 8:30 AM · London"].exists || app.staticTexts["Weekdays at 8:30 AM"].exists, app.debugDescription)
+
+        let cronCard = app.descendants(matching: .any)["cron-invocation-card"].firstMatch
+        XCTAssertTrue(cronCard.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Scheduled run"].waitForExistence(timeout: 4), app.debugDescription)
+        XCTAssertFalse(cronCard.staticTexts["Seen"].exists, "Cron invocation should not display a Seen receipt")
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "scheduled job, not the user")).firstMatch.exists,
+            "Raw cron invocation boilerplate should not be rendered"
+        )
         Thread.sleep(forTimeInterval: 0.5)
-        capture(app, as: "03-chat-job-cards-created-edited")
+        capture(app, as: "03-chat-job-cards-and-cron-invoked")
+
+        // Expand the cron invocation output inline
+        let toggleOutput = app.buttons["cron-invocation-toggle-output"].firstMatch
+        XCTAssertTrue(toggleOutput.waitForExistence(timeout: 4), app.debugDescription)
+        toggleOutput.tap()
+        XCTAssertTrue(app.staticTexts["Overnight Highlights"].waitForExistence(timeout: 4), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "03b-chat-cron-invoked-expanded")
+
+        // Jump straight to the matched job detail from the cron invocation card
+        let openJobButton = app.buttons["cron-invocation-open-job"].firstMatch
+        XCTAssertTrue(openJobButton.waitForExistence(timeout: 4), app.debugDescription)
+        openJobButton.tap()
+        XCTAssertTrue(app.buttons["job-detail-toggle"].waitForExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "03c-cron-invoked-job-detail")
+        app.buttons["agent-jobs-done"].tap()
+        XCTAssertTrue(cronCard.waitForExistence(timeout: 5), app.debugDescription)
 
         // Open per-agent Jobs sheet directly from the chat menu
         app.buttons["chat-actions"].tap()

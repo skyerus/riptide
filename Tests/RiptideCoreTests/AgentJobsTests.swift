@@ -214,6 +214,95 @@ struct AgentJobsTests {
         #expect(AgentJob.formatDeliveryLabel("local:main") == "Main Chat")
         #expect(AgentJob.formatDeliveryLabel("Telegram · default") == "Telegram")
     }
+
+    @Test func cronInvocationParsesHermesOpenClawAndRiptideEnvelopes() {
+        let hermesMessage = """
+        [Cronjob "Astrid & Miyu Diamond Solitaire 14k Price Watch" output — scheduled job, not the user. Review it, act on anything that needs action, and summarize for the chat.]
+
+        Astrid & Miyu Diamond Solitaire 14k check: still £350.00 (in stock, target ≤ £280.00) — 2026-12-13 19:02 UTC.
+        """
+        let hermes = CronInvocation.parse(hermesMessage)
+        #expect(hermes != nil)
+        #expect(hermes?.jobName == "Astrid & Miyu Diamond Solitaire 14k Price Watch")
+        #expect(hermes?.jobID == nil)
+        #expect(hermes?.kind == .output)
+        #expect(hermes?.output == "Astrid & Miyu Diamond Solitaire 14k check: still £350.00 (in stock, target ≤ £280.00) — 2026-12-13 19:02 UTC.")
+        #expect(hermes?.previewText.hasPrefix("Astrid & Miyu Diamond Solitaire 14k Price Watch: ") == true)
+
+        let openClaw = CronInvocation.parse("[cron:job_ci_watchdog CI & TestFlight build watchdog] Check GitHub Actions on main.")
+        #expect(openClaw?.jobID == "job_ci_watchdog")
+        #expect(openClaw?.jobName == "CI & TestFlight build watchdog")
+        #expect(openClaw?.kind == .triggered)
+        #expect(openClaw?.output == "Check GitHub Actions on main.")
+
+        let riptide = CronInvocation.parse("""
+        [Riptide cron: id=job_morning_brief name="Morning Briefing" kind=output]
+
+        # Cron Job: Morning Briefing
+
+        **Job ID:** job_morning_brief
+        **Mode:** no_agent (script)
+
+        ---
+
+        All checks passed.
+        """)
+        #expect(riptide?.jobID == "job_morning_brief")
+        #expect(riptide?.jobName == "Morning Briefing")
+        #expect(riptide?.kind == .output)
+        #expect(riptide?.output == "All checks passed.")
+
+        let bareTrigger = CronInvocation.parse("[Scheduled job \"Nightly backup\"]")
+        #expect(bareTrigger?.jobName == "Nightly backup")
+        #expect(bareTrigger?.output == nil)
+        #expect(bareTrigger?.kind == .triggered)
+        #expect(bareTrigger?.previewText == "Scheduled run · Nightly backup")
+
+        // Ordinary user messages must never be parsed as cron invocations.
+        #expect(CronInvocation.parse("Can you set up a cronjob to check prices every 12h?") == nil)
+        #expect(CronInvocation.parse("[Note] Please review the cronjob output later.") == nil)
+        #expect(CronInvocation.parse("[Cronjob \"Unclosed quote") == nil)
+    }
+
+    @Test func transcriptExcludesCronInvocationsFromReceiptsAndFormatsPreviews() {
+        var transcript = Transcript()
+        transcript.apply(.message(sessionID: "s-1", messageID: "u-1", role: .user, text: "[Riptide sender: Skye]\nSet up the check.", timestamp: nil))
+        transcript.apply(.message(sessionID: "s-1", messageID: "a-1", role: .assistant, text: "Done.", timestamp: nil))
+        transcript.apply(.message(
+            sessionID: "s-1",
+            messageID: "c-1",
+            role: .user,
+            text: """
+            [Cronjob "Morning GitHub & Gmail briefing" output — scheduled job, not the user. Review it, act on anything that needs action, and summarize for the chat.]
+
+            All checks green.
+            """,
+            timestamp: nil
+        ))
+
+        let cronEntry = transcript.entries.last
+        #expect(cronEntry?.cronInvocation?.jobName == "Morning GitHub & Gmail briefing")
+        #expect(cronEntry?.receipt == nil)
+        #expect(transcript.latestLocalUserMessageID(localSender: "Skye") == transcript.entries[0].id)
+
+        // A human-attributed message pasting a cron header remains a normal user message.
+        transcript.apply(.message(
+            sessionID: "s-1",
+            messageID: "u-2",
+            role: .user,
+            text: "[Riptide sender: Skye]\n[Cronjob \"Quoted\" output — pasted by user]",
+            timestamp: nil
+        ))
+        #expect(transcript.entries.last?.cronInvocation == nil)
+        #expect(transcript.latestLocalUserMessageID(localSender: "Skye") == transcript.entries.last?.id)
+
+        let preview = WorkspaceAttention.preview("""
+        [Cronjob "Supabase health" output — scheduled job, not the user.]
+
+        **p95 latency:** `42ms`
+        """)
+        #expect(preview == "Supabase health: p95 latency: 42ms")
+    }
 }
 
 private actor MockJobsTransport: JSONMessageTransport {

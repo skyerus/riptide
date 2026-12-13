@@ -1011,7 +1011,20 @@ struct ChatScreen: View {
                     case .entry(let entry, let position, let showsSenderHeader):
                         switch entry.content {
                         case .message(.user, let text):
-                            if let peerSender = entry.sender,
+                            if let invocation = entry.cronInvocation {
+                                ChatCronInvocationView(
+                                    invocation: invocation,
+                                    photos: entry.photos,
+                                    model: model,
+                                    timestamp: entry.timestamp,
+                                    onOpenJobs: { jobID in
+                                        showModelPicker = false
+                                        composerFocused = false
+                                        highlightedJobID = jobID
+                                        showJobsSheet = true
+                                    }
+                                )
+                            } else if let peerSender = entry.sender,
                                !SenderAttribution.isLocalSender(peerSender, localSender: localSender) {
                                 TranscriptPeerUserMessage(
                                     sender: peerSender,

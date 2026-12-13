@@ -282,3 +282,135 @@ enum AgentJobFormatters {
         return formatter.string(from: date)
     }
 }
+
+/// Compact inline transcript event card rendered when a scheduled job fires and invokes the agent in chat.
+struct ChatCronInvocationView: View {
+    let invocation: CronInvocation
+    var photos: [TranscriptPhoto] = []
+    var model: AgentChatModel? = nil
+    var photoClient: CodexLiveClient? = nil
+    var timestamp: Date? = nil
+    var onOpenJobs: ((String?) -> Void)? = nil
+
+    @State private var outputExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var matchedJob: AgentJob? {
+        guard let model else { return nil }
+        return invocation.matchedJob(in: model.jobs)
+    }
+
+    private var targetJobID: String? {
+        matchedJob?.id ?? invocation.jobID
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    JobLight(color: ChatTheme.sidebarAccent)
+                    Text(invocation.badgeLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                    if let timestamp {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(ChatTheme.muted.opacity(0.6))
+                            .accessibilityHidden(true)
+                        Text(timestamp, format: .dateTime.hour().minute())
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ChatTheme.muted)
+                    }
+                    Spacer(minLength: 8)
+                    if let onOpenJobs {
+                        Button {
+                            onOpenJobs(targetJobID ?? invocation.jobName)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("Job")
+                                    .font(.caption.weight(.medium))
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            .foregroundStyle(ChatTheme.muted)
+                            .padding(.leading, 6)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open \(invocation.jobName)")
+                        .accessibilityIdentifier("cron-invocation-open-job")
+                    }
+                }
+
+                Text(invocation.jobName)
+                    .font(.subheadline.weight(.semibold))
+                    .tracking(-0.2)
+                    .foregroundStyle(ChatTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("cron-invocation-title")
+
+                if let output = invocation.output {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                            outputExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(outputExpanded ? "Hide output" : invocation.outputToggleLabel)
+                                .font(.caption.weight(.medium))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .rotationEffect(.degrees(outputExpanded ? 90 : 0))
+                                .accessibilityHidden(true)
+                        }
+                        .foregroundStyle(ChatTheme.muted)
+                        .padding(.vertical, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(outputExpanded ? "Expanded" : "Collapsed")
+                    .accessibilityHint(outputExpanded ? "Hides scheduled job output" : "Shows scheduled job output")
+                    .accessibilityIdentifier("cron-invocation-toggle-output")
+
+                    if outputExpanded {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Rectangle()
+                                .fill(ChatTheme.sidebarDivider)
+                                .frame(height: 0.5)
+                                .accessibilityHidden(true)
+                            ChatMarkdown(source: output)
+                                .font(.footnote)
+                                .foregroundStyle(ChatTheme.ink.opacity(0.88))
+                                .accessibilityIdentifier("cron-invocation-output")
+                        }
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                shape.fill(ChatTheme.surface.opacity(0.84))
+                shape.fill(RadialGradient(
+                    colors: [ChatTheme.sidebarAccent.opacity(0.09), .clear],
+                    center: .topLeading,
+                    startRadius: 0,
+                    endRadius: 180
+                ))
+                shape.strokeBorder(ChatTheme.sidebarAccent.opacity(0.18), lineWidth: 0.5)
+            }
+
+            if !photos.isEmpty {
+                TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
+            }
+        }
+        .transcriptTimestamp(timestamp, outgoing: false, alignment: .center)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("cron-invocation-card")
+    }
+}

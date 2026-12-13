@@ -56,6 +56,9 @@ public struct WorkspaceAttention: Identifiable, Equatable, Codable, Sendable {
     }
 
     static func preview(_ rawText: String) -> String? {
+        if let cron = CronInvocation.parse(rawText) {
+            return cron.previewText
+        }
         let text = AssistantCitation.plainTextPreview(for: rawText)
         for line in text.split(whereSeparator: \.isNewline) {
             let content = Self.stripInlineMarkdown(String(line))

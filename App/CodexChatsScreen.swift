@@ -885,13 +885,21 @@ private struct CodexTranscriptMessage: View {
 
     var body: some View {
         if message.role == .user {
-            TranscriptUserMessage(
-                text: message.text,
-                photos: message.photos,
-                receipt: receipt,
-                photoClient: photoClient,
-                onOpenCitationSource: onOpenCitationSource
-            )
+            if let invocation = CronInvocation.parse(message.text) {
+                ChatCronInvocationView(
+                    invocation: invocation,
+                    photos: message.photos,
+                    photoClient: photoClient
+                )
+            } else {
+                TranscriptUserMessage(
+                    text: message.text,
+                    photos: message.photos,
+                    receipt: receipt,
+                    photoClient: photoClient,
+                    onOpenCitationSource: onOpenCitationSource
+                )
+            }
         } else if !message.text.isEmpty || !message.photos.isEmpty {
             TranscriptAssistantMessage(
                 text: message.text,
