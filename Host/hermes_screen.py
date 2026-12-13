@@ -19,7 +19,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import websockets
 import websockets.exceptions
 
-from mobile_chrome import ChromeError, MobileChrome, _append_touch_trace
+from mobile_chrome import ChromeError, MobileChrome
 from hermes_browser_webrtc import (
     MobileWebRTCSession,
     StealthChromeController,
@@ -571,10 +571,6 @@ class Display:
 
         page = (await asyncio.to_thread(self.controller.query_page_state)) if self.controller else None
         self._last_page_state = page
-        _append_touch_trace(self._touch_trace_path(), {
-            "ev": "open", "mode": "native", "held": owns_lease,
-            "vp": list(self._viewport_size),
-        })
         report(
             "opened",
             mode="native",
@@ -589,11 +585,6 @@ class Display:
         if self.controller is not None:
             self._poll_task = asyncio.create_task(self._poll_page_state())
 
-    def _touch_trace_path(self):
-        if self.browser is not None and getattr(self.browser, "state", None) is not None:
-            return self.browser.state / "touch-trace.jsonl"
-        return Path(self.home) / "bot-desktop" / "touch-trace.jsonl"
-
     async def open_mobile(self, viewport, *, delta=False):
         active = await self.frame_browser(self.browser.active_browser)
         if not active or self.browser.is_dialog(active[1]):
@@ -605,11 +596,10 @@ class Display:
             return False
         deadline = asyncio.get_running_loop().time() + 8.0
         profile = self.browser.state / "browser-profile"
-        trace_path = self._touch_trace_path()
         page = None
         announced_wait = False
         while True:
-            mobile = MobileChrome(report, delta=delta, trace_path=trace_path)
+            mobile = MobileChrome(report, delta=delta)
             self.mobile = mobile
             remaining = max(0.5, deadline - asyncio.get_running_loop().time())
             try:
@@ -663,11 +653,6 @@ class Display:
         x11 = self.controller.x11
         refresh_state = False
         if name == "tap":
-            _append_touch_trace(self._touch_trace_path(), {
-                "ev": "x11_input", "cmd": "tap",
-                "x": round(float(command.get("x", 0.5)), 4),
-                "y": round(float(command.get("y", 0.5)), 4),
-            })
             await asyncio.to_thread(x11.tap, command.get("x", 0.5), command.get("y", 0.5))
             refresh_state = True
         elif name == "long_press":
@@ -751,12 +736,7 @@ class Display:
             await self.check_mobile_lease()
         try:
             await self.mobile.handle(command)
-        except (ChromeError, TimeoutError) as exc:
-            _append_touch_trace(self._touch_trace_path(), {
-                "ev": "mobile_err", "cmd": str(name)[:24],
-                "phase": str(command.get("phase") or "")[:24],
-                "err": type(exc).__name__,
-            })
+        except (ChromeError, TimeoutError):
             self.mobile.world = None
             self.mobile._observer_installed = False
             self.mobile.changed.set()
