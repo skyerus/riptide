@@ -388,7 +388,7 @@ private final class PoolView: MTKView {
         let currentFlow = flow * (identity?.speed ?? 1) + (identity?.phase ?? 0)
         let light = configuration.light
         let weights = light.weights
-        let shift = sin((Float(light.minute) / 720 - 0.5) * .pi)
+        let shift = light.solarHeight
         let key = SIMD3<Float>(0.6, 0.94, 0.94) * weights.x + SIMD3<Float>(1, 0.78, 0.51) * weights.y
             + SIMD3<Float>(0.5, 0.84, 1) * weights.z + SIMD3<Float>(1, 0.5, 0.27) * weights.w
         let pigment: SIMD3<Float> = identity?.tint ?? [0.6, 0.94, 0.94]

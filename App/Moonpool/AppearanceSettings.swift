@@ -6,17 +6,59 @@ struct AppearanceSettings: View {
     @AppStorage("moonpool.motion") private var motion = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var useLocalTime: Binding<Bool> {
+    private var followSun: Binding<Bool> {
         Binding(get: { minute == MoonpoolClock.automatic }, set: { follow in
-            minute = follow ? MoonpoolClock.automatic : MoonpoolLight(at: .now).minute
+            minute = follow ? MoonpoolClock.automatic : ChatTheme.light.minute
         })
     }
 
-    private var timeLabel: String {
-        let time = ChatTheme.light.minute
+    private var useLocation: Binding<Bool> {
+        Binding(
+            get: { MoonpoolLocation.shared.isEnabled },
+            set: { MoonpoolLocation.shared.setEnabled($0) }
+        )
+    }
+
+    private var schedule: SolarSchedule {
+        MoonpoolClock.shared.schedule
+    }
+
+    private func formattedMinute(_ value: Int) -> String {
         // Format civil time on a day without a daylight-saving gap.
-        let date = Date(timeIntervalSinceReferenceDate: TimeInterval(time * 60))
+        let date = Date(timeIntervalSinceReferenceDate: TimeInterval(value * 60))
         return date.formatted(Date.FormatStyle(date: .omitted, time: .shortened, timeZone: .gmt))
+    }
+
+    private var timeLabel: String {
+        formattedMinute(ChatTheme.light.minute)
+    }
+
+    private var solarFooter: String {
+        let location = MoonpoolLocation.shared
+        let sourceLabel: String = if location.usingDeviceLocation {
+            "your approximate location"
+        } else if let city = SolarCoordinates.displayName(for: .autoupdatingCurrent) {
+            "\(city) time zone"
+        } else {
+            "your time zone"
+        }
+
+        let summary: String
+        if let rise = schedule.sunriseMinute, let set = schedule.sunsetMinute {
+            summary = "Sunrise \(formattedMinute(rise)) · Sunset \(formattedMinute(set)) (\(sourceLabel))."
+        } else if schedule.maxElevation < SolarPosition.sunriseElevation {
+            summary = "Polar night — the sun stays below the horizon today (\(sourceLabel))."
+        } else {
+            summary = "Midnight sun — the sun stays above the horizon today (\(sourceLabel))."
+        }
+
+        if location.deniedNotice {
+            return "\(summary) Allow Location access in iOS Settings to match your exact horizon."
+        }
+        if !followSun.wrappedValue {
+            return "\(summary) Turn Follow the sun back on to match the real sky."
+        }
+        return "\(summary) Turn off Follow the sun to keep your favourite light all day."
     }
 
     var body: some View {
@@ -26,10 +68,14 @@ struct AppearanceSettings: View {
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(ChatTheme.background)
             Section {
-                Toggle("Follow local time", isOn: useLocalTime)
+                Toggle("Follow the sun", isOn: followSun)
                     .foregroundStyle(ChatTheme.ink)
                     .accessibilityIdentifier("appearance-automatic")
-                if !useLocalTime.wrappedValue {
+                if followSun.wrappedValue {
+                    Toggle("Use current location", isOn: useLocation)
+                        .foregroundStyle(ChatTheme.ink)
+                        .accessibilityIdentifier("appearance-location")
+                } else {
                     VStack(spacing: 13) {
                         Text(timeLabel).font(.title3.monospacedDigit()).foregroundStyle(ChatTheme.ink)
                         Slider(value: Binding(get: { Double(minute) }, set: { minute = Int($0) }),
@@ -37,19 +83,19 @@ struct AppearanceSettings: View {
                             .accessibilityLabel("Time of day")
                             .accessibilityValue(timeLabel)
                         HStack {
-                            preset("Dawn", symbol: "sunrise", value: 396)
+                            preset("Dawn", symbol: "sunrise", value: schedule.dawnMinute)
                             Spacer()
-                            preset("Day", symbol: "sun.max", value: 720)
+                            preset("Day", symbol: "sun.max", value: schedule.dayMinute)
                             Spacer()
-                            preset("Dusk", symbol: "sunset", value: 1095)
+                            preset("Dusk", symbol: "sunset", value: schedule.duskMinute)
                             Spacer()
-                            preset("Night", symbol: "moon.stars", value: 0)
+                            preset("Night", symbol: "moon.stars", value: schedule.nightMinute)
                         }
                     }
                     .padding(.vertical, 6)
                 }
             } footer: {
-                Text("Turn off local time to keep your favourite light all day.")
+                Text(solarFooter)
                     .foregroundStyle(ChatTheme.muted)
             }
             .listRowBackground(ChatTheme.surface)

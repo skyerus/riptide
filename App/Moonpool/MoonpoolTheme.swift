@@ -7,17 +7,48 @@ import SwiftUI
 final class MoonpoolClock {
     static let shared = MoonpoolClock()
     static let automatic = -1
-    private(set) var light = MoonpoolLight(at: .now)
+    private(set) var light: MoonpoolLight
+    private(set) var schedule: SolarSchedule
     private(set) var motion = true
     private(set) var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @ObservationIgnored private var lastSelected = MoonpoolClock.automatic
+    @ObservationIgnored private var lastFixtureOverride = false
 
-    func update(minute: Int, motion: Bool) {
+    private init() {
+        let now = Date.now
+        let coordinates = MoonpoolLocation.shared.activeCoordinates
+        self.light = MoonpoolLight(at: now, coordinates: coordinates)
+        self.schedule = MoonpoolLight.schedule(for: now, coordinates: coordinates)
+        MoonpoolLocation.shared.onUpdate = { [weak self] in
+            self?.refreshForLocationChange()
+        }
+    }
+
+    func update(minute: Int, motion: Bool, fixtureOverride: Bool = false) {
         let selected = (0..<1440).contains(minute) ? minute : Self.automatic
-        let newValue = selected == Self.automatic ? MoonpoolLight(at: .now) : MoonpoolLight(minute: selected)
+        lastSelected = selected
+        lastFixtureOverride = fixtureOverride
+        let now = Date.now
+        let coordinates = MoonpoolLocation.shared.activeCoordinates
+        let newValue: MoonpoolLight
+        if fixtureOverride && selected != Self.automatic {
+            // Deterministic equatorial equinox reference for UI test fixture overrides.
+            newValue = MoonpoolLight(minute: selected)
+        } else if selected == Self.automatic {
+            newValue = MoonpoolLight(at: now, coordinates: coordinates)
+        } else {
+            newValue = MoonpoolLight(minute: selected, on: now, coordinates: coordinates)
+        }
+        let newSchedule = MoonpoolLight.schedule(for: now, coordinates: coordinates)
         if newValue != light { light = newValue }
+        if newSchedule != schedule { schedule = newSchedule }
         if self.motion != motion { self.motion = motion }
         let saving = ProcessInfo.processInfo.isLowPowerModeEnabled
         if lowPower != saving { lowPower = saving }
+    }
+
+    private func refreshForLocationChange() {
+        update(minute: lastSelected, motion: motion, fixtureOverride: lastFixtureOverride)
     }
 }
 
@@ -38,10 +69,15 @@ struct MoonpoolAppearance: ViewModifier {
                 refresh()
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                MoonpoolLocation.shared.refreshIfNeeded()
+                refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
                 refresh()
             }
             .task(id: phase) {
                 guard phase == .active else { return }
+                MoonpoolLocation.shared.refreshIfNeeded()
                 while !Task.isCancelled {
                     refresh()
                     let seconds = Date.now.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 60)
@@ -52,13 +88,15 @@ struct MoonpoolAppearance: ViewModifier {
 
     private func refresh() {
         var selected = minute
+        var fixtureOverride = false
         #if DEBUG
         if let fixed = ProcessInfo.processInfo.environment["RIPTIDE_MOONPOOL_MINUTE"],
            let value = Int(fixed), ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_NAMESPACE"] != nil {
             selected = value
+            fixtureOverride = true
         }
         #endif
-        MoonpoolClock.shared.update(minute: selected, motion: motion && !reduceMotion)
+        MoonpoolClock.shared.update(minute: selected, motion: motion && !reduceMotion, fixtureOverride: fixtureOverride)
     }
 }
 
