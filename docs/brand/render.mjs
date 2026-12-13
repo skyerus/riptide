@@ -19,23 +19,24 @@ mark('riptide-mark-white.svg', '#FFFFFF')
 mark('riptide-mark-emerald.svg', '#28DCC4')
 mark('../../Shared/Brand.xcassets/RiptideMark.imageset/RiptideMark.svg', '#000000')
 
-function render(name, input) {
-  const png = execFileSync('rsvg-convert', ['--width', '1024', '--height', '1024'], { input, maxBuffer: 8 << 20 })
-  writeFileSync(file('../../App/Assets.xcassets/AppIconWave.appiconset/' + name + '.png'), png)
-}
-
-render('Riptide', icon)
-render('RiptideDark', icon
-  .replace('<g id="background">', '<rect width="1000" height="1000" fill="#020610"/><g id="background" opacity=".42">')
-  .replace('<g id="mark"', '<g opacity=".90" id="mark"'))
-render('RiptideTinted', `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000">
-  <defs>
-    <linearGradient id="silver" x1=".3" x2=".6" y1="0" y2="1">
-      <stop stop-color="#c3c3c3"/><stop offset=".48" stop-color="#fff"/><stop offset="1" stop-color="#aaa"/>
-    </linearGradient>
-  </defs>
-  <rect width="1000" height="1000" fill="#101010"/>
-  <g transform="translate(24 26) scale(.95)" fill="url(#silver)">
+function appIconSvg(background, foreground) {
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1024" height="1024">
+  <rect width="1000" height="1000" fill="${background}"/>
+  <g transform="translate(24 26) scale(.95)" fill="${foreground}">
 ${paths}
   </g>
-</svg>`)
+</svg>`
+}
+
+function render(name, input, background) {
+  const png = execFileSync(
+    'rsvg-convert',
+    ['--width', '1024', '--height', '1024', '--background-color', background],
+    { input, maxBuffer: 8 << 20 }
+  )
+  writeFileSync(file('../../App/Assets.xcassets/AppIconMono.appiconset/' + name + '.png'), png)
+}
+
+render('Riptide', icon, '#FFFFFF')
+render('RiptideDark', icon, '#FFFFFF')
+render('RiptideTinted', appIconSvg('#000000', '#FFFFFF'), '#000000')
