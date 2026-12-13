@@ -448,19 +448,55 @@ struct InstantConnectTests {
         let transport = ProbeTestTransport(supportsList: true, behavior: .respond, mainText: "Live")
         let model = AgentChatModel(target: target) { ACPClient(transport: transport) }
 
-        // On cold launch (never connected yet), coordinated connect shows `.connecting`, never `.reconnecting`.
+        // On cold launch (never connected yet), coordinated connect shows `.connecting`, never `.reconnecting`,
+        // and still reports `needsWarmConnect` so coordinated warm-up does not skip it.
         #expect(!model.hasConnectedOnce)
+        #expect(model.needsWarmConnect)
         model.markCoordinatedConnectPending()
         #expect(model.connectionPhase == .connecting)
+        #expect(model.needsWarmConnect)
 
         await model.warmUp()
         #expect(model.connectionPhase == .connected)
         #expect(model.hasConnectedOnce)
+        #expect(!model.needsWarmConnect)
 
         // After a real disconnect following a live connection, coordinated connect shows `.reconnecting`.
         model.disconnect()
+        #expect(model.needsWarmConnect)
         model.markCoordinatedConnectPending()
         #expect(model.connectionPhase == .reconnecting(attempt: 1))
+        #expect(model.needsWarmConnect)
+    }
+
+    @Test func coordinatedConnectPendingClearsOnceWarmUpStartsAndRecoversOnNetworkRestored() async throws {
+        // Active in-flight connect clears `needsWarmConnect` so concurrent callers don't double-warm.
+        let hangingTransport = ProbeTestTransport(supportsList: true, behavior: .hangAfterInit, mainText: "Live")
+        let inFlightModel = AgentChatModel(target: target) { ACPClient(transport: hangingTransport) }
+        inFlightModel.markCoordinatedConnectPending()
+        #expect(inFlightModel.connectionPhase == .connecting)
+        #expect(inFlightModel.needsWarmConnect)
+
+        let warmTask = Task { await inFlightModel.warmUp() }
+        try await waitUntil { !inFlightModel.needsWarmConnect }
+        #expect(inFlightModel.connectionPhase == .connecting)
+        #expect(!inFlightModel.needsWarmConnect)
+        // Re-marking while an active connect is already running must not re-arm `needsWarmConnect`.
+        inFlightModel.markCoordinatedConnectPending()
+        #expect(!inFlightModel.needsWarmConnect)
+        warmTask.cancel()
+        inFlightModel.disconnect()
+
+        // If a cold-open model is stranded in `.connecting` before any client started, network restore warms it.
+        let transport = ProbeTestTransport(supportsList: true, behavior: .respond, mainText: "Recovered")
+        let strandedModel = AgentChatModel(target: target) { ACPClient(transport: transport) }
+        strandedModel.markCoordinatedConnectPending()
+        #expect(strandedModel.connectionPhase == .connecting)
+        #expect(strandedModel.needsWarmConnect)
+
+        await strandedModel.handleNetworkRestored()
+        #expect(strandedModel.connectionPhase == .connected)
+        #expect(!strandedModel.needsWarmConnect)
     }
 
     private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws {
