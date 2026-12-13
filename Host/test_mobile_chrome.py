@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -581,3 +582,40 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["userAgentMetadata"]["platform"], "Android")
         self.assertTrue(params["userAgentMetadata"]["mobile"])
         self.assertEqual(params["userAgentMetadata"]["brands"][0]["version"], "158")
+
+    async def test_touch_trace_records_non_pii_gesture_summary_and_rejections(self):
+        trace_file = self.profile / "touch-trace.jsonl"
+        chrome = MobileChrome(lambda *a, **k: None, delta=True, trace_path=trace_file)
+        chrome.session = "sess-1"
+        chrome.target = "tab-1234567890"
+        chrome.viewport = (393, 740)
+        chrome._observer_installed = True
+
+        async def fake_page(method, params=None):
+            if method == "Page.getLayoutMetrics":
+                return {"cssVisualViewport": {"clientWidth": 393.0, "clientHeight": 740.0, "scale": 1.0, "offsetX": 0.0, "offsetY": 0.0, "pageY": 68.0}}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": {"tag": "SPAN", "clickable": True, "focus": True, "scrollY": 68, "scale": 1}}}
+            return {}
+
+        async def fake_send(method, params, session=None):
+            return None
+
+        chrome.page = fake_page
+        chrome._send = fake_send
+
+        await chrome.handle({"command": "touch", "tab_id": "wrong-tab", "phase": "touchStart", "points": [{"id": 0, "x": 0.5, "y": 0.5}], "elapsed": 0.0})
+        await chrome.handle({"command": "touch", "tab_id": chrome.target, "phase": "touchStart", "points": [{"id": 0, "x": 0.5, "y": 0.25}], "elapsed": 0.0})
+        await chrome.handle({"command": "touch", "tab_id": chrome.target, "phase": "touchMove", "points": [{"id": 0, "x": 0.51, "y": 0.255}], "elapsed": 0.03})
+        await chrome.handle({"command": "touch", "tab_id": chrome.target, "phase": "touchEnd", "points": [], "elapsed": 0.07})
+
+        self.assertEqual(trace_file.stat().st_mode & 0o777, 0o600)
+        entries = [json.loads(line) for line in trace_file.read_text().splitlines()]
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0]["rejected"], "tab_mismatch")
+        self.assertEqual(entries[1]["phase"], "touchStart")
+        self.assertEqual(entries[1]["vv"]["cw"], 393.0)
+        self.assertEqual(entries[2]["phase"], "touchEnd")
+        self.assertEqual(entries[2]["moves"], 1)
+        self.assertEqual(entries[2]["hit"]["clickable"], True)
+        self.assertNotIn("http", trace_file.read_text())
