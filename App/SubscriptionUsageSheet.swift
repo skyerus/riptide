@@ -106,17 +106,8 @@ struct SubscriptionUsageSheet: View {
             if let snapshot, snapshot.isAvailable {
                 windowsContent(snapshot)
             } else if loading {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Checking \(route.executorName) usage…")
-                        .font(.subheadline)
-                        .foregroundStyle(ChatTheme.muted)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-                .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(ChatTheme.border, lineWidth: 0.5) }
-                .accessibilityIdentifier("usage-loading")
+                UsageWindowsSkeleton(cards: 2)
+                    .accessibilityIdentifier("usage-loading")
             } else {
                 unavailableCard
             }

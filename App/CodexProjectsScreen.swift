@@ -108,7 +108,21 @@ private struct CodexProjectList: View {
                     }
                 } header: { Text(connection.name) }
             }
-            if loading { ProgressView("Loading projects…") }
+            if loading {
+                Section {
+                    ForEach(0..<4, id: \.self) { index in
+                        SkeletonListRow(
+                            showLeadingIcon: true,
+                            showSubtitle: true,
+                            titleWidth: [132, 168, 118, 152][index],
+                            subtitleWidth: [188, 164, 210, 174][index]
+                        )
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Loading projects")
+                .accessibilityIdentifier("codex-projects-skeleton")
+            }
             if unavailable {
                 Section {
                     Text("This host’s App Server supports workspace paths. Update Codex on the host to browse its projects.")
@@ -340,7 +354,13 @@ private struct CodexProjectFolderPicker: View {
                 } else if let failure {
                     Text(failure).foregroundStyle(.secondary)
                 } else {
-                    ProgressView()
+                    ForEach(0..<5, id: \.self) { index in
+                        SkeletonListRow(
+                            showLeadingIcon: true,
+                            showSubtitle: false,
+                            titleWidth: [118, 156, 134, 96, 144][index]
+                        )
+                    }
                 }
             } header: {
                 Text(([root] + components).joined(separator: "/")).textCase(nil)

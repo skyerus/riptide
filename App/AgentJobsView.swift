@@ -218,15 +218,7 @@ struct WorkspaceJobsView: View {
     }
 
     private var loadingState: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-            Text("Loading scheduled jobs…")
-                .font(.subheadline)
-                .foregroundStyle(ChatTheme.muted)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        JobsListSkeleton(showAgentHeader: true, rows: 3)
     }
 
     private var emptyState: some View {
@@ -309,13 +301,16 @@ struct AgentJobsSheet: View {
         NavigationStack {
             Group {
                 if loading && model.jobsSnapshot == nil {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text("Loading \(agentName) jobs…")
-                            .font(.subheadline)
-                            .foregroundStyle(ChatTheme.muted)
+                    List {
+                        Section {
+                            JobsListSkeleton(showAgentHeader: false, rows: 4)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                        }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(ChatTheme.background)
                 } else if model.jobsSnapshot?.supported == false {
                     ContentUnavailableView(
                         "Jobs unavailable",

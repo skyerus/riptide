@@ -262,13 +262,10 @@ private struct DemoItemStageView: View {
 
             switch state {
             case .loading:
-                VStack(spacing: 8) {
-                    ProgressView()
-                        .tint(.white.opacity(0.8))
-                    Text("Loading \(item.label.lowercased())…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                SkeletonMediaStage(
+                    symbol: item.kind.systemImage,
+                    label: "Loading \(item.label.lowercased())"
+                )
                 .accessibilityIdentifier("demo-stage-loading-\(item.id)")
 
             case .html(let document, _):

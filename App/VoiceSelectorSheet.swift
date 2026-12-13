@@ -298,16 +298,8 @@ struct AgentVoiceSettings: View {
         if let unavailable = activeRoute.unavailableMessage, activeRoute.loadCatalog == nil {
             unavailableView(message: unavailable)
         } else if loadingHarnesses.contains(selectedHarness) && activeCatalog == nil {
-            VStack(spacing: 14) {
-                Spacer()
-                ProgressView()
-                Text("Loading \(selectedHarness.title) voices…")
-                    .font(.subheadline)
-                    .foregroundStyle(ChatTheme.muted)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity)
-            .accessibilityIdentifier("voice-settings-loading")
+            VoiceSelectorSkeleton(label: "Loading \(selectedHarness.title) voices")
+                .accessibilityIdentifier("voice-settings-loading")
         } else if let failure = failures[selectedHarness], activeOptions.isEmpty {
             unavailableView(message: failure, canRetry: true)
         } else if activeOptions.isEmpty {

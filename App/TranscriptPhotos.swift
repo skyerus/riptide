@@ -89,19 +89,32 @@ private struct TranscriptPhotoImage: View {
     @State private var image: UIImage?
     @State private var loading = true
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
             if let image {
                 if thumbnail {
                     Image(uiImage: image).resizable().scaledToFill().accessibilityHidden(true)
+                        .transition(.opacity)
                 } else {
                     Image(uiImage: image).resizable().scaledToFit()
                         .accessibilityLabel(photo.name)
                         .accessibilityIdentifier("sent-photo-preview-image")
+                        .transition(.opacity)
                 }
             } else if loading {
-                ProgressView()
+                if thumbnail {
+                    SkeletonImage(cornerRadius: 11, symbol: "photo", symbolSize: 16, showBorder: false)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityIdentifier("sent-photo-skeleton")
+                } else {
+                    SkeletonImage(cornerRadius: 18, style: .dark, symbol: "photo", symbolSize: 28)
+                        .aspectRatio(4 / 3, contentMode: .fit)
+                        .frame(maxWidth: 420)
+                        .accessibilityLabel("Loading photo")
+                        .accessibilityIdentifier("sent-photo-preview-skeleton")
+                }
             } else if thumbnail {
                 Image(systemName: "photo").foregroundStyle(ChatTheme.muted)
                     .accessibilityHidden(true)
@@ -109,6 +122,7 @@ private struct TranscriptPhotoImage: View {
                 ContentUnavailableView("Photo unavailable", systemImage: "photo")
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: image != nil)
         .task(id: photo.source) {
             let maxPixelSize = thumbnail ? Int(86 * displayScale) : 0
             let cacheKey = TranscriptPhotoDecodeCache.key(for: photo.source, maxPixelSize: maxPixelSize)
@@ -208,6 +222,7 @@ private struct AssistantPhoto: View {
     let client: CodexLiveClient?
     let imageLoader: ((UUID) async throws -> Data)?
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: UIImage?
     @State private var loading = true
     @State private var showingPreview = false
@@ -236,12 +251,18 @@ private struct AssistantPhoto: View {
                 .accessibilityLabel("Enlarge \(photo.name.lowercased())")
                 .accessibilityIdentifier("generated-image")
                 .frame(maxHeight: 340, alignment: .leading)
+                .transition(.opacity)
                 .sheet(isPresented: $showingPreview) {
                     TranscriptPhotoPreview(photos: [photo], client: client, selection: 0, loadedImage: image)
                         .presentationDetents([.large])
                 }
             } else if loading {
-                ProgressView("Loading image…")
+                SkeletonImage(cornerRadius: 18, symbol: "photo", symbolSize: 26)
+                    .aspectRatio(4 / 3, contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: 280, alignment: .leading)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Loading image")
+                    .accessibilityIdentifier("assistant-photo-skeleton")
             } else if case .unavailable = photo.source {
                 Label("Image unavailable", systemImage: "photo")
                     .foregroundStyle(.secondary)
@@ -250,6 +271,7 @@ private struct AssistantPhoto: View {
                     .font(.footnote)
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: image != nil)
         .task(id: Load(available: canLoad, retry: retry)) {
             guard image == nil, canLoad else { return }
             let maxPixelSize = min(1536, max(720, Int(ceil(340 * displayScale * 1.5))))

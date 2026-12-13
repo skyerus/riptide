@@ -454,8 +454,13 @@ private struct ShoppingPhotoLightbox: View {
                     ContentUnavailableView("Photo unavailable", systemImage: "photo")
                         .foregroundStyle(ChatTheme.muted)
                 } else {
-                    ProgressView()
-                        .tint(.white)
+                    SkeletonImage(cornerRadius: 18, style: .dark, symbol: "photo", symbolSize: 28)
+                        .aspectRatio(4 / 3, contentMode: .fit)
+                        .frame(maxWidth: 420)
+                        .padding(.horizontal, 24)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Loading product photo")
+                        .accessibilityIdentifier("shopping-photo-lightbox-skeleton")
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -594,27 +599,33 @@ private struct ShoppingRemoteImage: View {
     let contentMode: ContentMode
 
     @State private var image: UIImage?
-    @State private var loading = false
+    @State private var loadedURL: URL?
+
+    private var resolvedImage: UIImage? {
+        image ?? url.flatMap { ShoppingImageCache.shared.image(for: $0) }
+    }
+
+    private var isLoading: Bool {
+        guard let url else { return false }
+        return resolvedImage == nil && loadedURL != url
+    }
 
     var body: some View {
         Group {
-            if let image {
+            if let resolvedImage {
                 if contentMode == .fill {
-                    Image(uiImage: image)
+                    Image(uiImage: resolvedImage)
                         .resizable()
                         .scaledToFill()
                 } else {
-                    Image(uiImage: image)
+                    Image(uiImage: resolvedImage)
                         .resizable()
                         .scaledToFit()
                 }
-            } else if loading {
-                ZStack {
-                    ChatTheme.raised
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(ChatTheme.muted)
-                }
+            } else if isLoading {
+                SkeletonImage(cornerRadius: 0, symbol: nil, showBorder: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("shopping-image-skeleton")
             } else {
                 placeholder
             }
@@ -622,19 +633,18 @@ private struct ShoppingRemoteImage: View {
         .task(id: url) {
             guard let url else {
                 image = nil
-                loading = false
+                loadedURL = nil
                 return
             }
             if let cached = ShoppingImageCache.shared.image(for: url) {
                 image = cached
-                loading = false
+                loadedURL = url
                 return
             }
-            loading = true
             let fetched = await ShoppingImageCache.shared.load(url)
             if !Task.isCancelled {
                 image = fetched
-                loading = false
+                loadedURL = url
             }
         }
     }

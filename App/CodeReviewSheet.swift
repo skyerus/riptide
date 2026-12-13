@@ -341,7 +341,7 @@ private struct ReviewSourceScreen: View {
                     }
                 }
             } else {
-                ProgressView("Opening source…")
+                CodeSourceSkeleton()
             }
         }
         .moonpoolList()

@@ -101,7 +101,27 @@ struct CodexNewChatScreen: View {
                         Button("Retry") { rootsAttempt += 1 }
                     }
                 } else {
-                    ProgressView("Loading project folders…")
+                    Section {
+                        ForEach(0..<2, id: \.self) { index in
+                            SkeletonListRow(
+                                showLeadingIcon: false,
+                                showSubtitle: false,
+                                showTrailingValue: true,
+                                titleWidth: [108, 128][index],
+                                trailingWidth: [92, 76][index]
+                            )
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Loading project folders")
+                    .accessibilityIdentifier("codex-new-chat-skeleton")
+                    Section {
+                        SkeletonListRow(
+                            showLeadingIcon: false,
+                            showSubtitle: false,
+                            titleWidth: 112
+                        )
+                    }
                 }
             }
             .moonpoolList()
@@ -125,7 +145,16 @@ struct CodexNewChatScreen: View {
     private var branchControl: some View {
         Section("Base branch") {
             if loadingBranches {
-                ProgressView("Loading branches…")
+                SkeletonListRow(
+                    showLeadingIcon: false,
+                    showSubtitle: false,
+                    showTrailingValue: true,
+                    titleWidth: 92,
+                    trailingWidth: 84
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Loading branches")
+                .accessibilityIdentifier("codex-branches-skeleton")
             } else if let branchFailure {
                 Text(branchFailure).foregroundStyle(.secondary)
                 Button("Retry") { branchesAttempt += 1 }
