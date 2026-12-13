@@ -41,7 +41,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.riptide.client
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIconWave
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIconMono
         TARGETED_DEVICE_FAMILY: "1"
         INFOPLIST_FILE: App/BuildInfo.plist
         GENERATE_INFOPLIST_FILE: YES
