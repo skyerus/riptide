@@ -34,7 +34,14 @@ final class MoonpoolUITests: XCTestCase {
         let follow = app.switches["appearance-automatic"].firstMatch
         XCTAssertTrue(follow.waitForExistence(timeout: 5))
         XCTAssertEqual(follow.value as? String, "1")
+        let location = app.switches["appearance-location"].firstMatch
+        XCTAssertTrue(location.waitForExistence(timeout: 3))
+        XCTAssertEqual(location.value as? String, "0")
+        capture(app, "appearance-solar")
         follow.switches.firstMatch.tap()
+        app.buttons["appearance-dusk"].tap()
+        XCTAssertTrue(app.buttons["appearance-dusk"].isSelected)
+        capture(app, "appearance-dusk")
         app.buttons["appearance-night"].tap()
         XCTAssertTrue(app.buttons["appearance-night"].isSelected)
         let motion = app.switches["appearance-motion"].firstMatch
