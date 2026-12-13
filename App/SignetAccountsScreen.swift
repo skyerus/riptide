@@ -91,12 +91,34 @@ struct SignetAccountsScreen: View {
 
             if loading && overview == nil {
                 Section {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Loading Agent Signet…")
-                            .foregroundStyle(ChatTheme.muted)
+                    ForEach(0..<3, id: \.self) { index in
+                        SignetServiceRowSkeleton(
+                            titleWidth: [108, 134, 96][index],
+                            subtitleWidth: [176, 152, 168][index]
+                        )
+                        .listRowBackground(ChatTheme.surface)
                     }
-                    .listRowBackground(ChatTheme.surface)
+                } header: {
+                    SkeletonLine(width: 84, height: 10, elevated: false)
+                        .skeletonPulse()
+                        .padding(.bottom, 2)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Loading Agent Signet")
+                .accessibilityIdentifier("signet-overview-skeleton")
+
+                Section {
+                    ForEach(0..<2, id: \.self) { index in
+                        SignetServiceRowSkeleton(
+                            titleWidth: [122, 102][index],
+                            subtitleWidth: [162, 144][index]
+                        )
+                        .listRowBackground(ChatTheme.surface)
+                    }
+                } header: {
+                    SkeletonLine(width: 72, height: 10, elevated: false)
+                        .skeletonPulse()
+                        .padding(.bottom, 2)
                 }
             } else if let overview {
                 switch selectedTab {

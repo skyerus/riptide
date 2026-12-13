@@ -160,12 +160,18 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SIGNET_OAUTH_DEMO"] == "1"
             let jobsDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_JOBS_DEMO"] == "1"
+            let chatImageDemo = target.id == "hermes"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_CHAT_IMAGE_DEMO"] == "1"
             let fixtureLocalSender = (multiUserDemo || actionCardDemo)
                 ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
                 : nil
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
                                                 historyDelay: historyDelay,
                                                 catalogDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_CATALOG"] == "1" ? .seconds(5) : .zero,
+                                                imageDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_IMAGES"] == "1" ? .seconds(4) : .zero,
+                                                jobsDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_JOBS"] == "1" ? .seconds(4) : .zero,
+                                                usageDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_USAGE"] == "1" ? .seconds(4) : .zero,
+                                                signetDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_SIGNET"] == "1" ? .seconds(4) : .zero,
                                                 pairingDemo: pairingDemo,
                                                 progressDemo: progressDemo, observedTurnDemo: observedTurnDemo,
                                                 compactionDemo: compactionDemo,
@@ -178,8 +184,10 @@ struct RiptideApp: App {
                                                 browserDemo: browserDemo,
                                                 signetOAuthDemo: signetOAuthDemo,
                                                 jobsDemo: jobsDemo,
+                                                chatImageDemo: chatImageDemo,
                                                 localSender: fixtureLocalSender,
                                                 purchaseScreenshotData: (shoppingDemo || inlinePurchaseDemo) ? Self.fixtureCheckoutScreenshotPNG() : nil,
+                                                chatImageData: chatImageDemo ? Self.fixtureChatImagePNG() : nil,
                                                 timeoutOnSteer: target.id == "hermes"
                                                     && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1",
                                                 reportsContextOnLoad:
@@ -188,6 +196,31 @@ struct RiptideApp: App {
                                   initialLocalSender: fixtureLocalSender)
         } catch {
             return AgentChatModel(target: target, unavailable: "Saved demo chats could not be opened.")
+        }
+    }
+
+    private static func fixtureChatImagePNG() -> Data? {
+        let size = CGSize(width: 800, height: 600)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.pngData { ctx in
+            let cg = ctx.cgContext
+            let space = CGColorSpaceCreateDeviceRGB()
+            let colors = [
+                UIColor(red: 0.04, green: 0.11, blue: 0.18, alpha: 1).cgColor,
+                UIColor(red: 0.11, green: 0.25, blue: 0.34, alpha: 1).cgColor,
+                UIColor(red: 0.44, green: 0.68, blue: 0.72, alpha: 1).cgColor,
+            ] as CFArray
+            if let gradient = CGGradient(colorsSpace: space, colors: colors, locations: [0, 0.58, 1]) {
+                cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+            }
+            UIColor(red: 0.75, green: 0.96, blue: 0.94, alpha: 0.85).setFill()
+            cg.fillEllipse(in: CGRect(x: 520, y: 92, width: 120, height: 120))
+            UIColor(red: 0.03, green: 0.09, blue: 0.14, alpha: 0.72).setFill()
+            cg.fill(CGRect(x: 0, y: 390, width: size.width, height: 210))
+            UIColor(red: 0.72, green: 0.94, blue: 0.92, alpha: 0.28).setFill()
+            cg.fill(CGRect(x: 495, y: 404, width: 170, height: 12))
+            cg.fill(CGRect(x: 520, y: 432, width: 120, height: 8))
+            cg.fill(CGRect(x: 545, y: 454, width: 70, height: 6))
         }
     }
 

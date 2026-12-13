@@ -421,7 +421,20 @@ private struct WorkspaceSwitcher: View {
                 if !parsed.isEmpty && !matchingChats.isEmpty { chats(matchingChats, names: names, recent: false) }
                 if !contents.isEmpty { conversationMatches(contents, names: names) }
                 if !parsed.isEmpty && (workspace.indexingChats || waitingForContents) {
-                    ProgressView("Finding chats…")
+                    Section {
+                        ForEach(0..<3, id: \.self) { index in
+                            SkeletonListRow(
+                                showLeadingIcon: true,
+                                showSubtitle: true,
+                                titleWidth: [152, 118, 174][index],
+                                subtitleWidth: [104, 138, 92][index]
+                            )
+                            .listRowBackground(ChatTheme.background)
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Finding chats")
+                    .accessibilityIdentifier("switcher-search-skeleton")
                 } else if currentSearch?.failed == true {
                     Button("Retry Codex search", systemImage: "arrow.clockwise") {
                         conversationSearch = nil

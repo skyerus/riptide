@@ -30,7 +30,31 @@ struct CodexComposerToolPicker: View {
                         Button("Retry") { attempt += 1 }
                     }
                 } else {
-                    ProgressView()
+                    List {
+                        Section("Skills") {
+                            ForEach(0..<3, id: \.self) { index in
+                                SkeletonListRow(
+                                    showLeadingIcon: true,
+                                    showSubtitle: true,
+                                    titleWidth: [124, 152, 108][index],
+                                    subtitleWidth: [188, 162, 196][index]
+                                )
+                            }
+                        }
+                        Section("Plugins") {
+                            ForEach(0..<2, id: \.self) { index in
+                                SkeletonListRow(
+                                    showLeadingIcon: true,
+                                    showSubtitle: true,
+                                    titleWidth: [136, 114][index],
+                                    subtitleWidth: [174, 150][index]
+                                )
+                            }
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Loading skills and plugins")
+                    .accessibilityIdentifier("codex-tools-skeleton")
                 }
             }
             .moonpoolList()

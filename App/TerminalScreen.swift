@@ -226,13 +226,7 @@ struct TerminalScreen: View {
     private var mainContent: some View {
         switch controller.connectionState {
         case .idle, .connecting:
-            VStack(spacing: 12) {
-                ProgressView()
-                Text("Connecting to \(presentation.deviceName)…")
-                    .font(.subheadline)
-                    .foregroundStyle(ChatTheme.muted)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            TerminalSkeleton(deviceName: presentation.deviceName)
 
         case .failed(let message):
             ContentUnavailableView {

@@ -386,8 +386,11 @@ struct ChatPicker: View {
     @ViewBuilder
     private func catalogPlaceholder(searching: Bool, isEmpty: Bool) -> some View {
         if searching || loading && isEmpty {
-            ProgressView(searching ? "Searching chats…" : "Loading chats…")
-                .font(.subheadline)
+            ChatListSkeleton(
+                rows: searching ? 3 : 5,
+                grouped: !isProjectPage,
+                label: searching ? "Searching chats" : "Loading chats"
+            )
         } else if failure == nil && searchFailure == nil && isEmpty {
             if !query.isEmpty {
                 ContentUnavailableView.search(text: query)

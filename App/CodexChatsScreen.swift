@@ -115,16 +115,18 @@ struct CodexArchivedChatScreen: View {
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(ChatTheme.muted)
                         if olderCursor != nil {
-                            Button {
-                                viewport.follow = TranscriptFollow(following: false)
-                                Task { await loadEarlierTurns() }
-                            } label: {
-                                if loadingEarlierTurns { ProgressView("Loading earlier turns…") }
-                                else { Label("Load Earlier Turns", systemImage: "arrow.up.clockwise") }
+                            if loadingEarlierTurns {
+                                ChatHistorySkeleton(compact: true)
+                            } else {
+                                Button {
+                                    viewport.follow = TranscriptFollow(following: false)
+                                    Task { await loadEarlierTurns() }
+                                } label: {
+                                    Label("Load Earlier Turns", systemImage: "arrow.up.clockwise")
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("codex-archive-load-older")
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(loadingEarlierTurns)
-                            .accessibilityIdentifier("codex-archive-load-older")
                         }
                         if let historyIssue {
                             Text(historyIssue).font(.footnote).foregroundStyle(.secondary)
@@ -648,7 +650,12 @@ struct CodexSavedChatScreen: View {
                     }
                     .accessibilityIdentifier("codex-chat-read-only")
                 } else if !ready {
-                    ProgressView(turns.isEmpty ? "Opening chat…" : "Connecting to Codex…")
+                    if turns.isEmpty {
+                        ChatHistorySkeleton()
+                            .frame(minHeight: 420)
+                    } else {
+                        ProgressView("Connecting to Codex…")
+                    }
                 } else if calls.isEmpty && turns.allSatisfy({ $0.visibleEntries(isActive: false).isEmpty }) && !working {
                     Text("Start a conversation").foregroundStyle(.secondary)
                 }
@@ -786,27 +793,26 @@ struct CodexSavedChatScreen: View {
 
     private func olderTurnsButton(_ session: CodexWorkspaceSession) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button {
-                let previous = turns.first?.id
-                historyAnchor = turns.first {
-                    !$0.visibleEntries(isActive: $0.id == activeTurnID).isEmpty
-                        || (showsCompletedToolCalls && !$0.progress.items.isEmpty)
-                }?.id
-                viewport.follow = TranscriptFollow(following: false)
-                Task {
-                    await session.loadOlderTurns()
-                    if turns.first?.id == previous { historyAnchor = nil }
-                }
-            } label: {
-                if session.loadingOlderTurns {
-                    ProgressView("Loading earlier turns…")
-                } else {
+            if session.loadingOlderTurns {
+                ChatHistorySkeleton(compact: true)
+            } else {
+                Button {
+                    let previous = turns.first?.id
+                    historyAnchor = turns.first {
+                        !$0.visibleEntries(isActive: $0.id == activeTurnID).isEmpty
+                            || (showsCompletedToolCalls && !$0.progress.items.isEmpty)
+                    }?.id
+                    viewport.follow = TranscriptFollow(following: false)
+                    Task {
+                        await session.loadOlderTurns()
+                        if turns.first?.id == previous { historyAnchor = nil }
+                    }
+                } label: {
                     Label("Load Earlier Turns", systemImage: "arrow.up.clockwise")
                 }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("codex-load-older-turns")
             }
-            .buttonStyle(.bordered)
-            .disabled(session.loadingOlderTurns)
-            .accessibilityIdentifier("codex-load-older-turns")
             if let issue = session.historyIssue { Text(issue).font(.footnote).foregroundStyle(.secondary) }
         }
         .frame(maxWidth: .infinity)

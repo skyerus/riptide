@@ -145,7 +145,16 @@ struct CodexChatStatusSheet: View {
                     } else if rateLimitsUnavailable || rateLimits != nil {
                         Text("Rate limits unavailable").foregroundStyle(.secondary)
                     } else {
-                        ProgressView("Loading rate limits…")
+                        ForEach(0..<2, id: \.self) { index in
+                            SkeletonListRow(
+                                showLeadingIcon: false,
+                                showSubtitle: true,
+                                showTrailingValue: true,
+                                titleWidth: [128, 146][index],
+                                subtitleWidth: [116, 102][index],
+                                trailingWidth: 58
+                            )
+                        }
                     }
                 }
             }

@@ -1,24 +1,33 @@
 import SwiftUI
 
 struct ChatHistorySkeleton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var compact: Bool = false
 
     var body: some View {
         Group {
-            if reduceMotion {
-                placeholders
+            if compact {
+                compactPlaceholders
             } else {
-                placeholders.phaseAnimator([true, false]) { content, bright in
-                    content.opacity(bright ? 1 : 0.55)
-                } animation: { _ in
-                    .easeInOut(duration: 1.15)
-                }
+                placeholders
             }
         }
+        .skeletonPulse()
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Loading chat history")
-        .accessibilityIdentifier("chat-history-skeleton")
+        .accessibilityLabel(compact ? "Loading earlier messages" : "Loading chat history")
+        .accessibilityIdentifier(compact ? "chat-history-earlier-skeleton" : "chat-history-skeleton")
+    }
+
+    private var compactPlaceholders: some View {
+        GeometryReader { geometry in
+            let width = min(geometry.size.width, 410)
+            VStack(spacing: 18) {
+                prompt(width: width * 0.52)
+                reply(width: width, lines: [0.88, 0.64])
+            }
+        }
+        .frame(height: 112)
+        .clipped()
     }
 
     private var placeholders: some View {

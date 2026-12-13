@@ -28,6 +28,10 @@ public actor FixtureTransport: ACPTransport {
     private let pace: Duration
     private let historyDelay: Duration
     private let catalogDelay: Duration
+    private let imageDelay: Duration
+    private let jobsDelay: Duration
+    private let usageDelay: Duration
+    private let signetDelay: Duration
     private let pairingDemo: Bool
     private let progressDemo: Bool
     private let compactionDemo: Bool
@@ -40,8 +44,11 @@ public actor FixtureTransport: ACPTransport {
     private let browserDemo: Bool
     private let signetOAuthDemo: Bool
     private let jobsDemo: Bool
+    private let chatImageDemo: Bool
     private let localSender: String?
     private let purchaseScreenshotBase64: String?
+    private let chatImageData: Data?
+    private static let fixtureChatImageID = UUID(uuidString: "7B10E5D2-4A89-4C12-9F31-8E6D2C4A9011")!
     private let reportsContextOnLoad: Bool
     private var timeoutOnSteer: Bool
     private var startObservedTurn: Bool
@@ -89,19 +96,27 @@ public actor FixtureTransport: ACPTransport {
     }
 
     public init(target: AgentTarget, file: URL? = nil, pace: Duration = .milliseconds(280),
-                catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero, pairingDemo: Bool = false,
+                catalog: [String] = [], historyDelay: Duration = .zero, catalogDelay: Duration = .zero,
+                imageDelay: Duration = .zero, jobsDelay: Duration = .zero, usageDelay: Duration = .zero,
+                signetDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
                 multiUserDemo: Bool = false, actionCardDemo: Bool = false, nativeDemoShowcase: Bool = false,
                 browserDemo: Bool = false, signetOAuthDemo: Bool = false, jobsDemo: Bool = false,
+                chatImageDemo: Bool = false,
                 localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
+                chatImageData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
         (incoming, output) = AsyncThrowingStream.makeStream()
         self.file = file
         self.pace = pace
         self.historyDelay = historyDelay
         self.catalogDelay = catalogDelay
+        self.imageDelay = imageDelay
+        self.jobsDelay = jobsDelay
+        self.usageDelay = usageDelay
+        self.signetDelay = signetDelay
         self.pairingDemo = pairingDemo
         self.progressDemo = progressDemo
         self.compactionDemo = compactionDemo
@@ -114,8 +129,10 @@ public actor FixtureTransport: ACPTransport {
         self.browserDemo = browserDemo
         self.signetOAuthDemo = signetOAuthDemo
         self.jobsDemo = jobsDemo
+        self.chatImageDemo = chatImageDemo
         self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
+        self.chatImageData = chatImageData
         self.timeoutOnSteer = timeoutOnSteer
         self.reportsContextOnLoad = reportsContextOnLoad
         startObservedTurn = observedTurnDemo
@@ -126,7 +143,17 @@ public actor FixtureTransport: ACPTransport {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             let initialUpdates: [JSON]
-            if jobsDemo {
+            if chatImageDemo {
+                initialUpdates = [
+                    Self.chunk("user_message_chunk", id: "img-demo-prompt", text: "Render the Moonpool twilight concept art."),
+                    Self.chunk("agent_message_chunk", id: "img-demo-reply", text: "Here is the twilight concept render:"),
+                    [
+                        "sessionUpdate": "agent_message_chunk",
+                        "_meta": ["app.riptide.generatedImage": .string(Self.fixtureChatImageID.uuidString.lowercased())],
+                        "content": ["type": "image", "mimeType": "image/png", "data": ""]
+                    ]
+                ]
+            } else if jobsDemo {
                 initialUpdates = Self.jobsDemoWelcomeUpdates
             } else if signetOAuthDemo {
                 initialUpdates = Self.signetOAuthWelcomeUpdates
@@ -241,6 +268,7 @@ public actor FixtureTransport: ACPTransport {
             case "_riptide/signet/status":
                 emit(.reply(id, result: fixtureSignetStatus()))
             case "_riptide/signet/overview":
+                if signetDelay > .zero { try await Task.sleep(for: signetDelay) }
                 emit(.reply(id, result: fixtureSignetOverview()))
             case "_riptide/signet/oauth/client/save":
                 let integrationID = (params["integrationId"]?.string ?? "").lowercased()
@@ -409,10 +437,29 @@ public actor FixtureTransport: ACPTransport {
                     "grantedAgents": .array(signetAgents.map { .string($0.id) })
                 ]))
             case "_riptide/usage/read":
+                if usageDelay > .zero { try await Task.sleep(for: usageDelay) }
                 let runtime = params["runtime"]?.string
                 emit(.reply(id, result: subscriptionUsagePayload(runtime: runtime)))
             case "_riptide/jobs/list":
+                if jobsDelay > .zero { try await Task.sleep(for: jobsDelay) }
                 emit(.reply(id, result: fixtureJobsPayload()))
+            case "_riptide/image/read":
+                if imageDelay > .zero { try await Task.sleep(for: imageDelay) }
+                guard let imageData = chatImageData,
+                      let rawID = params["imageId"]?.string,
+                      let requestedID = UUID(uuidString: rawID),
+                      requestedID == Self.fixtureChatImageID,
+                      let offset = params["offset"]?.integer,
+                      offset >= 0, offset < imageData.count else {
+                    emit(.failure(id, code: -32602, message: "Generated image not found."))
+                    return
+                }
+                let end = min(offset + 512 * 1024, imageData.count)
+                let slice = imageData[offset..<end]
+                emit(.reply(id, result: [
+                    "data": .string(slice.base64EncodedString()),
+                    "done": .boolean(end >= imageData.count)
+                ]))
             case "_riptide/jobs/mutate":
                 let jobID = params["jobId"]?.string ?? ""
                 let action = params["action"]?.string ?? ""

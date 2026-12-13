@@ -101,15 +101,7 @@ struct PurchaseApprovalCard: View {
             header
 
             if loading {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(ChatTheme.sidebarAccent)
-                    Text("Loading verified order…")
-                        .font(.subheadline)
-                        .foregroundStyle(ChatTheme.muted)
-                }
-                .padding(.vertical, 6)
+                PurchaseApprovalSkeleton()
             } else if let mandate {
                 orderDetails(mandate)
             }

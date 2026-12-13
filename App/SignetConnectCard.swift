@@ -151,15 +151,7 @@ struct SignetConnectCard: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("signet-connect-connected-\(block.integrationID)")
         } else if loadingStatus {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(ChatTheme.sidebarAccent)
-                Text("Checking Agent Signet…")
-                    .font(.subheadline)
-                    .foregroundStyle(ChatTheme.muted)
-            }
-            .padding(.vertical, 6)
+            SignetConnectActionSkeleton()
         } else if provider?.configured == false {
             Button {
                 showingSetupSheet = true

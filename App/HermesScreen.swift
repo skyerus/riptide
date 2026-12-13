@@ -258,18 +258,7 @@ struct HermesScreen: View {
     // MARK: - Connecting Overlay
 
     private var connectingOverlay: some View {
-        ZStack {
-            Color(uiColor: .systemBackground)
-            VStack(spacing: 12) {
-                ProgressView()
-                    .controlSize(.regular)
-                Text(browser.statusMessage)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("remote-browser-status")
-            }
-            .padding(24)
-        }
+        RemoteBrowserSkeleton(statusMessage: browser.statusMessage)
     }
 
     // MARK: - Error State

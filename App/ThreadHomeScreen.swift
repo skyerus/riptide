@@ -116,7 +116,14 @@ struct ThreadHomeScreen: View {
             }
 
             if allItems.isEmpty {
-                noThreadsEmptyState
+                if workspace.indexingChats && !workspace.rosterAgents().isEmpty {
+                    ThreadListSkeleton()
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(ChatTheme.background)
+                        .listRowSeparator(.hidden)
+                } else {
+                    noThreadsEmptyState
+                }
             } else if filtered.isEmpty {
                 filteredEmptyState
             } else {

@@ -305,11 +305,12 @@ struct ChatActionCardView: View {
                 .frame(height: 64)
                 .background(ChatTheme.inset)
             case .empty:
-                ProgressView()
-                    .tint(ChatTheme.muted)
+                SkeletonImage(cornerRadius: 10, symbol: "photo", symbolSize: 20, showBorder: false)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 112)
-                    .background(ChatTheme.inset)
+                    .frame(height: 156)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Loading image preview")
+                    .accessibilityIdentifier("action-card-image-skeleton")
             @unknown default:
                 EmptyView()
             }

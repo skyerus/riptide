@@ -42,7 +42,7 @@ struct DiagramPreview: View {
                 .accessibilityHidden(showSource || status == .loading)
                 .accessibilityIdentifier("markdown-diagram")
                 .overlay {
-                    if status == .loading && !showSource { ProgressView().accessibilityLabel("Rendering diagram") }
+                    if status == .loading && !showSource { DiagramSkeleton() }
                 }
             }
         }
@@ -55,7 +55,7 @@ struct DiagramPreview: View {
         var height: CGFloat {
             switch self {
             case .ready(let height): min(max(50, height), 400)
-            default: 64
+            default: 136
             }
         }
     }
