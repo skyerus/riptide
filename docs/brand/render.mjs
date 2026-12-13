@@ -38,5 +38,5 @@ function render(name, input, background) {
 }
 
 render('Riptide', icon, '#FFFFFF')
-render('RiptideDark', appIconSvg('#000000', '#FFFFFF'), '#000000')
+render('RiptideDark', icon, '#FFFFFF')
 render('RiptideTinted', appIconSvg('#000000', '#FFFFFF'), '#000000')
