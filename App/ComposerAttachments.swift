@@ -58,7 +58,7 @@ struct ComposerAttachmentPicker: View {
                     Image(systemName: "plus").font(.system(size: 18, weight: .medium))
                 }
             }
-            .frame(width: 44, height: 44)
+            .frame(width: 40, height: 44)
             .contentShape(Rectangle())
         }
         .menuOrder(.fixed)

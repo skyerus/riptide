@@ -1040,14 +1040,6 @@ struct ChatScreen: View {
                             }()
                             let hasExplicitBrowserCard = text.contains("```action-card") && text.contains("\"browser\"")
                             VStack(alignment: .leading, spacing: 8) {
-                                if blockIndex > 0 && !entry.isAssistantProgress {
-                                    HStack(spacing: 8) {
-                                        AgentAvatar(agent: agent, size: 24,
-                                                    working: chat.working && chat.transcript.latestAssistantEntryID == entry.id)
-                                        Text(agentName).font(.subheadline.weight(.medium))
-                                    }
-                                    .foregroundStyle(ChatTheme.muted)
-                                }
                                 TranscriptAssistantMessage(
                                     text: text, photos: entry.photos,
                                     streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&

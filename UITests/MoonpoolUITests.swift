@@ -99,4 +99,78 @@ final class MoonpoolUITests: XCTestCase {
         app.buttons["sidebar-inbox"].tap()
         XCTAssertTrue(app.buttons["sidebar-inbox"].isSelected)
     }
+
+    @MainActor
+    func testCompactComposerExpandsOnTypingAndOmitsAssistantHeader() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_DICTATION_FIXTURE"] = "1"
+        app.launchEnvironment["RIPTIDE_MOONPOOL_MINUTE"] = "720"
+        app.launch()
+
+        app.openAgentMainChat("antigravity")
+        let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        let modelOptions = app.buttons["model-options"]
+        XCTAssertTrue(modelOptions.waitForExistence(timeout: 5))
+        XCTAssertEqual(modelOptions.value as? String, "Gemini 4 Neon, High")
+        XCTAssertTrue(app.buttons["context-usage"].exists)
+
+        // Focus empty composer: stays on 1 compact line (like T3 Code).
+        let idleModelY = modelOptions.frame.midY
+        let idleEditorY = editor.frame.midY
+        XCTAssertLessThan(abs(idleModelY - idleEditorY), 16, "Compact composer controls should sit on the same line as the editor.")
+        editor.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertLessThan(abs(modelOptions.frame.midY - editor.frame.midY), 16, "Focused empty composer should stay single-line.")
+        capture(app, "antigravity-compact-focused")
+
+        // Typing expands the composer into 2 rows with model controls below the text editor.
+        editor.typeText("Check the latest deployment status")
+        XCTAssertGreaterThan(modelOptions.frame.minY, editor.frame.maxY - 6, "Typing should expand model controls onto the bottom row.")
+        capture(app, "antigravity-expanded-typing")
+
+        // Send a streaming reply so we verify both no assistant agent header and full-bleed bottom scroll.
+        app.buttons["send-message"].tap()
+        let reply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Check the latest deployment status")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["send-message"].waitForExistence(timeout: 10))
+        // Assistant replies must not repeat the agent name header in the transcript.
+        let transcript = app.scrollViews["chat-transcript"]
+        XCTAssertFalse(transcript.staticTexts["Antigravity"].exists, "Assistant messages should not repeat the agent header.")
+        capture(app, "antigravity-chat-no-header")
+
+        // Verify Hermes with dictation + fast mode + model options all fit cleanly on 1 compact line.
+        app.navigationBars.buttons.firstMatch.tap()
+        app.openAgentMainChat("hermes")
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["dictation-start"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["fast-mode"].exists)
+        XCTAssertLessThan(abs(app.buttons["model-options"].frame.midY - editor.frame.midY), 16)
+        capture(app, "hermes-full-bar-compact")
+
+        // Also capture dark appearance with long scrolled content + compact & expanded composer.
+        app.terminate()
+        app.launchEnvironment["RIPTIDE_MOONPOOL_MINUTE"] = "0"
+        app.launch()
+        app.openAgentMainChat("antigravity")
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        editor.typeText("streaming demo")
+        app.buttons["send-message"].tap()
+        let complete = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Long stream complete.")).firstMatch
+        XCTAssertTrue(complete.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
+        transcript.swipeDown()
+        capture(app, "antigravity-dark-scrolled-compact")
+
+        editor.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        capture(app, "antigravity-dark-focused-compact")
+        editor.typeText("Hmmmmm what’s happening here")
+        capture(app, "antigravity-dark-expanded-typing")
+    }
 }

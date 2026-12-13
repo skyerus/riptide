@@ -38,6 +38,7 @@ struct ChatComposerSettings {
 struct ChatModelControls: View {
     let settings: ChatComposerSettings
     @Binding var isExpanded: Bool
+    var compact = false
 
     var body: some View {
         let summary = ModelSelectionSummary(settings: settings)
@@ -45,9 +46,10 @@ struct ChatModelControls: View {
             Button {
                 isExpanded.toggle()
             } label: {
-                ModelSelectionLabel(summary: summary, chevron: isExpanded ? "chevron.up" : "chevron.down")
+                ModelSelectionLabel(summary: summary, chevron: isExpanded ? "chevron.up" : "chevron.down",
+                                    compact: compact)
                     .font(.footnote)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, compact ? 5 : 6)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -56,13 +58,20 @@ struct ChatModelControls: View {
             .accessibilityValue(summary.accessibilityValue)
             .accessibilityIdentifier("model-options")
         } else if let name = settings.modelName {
-            Text(name)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(ChatTheme.muted)
-                .lineLimit(1)
-                .padding(.horizontal, 6)
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("current-model")
+            HStack(spacing: 5) {
+                HarnessMark(harness: summary.harness)
+                if !compact {
+                    Text(summary.displayTitle)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, compact ? 5 : 6)
+            .frame(minHeight: 44)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(name)
+            .accessibilityIdentifier("current-model")
         }
     }
 }
@@ -79,7 +88,7 @@ struct FastModeButton: View {
                 Image(systemName: enabled ? "bolt.fill" : "bolt")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(enabled ? ChatTheme.sidebarAccent : ChatTheme.muted)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 32, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -145,15 +154,168 @@ private enum ModelPickerPage: Hashable, Identifiable {
     var id: Self { self }
 }
 
+private enum ComposerHarness: Equatable {
+    case antigravity
+    case codex
+    case claude
+    case generic
+
+    init(settings: ChatComposerSettings) {
+        let runtime = settings.options.first { $0.category == .executionRuntime }
+        let runtimeTokens = [runtime?.currentValue, runtime?.currentName]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+        let modelOption = settings.options.first { $0.category == .model }
+        let modelTokens = [
+            modelOption?.currentValue,
+            modelOption?.currentName,
+            modelOption?.currentChoice?.group,
+            settings.reportedModelName,
+        ]
+        .compactMap { $0?.lowercased() }
+        .joined(separator: " ")
+
+        if runtimeTokens.contains("antigravity") {
+            self = .antigravity
+        } else if runtimeTokens.contains("codex") || runtimeTokens.contains("openai") {
+            self = .codex
+        } else if runtimeTokens.contains("claude") || runtimeTokens.contains("anthropic") {
+            self = .claude
+        } else if modelTokens.contains("gemini") || modelTokens.contains("antigravity") {
+            self = .antigravity
+        } else if modelTokens.contains("claude") || modelTokens.contains("anthropic") {
+            self = .claude
+        } else if modelTokens.contains("gpt") || modelTokens.contains("codex") || modelTokens.contains("openai") || modelTokens.contains("6.2 ") {
+            self = .codex
+        } else {
+            self = .generic
+        }
+    }
+}
+
+private struct HarnessMark: View {
+    let harness: ComposerHarness
+    var size: CGFloat = 15
+
+    var body: some View {
+        Group {
+            switch harness {
+            case .antigravity:
+                AntigravityMarkShape()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.24, green: 0.52, blue: 0.98),
+                                Color(red: 0.35, green: 0.72, blue: 1.0),
+                            ],
+                            startPoint: .bottomLeading,
+                            endPoint: .topTrailing
+                        )
+                    )
+                    .frame(width: size, height: size)
+            case .codex:
+                CodexMarkShape()
+                    .stroke(
+                        ChatTheme.ink.opacity(0.82),
+                        style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
+                    )
+                    .frame(width: size, height: size)
+            case .claude:
+                ClaudeMarkShape()
+                    .stroke(
+                        Color(red: 0.85, green: 0.46, blue: 0.33),
+                        style: StrokeStyle(lineWidth: 1.55, lineCap: .round)
+                    )
+                    .frame(width: size, height: size)
+            case .generic:
+                RiptideIcon(glyph: .agents, size: size, weight: 1.5)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.78))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct AntigravityMarkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height)
+        let ox = rect.minX + (rect.width - s) * 0.5
+        let oy = rect.minY + (rect.height - s) * 0.5
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+
+        var p = Path()
+        p.move(to: pt(0.50, 0.10))
+        p.addCurve(to: pt(0.89, 0.86), control1: pt(0.64, 0.10), control2: pt(0.82, 0.56))
+        p.addCurve(to: pt(0.74, 0.88), control1: pt(0.91, 0.92), control2: pt(0.81, 0.93))
+        p.addCurve(to: pt(0.50, 0.62), control1: pt(0.66, 0.79), control2: pt(0.59, 0.62))
+        p.addCurve(to: pt(0.26, 0.88), control1: pt(0.41, 0.62), control2: pt(0.34, 0.79))
+        p.addCurve(to: pt(0.11, 0.86), control1: pt(0.19, 0.93), control2: pt(0.09, 0.92))
+        p.addCurve(to: pt(0.50, 0.10), control1: pt(0.18, 0.56), control2: pt(0.36, 0.10))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct CodexMarkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height)
+        let cx = rect.midX
+        let cy = rect.midY
+        let outerR = s * 0.41
+        let innerR = s * 0.17
+
+        var p = Path()
+        for i in 0..<6 {
+            let a0 = CGFloat(i) * (.pi / 3) - .pi / 2
+            let a1 = a0 + .pi / 3
+            let aMid = a0 + .pi / 6
+            let start = CGPoint(x: cx + cos(a0) * innerR, y: cy + sin(a0) * innerR)
+            let tip = CGPoint(x: cx + cos(aMid) * outerR, y: cy + sin(aMid) * outerR)
+            let end = CGPoint(x: cx + cos(a1) * outerR * 0.86, y: cy + sin(a1) * outerR * 0.86)
+            p.move(to: start)
+            p.addQuadCurve(to: end, control: tip)
+        }
+        return p
+    }
+}
+
+private struct ClaudeMarkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height)
+        let cx = rect.midX
+        let cy = rect.midY
+        let innerR = s * 0.10
+        let outerR = s * 0.44
+
+        var p = Path()
+        for i in 0..<8 {
+            let angle = CGFloat(i) * (.pi / 4) - .pi / 8
+            p.move(to: CGPoint(x: cx + cos(angle) * innerR, y: cy + sin(angle) * innerR))
+            p.addLine(to: CGPoint(x: cx + cos(angle) * outerR, y: cy + sin(angle) * outerR))
+        }
+        return p
+    }
+}
+
 private struct ModelSelectionSummary {
+    let harness: ComposerHarness
     let title: String
+    let displayTitle: String
     let intelligence: String?
     var accessibilityValue: String { [title, intelligence].compactMap { $0 }.joined(separator: ", ") }
 
     init(settings: ChatComposerSettings) {
+        let resolvedHarness = ComposerHarness(settings: settings)
         let effort = settings.options.first { $0.category == .thoughtLevel }?.currentName
         let runtime = settings.options.first { $0.category == .executionRuntime }?.currentName
-        title = settings.modelName ?? runtime ?? effort ?? "Model options"
+        let fullTitle = settings.modelName ?? runtime ?? effort ?? "Model options"
+        harness = resolvedHarness
+        title = fullTitle
+        if resolvedHarness == .antigravity, fullTitle.hasPrefix("Gemini "), fullTitle.count > 7 {
+            displayTitle = String(fullTitle.dropFirst(7))
+        } else {
+            displayTitle = fullTitle
+        }
         intelligence = settings.modelName == nil ? nil : effort
     }
 }
@@ -161,20 +323,25 @@ private struct ModelSelectionSummary {
 private struct ModelSelectionLabel: View {
     let summary: ModelSelectionSummary
     let chevron: String
+    var compact = false
+    var usesFullTitle = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            Text(summary.title)
-                .fontWeight(.medium)
-                .foregroundStyle(ChatTheme.ink.opacity(0.84))
-                .lineLimit(1)
-                .accessibilityHidden(true)
-            if let intelligence = summary.intelligence {
-                Text(intelligence)
-                    .foregroundStyle(ChatTheme.muted)
+        HStack(spacing: compact ? 3 : 4) {
+            HarnessMark(harness: summary.harness, size: compact ? 15 : 14)
+            if !compact {
+                Text(usesFullTitle ? summary.title : summary.displayTitle)
+                    .fontWeight(.medium)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.86))
                     .lineLimit(1)
-                    .layoutPriority(1)
                     .accessibilityHidden(true)
+                if let intelligence = summary.intelligence {
+                    Text(intelligence)
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .accessibilityHidden(true)
+                }
             }
             Image(systemName: chevron)
                 .font(.system(size: 9, weight: .semibold))
@@ -195,7 +362,7 @@ private struct QuickModelPicker: View {
             if options.isEmpty && hasAdvancedOptions {
                 let summary = ModelSelectionSummary(settings: settings)
                 Button { open(.advanced) } label: {
-                    ModelSelectionLabel(summary: summary, chevron: "chevron.right")
+                    ModelSelectionLabel(summary: summary, chevron: "chevron.right", usesFullTitle: true)
                         .font(.headline)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Rectangle())
