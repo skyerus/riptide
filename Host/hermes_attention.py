@@ -77,43 +77,57 @@ def configure_reply_key(path, socket, scope, device, key):
         Edit(path, original, source.encode(), mode).apply()
 
 
+async def serve_channel(read_line, write_line, socket, scope=None, *, device=None, authorized_keys_path=None):
+    """Handle one attention or notification-reply JSON exchange over a multiplexed or stdio channel."""
+    try:
+        raw = await asyncio.wait_for(read_line(), 5)
+        if not raw:
+            response = {"ok": False}
+        else:
+            request = json.loads(raw)
+            if device is not None:
+                if not isinstance(request, dict) or set(request) != {"chat", "eventID"}:
+                    raise ValueError("Only alert reply lookup is allowed with this key.")
+                request.update(operation="reply", device=device)
+            elif (not isinstance(request, dict) or set(request) != {"operation", "body"}
+                  or request["operation"] not in ("register", "call-reply-mute") or not isinstance(request["body"], dict)):
+                raise ValueError("Only device registration and call reply mutes are allowed over this channel.")
+            elif request["operation"] == "register":
+                body = request["body"]
+                key = body.pop("replyPreloadKey", None)
+                preload = body.pop("supportsReplyPreload", None) is True
+                body.pop("replyPreload", None)
+                policy = body.get("policy", {})
+                if preload:
+                    if str(uuid.UUID(body["id"])) != body.get("workspace", "").lower():
+                        raise ValueError("Registration must match its device ID.")
+                    enabled = body.get("token") is not None and policy.get("replies") is True and policy.get("delivery") != "off"
+                    keys_path = Path(authorized_keys_path) if authorized_keys_path is not None else (Path.home() / ".ssh" / "authorized_keys")
+                    try:
+                        await asyncio.to_thread(configure_reply_key, keys_path,
+                                                socket, scope, body["id"], key if enabled else None)
+                        body["replyPreload"] = enabled and key is not None
+                    except (OSError, ValueError):
+                        LOG.warning("Could not configure the notification reply key")
+            if scope is not None:
+                request["scope"] = scope
+            response = await exchange(socket, request, reply=device is not None)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, TimeoutError):
+        response = {"ok": False}
+    write_line(json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n")
+
+
 async def serve_ssh(socket, scope=None, *, device=None):
     reader = asyncio.StreamReader(limit=MAX_FRAME)
     loop = asyncio.get_running_loop()
     transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+    def write_stdout(line: bytes):
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
     try:
-        request = json.loads(await asyncio.wait_for(reader.readline(), 5))
-        if device is not None:
-            if not isinstance(request, dict) or set(request) != {"chat", "eventID"}:
-                raise ValueError("Only alert reply lookup is allowed with this key.")
-            request.update(operation="reply", device=device)
-        elif (not isinstance(request, dict) or set(request) != {"operation", "body"}
-              or request["operation"] not in ("register", "call-reply-mute") or not isinstance(request["body"], dict)):
-            raise ValueError("Only device registration and call reply mutes are allowed over SSH.")
-        elif request["operation"] == "register":
-            body = request["body"]
-            key = body.pop("replyPreloadKey", None)
-            preload = body.pop("supportsReplyPreload", None) is True
-            body.pop("replyPreload", None)
-            policy = body.get("policy", {})
-            if preload:
-                if str(uuid.UUID(body["id"])) != body.get("workspace", "").lower():
-                    raise ValueError("Registration must match its device ID.")
-                enabled = body.get("token") is not None and policy.get("replies") is True and policy.get("delivery") != "off"
-                try:
-                    await asyncio.to_thread(configure_reply_key, Path.home() / ".ssh" / "authorized_keys",
-                                            socket, scope, body["id"], key if enabled else None)
-                    body["replyPreload"] = enabled and key is not None
-                except (OSError, ValueError):
-                    LOG.warning("Could not configure the notification reply key")
-        if scope is not None:
-            request["scope"] = scope
-        response = await exchange(socket, request, reply=device is not None)
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, TimeoutError):
-        response = {"ok": False}
+        await serve_channel(reader.readline, write_stdout, socket, scope, device=device)
     finally:
         transport.close()
-    print(json.dumps(response, ensure_ascii=False), flush=True)
 
 
 def _is_cron_completion_note(row):

@@ -29,6 +29,25 @@ MAX_MUX_FRAME = ssh_acp.MAX_FRAME + 8192
 DEFAULT_WS_AUTH_TIMEOUT_SECONDS = 10.0
 DEFAULT_WS_MAX_AUTH_FAILURES = 3
 
+SUBPROCESS_SERVICE_COMMANDS: dict[str, str] = {
+    "terminal": "riptide-terminal",
+    "screen": "riptide-hermes-screen",
+    "dictation": "riptide-dictation",
+    "antigravity-dictation": "riptide-antigravity-dictation",
+    "hermes-talk": "riptide-hermes-talk",
+    "antigravity-talk": "riptide-antigravity-talk",
+    "hermes-groups": "riptide-hermes-groups",
+    "private-file": "riptide-private-file",
+    "pair-hermes": "riptide-pair-hermes",
+}
+
+SUPPORTED_MUX_SERVICES: frozenset[str] = frozenset({
+    "acp",
+    "attention",
+    "notification-reply",
+    *SUBPROCESS_SERVICE_COMMANDS.keys(),
+})
+
 
 def validate_ws_mux_url(url: object) -> str | None:
     """Validate an advertised `wss://` multiplexed endpoint URL."""
@@ -67,13 +86,25 @@ class AuthorizedMuxEntry:
     workspace: str
     cli_args: tuple[str, ...]
     command: tuple[str, ...]
+    script_path: str = ""
+    python_executable: str = ""
+    notification_device: str | None = None
 
 
-def mux_challenge_message(challenge: str, channel_id: str, workspace: str) -> bytes:
-    return f"riptide-mux-v1\n{challenge}\n{channel_id}\n{workspace}".encode("utf-8")
+def mux_challenge_message(challenge: str, channel_id: str, workspace: str, service: str | None = None) -> bytes:
+    if not service or service == "acp":
+        return f"riptide-mux-v1\n{challenge}\n{channel_id}\n{workspace}".encode("utf-8")
+    return f"riptide-mux-v1\n{challenge}\n{channel_id}\n{workspace}\n{service}".encode("utf-8")
 
 
-def verify_mux_signature(public_key: str, challenge: str, channel_id: str, workspace: str, signature_b64: str) -> bool:
+def verify_mux_signature(
+    public_key: str,
+    challenge: str,
+    channel_id: str,
+    workspace: str,
+    signature_b64: str,
+    service: str | None = None,
+) -> bool:
     if (not isinstance(public_key, str) or not isinstance(challenge, str)
             or not isinstance(channel_id, str) or not isinstance(workspace, str)
             or not isinstance(signature_b64, str)):
@@ -86,7 +117,7 @@ def verify_mux_signature(public_key: str, challenge: str, channel_id: str, works
         key = load_ssh_public_key(public_key.encode("ascii"))
         if not isinstance(key, Ed25519PublicKey):
             return False
-        key.verify(raw_sig, mux_challenge_message(challenge, channel_id, workspace))
+        key.verify(raw_sig, mux_challenge_message(challenge, channel_id, workspace, service=service))
         return True
     except (ValueError, TypeError, InvalidSignature, UnicodeEncodeError):
         return False
@@ -111,26 +142,56 @@ def parse_authorized_mux_entries(text: str) -> dict[str, AuthorizedMuxEntry]:
         except ValueError:
             continue
         script_idx = next((idx for idx, token in enumerate(argv) if Path(token).name == "ssh_acp.py"), None)
-        if script_idx is None or "--" not in argv[script_idx + 1:]:
+        if script_idx is None:
             continue
+        script_path = argv[script_idx]
+        python_executable = argv[0] if script_idx > 0 and os.path.isabs(argv[0]) else sys.executable
         cli_tail = argv[script_idx + 1:]
-        sep = cli_tail.index("--")
-        prefix = cli_tail[:sep]
-        agent_command = cli_tail[sep + 1:]
-        if "--notification-device" in prefix or "--workspace" not in prefix:
-            continue
-        ws_idx = prefix.index("--workspace")
-        if ws_idx + 1 >= len(prefix):
-            continue
-        workspace = prefix[ws_idx + 1]
-        if not os.path.isabs(workspace) or not agent_command or not os.path.isabs(agent_command[0]):
-            continue
-        entry = AuthorizedMuxEntry(
-            public_key=pub_key,
-            workspace=workspace,
-            cli_args=tuple(cli_tail),
-            command=tuple(agent_command),
-        )
+
+        # Notification-reply keys have `--notification-device <uuid>` and no `-- <agent>` command.
+        if "--notification-device" in cli_tail:
+            if "--workspace" not in cli_tail:
+                continue
+            nd_idx = cli_tail.index("--notification-device")
+            ws_idx = cli_tail.index("--workspace")
+            if nd_idx + 1 >= len(cli_tail) or ws_idx + 1 >= len(cli_tail):
+                continue
+            notification_device = cli_tail[nd_idx + 1]
+            workspace = cli_tail[ws_idx + 1]
+            if not os.path.isabs(workspace) or not notification_device:
+                continue
+            entry = AuthorizedMuxEntry(
+                public_key=pub_key,
+                workspace=workspace,
+                cli_args=tuple(cli_tail),
+                command=(),
+                script_path=script_path,
+                python_executable=python_executable,
+                notification_device=notification_device,
+            )
+        else:
+            if "--" not in cli_tail:
+                continue
+            sep = cli_tail.index("--")
+            prefix = cli_tail[:sep]
+            agent_command = cli_tail[sep + 1:]
+            if "--workspace" not in prefix:
+                continue
+            ws_idx = prefix.index("--workspace")
+            if ws_idx + 1 >= len(prefix):
+                continue
+            workspace = prefix[ws_idx + 1]
+            if not os.path.isabs(workspace) or not agent_command or not os.path.isabs(agent_command[0]):
+                continue
+            entry = AuthorizedMuxEntry(
+                public_key=pub_key,
+                workspace=workspace,
+                cli_args=tuple(cli_tail),
+                command=tuple(agent_command),
+                script_path=script_path,
+                python_executable=python_executable,
+                notification_device=None,
+            )
         if pub_key in entries:
             if entries[pub_key] != entry:
                 ambiguous.add(pub_key)
@@ -239,17 +300,97 @@ async def serve_mux(
         if auth_failures >= max(1, max_auth_failures):
             trigger_abort("auth_failures")
 
+    async def run_subprocess_service(
+        entry: AuthorizedMuxEntry,
+        ssh_command: str,
+        ch_read_line,
+        ch_write_line,
+        on_ready,
+    ):
+        script = entry.script_path or str(Path(__file__).with_name("ssh_acp.py").resolve())
+        py_exe = entry.python_executable or sys.executable
+        env = {**os.environ, "SSH_ORIGINAL_COMMAND": ssh_command}
+        proc = await asyncio.create_subprocess_exec(
+            py_exe,
+            script,
+            *entry.cli_args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+            limit=ssh_acp.MAX_FRAME,
+        )
+        on_ready()
+
+        async def pump_in():
+            assert proc.stdin is not None
+            try:
+                while True:
+                    line = await ch_read_line()
+                    if not line:
+                        break
+                    proc.stdin.write(line)
+                    await proc.stdin.drain()
+            except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                with suppress(Exception):
+                    proc.stdin.close()
+
+        async def pump_out():
+            assert proc.stdout is not None
+            try:
+                while line := await proc.stdout.readline():
+                    ch_write_line(line)
+            except (asyncio.CancelledError, OSError, ValueError):
+                pass
+
+        in_task = asyncio.create_task(pump_in())
+        out_task = asyncio.create_task(pump_out())
+        try:
+            _, pending_sub = await asyncio.wait({in_task, out_task}, return_when=asyncio.FIRST_COMPLETED)
+            # When client stops sending (or stdout ends), wait briefly for stdout to flush before reaping.
+            if out_task in pending_sub:
+                with suppress(TimeoutError, asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(out_task, timeout=2.0)
+            for t in (in_task, out_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(in_task, out_task, return_exceptions=True)
+        finally:
+            for t in (in_task, out_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(in_task, out_task, return_exceptions=True)
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    with suppress(Exception):
+                        await proc.wait()
+
     async def open_channel(frame: dict, ch: str, queue: asyncio.Queue[bytes]):
         nonlocal authenticated
         workspace = frame.get("workspace")
         pub_key = frame.get("publicKey")
         signature = frame.get("signature")
+        raw_service = frame.get("service")
+        service = "acp" if raw_service is None else raw_service
         try:
             await crypto_warm
-            if not isinstance(workspace, str) or not isinstance(pub_key, str) or not isinstance(signature, str):
+            if (not isinstance(workspace, str) or not isinstance(pub_key, str)
+                    or not isinstance(signature, str) or not isinstance(service, str)):
                 send_control({"mux": "error", "ch": ch, "code": "invalid_request",
                               "message": "Missing channel authentication fields."})
                 note_auth_failure()
+                return
+            if service not in SUPPORTED_MUX_SERVICES:
+                send_control({"mux": "error", "ch": ch, "code": "unsupported_service",
+                              "message": f"Unsupported multiplexed service: {service}"})
                 return
             entry = keys_cache.lookup(pub_key)
             if entry is None or entry.workspace != workspace:
@@ -257,7 +398,19 @@ async def serve_mux(
                               "message": "This device key is not authorized for that workspace."})
                 note_auth_failure()
                 return
-            if not verify_mux_signature(pub_key, challenge, ch, workspace, signature):
+            # Strictly enforce notification-reply key isolation.
+            if entry.notification_device is not None:
+                if service != "notification-reply":
+                    send_control({"mux": "error", "ch": ch, "code": "unauthorized",
+                                  "message": "This key is only authorized to fetch notification replies."})
+                    note_auth_failure()
+                    return
+            elif service == "notification-reply":
+                send_control({"mux": "error", "ch": ch, "code": "unauthorized",
+                              "message": "A dedicated notification-reply device key is required."})
+                note_auth_failure()
+                return
+            if not verify_mux_signature(pub_key, challenge, ch, workspace, signature, service=service):
                 send_control({"mux": "error", "ch": ch, "code": "unauthorized",
                               "message": "Channel challenge signature verification failed."})
                 note_auth_failure()
@@ -265,20 +418,9 @@ async def serve_mux(
             authenticated = True
             auth_event.set()
 
-            try:
-                parsed = parser.parse_args(list(entry.cli_args))
-                command = parsed.command[1:] if parsed.command[:1] == ["--"] else parsed.command
-                kwargs = ssh_acp.resolve_channel_kwargs(parsed, command)
-                kwargs["owner_key"] = hashlib.sha256(pub_key.encode("utf-8")).hexdigest()[:32]
-                if daemon_socket is not None and not parsed.no_daemon:
-                    kwargs["daemon_socket"] = daemon_socket
-            except (SystemExit, ValueError, OSError):
-                send_control({"mux": "error", "ch": ch, "code": "invalid_configuration",
-                              "message": "This profile pairing configuration is unavailable."})
-                return
-
             ch_prefix = b'{"mux":"data","ch":' + json.dumps(ch, separators=(",", ":")).encode("utf-8") + b',"msg":'
             ready = asyncio.Event()
+            started = False
 
             async def ch_read_line():
                 return await queue.get()
@@ -290,26 +432,97 @@ async def serve_mux(
                 send_raw(ch_prefix + body + b"}\n")
 
             def ch_on_ready():
+                nonlocal started
+                started = True
                 ready.set()
 
-            async def run_channel():
+            if service == "acp":
                 try:
-                    await ssh_acp.serve_channel(ch_read_line, ch_write_line, on_ready=ch_on_ready, **kwargs)
-                except asyncio.CancelledError:
-                    raise
-                except (OSError, ValueError, json.JSONDecodeError):
-                    pass
-                finally:
-                    ready.set()
-                    record = channels.pop(ch, None)
-                    if not closing and record is not None and not record.closed_by_client:
-                        send_control({"mux": "closed", "ch": ch})
+                    parsed = parser.parse_args(list(entry.cli_args))
+                    command = parsed.command[1:] if parsed.command[:1] == ["--"] else parsed.command
+                    kwargs = ssh_acp.resolve_channel_kwargs(parsed, command)
+                    kwargs["owner_key"] = hashlib.sha256(pub_key.encode("utf-8")).hexdigest()[:32]
+                    if daemon_socket is not None and not parsed.no_daemon:
+                        kwargs["daemon_socket"] = daemon_socket
+                except (SystemExit, ValueError, OSError):
+                    send_control({"mux": "error", "ch": ch, "code": "invalid_configuration",
+                                  "message": "This profile pairing configuration is unavailable."})
+                    return
+
+                async def run_channel():
+                    try:
+                        await ssh_acp.serve_channel(ch_read_line, ch_write_line, on_ready=ch_on_ready, **kwargs)
+                    except asyncio.CancelledError:
+                        raise
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pass
+                    finally:
+                        ready.set()
+                        record = channels.pop(ch, None)
+                        if not closing and record is not None and not record.closed_by_client:
+                            send_control({"mux": "closed", "ch": ch})
+            elif service in ("attention", "notification-reply"):
+                try:
+                    parsed = parser.parse_args(list(entry.cli_args))
+                    attention_socket = parsed.attention_socket
+                    attention_scope = None
+                    if parsed.attention_profile is not None:
+                        attention_scope = {"profile": parsed.attention_profile, "workspace": parsed.workspace}
+                    if service == "notification-reply":
+                        import uuid
+                        if attention_socket is None or not entry.notification_device:
+                            raise ValueError("Missing notification socket or device.")
+                        uuid.UUID(entry.notification_device)
+                except (SystemExit, ValueError, OSError):
+                    send_control({"mux": "error", "ch": ch, "code": "invalid_configuration",
+                                  "message": "Attention service configuration is unavailable."})
+                    return
+
+                async def run_channel():
+                    try:
+                        ch_on_ready()
+                        if attention_socket is None:
+                            ch_write_line(b'{"ok":false}\n')
+                            return
+                        from hermes_attention import serve_channel as serve_attention_channel
+                        await serve_attention_channel(
+                            ch_read_line,
+                            ch_write_line,
+                            attention_socket,
+                            attention_scope,
+                            device=entry.notification_device if service == "notification-reply" else None,
+                            authorized_keys_path=authorized_keys_path,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pass
+                    finally:
+                        ready.set()
+                        record = channels.pop(ch, None)
+                        if not closing and record is not None and not record.closed_by_client:
+                            send_control({"mux": "closed", "ch": ch})
+            else:
+                ssh_command = SUBPROCESS_SERVICE_COMMANDS[service]
+
+                async def run_channel():
+                    try:
+                        await run_subprocess_service(entry, ssh_command, ch_read_line, ch_write_line, ch_on_ready)
+                    except asyncio.CancelledError:
+                        raise
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pass
+                    finally:
+                        ready.set()
+                        record = channels.pop(ch, None)
+                        if not closing and record is not None and not record.closed_by_client:
+                            send_control({"mux": "closed", "ch": ch})
 
             task = asyncio.create_task(run_channel())
             channels[ch] = _MuxChannel(ch, queue, task)
             pending_queues.pop(ch, None)
             await ready.wait()
-            if ch in channels and not task.done():
+            if started:
                 send_control({"mux": "opened", "ch": ch})
             else:
                 send_control({"mux": "error", "ch": ch, "code": "channel_failed",
@@ -327,7 +540,13 @@ async def serve_mux(
     crypto_warm = None
     auth_watchdog = None
     try:
-        hello_payload = {"mux": "hello", "version": MUX_VERSION, "challenge": challenge, "pipelining": True}
+        hello_payload = {
+            "mux": "hello",
+            "version": MUX_VERSION,
+            "challenge": challenge,
+            "pipelining": True,
+            "services": sorted(SUPPORTED_MUX_SERVICES),
+        }
         valid_ws_url = validate_ws_mux_url(ws_mux_url)
         if valid_ws_url is not None:
             hello_payload["wsMuxUrl"] = valid_ws_url

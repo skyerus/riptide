@@ -1,6 +1,23 @@
 import Foundation
 
+public enum MuxService: String, CaseIterable, Hashable, Sendable {
+    case acp = "acp"
+    case attention = "attention"
+    case notificationReply = "notification-reply"
+    case terminal = "terminal"
+    case screen = "screen"
+    case dictation = "dictation"
+    case antigravityDictation = "antigravity-dictation"
+    case hermesTalk = "hermes-talk"
+    case antigravityTalk = "antigravity-talk"
+    case hermesGroups = "hermes-groups"
+    case privateFile = "private-file"
+    case pairHermes = "pair-hermes"
+}
+
 public struct SSHHostKey: Hashable, Sendable {
+    public static let wssUsernameSentinel = "__wss__"
+
     public let host: String
     public let port: Int
     public let username: String
@@ -11,6 +28,23 @@ public struct SSHHostKey: Hashable, Sendable {
         self.port = port
         self.username = username
         self.fingerprint = fingerprint
+    }
+
+    /// Creates a pure WSS-native host key with no SSH endpoint or fallback.
+    public init(wsMuxURL: URL) {
+        self.host = wsMuxURL.host ?? ""
+        self.port = wsMuxURL.port ?? 443
+        self.username = Self.wssUsernameSentinel
+        self.fingerprint = wsMuxURL.absoluteString
+    }
+
+    public var directWSMuxURL: URL? {
+        guard username == Self.wssUsernameSentinel else { return nil }
+        return SSHHostMultiplexer.validateWSMuxURL(fingerprint)
+    }
+
+    public var isWSSOnly: Bool {
+        directWSMuxURL != nil
     }
 }
 
@@ -139,6 +173,7 @@ public actor SSHHostMultiplexer {
         let challenge: String
         let supportsPipelining: Bool
         let viaWebSocket: Bool
+        let supportedServices: Set<String>
         let reader: Task<Void, Never>
         var watchdog: Task<Void, Never>?
     }
@@ -150,6 +185,7 @@ public actor SSHHostMultiplexer {
         let supportsPipelining: Bool
         let viaWebSocket: Bool
         let advertisedWSMuxURL: URL?
+        let supportedServices: Set<String>
         let frameReader: MuxFrameReader
     }
 
@@ -216,7 +252,16 @@ public actor SSHHostMultiplexer {
     }
 
     public var cachedWSMuxURL: URL? {
-        wsMuxStore?.url(for: hostKey)
+        hostKey.directWSMuxURL ?? wsMuxStore?.url(for: hostKey)
+    }
+
+    public var supportedServices: Set<String> {
+        connection?.supportedServices ?? []
+    }
+
+    public func supportsService(_ service: MuxService) -> Bool {
+        if service == .acp { return connection != nil }
+        return connection?.supportedServices.contains(service.rawValue) == true
     }
 
     public var isMuxUnsupported: Bool {
@@ -243,26 +288,40 @@ public actor SSHHostMultiplexer {
         }
     }
 
-    public func openChannel(profileID: String, workspace: String, identity: SSHDeviceIdentity) async throws -> any ACPTransport {
+    public func openChannel(
+        profileID: String,
+        workspace: String,
+        identity: SSHDeviceIdentity,
+        service: MuxService = .acp
+    ) async throws -> any ACPTransport {
         if muxUnsupported {
             throw SSHHostMuxError.unsupported
         }
         let conn = try await ensureConnected(using: identity)
         nextSeq += 1
         let channelID = "\(profileID):\(nextSeq)"
-        let payload = Data("riptide-mux-v1\n\(conn.challenge)\n\(channelID)\n\(workspace)".utf8)
+        let payloadString: String
+        if service == .acp {
+            payloadString = "riptide-mux-v1\n\(conn.challenge)\n\(channelID)\n\(workspace)"
+        } else {
+            payloadString = "riptide-mux-v1\n\(conn.challenge)\n\(channelID)\n\(workspace)\n\(service.rawValue)"
+        }
+        let payload = Data(payloadString.utf8)
         let signature = try identity.sign(payload).base64EncodedString()
 
         let (stream, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()
         channels[channelID] = continuation
 
-        let openFrame: [String: Any] = [
+        var openFrame: [String: Any] = [
             "mux": "open",
             "ch": channelID,
             "workspace": workspace,
             "publicKey": identity.publicKey,
             "signature": signature,
         ]
+        if service != .acp {
+            openFrame["service"] = service.rawValue
+        }
         let encoded = try JSONSerialization.data(withJSONObject: openFrame)
 
         if conn.supportsPipelining {
@@ -300,7 +359,12 @@ public actor SSHHostMultiplexer {
         return BoundMultiplexedChannel(multiplexer: self, channelID: channelID, incoming: stream)
     }
 
-    public func makeChannelTransport(profileID: String, workspace: String, identity: SSHDeviceIdentity) -> any ACPTransport {
+    public func makeChannelTransport(
+        profileID: String,
+        workspace: String,
+        identity: SSHDeviceIdentity,
+        service: MuxService = .acp
+    ) -> any ACPTransport {
         let key = hostKey
         let factory = self.factory
         return SSHMultiplexedChannelTransport(
@@ -308,7 +372,11 @@ public actor SSHHostMultiplexer {
             profileID: profileID,
             workspace: workspace,
             identity: identity,
-            fallback: { factory.makeDirectTransport(for: key, identity: identity) }
+            service: service,
+            fallback: {
+                guard service == .acp, !key.isWSSOnly else { return UnavailableMuxTransport() }
+                return factory.makeDirectTransport(for: key, identity: identity)
+            }
         )
     }
 
@@ -564,6 +632,7 @@ public actor SSHHostMultiplexer {
             challenge: handshake.challenge,
             supportsPipelining: handshake.supportsPipelining,
             viaWebSocket: handshake.viaWebSocket,
+            supportedServices: handshake.supportedServices,
             reader: reader,
             watchdog: nil
         )
@@ -630,10 +699,20 @@ public actor SSHHostMultiplexer {
         let factory = self.factory
         let hostKey = self.hostKey
 
-        // Fast path: if this pinned SSH host previously advertised a `wss://` mux URL,
-        // dial WSS first (~60–120 ms vs ~1.3 s SSH). If WSS hasn't completed its `hello`
-        // within 1.0 s (e.g. half-open cellular/Wi-Fi transition), speculatively race SSH
-        // in parallel instead of burning a full 3.5 s serial timeout before starting SSH.
+        // Pure WSS-native host key: dial WSS directly with zero SSH fallback or hedge.
+        if let directWSURL = hostKey.directWSMuxURL {
+            guard let wsTransport = factory.makeWebSocketMuxTransport(for: directWSURL) else {
+                throw SSHHostMuxError.disconnected
+            }
+            return try await performHelloHandshake(
+                transport: wsTransport,
+                timeout: .seconds(5),
+                viaWebSocket: true
+            )
+        }
+
+        // Legacy SSH-addressed host key with a previously discovered WSS mux URL:
+        // dial WSS first (~60–120 ms vs ~1.3 s SSH), hedging with SSH after 1.0 s.
         if let wsURL = wsMuxStore?.url(for: hostKey),
            let wsTransport = factory.makeWebSocketMuxTransport(for: wsURL) {
             let sshDelay: Duration = .milliseconds(1000)
@@ -751,6 +830,7 @@ public actor SSHHostMultiplexer {
         }
         let supportsPipelining = hello["pipelining"] as? Bool ?? false
         let advertisedWSMuxURL = Self.validateWSMuxURL(hello["wsMuxUrl"] as? String)
+        let servicesList = (hello["services"] as? [String]) ?? ["acp"]
         return EstablishedHandshake(
             id: UUID(),
             transport: transport,
@@ -758,6 +838,7 @@ public actor SSHHostMultiplexer {
             supportsPipelining: supportsPipelining,
             viaWebSocket: viaWebSocket,
             advertisedWSMuxURL: advertisedWSMuxURL,
+            supportedServices: Set(servicesList),
             frameReader: frameReader
         )
     }
@@ -1125,13 +1206,14 @@ final class SSHMultiplexedChannelTransport: ACPTransport {
         profileID: String,
         workspace: String,
         identity: SSHDeviceIdentity,
+        service: MuxService = .acp,
         fallback: @escaping @Sendable () -> any ACPTransport
     ) {
         let resolve = Task<any ACPTransport, any Error> {
             let mux = await pool.multiplexer(for: hostKey)
             do {
-                return try await mux.openChannel(profileID: profileID, workspace: workspace, identity: identity)
-            } catch SSHHostMuxError.unsupported {
+                return try await mux.openChannel(profileID: profileID, workspace: workspace, identity: identity, service: service)
+            } catch SSHHostMuxError.unsupported where service == .acp && !hostKey.isWSSOnly {
                 return fallback()
             }
         }
@@ -1156,12 +1238,13 @@ final class SSHMultiplexedChannelTransport: ACPTransport {
         profileID: String,
         workspace: String,
         identity: SSHDeviceIdentity,
+        service: MuxService = .acp,
         fallback: @escaping @Sendable () -> any ACPTransport
     ) {
         let resolve = Task<any ACPTransport, any Error> {
             do {
-                return try await multiplexer.openChannel(profileID: profileID, workspace: workspace, identity: identity)
-            } catch SSHHostMuxError.unsupported {
+                return try await multiplexer.openChannel(profileID: profileID, workspace: workspace, identity: identity, service: service)
+            } catch SSHHostMuxError.unsupported where service == .acp {
                 return fallback()
             }
         }
@@ -1242,7 +1325,8 @@ public actor SSHHostPool {
         hostKey: SSHHostKey,
         profileID: String,
         workspace: String,
-        identity: SSHDeviceIdentity
+        identity: SSHDeviceIdentity,
+        service: MuxService = .acp
     ) -> any ACPTransport {
         let factory = self.factory
         return SSHMultiplexedChannelTransport(
@@ -1251,8 +1335,29 @@ public actor SSHHostPool {
             profileID: profileID,
             workspace: workspace,
             identity: identity,
-            fallback: { factory.makeDirectTransport(for: hostKey, identity: identity) }
+            service: service,
+            fallback: {
+                guard service == .acp, !hostKey.isWSSOnly else { return UnavailableMuxTransport() }
+                return factory.makeDirectTransport(for: hostKey, identity: identity)
+            }
         )
+    }
+
+    public func isHostConnected(for key: SSHHostKey) async -> Bool {
+        guard let mux = multiplexers[key] else { return false }
+        return await mux.isConnected
+    }
+
+    public func wsMuxURL(for key: SSHHostKey) async -> URL? {
+        if let direct = key.directWSMuxURL { return direct }
+        if let mux = multiplexers[key] {
+            return await mux.cachedWSMuxURL
+        }
+        return wsMuxStore?.url(for: key)
+    }
+
+    public func seedWSMuxURL(_ url: URL, for key: SSHHostKey) {
+        wsMuxStore?.setURL(url, for: key)
     }
 
     public func prepareHost(for key: SSHHostKey, identity: SSHDeviceIdentity) async -> Bool {

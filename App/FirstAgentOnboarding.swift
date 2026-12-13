@@ -123,7 +123,7 @@ extension RemoteKind {
 
     var connectionDescription: String {
         switch self {
-        case .hermes, .openClaw: "SSH or private ACP endpoint"
+        case .hermes, .openClaw: "Multiplexed WSS or private ACP endpoint"
         case .retiredCodex: "Unavailable"
         case .devinCLI, .grokBuild: "ACP on your host"
         case .acp: "Connect any compatible ACP v1 runtime"

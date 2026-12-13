@@ -171,11 +171,18 @@ private final class FakeMuxServerTransport: ACPTransport {
                 emit.yield(err)
                 return
             }
+            let service = frame["service"] as? String
+            let payloadString: String
+            if let service, service != "acp" {
+                payloadString = "riptide-mux-v1\n\(challenge)\n\(ch)\n\(workspace)\n\(service)"
+            } else {
+                payloadString = "riptide-mux-v1\n\(challenge)\n\(ch)\n\(workspace)"
+            }
             // Verify signature matches the challenge payload using CryptoKit directly.
             guard Self.verifyOpenSSHSignature(
                 publicKey: pubKey,
                 signature: sigData,
-                payload: Data("riptide-mux-v1\n\(challenge)\n\(ch)\n\(workspace)".utf8)
+                payload: Data(payloadString.utf8)
             ) else {
                 let err = try JSONSerialization.data(withJSONObject: [
                     "mux": "error", "ch": ch, "code": "unauthorized", "message": "Bad signature",
@@ -546,5 +553,46 @@ struct SSHHostMultiplexerTests {
         try await channel.send(req)
         try await Task.sleep(for: .milliseconds(350))
         #expect(await mux.isConnected == false)
+    }
+
+    @Test("Pure WSS-only host key dials WSS directly with zero SSH dials and supports service channels")
+    func pureWSSOnlyHostKeyAvoidsSSHAndOpensNamedServices() async throws {
+        let identity = SSHDeviceIdentity()
+        let wsURL = try #require(URL(string: "wss://riptide.sablehouse.studio/mux"))
+        let state = FakeMuxServerState(supportsMux: true, advertisesPipelining: true, advertisedWSMuxURL: wsURL.absoluteString)
+        let factory = FakeMuxTransportFactory(state: state, authorizedKeys: [identity.publicKey: "/ws/one"])
+        let hostKey = SSHHostKey(wsMuxURL: wsURL)
+        #expect(hostKey.isWSSOnly)
+        #expect(hostKey.directWSMuxURL == wsURL)
+
+        let pool = SSHHostPool(factory: factory, wsMuxStore: InMemoryWSMuxStore())
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        #expect(await state.wsConnectCount == 1)
+        #expect(await state.muxConnectCount == 0)
+        #expect(await state.directConnectCount == 0)
+
+        // Open a named non-ACP service channel over the same single WSS mux connection.
+        let attTransport = pool.channelTransport(
+            hostKey: hostKey,
+            profileID: "p1:attention",
+            workspace: "/ws/one",
+            identity: identity,
+            service: .attention
+        )
+        let req = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "method": "register", "params": [:]])
+        try await attTransport.send(req)
+        var iterator = attTransport.incoming.makeAsyncIterator()
+        let reply = try await iterator.next()
+        #expect(reply != nil)
+        #expect(await state.wsConnectCount == 1)
+        #expect(await state.muxConnectCount == 0)
+
+        // Even when WSS fails, a pure WSS-only host key NEVER falls back to SSH.
+        await pool.disconnect(host: hostKey)
+        await state.setFailWebSocket(true)
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == false)
+        #expect(await state.wsConnectCount == 2)
+        #expect(await state.muxConnectCount == 0)
+        #expect(await state.directConnectCount == 0)
     }
 }

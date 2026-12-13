@@ -116,7 +116,7 @@ final class WorkspaceAlerts {
     var hasHermesPairing: Bool { !hermesProfiles.isEmpty }
 
     private var hermesProfiles: [RemoteProfile] {
-        remotes?.profiles.filter { $0.kind == .hermes && $0.sshHostFingerprint != nil } ?? []
+        remotes?.profiles.filter { $0.kind == .hermes && $0.isMuxPaired } ?? []
     }
 
     func relayInbox() async -> [RelayedAttention]? {

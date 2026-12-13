@@ -84,6 +84,40 @@ struct RemoteProfileTests {
         #expect(received.values == ["Reconciling GitHub PR checks", "Quarterly VAT return draft"])
         await client.close()
     }
+
+    @Test func pureWSSNativeHermesProfileEnablesAllMultiplexedCapabilitiesWithoutSSH() throws {
+        let identity = SSHDeviceIdentity()
+        let profile = try #require(RemoteProfile(
+            kind: .hermes,
+            name: "Oriel",
+            address: "wss://riptide.sablehouse.studio/mux",
+            workspace: "/root/.hermes",
+            mainSessionID: "main",
+            wsMuxURL: "wss://riptide.sablehouse.studio/mux"
+        ))
+        #expect(profile.sshHostFingerprint == nil)
+        #expect(profile.isMuxPaired)
+        #expect(profile.sshHostKey?.isWSSOnly == true)
+        #expect(profile.canOpenTerminal)
+        #expect(profile.canOpenHermesScreen)
+        #expect(profile.canUseSSHTalk)
+        #expect(profile.canOpenHermesGroups)
+        #expect(profile.makeACPClient(credential: identity.privateCredential) != nil)
+        #expect(profile.makeTerminalTransport(credential: identity.privateCredential) != nil)
+        #expect(profile.makeHermesScreenTransport(credential: identity.privateCredential) != nil)
+        #expect(profile.makePrivateFileTransfer(credential: identity.privateCredential) != nil)
+
+        // Round-trip preserves wsMuxURL and decodes legacy JSON without wsMuxURL cleanly.
+        let encoded = try JSONEncoder().encode(profile)
+        let decoded = try JSONDecoder().decode(RemoteProfile.self, from: encoded)
+        #expect(decoded.wsMuxURL == "wss://riptide.sablehouse.studio/mux")
+
+        var raw = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        raw.removeValue(forKey: "wsMuxURL")
+        let legacy = try JSONDecoder().decode(RemoteProfile.self, from: JSONSerialization.data(withJSONObject: raw))
+        #expect(legacy.wsMuxURL == nil)
+        #expect(legacy.resolvedWSMuxURL()?.absoluteString == "wss://riptide.sablehouse.studio/mux")
+    }
 }
 
 @MainActor

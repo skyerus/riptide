@@ -43,16 +43,20 @@ public struct NotificationReplyStore: Sendable {
         }
     }
 
-    /// This key has its own server-enforced reply-only SSH command.
+    /// This key has its own server-enforced reply-only command over WSS mux (or legacy SSH).
     public func prepareRoute(for profile: RemoteProfile) throws -> String {
-        guard profile.kind == .hermes, profile.sshHostFingerprint != nil else { throw URLError(.unsupportedURL) }
-        let existing = route(for: profile.id)
+        guard profile.kind == .hermes, profile.isMuxPaired else { throw URLError(.unsupportedURL) }
+        var routedProfile = profile
+        if routedProfile.wsMuxURL == nil, let resolved = profile.resolvedWSMuxURL() {
+            routedProfile.updateWSMuxURL(resolved.absoluteString)
+        }
+        let existing = route(for: routedProfile.id)
         let identity = existing.flatMap { SSHDeviceIdentity(privateCredential: $0.credential) } ?? SSHDeviceIdentity()
-        let route = Route(profile: profile, credential: identity.privateCredential)
+        let route = Route(profile: routedProfile, credential: identity.privateCredential)
         if existing != route {
-            let folder = directory(profile.id)
+            let folder = directory(routedProfile.id)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try JSONEncoder().encode(route).write(to: routeURL(profile.id),
+            try JSONEncoder().encode(route).write(to: routeURL(routedProfile.id),
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
         return identity.publicKey

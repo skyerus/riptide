@@ -444,6 +444,25 @@ struct InstantConnectTests {
         #expect(connectCount.withLock { $0 } == 1)
     }
 
+    @Test func coldOpenCoordinatedConnectPendingUsesConnectingNotReconnecting() async throws {
+        let transport = ProbeTestTransport(supportsList: true, behavior: .respond, mainText: "Live")
+        let model = AgentChatModel(target: target) { ACPClient(transport: transport) }
+
+        // On cold launch (never connected yet), coordinated connect shows `.connecting`, never `.reconnecting`.
+        #expect(!model.hasConnectedOnce)
+        model.markCoordinatedConnectPending()
+        #expect(model.connectionPhase == .connecting)
+
+        await model.warmUp()
+        #expect(model.connectionPhase == .connected)
+        #expect(model.hasConnectedOnce)
+
+        // After a real disconnect following a live connection, coordinated connect shows `.reconnecting`.
+        model.disconnect()
+        model.markCoordinatedConnectPending()
+        #expect(model.connectionPhase == .reconnecting(attempt: 1))
+    }
+
     private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
