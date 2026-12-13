@@ -151,11 +151,17 @@ struct ChatJobCardView: View {
     private func promptSection(_ prompt: String) -> some View {
         let isLong = prompt.count > 110 || prompt.contains("\n")
         return VStack(alignment: .leading, spacing: 4) {
-            Text(prompt)
-                .font(.footnote)
-                .foregroundStyle(ChatTheme.ink.opacity(0.84))
-                .lineLimit(promptExpanded ? nil : 2)
-                .fixedSize(horizontal: false, vertical: true)
+            if promptExpanded {
+                ChatMarkdown(source: prompt)
+                    .font(.footnote)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.84))
+            } else {
+                Text(prompt)
+                    .font(.footnote)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.84))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if isLong {
                 Button(promptExpanded ? "Show less" : "Show full prompt") {
                     withAnimation(.snappy(duration: 0.2)) {

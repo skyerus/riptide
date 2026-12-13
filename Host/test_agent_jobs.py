@@ -32,6 +32,10 @@ class AgentJobsUnitTest(unittest.TestCase):
             ("0 9 L * *", "Last day of every month at 9:00 AM"),
             ("0 9 * * MON#2", "2nd Monday of every month at 9:00 AM"),
             ("every 4h", "Every 4 hours"),
+            ("every 720m", "Every 12 hours"),
+            ("every 60m", "Every hour"),
+            ("every 1440m", "Every day"),
+            ("every 90m", "Every 90 minutes"),
             ("Every Friday after lunch", "Every Friday after lunch"),
             ("Weekdays at 8:30 AM", "Weekdays at 8:30 AM"),
             ("in 30m", "Once in 30 minutes"),
@@ -80,6 +84,41 @@ class AgentJobsUnitTest(unittest.TestCase):
             self.assertEqual(job["status"], "active")
             self.assertEqual(job["repeatCompleted"], 7)
             self.assertEqual(job["lastOutputPreview"], "Top 3 GitHub PRs merged overnight.")
+
+    def test_strips_hermes_cron_markdown_header_and_formats_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            cron_dir = profile / "cron"
+            out_dir = cron_dir / "output" / "5be1781e490b"
+            out_dir.mkdir(parents=True)
+            (out_dir / "2026-12-13.md").write_text(
+                "# Cron Job: Price Watch\n\n"
+                "**Job ID:** 5be1781e490b\n"
+                "**Run Time:** 2026-12-13 14:22:49\n"
+                "**Mode:** no_agent (script)\n\n"
+                "---\n\n"
+                "**Still £350.00** (in stock).",
+                encoding="utf-8",
+            )
+            jobs_file = cron_dir / "jobs.json"
+            jobs_file.write_text(json.dumps([
+                {
+                    "id": "5be1781e490b",
+                    "name": "Price Watch",
+                    "schedule": "every 720m",
+                    "deliver": "bot-chat:default",
+                    "enabled": True,
+                    "no_agent": True,
+                },
+            ]), encoding="utf-8")
+
+            jobs = agent_jobs.read_jobs_file(jobs_file, profile_home=profile)
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0]["schedule"]["display"], "Every 12 hours")
+            self.assertEqual(jobs[0]["deliver"], "Bot chat")
+            self.assertEqual(jobs[0]["deliverRaw"], "bot-chat:default")
+            self.assertEqual(jobs[0]["lastOutputPreview"], "**Still £350.00** (in stock).")
+            self.assertEqual(agent_jobs._format_deliver("bot-chat:alerts"), ("Bot chat · alerts", "bot-chat:alerts"))
 
     def test_discover_adapters(self):
         with tempfile.TemporaryDirectory() as tmp:

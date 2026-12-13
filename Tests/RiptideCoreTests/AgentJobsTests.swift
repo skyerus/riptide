@@ -60,6 +60,11 @@ struct AgentJobsTests {
             "0 9 L * *": "Last day of every month at 9:00 AM",
             "0 9 * * MON#2": "2nd Monday of every month at 9:00 AM",
             "every 4h": "Every 4 hours",
+            "every 720m": "Every 12 hours",
+            "Every 720 minutes": "Every 12 hours",
+            "every 60m": "Every hour",
+            "every 1440m": "Every day",
+            "every 90m": "Every 90 minutes",
             "in 30m": "Once in 30 minutes",
             "2027-01-04": "Once on January 4, 2027",
             "0 9 1 JAN,JUN *": "1st in January, June at 9:00 AM",
@@ -148,6 +153,66 @@ struct AgentJobsTests {
             }
         }
         #expect(hasLiveCard == true)
+    }
+
+    @Test func outputParserStripsHermesCronHeaderAndPreservesMarkdown() {
+        let hermesRaw = """
+        # Cron Job: Astrid & Miyu Diamond Solitaire 14k Price Watch
+
+        **Job ID:** 5be1781e490b
+        **Run Time:** 2026-12-13 14:22:49
+        **Mode:** no_agent (script)
+
+        ---
+
+        ## Price Check
+
+        Astrid & Miyu check: still **£350.00** (in stock, target ≤ £280.00).
+        """
+        let parsed = AgentJobOutput.parse(hermesRaw)
+        #expect(parsed != nil)
+        #expect(parsed?.body == "## Price Check\n\nAstrid & Miyu check: still **£350.00** (in stock, target ≤ £280.00).")
+        #expect(parsed?.metadataValue(for: "Job ID") == "5be1781e490b")
+        #expect(parsed?.metadataValue(for: "Mode") == "no_agent (script)")
+        #expect(parsed?.extraMetadata.isEmpty == true)
+
+        let normalMarkdown = "# Morning Summary\n\n- **PR #12** merged\n- Zero errors"
+        let preserved = AgentJobOutput.parse(normalMarkdown)
+        #expect(preserved?.body == normalMarkdown)
+        #expect(preserved?.metadata.isEmpty == true)
+
+        let frontmatter = "---\nstatus: ok\n---\nAll checks passed."
+        #expect(AgentJobOutput.parse(frontmatter)?.body == "All checks passed.")
+    }
+
+    @Test func statusDeliveryAndExecutionModeLabelsReadCleanly() {
+        let job = AgentJob(
+            id: "5be1781e490b",
+            name: "Price Watch",
+            schedule: AgentJobSchedule(kind: .interval, display: "Every 720 minutes", expr: "every 720m"),
+            lastStatus: "delivery_queued",
+            lastOutputPreview: """
+            # Cron Job: Price Watch
+
+            **Job ID:** 5be1781e490b
+            **Mode:** no_agent (script)
+
+            ---
+
+            Still £350.00.
+            """,
+            deliver: "Bot-chat · default",
+            deliverRaw: "bot-chat:default"
+        )
+        #expect(job.schedule.humanReadableSummary == "Every 12 hours")
+        #expect(job.lastStatusLabel == "Delivery queued")
+        #expect(job.deliveryLabel == "Bot chat")
+        #expect(job.executionModeLabel == "Script (no agent)")
+        #expect(job.parsedLastOutput?.body == "Still £350.00.")
+
+        #expect(AgentJob.formatDeliveryLabel("bot-chat:alerts") == "Bot chat · alerts")
+        #expect(AgentJob.formatDeliveryLabel("local:main") == "Main Chat")
+        #expect(AgentJob.formatDeliveryLabel("Telegram · default") == "Telegram")
     }
 }
 
