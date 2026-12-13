@@ -38,6 +38,7 @@ struct ChatComposerSettings {
 struct ChatModelControls: View {
     let settings: ChatComposerSettings
     @Binding var isExpanded: Bool
+    var compact = false
 
     var body: some View {
         let summary = ModelSelectionSummary(settings: settings)
@@ -45,9 +46,10 @@ struct ChatModelControls: View {
             Button {
                 isExpanded.toggle()
             } label: {
-                ModelSelectionLabel(summary: summary, chevron: isExpanded ? "chevron.up" : "chevron.down")
+                ModelSelectionLabel(summary: summary, chevron: isExpanded ? "chevron.up" : "chevron.down",
+                                    compact: compact)
                     .font(.footnote)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, compact ? 5 : 6)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -56,13 +58,20 @@ struct ChatModelControls: View {
             .accessibilityValue(summary.accessibilityValue)
             .accessibilityIdentifier("model-options")
         } else if let name = settings.modelName {
-            Text(name)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(ChatTheme.muted)
-                .lineLimit(1)
-                .padding(.horizontal, 6)
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("current-model")
+            HStack(spacing: 5) {
+                HarnessMark(harness: summary.harness)
+                if !compact {
+                    Text(summary.displayTitle)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, compact ? 5 : 6)
+            .frame(minHeight: 44)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(name)
+            .accessibilityIdentifier("current-model")
         }
     }
 }
@@ -79,7 +88,7 @@ struct FastModeButton: View {
                 Image(systemName: enabled ? "bolt.fill" : "bolt")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(enabled ? ChatTheme.sidebarAccent : ChatTheme.muted)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 32, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -145,15 +154,97 @@ private enum ModelPickerPage: Hashable, Identifiable {
     var id: Self { self }
 }
 
+private enum ComposerHarness: Equatable {
+    case antigravity
+    case codex
+    case claude
+    case generic
+
+    init(settings: ChatComposerSettings) {
+        let runtime = settings.options.first { $0.category == .executionRuntime }
+        let runtimeTokens = [runtime?.currentValue, runtime?.currentName]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+        let modelOption = settings.options.first { $0.category == .model }
+        let modelTokens = [
+            modelOption?.currentValue,
+            modelOption?.currentName,
+            modelOption?.currentChoice?.group,
+            settings.reportedModelName,
+        ]
+        .compactMap { $0?.lowercased() }
+        .joined(separator: " ")
+
+        if runtimeTokens.contains("antigravity") {
+            self = .antigravity
+        } else if runtimeTokens.contains("codex") || runtimeTokens.contains("openai") {
+            self = .codex
+        } else if runtimeTokens.contains("claude") || runtimeTokens.contains("anthropic") {
+            self = .claude
+        } else if modelTokens.contains("gemini") || modelTokens.contains("antigravity") {
+            self = .antigravity
+        } else if modelTokens.contains("claude") || modelTokens.contains("anthropic") {
+            self = .claude
+        } else if modelTokens.contains("gpt") || modelTokens.contains("codex") || modelTokens.contains("openai") || modelTokens.contains("6.2 ") {
+            self = .codex
+        } else {
+            self = .generic
+        }
+    }
+}
+
+private struct HarnessMark: View {
+    let harness: ComposerHarness
+    var size: CGFloat = 15
+
+    var body: some View {
+        Group {
+            switch harness {
+            case .antigravity:
+                Image(.harnessAntigravity)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+            case .codex:
+                Image(.harnessOpenAI)
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(ChatTheme.ink.opacity(0.84))
+                    .frame(width: size, height: size)
+            case .claude:
+                Image(.harnessClaude)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+            case .generic:
+                RiptideIcon(glyph: .agents, size: size, weight: 1.5)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.78))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 private struct ModelSelectionSummary {
+    let harness: ComposerHarness
     let title: String
+    let displayTitle: String
     let intelligence: String?
     var accessibilityValue: String { [title, intelligence].compactMap { $0 }.joined(separator: ", ") }
 
     init(settings: ChatComposerSettings) {
+        let resolvedHarness = ComposerHarness(settings: settings)
         let effort = settings.options.first { $0.category == .thoughtLevel }?.currentName
         let runtime = settings.options.first { $0.category == .executionRuntime }?.currentName
-        title = settings.modelName ?? runtime ?? effort ?? "Model options"
+        let fullTitle = settings.modelName ?? runtime ?? effort ?? "Model options"
+        harness = resolvedHarness
+        title = fullTitle
+        if resolvedHarness == .antigravity, fullTitle.hasPrefix("Gemini "), fullTitle.count > 7 {
+            displayTitle = String(fullTitle.dropFirst(7))
+        } else {
+            displayTitle = fullTitle
+        }
         intelligence = settings.modelName == nil ? nil : effort
     }
 }
@@ -161,20 +252,25 @@ private struct ModelSelectionSummary {
 private struct ModelSelectionLabel: View {
     let summary: ModelSelectionSummary
     let chevron: String
+    var compact = false
+    var usesFullTitle = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            Text(summary.title)
-                .fontWeight(.medium)
-                .foregroundStyle(ChatTheme.ink.opacity(0.84))
-                .lineLimit(1)
-                .accessibilityHidden(true)
-            if let intelligence = summary.intelligence {
-                Text(intelligence)
-                    .foregroundStyle(ChatTheme.muted)
+        HStack(spacing: compact ? 3 : 4) {
+            HarnessMark(harness: summary.harness, size: compact ? 15 : 14)
+            if !compact {
+                Text(usesFullTitle ? summary.title : summary.displayTitle)
+                    .fontWeight(.medium)
+                    .foregroundStyle(ChatTheme.ink.opacity(0.86))
                     .lineLimit(1)
-                    .layoutPriority(1)
                     .accessibilityHidden(true)
+                if let intelligence = summary.intelligence {
+                    Text(intelligence)
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .accessibilityHidden(true)
+                }
             }
             Image(systemName: chevron)
                 .font(.system(size: 9, weight: .semibold))
@@ -195,7 +291,7 @@ private struct QuickModelPicker: View {
             if options.isEmpty && hasAdvancedOptions {
                 let summary = ModelSelectionSummary(settings: settings)
                 Button { open(.advanced) } label: {
-                    ModelSelectionLabel(summary: summary, chevron: "chevron.right")
+                    ModelSelectionLabel(summary: summary, chevron: "chevron.right", usesFullTitle: true)
                         .font(.headline)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(Rectangle())

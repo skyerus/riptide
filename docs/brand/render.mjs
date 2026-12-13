@@ -21,7 +21,7 @@ mark('../../Shared/Brand.xcassets/RiptideMark.imageset/RiptideMark.svg', '#00000
 
 function render(name, input) {
   const png = execFileSync('rsvg-convert', ['--width', '1024', '--height', '1024'], { input, maxBuffer: 8 << 20 })
-  writeFileSync(file('../../App/Assets.xcassets/AppIcon.appiconset/' + name + '.png'), png)
+  writeFileSync(file('../../App/Assets.xcassets/AppIconWave.appiconset/' + name + '.png'), png)
 }
 
 render('Riptide', icon)

@@ -418,10 +418,19 @@ struct MoonpoolBars: View {
     }
 }
 
+private struct TopEdgeClipShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        // Clip only at the top safe-area boundary so scrolling text stays out of the
+        // transparent navigation bar while extending all the way through the bottom safe area.
+        Path(CGRect(x: -1000, y: rect.minY, width: rect.width + 2000, height: rect.height + 2000))
+    }
+}
+
 extension View {
     func moonpoolChat(agentID: String, working: Bool, visible: Bool) -> some View {
-        // Keep scrolling text and embedded web content out of the transparent navigation bar.
-        clipped().background(alignment: .top) {
+        // Keep scrolling text and embedded web content out of the transparent navigation bar
+        // without clipping the bottom safe area under the floating composer.
+        clipShape(TopEdgeClipShape()).background(alignment: .top) {
             ZStack(alignment: .top) {
                 ChatTheme.background
                 MoonpoolScene(layout: .conversation, agentID: agentID, working: working, visible: visible)

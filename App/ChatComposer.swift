@@ -73,8 +73,7 @@ struct ChatComposer: View {
 
     var body: some View {
         let hasDraft = ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
-        let compact = submission != .send && !hasDraft
-            && !editorFocus && !modelPickerVisible && !dynamicTypeSize.isAccessibilitySize
+        let compact = !hasDraft && !modelPickerVisible && !dynamicTypeSize.isAccessibilitySize
         VStack(spacing: 0) {
             if !modelPickerVisible, let error = settings.error {
                 Text(error).font(.footnote).foregroundStyle(ChatTheme.warning)
@@ -118,9 +117,10 @@ struct ChatComposer: View {
             ) {
                 contextButton
                 if !compact {
-                    ChatModelControls(settings: settings, isExpanded: $modelPickerVisible)
-                    FastModeButton(settings: settings)
+                    Spacer(minLength: 4)
                 }
+                ChatModelControls(settings: settings, isExpanded: $modelPickerVisible, compact: compact)
+                FastModeButton(settings: settings)
                 if let onMention, !mentions.isEmpty {
                     Menu {
                         ForEach(mentions) { mention in
@@ -131,7 +131,7 @@ struct ChatComposer: View {
                             .labelStyle(.iconOnly)
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(ChatTheme.muted)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 34, height: 44)
                             .contentShape(Rectangle())
                     }
                     .disabled(!ready)
@@ -186,7 +186,7 @@ struct ChatComposer: View {
                 }
             }
             .frame(width: 16, height: 16)
-            .frame(width: 44, height: 44)
+            .frame(width: 30, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -292,6 +292,7 @@ struct ComposerSurface<Field: View, Attachment: View, Options: View, Actions: Vi
     private let attachment: Attachment
     private let options: Options
     private let actions: Actions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(focused: Bool, showsOptions: Bool, compact: Bool, @ViewBuilder field: () -> Field,
          @ViewBuilder attachment: () -> Attachment,
@@ -306,34 +307,40 @@ struct ComposerSurface<Field: View, Attachment: View, Options: View, Actions: Vi
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 29, style: .continuous)
-        VStack(spacing: 1) {
-            HStack(alignment: .bottom, spacing: 2) {
-                if showsOptions { attachment }
-                field
-                    .font(.body)
-                    .foregroundStyle(ChatTheme.ink)
-                    .tint(ChatTheme.accent)
-                    .padding(.leading, showsOptions ? 2 : 10)
-                    .padding(.vertical, 9)
-                    .frame(minHeight: 44, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if compact && showsOptions { options }
-                HStack(spacing: 0) { actions }
+        let shape = RoundedRectangle(cornerRadius: 25, style: .continuous)
+        let expanded = showsOptions && !compact
+        let layout = expanded ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 0))
+        let attachmentInset: CGFloat = 4 + 40
+        layout {
+            field
+                .font(.body)
+                .foregroundStyle(ChatTheme.ink)
+                .tint(ChatTheme.accent)
+                .padding(.leading, expanded ? 16 : (showsOptions ? attachmentInset + 2 : 14))
+                .padding(.trailing, expanded ? 16 : 2)
+                .padding(.top, expanded ? 10 : 0)
+                .padding(.bottom, expanded ? 2 : 0)
+                .frame(minHeight: expanded ? 34 : 44, alignment: expanded ? .topLeading : .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 0) {
+                if showsOptions { options }
+                actions
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, compact ? 3 : 7)
-            .chatGlass(in: shape, focused: focused)
-            if !compact {
-                HStack(spacing: 1) { options }
-                    .padding(.horizontal, 4)
-                    .frame(maxWidth: .infinity)
-            }
+            .padding(.leading, expanded ? attachmentInset : 0)
+            .padding(.trailing, 4)
         }
+        .overlay(alignment: .bottomLeading) {
+            // Keep picker state when the editor expands or a turn finishes.
+            if showsOptions { attachment.padding(.leading, 4) }
+        }
+        .padding(.vertical, 3)
+        .chatGlass(in: shape, focused: focused)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0), value: expanded)
         .frame(maxWidth: ChatTheme.readingWidth)
         .padding(.horizontal, ChatTheme.gutter)
         .padding(.top, 4)
-        .padding(.bottom, compact ? 8 : 0)
+        .padding(.bottom, 6)
     }
 }
 
@@ -432,7 +439,7 @@ struct ComposerAction: View {
                 .foregroundStyle(disabled ? ChatTheme.muted : ChatTheme.background)
                 .frame(width: 34, height: 34)
                 .background(disabled ? ChatTheme.inset : ChatTheme.sidebarAccent, in: Circle())
-                .frame(width: 44, height: 44)
+                .frame(width: 40, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

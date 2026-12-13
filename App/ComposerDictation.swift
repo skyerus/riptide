@@ -68,6 +68,8 @@ struct MessageComposer<Options: View, Actions: View>: View {
                                 Text(prompt)
                                     .font(.body)
                                     .foregroundStyle(ChatTheme.muted)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                                     .allowsHitTesting(false)
                                     .accessibilityHidden(true)
                             }
@@ -252,7 +254,7 @@ struct MessageComposer<Options: View, Actions: View>: View {
             Image(systemName: symbol)
                 .font(.system(size: symbol == "stop.fill" ? 12 : 16, weight: .medium))
                 .foregroundStyle(ChatTheme.muted)
-                .frame(width: 44, height: 44)
+                .frame(width: 36, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
