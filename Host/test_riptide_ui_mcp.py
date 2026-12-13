@@ -18,6 +18,7 @@ from riptide_demo_media import (
 from riptide_ui_mcp import (
     DEFAULT_ACTIONS,
     PRESENT_DEMO,
+    PRESENT_JOB_CARD,
     PRESENT_UI_CARD,
     SERVER,
     build_card_payload,
@@ -209,7 +210,7 @@ class RiptideUIMCPTests(unittest.TestCase):
         self.send(mcp, method="notifications/initialized")
 
         tools = self.call(mcp, 2, "tools/list")["tools"]
-        self.assertEqual([tool["name"] for tool in tools], [PRESENT_UI_CARD, PRESENT_DEMO])
+        self.assertEqual([tool["name"] for tool in tools], [PRESENT_UI_CARD, PRESENT_DEMO, PRESENT_JOB_CARD])
         schema = tools[0]["inputSchema"]
         self.assertEqual(schema["required"], ["title"])
         self.assertIn("actions", schema["properties"])

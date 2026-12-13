@@ -89,6 +89,7 @@ public enum ACPEvent: Sendable, Equatable {
     case configOptions(sessionID: String, options: [SessionConfigOption])
     case context(sessionID: String, usage: ContextUsage)
     case subscriptionUsage(sessionID: String, runtimeID: String?, snapshot: SubscriptionUsageSnapshot)
+    case jobsChanged(snapshot: AgentJobsSnapshot, events: [AgentJobChangeEvent])
     case permission(PermissionRequest)
     case permissionClosed(sessionID: String, id: UUID)
 
@@ -100,6 +101,8 @@ public enum ACPEvent: Sendable, Equatable {
              .agentActivity(let sessionID), .turnActivity(let sessionID, _, _, _), .replyTimedOut(let sessionID),
              .contextCompaction(let sessionID, _):
             sessionID
+        case .jobsChanged:
+            ""
         case .permission(let request):
             request.sessionID
         }
@@ -612,6 +615,41 @@ public actor ACPClient {
         } catch ACPError.methodUnavailable {
             return .unavailable(reason: .unsupported, message: "This agent does not report subscription usage.")
         }
+    }
+
+    public func listJobs() async throws -> AgentJobsSnapshot {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/jobs"] == .integer(1) else {
+            return .unsupported("This agent does not report scheduled jobs.")
+        }
+        do {
+            let result = try await call("_riptide/jobs/list", [:])
+            guard let snapshot = AgentJobsSnapshot(wire: result) else {
+                throw ACPError.malformedResponse
+            }
+            return snapshot
+        } catch ACPError.methodUnavailable {
+            return .unsupported("This agent does not report scheduled jobs.")
+        }
+    }
+
+    public func mutateJob(jobID: String, action: AgentJobMutationAction) async throws -> AgentJobsSnapshot {
+        let capabilities = try await initialize()
+        guard capabilities["_meta"]?["riptide.app/jobs"] == .integer(1) else {
+            throw ACPError.methodUnavailable("This agent does not support managing scheduled jobs.")
+        }
+        let result = try await call("_riptide/jobs/mutate", [
+            "jobId": .string(jobID),
+            "action": .string(action.rawValue),
+        ])
+        if result["ok"] != .boolean(true) {
+            let message = result["error"]?.string ?? "Could not update this scheduled job."
+            throw ACPError.rejected(message)
+        }
+        guard let snapshot = AgentJobsSnapshot(wire: result) else {
+            throw ACPError.malformedResponse
+        }
+        return snapshot
     }
 
     public func readPurchaseMandate(_ mandateID: String) async throws -> PurchaseMandate {
@@ -1256,6 +1294,11 @@ public actor ACPClient {
                    let encoded = photo["dataBase64"]?.string, encoded.utf8.count <= 349_528,
                    let bytes = Data(base64Encoded: encoded), (1...262_144).contains(bytes.count) {
                     await onProfilePhoto(revision, bytes)
+                }
+            } else if method == "_riptide/jobs/changed", initialization != nil {
+                if let snapshot = AgentJobsSnapshot(wire: params) {
+                    let events = params["events"]?.array?.compactMap(AgentJobChangeEvent.init(wire:)) ?? []
+                    emit.yield(.jobsChanged(snapshot: snapshot, events: events))
                 }
             } else if method == "session/update", let sessionID = params["sessionId"]?.string, let update = params["update"] {
                 if update["sessionUpdate"] == "session_info_update", let key = update["_meta"]?["sessionKey"]?.string,

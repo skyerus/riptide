@@ -20,6 +20,7 @@ struct ChatMarkdown: View {
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
     var onOpenBrowser: ((ActionCard) -> Void)? = nil
+    var onOpenJobs: ((String?) -> Void)? = nil
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
     var citationSource: AssistantCitationSource? = nil
     var onCite: ((AssistantCitation) -> Void)? = nil
@@ -52,6 +53,8 @@ struct ChatMarkdown: View {
                     onActionCardSubmit: onActionCardSubmit,
                     canOpenBrowser: onOpenBrowser != nil,
                     onOpenBrowser: onOpenBrowser,
+                    canOpenJobs: onOpenJobs != nil,
+                    onOpenJobs: onOpenJobs,
                     canLoadDemoMedia: demoMediaLoader != nil,
                     demoMediaLoader: demoMediaLoader,
                     citationSource: citationSource,
@@ -99,6 +102,8 @@ private struct FormattedMarkdown: View, Equatable {
     let onActionCardSubmit: ((ActionCardSubmission) -> Void)?
     let canOpenBrowser: Bool
     let onOpenBrowser: ((ActionCard) -> Void)?
+    let canOpenJobs: Bool
+    let onOpenJobs: ((String?) -> Void)?
     let canLoadDemoMedia: Bool
     let demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
     let citationSource: AssistantCitationSource?
@@ -118,6 +123,7 @@ private struct FormattedMarkdown: View, Equatable {
             && lhs.actionCardResolutions == rhs.actionCardResolutions
             && lhs.canSubmitActionCard == rhs.canSubmitActionCard
             && lhs.canOpenBrowser == rhs.canOpenBrowser
+            && lhs.canOpenJobs == rhs.canOpenJobs
             && lhs.canLoadDemoMedia == rhs.canLoadDemoMedia
             && lhs.citationSource == rhs.citationSource
             && lhs.canCite == rhs.canCite
@@ -184,6 +190,7 @@ private struct FormattedMarkdown: View, Equatable {
                 actionCardResolutions: actionCardResolutions,
                 onActionCardSubmit: onActionCardSubmit,
                 onOpenBrowser: onOpenBrowser,
+                onOpenJobs: onOpenJobs,
                 demoMediaLoader: demoMediaLoader,
                 onCiteSelection: citeHandler,
                 highlightedCitation: highlightedCitation,
@@ -253,6 +260,7 @@ private struct MarkdownBlocks: View {
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)? = nil
     var onOpenBrowser: ((ActionCard) -> Void)? = nil
+    var onOpenJobs: ((String?) -> Void)? = nil
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)? = nil
     var onCiteSelection: ((String, NSRange, String) -> Void)? = nil
     var highlightedCitation: AssistantCitation? = nil
@@ -318,6 +326,14 @@ private struct MarkdownBlocks: View {
                     onOpenBrowser: onOpenBrowser
                 )
                 .id(actionCard.id)
+            } else if language == "job-card", isClosed(code),
+                      let jobCard = JobCard(jsonSource: code.code) {
+                ChatJobCardView(
+                    card: jobCard,
+                    model: purchaseApprovalModel,
+                    onOpenJobs: onOpenJobs
+                )
+                .id(jobCard.id)
             } else if language == "demo", isClosed(code),
                       let demo = DemoArtifact(jsonSource: code.code) {
                 ChatDemoCardView(
@@ -741,6 +757,7 @@ private struct MarkdownBlocks: View {
             actionCardResolutions: actionCardResolutions,
             onActionCardSubmit: onActionCardSubmit,
             onOpenBrowser: onOpenBrowser,
+            onOpenJobs: onOpenJobs,
             demoMediaLoader: demoMediaLoader,
             onCiteSelection: onCiteSelection,
             highlightedCitation: highlightedCitation,

@@ -24,6 +24,8 @@ struct ChatScreen: View {
     @State private var hermesPairingAttempt: HermesPairingAttempt?
     @State private var composerFocused = false
     @State private var showUsage = false
+    @State private var showJobsSheet = false
+    @State private var highlightedJobID: String?
     @State private var showQueueSheet = false
     @State private var delayedHeaderStatus: String?
     @State private var delayedHeaderStatusShownAt: ContinuousClock.Instant?
@@ -363,6 +365,16 @@ struct ChatScreen: View {
                     .accessibilityIdentifier("chat-reconnect")
                     Divider()
                     if chatActionsAvailable {
+                        Button {
+                            showModelPicker = false
+                            composerFocused = false
+                            highlightedJobID = nil
+                            showJobsSheet = true
+                        } label: {
+                            let activeJobs = model.activeJobsCount
+                            Label(activeJobs > 0 ? "Jobs (\(activeJobs))" : "Jobs", systemImage: "clock")
+                        }
+                        .accessibilityIdentifier("chat-jobs")
                         Button("Usage", systemImage: "gauge.with.dots.needle.67percent") {
                             showModelPicker = false
                             composerFocused = false
@@ -416,6 +428,18 @@ struct ChatScreen: View {
         .sheet(isPresented: $showUsage) {
             SubscriptionUsageSheet(route: usageRoute, context: displayedContext,
                                    contextIsLastReported: chatState.context == nil)
+        }
+        .sheet(isPresented: $showJobsSheet) {
+            AgentJobsSheet(
+                agentName: agentName,
+                model: model,
+                highlightedJobID: highlightedJobID,
+                onEditInChat: { draft in
+                    showJobsSheet = false
+                    workspace.drafts[chatKey] = draft
+                    composerFocused = true
+                }
+            )
         }
         .fullScreenCover(item: $activeBrowserSession, onDismiss: {
             if focusAfterHandback == model.selectedID { composerFocused = true }
@@ -508,6 +532,9 @@ struct ChatScreen: View {
             guard !Task.isCancelled else { return }
             landing = false
             visit()
+            if model.jobsSnapshot == nil {
+                Task { _ = try? await model.loadJobs() }
+            }
         }
         .onChange(of: chatState.working) { showsCompletedToolCalls = false }
         .onChange(of: hasVisiblePairingRequest) {
@@ -1063,6 +1090,12 @@ struct ChatScreen: View {
                                     onOpenBrowser: canOpenVPSBrowser ? { card in
                                         openBrowserFromCard(card)
                                     } : nil,
+                                    onOpenJobs: { jobID in
+                                        showModelPicker = false
+                                        composerFocused = false
+                                        highlightedJobID = jobID
+                                        showJobsSheet = true
+                                    },
                                     demoMediaLoader: chat.loaded ? { @MainActor id in try await model.readDemoMedia(id) } : nil,
                                     timestamp: entry.timestamp,
                                     citationSource: AssistantCitationSource(
@@ -1111,6 +1144,18 @@ struct ChatScreen: View {
                             ContextCompactionLine(compaction: compaction)
                         case .pairingReceipt(let name, let connected):
                             AgentPairingReceipt(name: name, connected: connected)
+                        case .jobChange(let jobCard):
+                            ChatJobCardView(
+                                card: jobCard,
+                                model: model,
+                                onOpenJobs: { jobID in
+                                    showModelPicker = false
+                                    composerFocused = false
+                                    highlightedJobID = jobID
+                                    showJobsSheet = true
+                                }
+                            )
+                            .id(jobCard.id)
                         }
                         if entry.isConversationMessage {
                             ForEach(calls.filter { $0.anchor == .acpMessages(position) }) { ChatCallReceipt(record: $0) }

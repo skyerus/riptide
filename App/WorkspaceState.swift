@@ -5,6 +5,7 @@ import SwiftUI
 enum WorkspaceTab: Hashable {
     case threads
     case agents
+    case jobs
     case settings
 
     static let inbox: WorkspaceTab = .threads
@@ -1596,6 +1597,18 @@ final class WorkspaceState {
         if tab == .inbox { inboxReset += 1 }
         visibleChat = nil
         if !path.isEmpty { path = [] }
+    }
+
+    func openMainChatWithDraft(_ workspaceID: String, draft: String) {
+        let chatID: String
+        if let model = agentChatModel(for: workspaceID) {
+            chatID = model.target.mainSessionID
+        } else {
+            chatID = "main"
+        }
+        let key = WorkspaceChatID(workspace: workspaceID, chat: chatID)
+        drafts[key] = draft
+        openMainChat(workspaceID)
     }
 
     func rosterAgents() -> [WorkspaceAgent] {

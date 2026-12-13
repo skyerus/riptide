@@ -73,6 +73,13 @@ struct RiptideApp: App {
         remotes = RemoteStore(defaults: preferences)
         let state = WorkspaceState(roster: roster, localCodex: nil, remotes: remotes,
                                    defaults: preferences, avatarNamespace: namespace)
+        #if DEBUG
+        if environment["RIPTIDE_INITIAL_TAB"] == "jobs" {
+            state.showSidebar(.jobs)
+        } else if environment["RIPTIDE_FIXTURE_JOBS_DEMO"] == "1" {
+            state.openMainChat("hermes")
+        }
+        #endif
         _workspace = State(initialValue: state)
     }
 
@@ -151,6 +158,8 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_BROWSER_DEMO"] == "1"
             let signetOAuthDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SIGNET_OAUTH_DEMO"] == "1"
+            let jobsDemo = target.id == "hermes"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_JOBS_DEMO"] == "1"
             let fixtureLocalSender = (multiUserDemo || actionCardDemo)
                 ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
                 : nil
@@ -168,6 +177,7 @@ struct RiptideApp: App {
                                                 nativeDemoShowcase: nativeDemoShowcase,
                                                 browserDemo: browserDemo,
                                                 signetOAuthDemo: signetOAuthDemo,
+                                                jobsDemo: jobsDemo,
                                                 localSender: fixtureLocalSender,
                                                 purchaseScreenshotData: (shoppingDemo || inlinePurchaseDemo) ? Self.fixtureCheckoutScreenshotPNG() : nil,
                                                 timeoutOnSteer: target.id == "hermes"

@@ -30,9 +30,12 @@ from riptide_demo_media import (
 SERVER = "riptide_ui"
 PRESENT_UI_CARD = "present_ui_card"
 PRESENT_DEMO = "present_demo"
+PRESENT_JOB_CARD = "present_job_card"
 
 KINDS = ("approval", "review", "choice", "input", "info", "browser")
 DEMO_ITEM_KINDS = ("html", "video", "svg")
+JOB_ACTIONS = ("created", "updated", "paused", "resumed", "removed", "triggered")
+JOB_STATUSES = ("active", "paused", "completed", "removed", "error")
 ACTION_STYLES = ("primary", "secondary", "destructive")
 ALLOWED_ARG_KEYS = frozenset({
     "kind",
@@ -85,8 +88,25 @@ ALLOWED_DEMO_ITEM_KEYS = frozenset({
     "loop",
     "muted",
 })
+ALLOWED_JOB_ARG_KEYS = frozenset({
+    "action",
+    "job_id",
+    "name",
+    "schedule",
+    "cron",
+    "timezone",
+    "status",
+    "prompt",
+    "next_run",
+    "deliver",
+    "skills",
+    "model",
+    "changes",
+    "note",
+})
 
 CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 ACTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 
 MAX_TITLE_LEN = 160
@@ -329,6 +349,105 @@ TOOLS = [
                 "autoplay": {"type": "boolean"},
                 "loop": {"type": "boolean"},
                 "muted": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": PRESENT_JOB_CARD,
+        "description": (
+            "Build a native Riptide scheduled-job card block for the current chat whenever you create, edit, "
+            "pause, resume, trigger, or remove a cron job or recurring schedule. Shows the human-readable schedule, "
+            "cron expression, prompt preview, before→after edit diffs (`changes`), and live Pause/Run/Jobs controls. "
+            "Include the returned `card_block` verbatim in your reply."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["name", "schedule"],
+            "additionalProperties": False,
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(JOB_ACTIONS),
+                    "default": "created",
+                    "description": "What happened to the job: created, updated, paused, resumed, removed, or triggered.",
+                },
+                "job_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "The runtime's stable job ID so live Pause/Resume/Run controls target this job.",
+                },
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_TITLE_LEN,
+                    "description": "Short human-readable job name.",
+                },
+                "schedule": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SUBTITLE_LEN,
+                    "description": "Human-readable schedule (e.g. 'Daily at 08:30', 'Every 2 hours') or 5-field cron.",
+                },
+                "cron": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "description": "Optional raw cron or interval expression (e.g. '30 8 * * *').",
+                },
+                "timezone": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "Optional IANA timezone (e.g. 'Europe/London', 'UTC').",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": list(JOB_STATUSES),
+                    "description": "Current job status (inferred from `action` when omitted).",
+                },
+                "prompt": {
+                    "type": "string",
+                    "maxLength": MAX_BODY_LEN,
+                    "description": "The instructions or prompt the scheduled job executes.",
+                },
+                "next_run": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "Optional next run time (ISO-8601 timestamp or short label).",
+                },
+                "deliver": {
+                    "type": "string",
+                    "maxLength": 100,
+                    "description": "Optional delivery destination (e.g. 'Main Chat', 'Telegram').",
+                },
+                "skills": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 80},
+                },
+                "model": {
+                    "type": "string",
+                    "maxLength": 120,
+                },
+                "changes": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "description": "For edits (`action: 'updated'`), list each modified field with before and after values.",
+                    "items": {
+                        "type": "object",
+                        "required": ["field", "before", "after"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "field": {"type": "string", "minLength": 1, "maxLength": 60},
+                            "before": {"type": "string", "minLength": 1, "maxLength": 240},
+                            "after": {"type": "string", "minLength": 1, "maxLength": 240},
+                        },
+                    },
+                },
+                "note": {
+                    "type": "string",
+                    "maxLength": 280,
+                    "description": "Optional concise summary note.",
+                },
             },
         },
     },
@@ -783,6 +902,121 @@ def build_demo_payload(arguments, *, workspace=None, media_dir=None):
     return result
 
 
+def build_job_card_payload(arguments):
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    unknown = set(arguments) - ALLOWED_JOB_ARG_KEYS
+    if unknown:
+        raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unknown))}.")
+
+    raw_action = arguments.get("action")
+    if raw_action is None:
+        action = "created"
+    elif isinstance(raw_action, str) and raw_action in JOB_ACTIONS:
+        action = raw_action
+    else:
+        raise ValueError(f"`action` must be one of {', '.join(JOB_ACTIONS)}.")
+
+    name = _clean_line(arguments.get("name"), MAX_TITLE_LEN)
+    if not name:
+        raise ValueError("`name` is required and must be a non-empty string.")
+
+    schedule_raw = _clean_line(arguments.get("schedule"), MAX_SUBTITLE_LEN)
+    if not schedule_raw:
+        raise ValueError("`schedule` is required and must be a non-empty string.")
+
+    raw_job_id = arguments.get("job_id")
+    if raw_job_id is None or (isinstance(raw_job_id, str) and not raw_job_id.strip()):
+        job_id = f"job_{uuid4().hex[:12]}"
+    elif isinstance(raw_job_id, str) and JOB_ID_RE.fullmatch(raw_job_id.strip()):
+        job_id = raw_job_id.strip()
+    else:
+        raise ValueError("`job_id` must match ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$.")
+
+    cron = _clean_line(arguments.get("cron"), 120)
+    schedule = schedule_raw
+    if cron is None and len(schedule_raw.split()) == 5:
+        try:
+            from agent_jobs import describe_cron_expression
+            described = describe_cron_expression(schedule_raw)
+            if described != schedule_raw:
+                cron = schedule_raw
+                schedule = described
+        except Exception:
+            pass
+
+    raw_status = arguments.get("status")
+    if raw_status is None:
+        status = {
+            "paused": "paused",
+            "removed": "removed",
+        }.get(action, "active")
+    elif isinstance(raw_status, str) and raw_status in JOB_STATUSES:
+        status = raw_status
+    else:
+        raise ValueError(f"`status` must be one of {', '.join(JOB_STATUSES)}.")
+
+    card = {
+        "job_id": job_id,
+        "action": action,
+        "name": name,
+        "schedule": schedule,
+        "status": status,
+    }
+    if cron:
+        card["cron"] = cron
+    for key, max_len in (("timezone", 80), ("next_run", 80), ("deliver", 100), ("model", 120), ("note", 280)):
+        if key in arguments and arguments[key] is not None and not isinstance(arguments[key], str):
+            raise ValueError(f"`{key}` must be a string.")
+        cleaned = _clean_line(arguments.get(key), max_len)
+        if cleaned:
+            card[key] = cleaned
+
+    if "prompt" in arguments and arguments["prompt"] is not None and not isinstance(arguments["prompt"], str):
+        raise ValueError("`prompt` must be a string.")
+    prompt = _clean_multiline(arguments.get("prompt"), MAX_BODY_LEN)
+    if prompt:
+        card["prompt"] = prompt
+
+    raw_skills = arguments.get("skills")
+    if raw_skills is not None:
+        if not isinstance(raw_skills, list):
+            raise ValueError("`skills` must be a list of strings.")
+        skills = []
+        for entry in raw_skills[:8]:
+            cleaned = _clean_line(entry, 80)
+            if cleaned:
+                skills.append(cleaned)
+        if skills:
+            card["skills"] = skills
+
+    raw_changes = arguments.get("changes")
+    if raw_changes is not None:
+        if not isinstance(raw_changes, list):
+            raise ValueError("`changes` must be a list of {field, before, after} objects.")
+        if len(raw_changes) > 8:
+            raise ValueError("`changes` accepts at most 8 items.")
+        parsed_changes = []
+        for entry in raw_changes:
+            if not isinstance(entry, dict):
+                raise ValueError("Each item in `changes` must be an object with `field`, `before`, and `after`.")
+            field = _clean_line(entry.get("field"), 60)
+            before = _clean_line(entry.get("before"), 240)
+            after = _clean_line(entry.get("after"), 240)
+            if not field or not before or not after:
+                raise ValueError("Each `changes` entry requires non-empty `field`, `before`, and `after` strings.")
+            parsed_changes.append({"field": field, "before": before, "after": after})
+        if parsed_changes:
+            card["changes"] = parsed_changes
+
+    serialized = json.dumps(card, ensure_ascii=False, indent=2).replace("```", r"\u0060\u0060\u0060")
+    return {
+        "job_id": job_id,
+        "card_block": f"```job-card\n{serialized}\n```",
+        "instruction": "Include card_block verbatim in your reply.",
+    }
+
+
 def connector(python_executable=None, host_dir=None, *, workspace=None, media_dir=None):
     base = Path(host_dir).resolve() if host_dir is not None else Path(__file__).resolve().parent
     py = str(python_executable or sys.executable)
@@ -806,6 +1040,8 @@ def make_call_tool(*, workspace=None, media_dir=None):
                 return build_card_payload(arguments)
             if name == PRESENT_DEMO:
                 return build_demo_payload(arguments, workspace=workspace, media_dir=media_dir)
+            if name == PRESENT_JOB_CARD:
+                return build_job_card_payload(arguments)
             return {"error": f"Unknown tool: {name}"}
         except ValueError as error:
             return {"error": str(error)}

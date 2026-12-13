@@ -6,6 +6,7 @@ import UIKit
 struct AgentGrid: View {
     @Environment(WorkspaceState.self) private var workspace
     @State private var editingPhoto: WorkspaceAgent?
+    @State private var jobsAgent: WorkspaceAgent?
     @State private var pairing = false
     @State private var forgetting: RemoteProfile?
     @State private var forgetIssue: String?
@@ -57,6 +58,18 @@ struct AgentGrid: View {
         }
         .sheet(item: $editingPhoto) { agent in
             AgentAvatarEditor(agent: agent).environment(workspace)
+        }
+        .sheet(item: $jobsAgent) { agent in
+            if let model = workspace.agentChatModel(for: agent.id) {
+                AgentJobsSheet(
+                    agentName: agent.name,
+                    model: model,
+                    onEditInChat: { draft in
+                        jobsAgent = nil
+                        workspace.openMainChatWithDraft(agent.id, draft: draft)
+                    }
+                )
+            }
         }
         .sheet(isPresented: $pairing, onDismiss: {
             workspace.warmAllWorkspaces()
@@ -160,6 +173,13 @@ struct AgentGrid: View {
     ) -> some View {
         Button("Open Main Chat", systemImage: "bubble.left") {
             workspace.openMainChat(agent.id)
+        }
+
+        if workspace.agentChatModel(for: agent.id) != nil {
+            Button("Scheduled jobs", systemImage: "clock") {
+                jobsAgent = agent
+            }
+            .accessibilityIdentifier("agent-context-jobs-\(agent.id)")
         }
 
         if workspace.canOpenTerminal(for: agent.id) {
