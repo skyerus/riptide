@@ -33,6 +33,7 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
         case tool(ToolActivity)
         case contextCompaction(ContextCompaction)
         case pairingReceipt(name: String, connected: Bool)
+        case jobChange(JobCard)
     }
 
     public fileprivate(set) var id = UUID()
@@ -383,6 +384,27 @@ public struct Transcript: Equatable, Sendable {
         entries.append(ChatEntry(content: .pairingReceipt(name: name, connected: connected)))
     }
 
+    fileprivate mutating func addJobChange(_ card: JobCard) {
+        openMessage = nil
+        entries.append(ChatEntry(content: .jobChange(card), timestamp: .now))
+    }
+
+    fileprivate func hasRecentJobCard(for jobID: String, action: AgentJobChangeEventKind) -> Bool {
+        let start = activePromptIndex ?? max(0, entries.count - 4)
+        guard start < entries.count else { return false }
+        for entry in entries[start...] {
+            switch entry.content {
+            case .jobChange(let card) where card.jobID == jobID && card.action == action:
+                return true
+            case .message(.assistant, let text) where text.contains("```job-card") && text.contains(jobID):
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
     public var hasCompletedToolCalls: Bool {
         toolIndices.values.contains { $0 < (activePromptIndex ?? entries.endIndex) }
     }
@@ -543,7 +565,7 @@ public struct Transcript: Equatable, Sendable {
             markPromptSeen()
         case .plan(_, let steps):
             if !steps.isEmpty { markPromptSeen() }
-        case .permissionClosed, .configOptions, .context, .subscriptionUsage, .turnActivity, .replyTimedOut:
+        case .permissionClosed, .configOptions, .context, .subscriptionUsage, .jobsChanged, .turnActivity, .replyTimedOut:
             break
         }
     }
@@ -565,6 +587,9 @@ public final class AgentChatModel {
     public private(set) var connectionPhase: ConnectionPhase = .idle
     public private(set) var lastSyncedAt: Date?
     public private(set) var localSender: String?
+    public private(set) var jobsSnapshot: AgentJobsSnapshot?
+    public private(set) var loadingJobs = false
+    @ObservationIgnored private var recentLocalJobMutations: [String: ContinuousClock.Instant] = [:]
     private var newlyCreatedOpenClawKeys: [String: String] = [:]
     private var unlistedNewChats = Set<String>()
     @ObservationIgnored private var client: ACPClient?
@@ -754,6 +779,8 @@ public final class AgentChatModel {
                 contextRevision += 1
             case .subscriptionUsage(_, let runtimeID, let snapshot):
                 subscriptionUsageByExecutor[runtimeID ?? ""] = snapshot
+            case .jobsChanged:
+                break
             case .permission(let request):
                 transcript.apply(event)
                 permissions.append(request)
@@ -1102,6 +1129,51 @@ public final class AgentChatModel {
             chats[targetSession]?.subscriptionUsageByExecutor[runtimeID ?? ""] = snapshot
         }
         return snapshot
+    }
+
+    public var jobs: [AgentJob] { jobsSnapshot?.jobs ?? [] }
+
+    public var activeJobsCount: Int { jobsSnapshot?.activeCount ?? 0 }
+
+    public func loadJobs() async throws -> AgentJobsSnapshot {
+        guard let client = connectIfNeeded() else {
+            throw ACPError.disconnected
+        }
+        loadingJobs = true
+        defer { loadingJobs = false }
+        let snapshot = try await client.listJobs()
+        if self.client === client {
+            jobsSnapshot = snapshot
+        }
+        return snapshot
+    }
+
+    public func mutateJob(_ jobID: String, action: AgentJobMutationAction) async throws -> AgentJobsSnapshot {
+        guard let client = connectIfNeeded() else {
+            throw ACPError.disconnected
+        }
+        recentLocalJobMutations[jobID] = ContinuousClock.now + .seconds(4)
+        let snapshot = try await client.mutateJob(jobID: jobID, action: action)
+        if self.client === client {
+            jobsSnapshot = snapshot
+        }
+        return snapshot
+    }
+
+    private func handleJobsChanged(_ snapshot: AgentJobsSnapshot, events: [AgentJobChangeEvent]) {
+        jobsSnapshot = snapshot
+        let now = ContinuousClock.now
+        recentLocalJobMutations = recentLocalJobMutations.filter { $0.value > now }
+        guard !events.isEmpty else { return }
+        let targetSessionID = workingChats.first ?? selectedID
+        guard chats[targetSessionID]?.loaded == true else { return }
+        for event in events {
+            if recentLocalJobMutations[event.job.id] != nil { continue }
+            if chats[targetSessionID]?.transcript.hasRecentJobCard(for: event.job.id, action: event.event) == true {
+                continue
+            }
+            chats[targetSessionID]?.transcript.addJobChange(event.asJobCard())
+        }
     }
 
     public func preloadMain() async {
@@ -2229,6 +2301,10 @@ public final class AgentChatModel {
         observer = Task { [weak self] in
             for await event in client.events {
                 guard let self, self.client === client, !Task.isCancelled else { break }
+                if case .jobsChanged(let snapshot, let events) = event {
+                    handleJobsChanged(snapshot, events: events)
+                    continue
+                }
                 if liveEventsDuringLoad[event.sessionID] != nil {
                     // The stream can reach the model before the task awaiting session/load.
                     liveEventsDuringLoad[event.sessionID]?.append(event)

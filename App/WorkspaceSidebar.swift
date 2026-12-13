@@ -12,7 +12,9 @@ struct WorkspaceSidebar: View {
     @State private var pairing = false
     @State private var editing = false
 
-    private var inbox: Bool { workspace.sidebarTab != .agents }
+    private var inbox: Bool { workspace.sidebarTab == .threads }
+    private var showingAgents: Bool { workspace.sidebarTab == .agents }
+    private var showingJobs: Bool { workspace.sidebarTab == .jobs }
     private var animation: Animation? {
         reduceMotion || !MoonpoolClock.shared.motion ? nil : .snappy(duration: 0.32)
     }
@@ -38,6 +40,10 @@ struct WorkspaceSidebar: View {
                         ThreadHomeScreen(showingSearch: $showingSearch, hasActiveFilters: $hasActiveFilters)
                             .id(workspace.inboxReset)
                             .transition(.opacity)
+                    } else if showingJobs {
+                        WorkspaceJobsView()
+                            .frame(maxHeight: .infinity, alignment: .top)
+                            .transition(.opacity)
                     } else {
                         AgentGrid().frame(maxHeight: .infinity, alignment: .top)
                             .transition(.opacity)
@@ -53,7 +59,7 @@ struct WorkspaceSidebar: View {
             .frame(maxWidth: ChatTheme.readingWidth)
             .frame(maxWidth: .infinity)
             .animation(animation, value: compact)
-            .animation(animation, value: inbox)
+            .animation(animation, value: workspace.sidebarTab)
         }
         .background(ChatTheme.background.ignoresSafeArea())
         .navigationTitle("Riptide")
@@ -102,6 +108,7 @@ struct WorkspaceSidebar: View {
         HStack(spacing: textSize.isAccessibilitySize ? 7 : 16) {
             tab(.threads, title: "Inbox", identifier: "sidebar-inbox")
             tab(.agents, title: "Agents", identifier: "sidebar-agents")
+            tab(.jobs, title: "Jobs", identifier: "sidebar-jobs")
             Spacer(minLength: 0)
             if inbox {
                 Button { showingSearch.toggle() } label: {
@@ -111,7 +118,7 @@ struct WorkspaceSidebar: View {
                 }
                 .accessibilityLabel("Filters")
                 .accessibilityIdentifier("inbox-filters")
-            } else {
+            } else if showingAgents {
                 Button { editing = true } label: {
                     Image(systemName: "person.2").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
@@ -136,7 +143,7 @@ struct WorkspaceSidebar: View {
         .padding(.leading, 27)
         .padding(.trailing, 14)
         .padding(.bottom, 8)
-        .sensoryFeedback(.selection, trigger: inbox)
+        .sensoryFeedback(.selection, trigger: workspace.sidebarTab)
     }
 
     private func tab(_ tab: WorkspaceTab, title: String, identifier: String) -> some View {

@@ -1,0 +1,181 @@
+import Foundation
+import Testing
+@testable import RiptideCore
+
+struct AgentJobsTests {
+    @Test func jobCardParsesCreatedAndEditedPayloads() {
+        let createdJSON = """
+        {
+          "job_id": "cron_01",
+          "action": "created",
+          "name": "Morning GitHub triage",
+          "schedule": "Weekdays at 09:00",
+          "cron": "0 9 * * 1-5",
+          "timezone": "Europe/London",
+          "status": "active",
+          "deliver": "Main Chat",
+          "prompt": "Check open PRs and flag blockers.",
+          "skills": ["github-ops"]
+        }
+        """
+        let created = JobCard(jsonSource: createdJSON)
+        #expect(created != nil)
+        #expect(created?.jobID == "cron_01")
+        #expect(created?.action == .created)
+        #expect(created?.scheduleWithTimezone == "Weekdays at 09:00 · London")
+        #expect(created?.cron == "0 9 * * 1-5")
+        #expect(created?.skills == ["github-ops"])
+
+        let editedJSON = """
+        {
+          "job_id": "cron_01",
+          "action": "updated",
+          "name": "Morning GitHub triage",
+          "schedule": "Weekdays at 08:30",
+          "cron": "30 8 * * 1-5",
+          "changes": [
+            {"field": "Schedule", "before": "Weekdays at 09:00", "after": "Weekdays at 08:30"}
+          ]
+        }
+        """
+        let edited = JobCard(jsonSource: editedJSON)
+        #expect(edited?.action == .updated)
+        #expect(edited?.changes.count == 1)
+        #expect(edited?.changes.first?.before == "Weekdays at 09:00")
+        #expect(edited?.changes.first?.after == "Weekdays at 08:30")
+
+        #expect(JobCard(jsonSource: "{}") == nil)
+        #expect(JobCard(jsonSource: "{\"name\":\"Missing schedule\"}") == nil)
+    }
+
+    @Test func fixtureTransportListsAndMutatesScheduledJobs() async throws {
+        let target = AgentTarget(id: "hermes", name: "Hermes", mainSessionID: "demo-hermes-main", cwd: "/demo")
+        let transport = try FixtureTransport(target: target, jobsDemo: true)
+        let client = ACPClient(transport: transport)
+        let model = await MainActor.run { AgentChatModel(target: target, client: client) }
+
+        let initial = try await model.loadJobs()
+        #expect(initial.supported == true)
+        #expect(initial.jobs.count == 3)
+        #expect(initial.activeCount == 2)
+
+        let paused = try await model.mutateJob("job_morning_brief", action: .pause)
+        #expect(paused.jobs.first(where: { $0.id == "job_morning_brief" })?.isPaused == true)
+        #expect(paused.activeCount == 1)
+
+        let resumed = try await model.mutateJob("job_morning_brief", action: .resume)
+        #expect(resumed.jobs.first(where: { $0.id == "job_morning_brief" })?.isPaused == false)
+        #expect(resumed.activeCount == 2)
+
+        let deleted = try await model.mutateJob("job_weekly_deps", action: .delete)
+        #expect(deleted.jobs.count == 2)
+        #expect(deleted.jobs.contains(where: { $0.id == "job_weekly_deps" }) == false)
+    }
+
+    @Test func liveJobsChangedNotificationUpdatesModelAndAppendsCard() async throws {
+        let transport = MockJobsTransport()
+        let client = ACPClient(transport: transport)
+        let target = AgentTarget(id: "hermes", name: "Hermes", mainSessionID: "s-1", cwd: "/proj")
+        let model = await MainActor.run { AgentChatModel(target: target, client: client) }
+        await model.showMain()
+
+        let initial = try await model.loadJobs()
+        #expect(initial.jobs.isEmpty)
+
+        await transport.emitJobsChanged(
+            jobs: [[
+                "id": "job_live_1",
+                "name": "Nightly Slack recap",
+                "prompt": "Summarize key Slack threads.",
+                "schedule": ["kind": "cron", "expr": "0 20 * * *", "display": "Daily at 20:00", "timezone": "UTC"],
+                "status": "active",
+                "enabled": .boolean(true),
+            ]],
+            events: [[
+                "event": "created",
+                "job": [
+                    "id": "job_live_1",
+                    "name": "Nightly Slack recap",
+                    "prompt": "Summarize key Slack threads.",
+                    "schedule": ["kind": "cron", "expr": "0 20 * * *", "display": "Daily at 20:00", "timezone": "UTC"],
+                    "status": "active",
+                    "enabled": .boolean(true),
+                ],
+                "changes": .array([]),
+            ]]
+        )
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            let count = await MainActor.run { model.jobs.count }
+            if count == 1 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let jobs = await MainActor.run { model.jobs }
+        #expect(jobs.count == 1)
+        #expect(jobs.first?.name == "Nightly Slack recap")
+
+        let hasLiveCard = await MainActor.run {
+            model.selected.transcript.entries.contains { entry in
+                if case .jobChange(let card) = entry.content {
+                    return card.jobID == "job_live_1" && card.action == .created
+                }
+                return false
+            }
+        }
+        #expect(hasLiveCard == true)
+    }
+}
+
+private actor MockJobsTransport: JSONMessageTransport {
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let continuation: AsyncThrowingStream<Data, any Error>.Continuation
+
+    init() {
+        (incoming, continuation) = AsyncThrowingStream.makeStream()
+    }
+
+    func send(_ message: Data) async throws {
+        let packet = try JSONDecoder().decode(JSON.self, from: message)
+        guard let method = packet["method"]?.string, let id = packet["id"] else { return }
+        switch method {
+        case "initialize":
+            emit(.reply(id, result: [
+                "protocolVersion": .integer(1),
+                "agentCapabilities": [
+                    "loadSession": .boolean(true),
+                    "sessionCapabilities": ["list": [:]],
+                    "_meta": ["riptide.app/jobs": .integer(1)],
+                ],
+            ]))
+        case "session/list":
+            emit(.reply(id, result: ["sessions": .array([["sessionId": "s-1", "title": "Main Chat", "cwd": "/proj"]])]))
+        case "session/load":
+            emit(.reply(id, result: [:]))
+        case "_riptide/jobs/list":
+            emit(.reply(id, result: ["runtime": "hermes", "canMutate": .boolean(true), "jobs": .array([])]))
+        default:
+            emit(.failure(id, code: -32601, message: "Unsupported"))
+        }
+    }
+
+    func emitJobsChanged(jobs: [JSON], events: [JSON]) {
+        emit([
+            "jsonrpc": "2.0",
+            "method": "_riptide/jobs/changed",
+            "params": [
+                "runtime": "hermes",
+                "canMutate": .boolean(true),
+                "jobs": .array(jobs),
+                "events": .array(events),
+            ],
+        ])
+    }
+
+    private func emit(_ frame: JSON) {
+        if let data = try? JSONEncoder().encode(frame) {
+            continuation.yield(data)
+        }
+    }
+}

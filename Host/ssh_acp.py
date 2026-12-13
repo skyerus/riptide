@@ -12,6 +12,9 @@ import tempfile
 
 PROFILE_UPDATE = "_riptide/agent/profile"
 USAGE_READ = "_riptide/usage/read"
+JOBS_LIST = "_riptide/jobs/list"
+JOBS_MUTATE = "_riptide/jobs/mutate"
+JOBS_CHANGED = "_riptide/jobs/changed"
 PURCHASE_READ = "_riptide/purchase/read"
 PURCHASE_DECIDE = "_riptide/purchase/decide"
 SIGNET_OAUTH_STATUS = "_riptide/signet/status"
@@ -57,6 +60,8 @@ REQUESTS = {
     "session/cancel": {"sessionId"},
     "session/set_config_option": {"sessionId", "configId", "type", "value"},
     USAGE_READ: {"sessionId", "runtime"},
+    JOBS_LIST: set(),
+    JOBS_MUTATE: {"jobId", "action"},
     PURCHASE_READ: {"mandateId"},
     PURCHASE_DECIDE: {
         "mandateId", "decision", "mandateSha256", "signatureBase64",
@@ -150,8 +155,9 @@ def rpc_id(value):
 
 
 def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                                antigravity_call_enabled=False, usage_enabled=False, purchase_enabled=False,
-                                signet_oauth_enabled=False, demo_media_enabled=False, sender=None):
+                                antigravity_call_enabled=False, usage_enabled=False, jobs_enabled=False,
+                                purchase_enabled=False, signet_oauth_enabled=False, demo_media_enabled=False,
+                                sender=None):
     result = packet.get("result")
     if not isinstance(result, dict) or result.get("protocolVersion") != 1:
         return
@@ -165,6 +171,7 @@ def advertise_host_capabilities(packet, *, dictation_enabled=False, antigravity_
     for key, enabled in (("riptide.app/dictation", dictation_enabled),
                          ("riptide.app/antigravity-dictation", antigravity_dictation_enabled),
                          ("riptide.app/antigravity-call", antigravity_call_enabled),
+                         ("riptide.app/jobs", jobs_enabled),
                          ("riptide.app/purchase-approval", purchase_enabled),
                          ("riptide.app/signet-oauth", signet_oauth_enabled),
                          ("riptide.app/demo-media", demo_media_enabled)):
@@ -600,9 +607,9 @@ def build_connectors(browser_mcp=None, pairing_config=None, profile_state=None, 
 async def serve_channel(read_line, write_line, workspace, command, browser_mcp=None, attention_socket=None,
                         pairing_config=None, profile_state=None, attention_scope=None, *, dictation_enabled=False,
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
-                        antigravity_audio_probe=None, usage_config=None, purchase_config=None, daemon_socket=None,
-                        hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False,
-                        owner_key=None, on_ready=None):
+                        antigravity_audio_probe=None, usage_config=None, jobs_config=None, purchase_config=None,
+                        daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None,
+                        ui_cards=False, owner_key=None, on_ready=None):
     sender = validate_sender(sender)
     if purchase_config is None:
         try:
@@ -686,6 +693,21 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                 runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
                 result = await read_usage(usage_config, runtime=runtime)
                 write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            elif (method == JOBS_LIST and jobs_config is not None and jobs_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from agent_jobs import list_jobs
+                result = await asyncio.to_thread(list_jobs, jobs_config)
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            elif (method == JOBS_MUTATE and jobs_config is not None and jobs_config.enabled
+                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
+                from agent_jobs import mutate_job
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                result = await mutate_job(
+                    jobs_config,
+                    job_id=params.get("jobId", ""),
+                    action=params.get("action", ""),
+                )
+                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
             elif (method == PURCHASE_READ and purchase_config is not None and purchase_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
                 from purchase_approval import read_purchase
@@ -748,7 +770,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
         nonlocal antigravity_dictation_enabled, antigravity_call_enabled, audio_probe_task
         while line := await agent.stdout.readline():
             packet = json.loads(line)
-            if packet.get("method") == PROFILE_UPDATE:
+            if packet.get("method") in (PROFILE_UPDATE, JOBS_CHANGED):
                 continue
             request_id = packet.get("id")
             if rpc_id(request_id) and "method" not in packet and request_id == initialize_id:
@@ -762,6 +784,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                                                antigravity_dictation_enabled=antigravity_dictation_enabled,
                                                antigravity_call_enabled=antigravity_call_enabled,
                                                usage_enabled=bool(usage_config and usage_config.enabled),
+                                               jobs_enabled=bool(jobs_config and jobs_config.enabled),
                                                purchase_enabled=bool(purchase_config and purchase_config.enabled),
                                                signet_oauth_enabled=bool(purchase_config and purchase_config.enabled),
                                                demo_media_enabled=True,
@@ -807,6 +830,9 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
     if profile_state is not None:
         from agent_profile import publish_changes
         pumps.append(asyncio.create_task(publish_changes(profile_state, initialized, send_profile)))
+    if jobs_config is not None and jobs_config.enabled:
+        from agent_jobs import publish_changes as publish_job_changes
+        pumps.append(asyncio.create_task(publish_job_changes(jobs_config, initialized, send_profile)))
     try:
         done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -835,7 +861,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
 
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
                 profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
-                antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None,
+                antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None, jobs_config=None,
                 daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
@@ -854,7 +880,7 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             antigravity_dictation_enabled=antigravity_dictation_enabled,
             antigravity_call_enabled=antigravity_call_enabled,
             antigravity_audio_probe=antigravity_audio_probe,
-            usage_config=usage_config, daemon_socket=daemon_socket,
+            usage_config=usage_config, jobs_config=jobs_config, daemon_socket=daemon_socket,
             hermes_talk_config=hermes_talk_config, hermes_screen_home=hermes_screen_home,
             sender=sender, ui_cards=ui_cards,
         )
@@ -884,6 +910,8 @@ def build_parser():
     parser.add_argument("--usage-account")
     parser.add_argument("--usage-command")
     parser.add_argument("--usage-name")
+    parser.add_argument("--jobs-file", type=Path, default=None,
+                        help="Optional explicit absolute path to a scheduled jobs JSON file.")
     parser.add_argument("--daemon-socket", type=Path, default=DEFAULT_DAEMON_SOCKET)
     parser.add_argument("--no-daemon", action="store_true")
     parser.add_argument("--authorized-keys", type=Path, default=None)
@@ -937,6 +965,14 @@ def resolve_channel_kwargs(args, command):
     )
     if usage_config.enabled:
         validate_usage_config(usage_config)
+    from agent_jobs import discover_jobs_config
+    jobs_config = discover_jobs_config(
+        workspace=args.workspace,
+        hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None,
+        hermes_binary=args.hermes_screen[1] if args.hermes_screen else (args.hermes_groups[1] if args.hermes_groups else None),
+        command=command,
+        jobs_file=args.jobs_file,
+    )
     return {
         "workspace": args.workspace,
         "command": command,
@@ -948,6 +984,7 @@ def resolve_channel_kwargs(args, command):
         "dictation_enabled": bool(args.codex_dictation_auth),
         "antigravity_audio_probe": audio_probe,
         "usage_config": usage_config if usage_config.enabled else None,
+        "jobs_config": jobs_config,
         "daemon_socket": None if args.no_daemon else args.daemon_socket,
         "hermes_talk_config": args.hermes_talk_config,
         "hermes_screen_home": args.hermes_screen[0] if args.hermes_screen else None,
@@ -1184,11 +1221,20 @@ if __name__ == "__main__":
         )
         if usage_config.enabled:
             validate_usage_config(usage_config)
+        from agent_jobs import discover_jobs_config
+        jobs_config = discover_jobs_config(
+            workspace=args.workspace,
+            hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None,
+            hermes_binary=args.hermes_screen[1] if args.hermes_screen else (args.hermes_groups[1] if args.hermes_groups else None),
+            command=command,
+            jobs_file=args.jobs_file,
+        )
         asyncio.run(serve(args.workspace, command, browser_mcp, args.attention_socket,
                           args.pairing_config, args.agent_profile_state, attention_scope,
                           dictation_enabled=bool(args.codex_dictation_auth),
                           antigravity_audio_probe=audio_probe,
                           usage_config=usage_config if usage_config.enabled else None,
+                          jobs_config=jobs_config,
                           daemon_socket=None if args.no_daemon else args.daemon_socket,
                           hermes_talk_config=args.hermes_talk_config,
                           hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None,

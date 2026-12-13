@@ -152,6 +152,7 @@ struct TranscriptAssistantMessage: View {
     var actionCardResolutions: [String: ActionCardResolution] = [:]
     var onActionCardSubmit: ((ActionCardSubmission) -> Void)?
     var onOpenBrowser: ((ActionCard) -> Void)?
+    var onOpenJobs: ((String?) -> Void)?
     var demoMediaLoader: (@Sendable (UUID) async throws -> DemoAssetPayload)?
     var timestamp: Date?
     var citationSource: AssistantCitationSource? = nil
@@ -172,6 +173,7 @@ struct TranscriptAssistantMessage: View {
                     actionCardResolutions: actionCardResolutions,
                     onActionCardSubmit: onActionCardSubmit,
                     onOpenBrowser: onOpenBrowser,
+                    onOpenJobs: onOpenJobs,
                     demoMediaLoader: demoMediaLoader,
                     citationSource: citationSource,
                     onCite: onCite,

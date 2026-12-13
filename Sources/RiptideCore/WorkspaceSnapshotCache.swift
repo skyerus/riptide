@@ -155,7 +155,7 @@ public struct CachedChatTranscript: Codable, Equatable, Sendable {
                 return .tool(id: entry.id, activity: activity)
             case .contextCompaction(let compaction):
                 return .contextCompaction(id: entry.id, compaction: compaction)
-            case .pairingReceipt:
+            case .pairingReceipt, .jobChange:
                 return nil
             }
         }

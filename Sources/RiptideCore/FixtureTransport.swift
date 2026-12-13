@@ -39,6 +39,7 @@ public actor FixtureTransport: ACPTransport {
     private let nativeDemoShowcase: Bool
     private let browserDemo: Bool
     private let signetOAuthDemo: Bool
+    private let jobsDemo: Bool
     private let localSender: String?
     private let purchaseScreenshotBase64: String?
     private let reportsContextOnLoad: Bool
@@ -63,6 +64,7 @@ public actor FixtureTransport: ACPTransport {
     private static let fixtureVerificationCode = "7F4C-29A1"
     private let cwd: String
     private let mainSessionID: String
+    private var fixtureJobs: [JSON]
     private var sessions: [SavedSession]
     private var turns: [String: Turn] = [:]
     private var approvals: [JSON: String] = [:]
@@ -91,7 +93,7 @@ public actor FixtureTransport: ACPTransport {
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
                 multiUserDemo: Bool = false, actionCardDemo: Bool = false, nativeDemoShowcase: Bool = false,
-                browserDemo: Bool = false, signetOAuthDemo: Bool = false,
+                browserDemo: Bool = false, signetOAuthDemo: Bool = false, jobsDemo: Bool = false,
                 localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
                 timeoutOnSteer: Bool = false, reportsContextOnLoad: Bool = true) throws {
@@ -111,6 +113,7 @@ public actor FixtureTransport: ACPTransport {
         self.nativeDemoShowcase = nativeDemoShowcase
         self.browserDemo = browserDemo
         self.signetOAuthDemo = signetOAuthDemo
+        self.jobsDemo = jobsDemo
         self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.timeoutOnSteer = timeoutOnSteer
@@ -118,11 +121,14 @@ public actor FixtureTransport: ACPTransport {
         startObservedTurn = observedTurnDemo
         cwd = target.cwd
         mainSessionID = target.mainSessionID
+        fixtureJobs = Self.defaultFixtureJobs(for: target.id)
         if let file, FileManager.default.fileExists(atPath: file.path) {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             let initialUpdates: [JSON]
-            if signetOAuthDemo {
+            if jobsDemo {
+                initialUpdates = Self.jobsDemoWelcomeUpdates
+            } else if signetOAuthDemo {
                 initialUpdates = Self.signetOAuthWelcomeUpdates
             } else if browserDemo {
                 initialUpdates = Self.browserDemoWelcomeUpdates
@@ -191,6 +197,7 @@ public actor FixtureTransport: ACPTransport {
                     "riptide.app/attachments": .integer(1),
                     "riptide.app/steering-attachments": .integer(1),
                     "riptide.app/usage": .integer(1),
+                    "riptide.app/jobs": .integer(1),
                     "riptide.app/demo-media": .integer(1),
                     "riptide.app/signet-oauth": .integer(1)
                 ]
@@ -404,6 +411,12 @@ public actor FixtureTransport: ACPTransport {
             case "_riptide/usage/read":
                 let runtime = params["runtime"]?.string
                 emit(.reply(id, result: subscriptionUsagePayload(runtime: runtime)))
+            case "_riptide/jobs/list":
+                emit(.reply(id, result: fixtureJobsPayload()))
+            case "_riptide/jobs/mutate":
+                let jobID = params["jobId"]?.string ?? ""
+                let action = params["action"]?.string ?? ""
+                emit(.reply(id, result: mutateFixtureJob(jobID: jobID, action: action)))
             case "_riptide/media/read":
                 guard let rawAssetID = params["assetId"]?.string,
                       let assetID = UUID(uuidString: rawAssetID),
@@ -1582,4 +1595,253 @@ public actor FixtureTransport: ACPTransport {
         update["_meta"] = .object(metadata)
         return .object(update)
     }
+
+    private func fixtureJobsPayload() -> JSON {
+        let now = ISO8601DateFormatter().string(from: .now)
+        return [
+            "runtime": "hermes",
+            "checkedAt": .string(now),
+            "canMutate": .boolean(true),
+            "canRunNow": .boolean(true),
+            "jobs": .array(fixtureJobs),
+        ]
+    }
+
+    private func mutateFixtureJob(jobID: String, action: String) -> JSON {
+        let now = ISO8601DateFormatter().string(from: .now)
+        guard let index = fixtureJobs.firstIndex(where: { $0["id"]?.string == jobID }) else {
+            return [
+                "ok": .boolean(false),
+                "error": .string("Scheduled job not found."),
+                "runtime": "hermes",
+                "checkedAt": .string(now),
+                "canMutate": .boolean(true),
+                "canRunNow": .boolean(true),
+                "jobs": .array(fixtureJobs),
+            ]
+        }
+        switch action {
+        case "pause":
+            if case .object(var obj) = fixtureJobs[index] {
+                obj["enabled"] = .boolean(false)
+                obj["status"] = .string("paused")
+                fixtureJobs[index] = .object(obj)
+            }
+        case "resume":
+            if case .object(var obj) = fixtureJobs[index] {
+                obj["enabled"] = .boolean(true)
+                obj["status"] = .string("active")
+                fixtureJobs[index] = .object(obj)
+            }
+        case "delete":
+            fixtureJobs.remove(at: index)
+        case "run":
+            if case .object(var obj) = fixtureJobs[index] {
+                obj["lastRunAt"] = .string(now)
+                obj["lastStatus"] = .string("ok")
+                fixtureJobs[index] = .object(obj)
+            }
+        default:
+            return [
+                "ok": .boolean(false),
+                "error": .string("Unsupported action."),
+                "runtime": "hermes",
+                "checkedAt": .string(now),
+                "canMutate": .boolean(true),
+                "canRunNow": .boolean(true),
+                "jobs": .array(fixtureJobs),
+            ]
+        }
+        return [
+            "ok": .boolean(true),
+            "action": .string(action),
+            "jobId": .string(jobID),
+            "runtime": "hermes",
+            "checkedAt": .string(now),
+            "canMutate": .boolean(true),
+            "canRunNow": .boolean(true),
+            "jobs": .array(fixtureJobs),
+        ]
+    }
+
+    private static func defaultFixtureJobs(for targetID: String) -> [JSON] {
+        let iso = ISO8601DateFormatter()
+        let inFourHours = iso.string(from: Date.now.addingTimeInterval(4 * 3600 + 18 * 60))
+        let tomorrowMorning = iso.string(from: Date.now.addingTimeInterval(18 * 3600))
+        let inTwoHours = iso.string(from: Date.now.addingTimeInterval(2 * 3600 + 5 * 60))
+        let threeHoursAgo = iso.string(from: Date.now.addingTimeInterval(-3 * 3600))
+        let yesterday = iso.string(from: Date.now.addingTimeInterval(-22 * 3600))
+        let lastWeek = iso.string(from: Date.now.addingTimeInterval(-6 * 86400))
+
+        switch targetID {
+        case "hermes", "antigravity":
+            return [
+                [
+                    "id": "job_morning_brief",
+                    "name": "Morning GitHub & Gmail briefing",
+                    "prompt": "Check open GitHub PRs awaiting review, unread VIP Gmail threads, and Slack mentions from overnight. Send a concise bulleted summary.",
+                    "schedule": [
+                        "kind": "cron",
+                        "expr": "30 8 * * 1-5",
+                        "display": "Weekdays at 08:30",
+                        "timezone": "Europe/London",
+                    ],
+                    "status": "active",
+                    "enabled": .boolean(true),
+                    "nextRunAt": .string(tomorrowMorning),
+                    "lastRunAt": .string(yesterday),
+                    "lastStatus": "ok",
+                    "lastOutputPreview": "2 PRs awaiting review in riptide, 1 client email from Sarah, zero Slack alerts.",
+                    "deliver": "Main Chat",
+                    "skills": .array(["github-ops", "gmail-triage"]),
+                    "repeatCompleted": .integer(19),
+                ],
+                [
+                    "id": "job_supabase_health",
+                    "name": "Supabase latency & backup check",
+                    "prompt": "Query database health metrics and verify the nightly Supabase backup completed cleanly. Only alert if p95 latency exceeds 180ms or backup failed.",
+                    "schedule": [
+                        "kind": "interval",
+                        "expr": "every 4h",
+                        "display": "Every 4 hours",
+                        "timezone": "UTC",
+                    ],
+                    "status": "active",
+                    "enabled": .boolean(true),
+                    "nextRunAt": .string(inFourHours),
+                    "lastRunAt": .string(threeHoursAgo),
+                    "lastStatus": "ok",
+                    "lastOutputPreview": "p95 42ms · backup verified 03:04 UTC.",
+                    "deliver": "Main Chat",
+                    "repeatCompleted": .integer(64),
+                ],
+                [
+                    "id": "job_weekly_deps",
+                    "name": "Weekly dependency audit",
+                    "prompt": "Scan Swift Package and Python lockfiles for security advisories and open a draft summary.",
+                    "schedule": [
+                        "kind": "cron",
+                        "expr": "0 10 * * 1",
+                        "display": "Mondays at 10:00",
+                        "timezone": "Europe/London",
+                    ],
+                    "status": "paused",
+                    "enabled": .boolean(false),
+                    "lastRunAt": .string(lastWeek),
+                    "lastStatus": "ok",
+                    "deliver": "Main Chat",
+                    "repeatCompleted": .integer(4),
+                ],
+            ]
+        case "openclaw":
+            return [
+                [
+                    "id": "job_ci_watchdog",
+                    "name": "CI & TestFlight build watchdog",
+                    "prompt": "Check GitHub Actions on main and flag any failing workflow or stuck TestFlight upload.",
+                    "schedule": [
+                        "kind": "interval",
+                        "expr": "every 2h",
+                        "display": "Every 2 hours",
+                        "timezone": "UTC",
+                    ],
+                    "status": "active",
+                    "enabled": .boolean(true),
+                    "nextRunAt": .string(inTwoHours),
+                    "lastRunAt": .string(threeHoursAgo),
+                    "lastStatus": "error",
+                    "lastError": "GitHub Actions API returned 503 during transient outage.",
+                    "deliver": "Main Chat",
+                    "skills": .array(["ci-monitor"]),
+                    "repeatCompleted": .integer(31),
+                ],
+            ]
+        case "sable-socials":
+            return [
+                [
+                    "id": "job_x_digest",
+                    "name": "Daily X feed digest",
+                    "prompt": "Review curated lists on X, shortlist 3 reply opportunities, and draft 1 studio update for review.",
+                    "schedule": [
+                        "kind": "cron",
+                        "expr": "0 9 * * *",
+                        "display": "Daily at 09:00",
+                        "timezone": "Europe/London",
+                    ],
+                    "status": "active",
+                    "enabled": .boolean(true),
+                    "nextRunAt": .string(tomorrowMorning),
+                    "lastRunAt": .string(yesterday),
+                    "lastStatus": "ok",
+                    "lastOutputPreview": "Prepared 3 X reply drafts and 1 launch clip pitch.",
+                    "deliver": "Main Chat",
+                    "repeatCompleted": .integer(14),
+                ],
+            ]
+        default:
+            return []
+        }
+    }
+
+    private static let jobsDemoWelcomeUpdates: [JSON] = [
+        chunk("user_message_chunk", id: "jobs-demo-u1", text: "Set up a daily 9am briefing of open GitHub PRs and unread Gmail."),
+        chunk(
+            "agent_message_chunk",
+            id: "jobs-demo-a1",
+            text: """
+            Scheduled your daily briefing.
+
+            ```job-card
+            {
+              "job_id": "job_morning_brief",
+              "action": "created",
+              "name": "Morning GitHub & Gmail briefing",
+              "schedule": "Daily at 09:00",
+              "cron": "0 9 * * *",
+              "timezone": "Europe/London",
+              "status": "active",
+              "deliver": "Main Chat",
+              "next_run": "2026-12-14T09:00:00Z",
+              "prompt": "Check open GitHub PRs awaiting review and unread VIP Gmail threads from overnight. Send a concise bulleted summary.",
+              "skills": ["github-ops", "gmail-triage"]
+            }
+            ```
+            """
+        ),
+        chunk("user_message_chunk", id: "jobs-demo-u2", text: "Actually make that 8:30 on weekdays only, and include Slack mentions too."),
+        chunk(
+            "agent_message_chunk",
+            id: "jobs-demo-a2",
+            text: """
+            Updated the schedule and instructions.
+
+            ```job-card
+            {
+              "job_id": "job_morning_brief",
+              "action": "updated",
+              "name": "Morning GitHub & Gmail briefing",
+              "schedule": "Weekdays at 08:30",
+              "cron": "30 8 * * 1-5",
+              "timezone": "Europe/London",
+              "status": "active",
+              "deliver": "Main Chat",
+              "next_run": "2026-12-14T08:30:00Z",
+              "prompt": "Check open GitHub PRs awaiting review, unread VIP Gmail threads, and Slack mentions from overnight. Send a concise bulleted summary.",
+              "changes": [
+                {
+                  "field": "Schedule",
+                  "before": "Daily at 09:00",
+                  "after": "Weekdays at 08:30"
+                },
+                {
+                  "field": "Prompt",
+                  "before": "GitHub PRs + VIP Gmail",
+                  "after": "GitHub PRs + VIP Gmail + Slack mentions"
+                }
+              ]
+            }
+            ```
+            """
+        ),
+    ]
 }

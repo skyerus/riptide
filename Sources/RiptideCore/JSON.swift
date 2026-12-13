@@ -34,6 +34,11 @@ enum JSON: Codable, Hashable, Sendable, ExpressibleByStringLiteral, ExpressibleB
         return value
     }
 
+    var bool: Bool? {
+        guard case .boolean(let value) = self else { return nil }
+        return value
+    }
+
     var isObject: Bool {
         if case .object = self { return true }
         return false

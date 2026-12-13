@@ -50,6 +50,7 @@ enum RiptideGlyph {
     case ellipsis
     case check
     case close
+    case jobs
 }
 
 struct RiptideIcon: View {
@@ -304,6 +305,11 @@ private struct RiptideGlyphShape: Shape {
         case .close:
             p.move(to: pt(6.5, 6.5)); p.addLine(to: pt(17.5, 17.5))
             p.move(to: pt(17.5, 6.5)); p.addLine(to: pt(6.5, 17.5))
+
+        case .jobs:
+            // Minimal precision schedule dial with clean hands
+            p.addEllipse(in: CGRect(x: ox + 3.8 * s, y: oy + 3.8 * s, width: 16.4 * s, height: 16.4 * s))
+            p.move(to: pt(12.0, 7.6)); p.addLine(to: pt(12.0, 12.2)); p.addLine(to: pt(15.6, 14.0))
         }
 
         return p
