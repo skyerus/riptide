@@ -135,12 +135,20 @@ struct CodexLiveScreen: View {
                                 case .message(let message):
                                     if message.role == .user {
                                         if followUp.id != turn.turnID || message.id != firstUserID {
-                                            let showsReceipt = followUp.id == latestUserMessage?.turnID &&
-                                                message.id == latestUserMessage?.messageID
-                                            TranscriptUserMessage(text: message.text, photos: message.photos,
-                                                                  receipt: showsReceipt ? message.receipt : nil,
-                                                                  photoClient: session.client,
-                                                                  onOpenCitationSource: { openCitationSource($0) })
+                                            if let invocation = CronInvocation.parse(message.text) {
+                                                ChatCronInvocationView(
+                                                    invocation: invocation,
+                                                    photos: message.photos,
+                                                    photoClient: session.client
+                                                )
+                                            } else {
+                                                let showsReceipt = followUp.id == latestUserMessage?.turnID &&
+                                                    message.id == latestUserMessage?.messageID
+                                                TranscriptUserMessage(text: message.text, photos: message.photos,
+                                                                      receipt: showsReceipt ? message.receipt : nil,
+                                                                      photoClient: session.client,
+                                                                      onOpenCitationSource: { openCitationSource($0) })
+                                            }
                                         }
                                     } else if followUp.id != turn.turnID {
                                         TranscriptAssistantMessage(

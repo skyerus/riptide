@@ -434,6 +434,12 @@ struct AgentJobsSheet: View {
                             selectedJobID = nil
                         }
                     )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { dismiss() }
+                                .accessibilityIdentifier("agent-jobs-done")
+                        }
+                    }
                 }
             }
         }
@@ -443,8 +449,12 @@ struct AgentJobsSheet: View {
         .accessibilityIdentifier("agent-jobs-sheet")
         .task {
             await refresh()
-            if let highlightedJobID, jobs.contains(where: { $0.id == highlightedJobID }) {
-                selectedJobID = highlightedJobID
+            if let highlightedJobID {
+                let matched = jobs.first(where: { $0.id == highlightedJobID })
+                    ?? jobs.first(where: { $0.name.localizedCaseInsensitiveCompare(highlightedJobID) == .orderedSame })
+                if let matched {
+                    selectedJobID = matched.id
+                }
             }
         }
         .confirmationDialog(

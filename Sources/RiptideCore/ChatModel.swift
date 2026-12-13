@@ -51,6 +51,11 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
         return true
     }
 
+    public var cronInvocation: CronInvocation? {
+        guard case .message(.user, let text) = content, sender == nil else { return nil }
+        return CronInvocation.parse(text)
+    }
+
     fileprivate struct MessageKey: Hashable {
         let role: ChatRole
         let sender: String?
@@ -102,6 +107,7 @@ public struct Transcript: Equatable, Sendable {
     public func latestLocalUserMessageID(localSender: String?) -> UUID? {
         entries.last(where: { entry in
             guard case .message(.user, _) = entry.content, !entry.isAssistantProgress else { return false }
+            guard entry.cronInvocation == nil else { return false }
             return SenderAttribution.isLocalSender(entry.sender, localSender: localSender)
         })?.id
     }
@@ -185,7 +191,6 @@ public struct Transcript: Equatable, Sendable {
         let index = entries.count
         openMessage = nil
         if let messageID { messageIndices[messageID] = index }
-        if role == .user { latestPromptIndex = index }
         let resolvedSender: String?
         let resolvedText: String
         if role == .user {
@@ -201,11 +206,13 @@ public struct Transcript: Equatable, Sendable {
             resolvedSender = nil
             resolvedText = text
         }
+        let isCronInvocation = role == .user && resolvedSender == nil && CronInvocation.parse(resolvedText) != nil
+        if role == .user && !isCronInvocation { latestPromptIndex = index }
         var entry = ChatEntry(
             messageID: messageID,
             content: .message(role, resolvedText),
             sender: resolvedSender,
-            receipt: role == .user ? .delivered : nil,
+            receipt: role == .user && !isCronInvocation ? .delivered : nil,
             timestamp: timestamp
         )
         entry.id = id
@@ -303,9 +310,10 @@ public struct Transcript: Equatable, Sendable {
                 let messageIndex = entries.count
                 openMessage = messageIndex
                 if let id = entry.messageID { messageIndices[id] = messageIndex }
-                if role == .user { latestPromptIndex = messageIndex }
+                let isCronInvocation = role == .user && entry.sender == nil && CronInvocation.parse(text) != nil
+                if role == .user && !isCronInvocation { latestPromptIndex = messageIndex }
                 entries.append(ChatEntry(messageID: entry.messageID, content: .message(role, text),
-                                         sender: entry.sender, receipt: role == .user ? .delivered : nil,
+                                         sender: entry.sender, receipt: role == .user && !isCronInvocation ? .delivered : nil,
                                          timestamp: entry.timestamp))
                 noteTimestamp(entry.timestamp)
                 if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -505,6 +513,9 @@ public struct Transcript: Equatable, Sendable {
                     let parsed = SenderAttribution.parse(existing)
                     entries[index].sender = parsed.sender
                     entries[index].content = .message(role, parsed.body)
+                    if parsed.sender == nil && CronInvocation.parse(parsed.body) != nil {
+                        entries[index].receipt = nil
+                    }
                 } else {
                     entries[index].content = .message(role, existing)
                 }
@@ -516,11 +527,12 @@ public struct Transcript: Equatable, Sendable {
                 messageIndex = entries.count
                 openMessage = messageIndex
                 if let messageID { messageIndices[messageID] = messageIndex }
-                if role == .user { latestPromptIndex = messageIndex }
                 let parsed = role == .user ? SenderAttribution.parse(text) : ParsedSenderMessage(sender: nil, body: text)
+                let isCronInvocation = role == .user && parsed.sender == nil && CronInvocation.parse(parsed.body) != nil
+                if role == .user && !isCronInvocation { latestPromptIndex = messageIndex }
                 entries.append(ChatEntry(messageID: messageID, content: .message(role, parsed.body),
                                          sender: parsed.sender,
-                                         receipt: role == .user ? .delivered : nil, timestamp: timestamp))
+                                         receipt: role == .user && !isCronInvocation ? .delivered : nil, timestamp: timestamp))
                 noteTimestamp(timestamp)
             }
             if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

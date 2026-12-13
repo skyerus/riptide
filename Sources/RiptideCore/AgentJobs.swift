@@ -1034,3 +1034,247 @@ public struct JobCard: Identifiable, Equatable, Hashable, Sendable {
         return String(filtered.prefix(maxLength))
     }
 }
+
+/// Structured representation of a scheduled-job invocation injected into a chat transcript
+/// (e.g. Hermes's `[Cronjob "<name>" output — scheduled job, not the user...]` envelope,
+/// OpenClaw's `[cron:<id> <name>]` trigger prefix, or a `[Riptide cron: ...]` header).
+public struct CronInvocation: Equatable, Hashable, Sendable {
+    public enum Kind: String, Equatable, Hashable, Sendable {
+        case output
+        case triggered
+    }
+
+    public let jobName: String
+    public let jobID: String?
+    public let output: String?
+    public let kind: Kind
+
+    public init(jobName: String, jobID: String? = nil, output: String? = nil, kind: Kind = .output) {
+        self.jobName = jobName
+        self.jobID = jobID
+        let trimmed = output?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.output = trimmed?.isEmpty == true ? nil : trimmed
+        self.kind = kind
+    }
+
+    public var badgeLabel: String {
+        switch kind {
+        case .output, .triggered: "Scheduled run"
+        }
+    }
+
+    public var outputToggleLabel: String {
+        switch kind {
+        case .output: "Job output"
+        case .triggered: "Run details"
+        }
+    }
+
+    public var previewText: String {
+        if let output {
+            for line in output.split(whereSeparator: \.isNewline) {
+                let cleaned = Self.stripInlineMarkdown(String(line))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                let combined = "\(jobName): \(cleaned)"
+                if combined.unicodeScalars.count <= 180 { return combined }
+                return String(combined.unicodeScalars.prefix(179)).trimmingCharacters(in: .whitespaces) + "…"
+            }
+        }
+        let fallback = "Scheduled run · \(jobName)"
+        if fallback.unicodeScalars.count <= 180 { return fallback }
+        return String(fallback.unicodeScalars.prefix(179)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    public func matchedJob(in jobs: [AgentJob]) -> AgentJob? {
+        if let jobID, let byID = jobs.first(where: { $0.id == jobID }) {
+            return byID
+        }
+        let target = jobName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return jobs.first {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .localizedCaseInsensitiveCompare(target) == .orderedSame
+        }
+    }
+
+    /// Deterministically parse a leading structured cron-invocation header from a system-injected user message.
+    public static func parse(_ rawText: String) -> CronInvocation? {
+        let normalized = rawText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("[") else { return nil }
+
+        let firstLineEnd = trimmed.firstIndex(of: "\n") ?? trimmed.endIndex
+        let firstLine = trimmed[..<firstLineEnd]
+
+        if let parsed = parseQuotedHeader(firstLine: firstLine, fullText: trimmed) {
+            return parsed
+        }
+        if let parsed = parseOpenClawHeader(firstLine: firstLine, fullText: trimmed) {
+            return parsed
+        }
+        if let parsed = parseRiptideHeader(firstLine: firstLine, fullText: trimmed) {
+            return parsed
+        }
+        return nil
+    }
+
+    private static func parseQuotedHeader(firstLine: Substring, fullText: String) -> CronInvocation? {
+        let prefixes = ["[cronjob ", "[cron job ", "[scheduled job ", "[scheduled task "]
+        let lowered = firstLine.lowercased()
+        guard let matchedPrefix = prefixes.first(where: { lowered.hasPrefix($0) }) else {
+            return nil
+        }
+
+        let afterPrefix = firstLine[firstLine.index(firstLine.startIndex, offsetBy: matchedPrefix.count)...]
+            .drop(while: { $0 == " " || $0 == "\t" })
+        guard let (rawName, afterQuote) = parseQuotedString(afterPrefix),
+              let closingBracket = afterQuote.firstIndex(of: "]") else {
+            return nil
+        }
+
+        let jobName = cleanSingleLine(rawName, maxLength: 160)
+        guard let jobName else { return nil }
+
+        let descriptor = String(afterQuote[..<closingBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitID = extractJobID(from: descriptor)
+        let kind: Kind = descriptor.range(of: #"\boutput\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            ? .output
+            : .triggered
+
+        let afterBracketIndex = fullText.index(after: closingBracket)
+        let rawBody = String(fullText[afterBracketIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return finalize(jobName: jobName, explicitID: explicitID, rawBody: rawBody, kind: kind)
+    }
+
+    private static func parseOpenClawHeader(firstLine: Substring, fullText: String) -> CronInvocation? {
+        let lowered = firstLine.lowercased()
+        guard lowered.hasPrefix("[cron:") else { return nil }
+        guard let closingBracket = firstLine.firstIndex(of: "]") else { return nil }
+
+        let innerStart = firstLine.index(firstLine.startIndex, offsetBy: "[cron:".count)
+        let inner = String(firstLine[innerStart..<closingBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inner.isEmpty else { return nil }
+
+        let idToken: String
+        let remainderName: String
+        if let space = inner.firstIndex(where: \.isWhitespace) {
+            idToken = String(inner[..<space])
+            remainderName = String(inner[space...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            idToken = inner
+            remainderName = ""
+        }
+        guard isValidJobID(idToken) else { return nil }
+
+        let unquotedName = remainderName.hasPrefix("\"") && remainderName.hasSuffix("\"") && remainderName.count >= 2
+            ? String(remainderName.dropFirst().dropLast())
+            : remainderName
+        let jobName = cleanSingleLine(unquotedName, maxLength: 160) ?? "Job \(idToken.prefix(8))"
+
+        let afterBracketIndex = fullText.index(after: closingBracket)
+        let rawBody = String(fullText[afterBracketIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return finalize(jobName: jobName, explicitID: idToken, rawBody: rawBody, kind: .triggered)
+    }
+
+    private static func parseRiptideHeader(firstLine: Substring, fullText: String) -> CronInvocation? {
+        let prefixes = ["[riptide cron: ", "[riptide job: "]
+        let lowered = firstLine.lowercased()
+        guard let matchedPrefix = prefixes.first(where: { lowered.hasPrefix($0) }),
+              firstLine.hasSuffix("]") else {
+            return nil
+        }
+
+        let innerStart = firstLine.index(firstLine.startIndex, offsetBy: matchedPrefix.count)
+        let innerEnd = firstLine.index(before: firstLine.endIndex)
+        let inner = String(firstLine[innerStart..<innerEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inner.isEmpty else { return nil }
+
+        let explicitID = extractJobID(from: inner)
+        let name: String?
+        if let nameRange = inner.range(of: "name=") {
+            name = parseQuotedString(inner[nameRange.upperBound...]).flatMap { cleanSingleLine($0.0, maxLength: 160) }
+        } else {
+            name = nil
+        }
+        guard let resolvedName = name ?? explicitID.map({ "Job \($0.prefix(8))" }) else { return nil }
+
+        let kind: Kind = inner.range(of: #"\bkind=triggered\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            ? .triggered
+            : .output
+        let afterHeaderIndex = firstLine.endIndex < fullText.endIndex ? fullText.index(after: firstLine.endIndex) : fullText.endIndex
+        let rawBody = String(fullText[afterHeaderIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return finalize(jobName: resolvedName, explicitID: explicitID, rawBody: rawBody, kind: kind)
+    }
+
+    private static func finalize(jobName: String, explicitID: String?, rawBody: String, kind: Kind) -> CronInvocation {
+        if rawBody.isEmpty {
+            return CronInvocation(jobName: jobName, jobID: explicitID, output: nil, kind: kind)
+        }
+        let parsedOutput = AgentJobOutput.parse(rawBody)
+        let cleanedBody = parsedOutput?.body.isEmpty == false ? parsedOutput?.body : rawBody
+        let inferredID = explicitID ?? parsedOutput?.metadataValue(for: "Job ID").flatMap { isValidJobID($0) ? $0 : nil }
+        return CronInvocation(jobName: jobName, jobID: inferredID, output: cleanedBody, kind: kind)
+    }
+
+    private static func parseQuotedString(_ slice: Substring) -> (String, Substring)? {
+        guard slice.first == "\"" else { return nil }
+        var index = slice.index(after: slice.startIndex)
+        var result = ""
+        var escaped = false
+        while index < slice.endIndex {
+            let ch = slice[index]
+            if escaped {
+                result.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                let next = slice.index(after: index)
+                return (result, slice[next...])
+            } else {
+                result.append(ch)
+            }
+            index = slice.index(after: index)
+        }
+        return nil
+    }
+
+    private static func extractJobID(from text: String) -> String? {
+        guard let match = text.firstMatch(of: /\bid=([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\b/) else {
+            return nil
+        }
+        return String(match.1)
+    }
+
+    private static func isValidJobID(_ raw: String) -> Bool {
+        raw.wholeMatch(of: /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/) != nil
+    }
+
+    private static func cleanSingleLine(_ raw: String, maxLength: Int) -> String? {
+        let stripped = String(raw.unicodeScalars.filter {
+            ($0.value >= 0x20 && $0.value != 0x7F) || $0 == "\n" || $0 == "\r" || $0 == "\t"
+        })
+        let collapsed = stripped
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        return String(collapsed.prefix(maxLength))
+    }
+
+    private static func stripInlineMarkdown(_ line: String) -> String {
+        var result = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        while result.hasPrefix("#") {
+            let trimmed = result.drop(while: { $0 == "#" })
+            guard trimmed.first == " " else { break }
+            result = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        result = result.replacingOccurrences(of: #"\[([^\]]+)\]\(([^)\s]+)\)"#, with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"(\*\*|__|~~|`)"#, with: "", options: .regularExpression)
+        return result
+    }
+}

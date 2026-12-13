@@ -1881,5 +1881,23 @@ public actor FixtureTransport: ACPTransport {
             ```
             """
         ),
+        chunk(
+            "user_message_chunk",
+            id: "jobs-demo-cron-1",
+            text: """
+            [Cronjob "Morning GitHub & Gmail briefing" output — scheduled job, not the user. Review it, act on anything that needs action, and summarize for the chat.]
+
+            ## Overnight Highlights
+
+            - **GitHub (`riptide`):** 2 PRs ready for review — `#214` (live audio latency) and `#215` (UI perf)
+            - **Gmail:** 1 client reply from Sarah requesting Q1 roadmap confirmation
+            - **Slack:** Zero urgent alerts
+            """
+        ),
+        chunk(
+            "agent_message_chunk",
+            id: "jobs-demo-a3",
+            text: "Morning briefing is in: **2 GitHub PRs** (`#214` and `#215`) are ready for review and **Sarah** replied on Gmail asking to confirm the Q1 roadmap. No urgent Slack alerts."
+        ),
     ]
 }
