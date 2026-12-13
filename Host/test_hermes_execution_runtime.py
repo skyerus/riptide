@@ -18,7 +18,7 @@ sys.modules[package.__name__] = package
 
 from riptide_execution_test import (
     antigravity_generated_images, antigravity_media_recovery, antigravity_session,
-    owner, transport as runtime_transport, turn as runtime_turn,
+    antigravity_skills, owner, transport as runtime_transport, turn as runtime_turn,
 )
 from riptide_execution_test.transport import ACPFailure, ACPProcess, TurnOutput, approval_reply
 from riptide_execution_test.turn import _prompt_blocks
@@ -2348,6 +2348,246 @@ class AntigravityGeneratedImageTests(unittest.TestCase):
             source.index("GENERATED_IMAGES_PATCH,\n"),
             source.index("STREAMED_REPLY_RESUME_PATCH,\n"),
         )
+
+    def test_antigravity_skills_discovers_nested_skills_and_syncs_profile_scoped_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_home = root / ".hermes"
+            main_ws = main_home / "workspace"
+            main_ws.mkdir(parents=True)
+            (main_home / "skills" / "shopping").mkdir(parents=True)
+            (main_home / "skills" / "shopping" / "SKILL.md").write_text(
+                "---\nname: shopping\ndescription: Product cards and Face ID checkout.\n---\n# Shopping\n",
+                encoding="utf-8",
+            )
+            (main_home / "skills" / "commerce" / "checkout").mkdir(parents=True)
+            (main_home / "skills" / "commerce" / "checkout" / "SKILL.md").write_text(
+                "---\nname: checkout-flow\ndescription: Nested skill.\n---\n# Checkout\n",
+                encoding="utf-8",
+            )
+            # Example SKILL.md inside examples/ and hidden dirs must be ignored.
+            (main_home / "skills" / "shopping" / "examples" / "demo").mkdir(parents=True)
+            (main_home / "skills" / "shopping" / "examples" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n")
+            (main_home / "skills" / ".hidden" / "ignored").mkdir(parents=True)
+            (main_home / "skills" / ".hidden" / "ignored" / "SKILL.md").write_text("---\nname: ignored\n---\n")
+
+            # Preserve existing user entries & inherits in workspace/.agents/skills.json.
+            custom_dir = root / "shared-skills"
+            custom_dir.mkdir()
+            manifest = main_ws / ".agents" / "skills.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(
+                json.dumps({
+                    "inherits": [{"path": "/opt/team/skills.json"}],
+                    "entries": [
+                        {"path": str(custom_dir)},
+                        {"path": str(main_home / "skills" / "deleted-category")},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            skills_map = antigravity_skills.discover_profile_skills(main_home)
+            self.assertEqual(set(skills_map.keys()), {"shopping", "checkout-flow"})
+
+            res = antigravity_skills.sync_antigravity_skills(main_home, workspace=main_ws)
+            self.assertTrue(res.workspace_manifest_written)
+            self.assertEqual(res.manifest_path, manifest)
+            self.assertEqual(res.add_dirs, (str((main_home / "skills").resolve()),))
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(data["inherits"], [{"path": "/opt/team/skills.json"}])
+            entry_paths = [e["path"] for e in data["entries"]]
+            self.assertEqual(
+                entry_paths,
+                [
+                    str(custom_dir.resolve()),
+                    str((main_home / "skills").resolve()),
+                    str((main_home / "skills" / "commerce").resolve()),
+                ],
+            )
+            self.assertNotIn(str(main_home / "skills" / "deleted-category"), entry_paths)
+
+            # Second profile stays strictly isolated to its own skills.
+            other_home = main_home / "profiles" / "sable-socials"
+            other_ws = other_home / "workspace"
+            other_ws.mkdir(parents=True)
+            (other_home / "skills" / "social-post").mkdir(parents=True)
+            (other_home / "skills" / "social-post" / "SKILL.md").write_text("---\nname: social-post\n---\n")
+            other_res = antigravity_skills.sync_antigravity_skills(other_home, workspace=other_ws)
+            other_data = json.loads((other_ws / ".agents" / "skills.json").read_text(encoding="utf-8"))
+            self.assertEqual(other_data["entries"], [{"path": str((other_home / "skills").resolve())}])
+            self.assertEqual(other_res.add_dirs, (str((other_home / "skills").resolve()),))
+
+            # Root home containing profiles/ must not write .agents/skills.json at the shared ancestor.
+            root_ws_res = antigravity_skills.sync_antigravity_skills(main_home, workspace=main_home)
+            self.assertFalse(root_ws_res.workspace_manifest_written)
+            self.assertFalse((main_home / ".agents" / "skills.json").exists())
+            self.assertEqual(
+                root_ws_res.manifest_path,
+                main_home / ".riptide-antigravity-skills" / ".agents" / "skills.json",
+            )
+            self.assertEqual(
+                root_ws_res.add_dirs,
+                (str((main_home / ".riptide-antigravity-skills").resolve()), str((main_home / "skills").resolve())),
+            )
+
+            # External git repository workspace is never mutated; uses profile overlay + --add-dir.
+            ext_repo = root / "external-repo"
+            ext_repo.mkdir()
+            ext_res = antigravity_skills.sync_antigravity_skills(main_home, workspace=ext_repo)
+            self.assertFalse(ext_res.workspace_manifest_written)
+            self.assertFalse((ext_repo / ".agents").exists())
+            self.assertEqual(
+                ext_res.add_dirs,
+                (str((main_home / ".riptide-antigravity-skills").resolve()), str((main_home / "skills").resolve())),
+            )
+
+    def test_antigravity_skills_adapts_hermes_instructions_and_wires_acp_argv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_home = Path(tmp).resolve() / "profile"
+            (profile_home / "skills" / "shopping").mkdir(parents=True)
+            skill_md = profile_home / "skills" / "shopping" / "SKILL.md"
+            skill_md.write_text(
+                "---\nname: shopping\ndescription: Product cards and Face ID checkout.\n---\nSECRET BODY CONTENT\n",
+                encoding="utf-8",
+            )
+            hermes_instructions = (
+                "You are Hermes.\n\n"
+                "## Skills (mandatory)\n"
+                "Call `skill_view(name='shopping')` to load instructions before acting.\n"
+                "<available_skills>\n"
+                "- shopping: Product cards and Face ID checkout.\n"
+                "</available_skills>\n\n"
+                "## Memory\nKeep replies concise."
+            )
+
+            # Native registration strips redundant <available_skills> and broken skill_view calls.
+            stripped = antigravity_skills.adapt_hermes_instructions_for_antigravity(
+                hermes_instructions,
+                profile_home=profile_home,
+                native_skills_registered=True,
+            )
+            self.assertIn("You are Hermes.", stripped)
+            self.assertIn("## Memory\nKeep replies concise.", stripped)
+            self.assertNotIn("skill_view", stripped)
+            self.assertNotIn("<available_skills>", stripped)
+            self.assertNotIn("SECRET BODY CONTENT", stripped)
+
+            # Fallback rewrites skill_view and attaches real SKILL.md paths without dumping skill body.
+            rewritten = antigravity_skills.adapt_hermes_instructions_for_antigravity(
+                hermes_instructions,
+                profile_home=profile_home,
+                native_skills_registered=False,
+            )
+            self.assertNotIn("skill_view", rewritten)
+            self.assertIn(str(skill_md.resolve()), rewritten)
+            self.assertNotIn("SECRET BODY CONTENT", rewritten)
+
+            # Unrelated instructions pass through untouched.
+            self.assertEqual(
+                antigravity_skills.adapt_hermes_instructions_for_antigravity("Hermes instructions", native_skills_registered=True),
+                "Hermes instructions",
+            )
+
+            # Official ACP argv appends --add-dir cleanly; custom argv stays untouched.
+            added = owner.acp_argv(owner.OFFICIAL_ACP_COMMAND, bypass=False, add_dirs=(str(profile_home / "skills"),))
+            self.assertEqual(added, (*owner.OFFICIAL_ACP_COMMAND, "--add-dir", str(profile_home / "skills")))
+            added_bypass = owner.acp_argv(owner.OFFICIAL_ACP_COMMAND, bypass=True, add_dirs=(str(profile_home / "skills"),))
+            self.assertEqual(added_bypass, (*owner.OFFICIAL_ACP_BYPASS_COMMAND, "--add-dir", str(profile_home / "skills")))
+            self.assertEqual(owner.acp_argv(["custom", "acp"], add_dirs=(str(profile_home / "skills"),)), ["custom", "acp"])
+
+    def test_run_selected_turn_registers_profile_skills_and_strips_skill_view_instructions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_home = Path(tmp).resolve() / "hermes-profile"
+            workspace = profile_home / "workspace"
+            workspace.mkdir(parents=True)
+            (profile_home / "skills" / "shopping").mkdir(parents=True)
+            (profile_home / "skills" / "shopping" / "SKILL.md").write_text(
+                "---\nname: shopping\ndescription: Shopping cards.\n---\nBODY\n",
+                encoding="utf-8",
+            )
+            captured = {}
+
+            class _FakeACP:
+                def __init__(self, argv, cwd, interrupted, update, approve, **kwargs):
+                    captured["argv"] = argv
+                    captured["cwd"] = cwd
+                    self.session_id = "agy-skills-1"
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    pass
+
+                def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                    captured["blocks"] = blocks
+                    if before_prompt:
+                        before_prompt()
+                    return "end_turn"
+
+            hermes_instructions = (
+                "Base instructions.\n\n"
+                "## Skills (mandatory)\n"
+                "Call `skill_view(name='shopping')`.\n"
+                "<available_skills>\n"
+                "- shopping: Shopping cards.\n"
+                "</available_skills>\n"
+            )
+            fake_codex_runtime = SimpleNamespace(
+                _codex_developer_instructions=lambda _: hermes_instructions,
+                _close_codex_session=lambda _: None,
+                _consume_user_interrupt=lambda _: (False, None),
+                _persist_projected_messages=lambda *_: True,
+                _stored_codex_thread_id=lambda _: None,
+                _store_codex_thread_id=lambda *_: None,
+                _transform_codex_reply=lambda *_: {},
+                _turn_result=lambda *_, **kw: {"completed": kw.get("completed", True)},
+            )
+            fake_history = SimpleNamespace(render_history_seed=lambda _: "")
+            agent = SimpleNamespace(
+                _fire_stream_delta=lambda _: None,
+                _interrupt_requested=False,
+                _session_db=None,
+            )
+            state = SimpleNamespace(
+                turn_id="t-skills",
+                user_message="Find firm hypoallergenic pillows under £50",
+                messages=[{"role": "user", "content": "Find firm hypoallergenic pillows under £50"}],
+            )
+            config = {
+                "argv": owner.OFFICIAL_ACP_COMMAND,
+                "mcp_servers": [],
+                "settings": {},
+                "profile_home": str(profile_home),
+            }
+            token = owner.CURRENT.set((str(workspace), config))
+            try:
+                with (
+                    patch.dict(sys.modules, {
+                        "agent.codex_runtime": fake_codex_runtime,
+                        "agent.codex_runtime_history_seed": fake_history,
+                    }),
+                    patch.object(runtime_turn, "ACPProcess", _FakeACP),
+                    patch.object(runtime_turn, "_approval_bypass_active", return_value=False),
+                ):
+                    result = runtime_turn.run_selected_turn(agent, state)
+            finally:
+                owner.CURRENT.reset(token)
+
+            self.assertTrue(result["completed"])
+            self.assertIn("--add-dir", captured["argv"])
+            self.assertIn(str((profile_home / "skills").resolve()), captured["argv"])
+            manifest = workspace / ".agents" / "skills.json"
+            self.assertTrue(manifest.is_file())
+            self.assertEqual(
+                json.loads(manifest.read_text(encoding="utf-8"))["entries"],
+                [{"path": str((profile_home / "skills").resolve())}],
+            )
+            seeded_text = captured["blocks"][0]["text"]
+            self.assertIn("Base instructions.", seeded_text)
+            self.assertNotIn("skill_view", seeded_text)
+            self.assertNotIn("<available_skills>", seeded_text)
 
 
 if __name__ == "__main__":

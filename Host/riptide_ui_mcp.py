@@ -10,12 +10,21 @@ Or enable automatically on a paired SSH route via `ssh_acp.py --enable-ui-cards`
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+from html.parser import HTMLParser
+import http.client
+import ipaddress
 import json
 from pathlib import Path
 import re
+import socket
+import ssl
 import sys
-from urllib.parse import urlparse
+import time
+from urllib.parse import urljoin, urlparse
 from uuid import uuid4
+import zlib
 
 from mcp_stdio import MCPServer
 from riptide_demo_media import (
@@ -31,6 +40,7 @@ SERVER = "riptide_ui"
 PRESENT_UI_CARD = "present_ui_card"
 PRESENT_DEMO = "present_demo"
 PRESENT_JOB_CARD = "present_job_card"
+PRESENT_SHOPPING_CARDS = "present_shopping_cards"
 
 KINDS = ("approval", "review", "choice", "input", "info", "browser")
 DEMO_ITEM_KINDS = ("html", "video", "svg")
@@ -104,6 +114,23 @@ ALLOWED_JOB_ARG_KEYS = frozenset({
     "changes",
     "note",
 })
+ALLOWED_SHOPPING_ARG_KEYS = frozenset({
+    "title",
+    "items",
+    "enrich",
+})
+ALLOWED_SHOPPING_ITEM_KEYS = frozenset({
+    "id",
+    "title",
+    "price",
+    "merchant",
+    "summary",
+    "url",
+    "image_url",
+    "badge",
+    "variant",
+    "rating",
+})
 
 CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -129,6 +156,41 @@ MAX_DEMO_ITEMS = 4
 MAX_DEMO_LABEL_LEN = 40
 MAX_DEMO_CAPTION_LEN = 500
 INLINE_DEMO_BYTE_LIMIT = 48 * 1024
+
+# Shopping card limits — kept in 1:1 parity with Sources/RiptideCore/ShoppingCards.swift.
+MAX_SHOPPING_TITLE_LEN = 120
+MAX_SHOPPING_ITEMS = 20
+MAX_SHOPPING_ITEM_TITLE_LEN = 160
+MAX_SHOPPING_PRICE_LEN = 40
+MAX_SHOPPING_MERCHANT_LEN = 80
+MAX_SHOPPING_SUMMARY_LEN = 280
+MAX_SHOPPING_BADGE_LEN = 40
+MAX_SHOPPING_VARIANT_LEN = 100
+MAX_SHOPPING_RATING_LEN = 32
+
+ENRICH_TIMEOUT_SECONDS = 4.0
+ENRICH_TOTAL_BUDGET_SECONDS = 6.0
+MAX_ENRICH_REDIRECTS = 5
+MAX_ENRICH_BODY_BYTES = 256 * 1024
+ENRICH_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_BLOCKED_EXACT_HOSTS = frozenset({"localhost", "metadata", "metadata.google.internal"})
+_REDIRECT_HOSTS = frozenset({
+    "vertexaisearch.cloud.google.com",
+    "t.co",
+    "bit.ly",
+    "tinyurl.com",
+    "ow.ly",
+    "goo.gl",
+    "amzn.to",
+    "l.facebook.com",
+    "lm.facebook.com",
+    "r.search.yahoo.com",
+})
 
 DEFAULT_ACTIONS = {
     "approval": (
@@ -451,6 +513,105 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": PRESENT_SHOPPING_CARDS,
+        "description": (
+            "Build a validated Riptide horizontal `shopping` product carousel block whenever recommending, "
+            "comparing, or shortlisting purchasable products (use this instead of plain bullet lists). "
+            "Optionally follows search/shortener redirects and extracts product images (`og:image`, "
+            "`twitter:image`, JSON-LD `Product.image`) on a best-effort basis when `image_url` is omitted "
+            "or `url` is a redirect link. Include the returned `card_block` verbatim in your reply."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["items"],
+            "additionalProperties": False,
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "maxLength": MAX_SHOPPING_TITLE_LEN,
+                    "description": "Optional short shelf heading (e.g. 'Firm hypoallergenic pillows under £50').",
+                },
+                "enrich": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Best-effort server-side redirect unwrapping and product image extraction when "
+                        "`image_url` is omitted or `url` is a redirect link. Defaults to true; never fails "
+                        "card creation if a retailer blocks automated fetches."
+                    ),
+                },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_SHOPPING_ITEMS,
+                    "description": "1 to 20 product recommendations rendered as swipeable cards.",
+                    "items": {
+                        "type": "object",
+                        "required": ["title", "price", "summary", "url"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 64,
+                                "description": "Optional stable item ID (alphanumeric plus `_`, `-`, `.`).",
+                            },
+                            "title": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": MAX_SHOPPING_ITEM_TITLE_LEN,
+                                "description": "Product name.",
+                            },
+                            "price": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": MAX_SHOPPING_PRICE_LEN,
+                                "description": "Formatted display price (e.g. '£34.99').",
+                            },
+                            "merchant": {
+                                "type": "string",
+                                "maxLength": MAX_SHOPPING_MERCHANT_LEN,
+                                "description": "Store or retailer name (derived from `url` host if omitted).",
+                            },
+                            "summary": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": MAX_SHOPPING_SUMMARY_LEN,
+                                "description": "Concise 1-2 line reason this product fits the user's criteria.",
+                            },
+                            "url": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": MAX_URL_LEN,
+                                "description": "Product page http:// or https:// URL.",
+                            },
+                            "image_url": {
+                                "type": "string",
+                                "maxLength": MAX_URL_LEN,
+                                "description": "Optional https:// product image URL (auto-discovered when omitted).",
+                            },
+                            "badge": {
+                                "type": "string",
+                                "maxLength": MAX_SHOPPING_BADGE_LEN,
+                                "description": "Optional short highlight pill (e.g. 'Best pick', 'Budget').",
+                            },
+                            "variant": {
+                                "type": "string",
+                                "maxLength": MAX_SHOPPING_VARIANT_LEN,
+                                "description": "Optional size, color, pack, or spec variant.",
+                            },
+                            "rating": {
+                                "type": "string",
+                                "maxLength": MAX_SHOPPING_RATING_LEN,
+                                "description": "Optional short rating string (e.g. '4.8 ★ (312)').",
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
 ]
 
 
@@ -474,7 +635,7 @@ def _clean_multiline(value, max_len):
     return cleaned[:max_len]
 
 
-def sanitize_web_url(raw):
+def sanitize_web_url(raw, *, require_https=False):
     if not isinstance(raw, str):
         return None
     candidate = raw.strip()
@@ -486,7 +647,11 @@ def sanitize_web_url(raw):
         parsed = urlparse(candidate)
     except ValueError:
         return None
-    if parsed.scheme.lower() not in ("http", "https"):
+    scheme = parsed.scheme.lower()
+    if require_https:
+        if scheme != "https":
+            return None
+    elif scheme not in ("http", "https"):
         return None
     if not parsed.netloc or not parsed.hostname:
         return None
@@ -1017,6 +1182,506 @@ def build_job_card_payload(arguments):
     }
 
 
+def _display_host(url):
+    host = (urlparse(url).hostname or "store").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _looks_like_redirect_url(url):
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in _REDIRECT_HOSTS:
+        return True
+    path = (parsed.path or "").lower()
+    if host.endswith(".google.com") or host == "google.com":
+        if path in ("/url", "/aclk") or "grounding-api-redirect" in path:
+            return True
+    if host.endswith(".bing.com") or host == "bing.com":
+        if path.startswith("/ck/"):
+            return True
+    if host.endswith("duckduckgo.com") and path.startswith("/l/"):
+        return True
+    if "grounding-api-redirect" in path:
+        return True
+    return False
+
+
+def _is_public_ip(raw_ip):
+    try:
+        ip = ipaddress.ip_address(str(raw_ip).split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return False
+    return bool(ip.is_global)
+
+
+def _resolve_public_target(raw_url):
+    clean = sanitize_web_url(raw_url)
+    if clean is None:
+        raise ValueError("Invalid URL")
+    parsed = urlparse(clean)
+    if parsed.username or parsed.password:
+        raise ValueError("URL credentials are not allowed")
+    scheme = parsed.scheme.lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    if port not in (80, 443):
+        raise ValueError("Only standard HTTP/HTTPS ports are allowed")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or host in _BLOCKED_EXACT_HOSTS or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
+        raise ValueError("Blocked non-public hostname")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_ip(host):
+            raise ValueError("Blocked non-public IP address")
+        return parsed, host, port, host
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"DNS lookup failed: {exc}") from exc
+    resolved_ips = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = sockaddr[0]
+        if not _is_public_ip(ip_str):
+            raise ValueError("Blocked non-public resolved IP address")
+        if ip_str not in resolved_ips:
+            resolved_ips.append(ip_str)
+    if not resolved_ips:
+        raise ValueError("DNS lookup returned no addresses")
+    return parsed, host, port, resolved_ips[0]
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port, *, pinned_ip, timeout):
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port, *, pinned_ip, timeout, context):
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+class _ProductMetadataParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta_images = {}
+        self.jsonld_blocks = []
+        self._in_jsonld = False
+        self._jsonld_chunks = []
+
+    def handle_starttag(self, tag, attrs):
+        tag_lower = tag.lower()
+        attr_map = {k.lower(): v for k, v in attrs if k}
+        if tag_lower == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            content = (attr_map.get("content") or "").strip()
+            if key in ("og:image:secure_url", "og:image", "twitter:image", "twitter:image:src") and content:
+                self.meta_images.setdefault(key, content)
+        elif tag_lower == "script":
+            script_type = (attr_map.get("type") or "").split(";", 1)[0].strip().lower()
+            if script_type == "application/ld+json":
+                self._in_jsonld = True
+                self._jsonld_chunks = []
+
+    def handle_data(self, data):
+        if self._in_jsonld:
+            self._jsonld_chunks.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script" and self._in_jsonld:
+            self._in_jsonld = False
+            block = "".join(self._jsonld_chunks).strip()
+            if block:
+                self.jsonld_blocks.append(block)
+            self._jsonld_chunks = []
+
+
+def _extract_jsonld_image_urls(node):
+    urls = []
+    if isinstance(node, list):
+        for item in node:
+            urls.extend(_extract_jsonld_image_urls(item))
+        return urls
+    if not isinstance(node, dict):
+        return urls
+    raw_type = node.get("@type")
+    types = raw_type if isinstance(raw_type, list) else ([raw_type] if raw_type is not None else [])
+    is_product = any(
+        isinstance(t, str) and t.rsplit("/", 1)[-1].lower() == "product"
+        for t in types
+    )
+    if is_product and "image" in node:
+        image_val = node["image"]
+        candidates = image_val if isinstance(image_val, list) else [image_val]
+        for cand in candidates:
+            if isinstance(cand, str) and cand.strip():
+                urls.append(cand.strip())
+            elif isinstance(cand, dict):
+                for key in ("url", "contentUrl"):
+                    val = cand.get(key)
+                    if isinstance(val, str) and val.strip():
+                        urls.append(val.strip())
+                        break
+    for key, value in node.items():
+        if key == "image":
+            continue
+        if isinstance(value, (dict, list)):
+            urls.extend(_extract_jsonld_image_urls(value))
+    return urls
+
+
+def extract_product_image_from_html(html_text, base_url):
+    if not html_text:
+        return None
+    parser = _ProductMetadataParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        pass
+
+    jsonld_candidates = []
+    for raw_block in parser.jsonld_blocks:
+        try:
+            parsed = json.loads(raw_block)
+        except ValueError:
+            continue
+        jsonld_candidates.extend(_extract_jsonld_image_urls(parsed))
+
+    ordered_candidates = []
+    for key in ("og:image:secure_url", "og:image"):
+        if key in parser.meta_images:
+            ordered_candidates.append(parser.meta_images[key])
+    ordered_candidates.extend(jsonld_candidates)
+    for key in ("twitter:image", "twitter:image:src"):
+        if key in parser.meta_images:
+            ordered_candidates.append(parser.meta_images[key])
+
+    for candidate in ordered_candidates:
+        resolved = urljoin(base_url, candidate.strip())
+        clean = sanitize_web_url(resolved, require_https=True)
+        if clean is not None:
+            return clean
+    return None
+
+
+def _read_bounded_body(response, encoding, max_bytes=MAX_ENRICH_BODY_BYTES):
+    chunks = []
+    total = 0
+    while total < max_bytes:
+        chunk = response.read(min(16384, max_bytes - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    raw = b"".join(chunks)
+    enc = (encoding or "").strip().lower()
+    if enc == "gzip":
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            return decompressor.decompress(raw, max_bytes)
+        except zlib.error:
+            try:
+                return gzip.decompress(raw)[:max_bytes]
+            except OSError:
+                return b""
+    if enc == "deflate":
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                return zlib.decompressobj(wbits).decompress(raw, max_bytes)
+            except zlib.error:
+                continue
+        return b""
+    return raw
+
+
+def _fetch_shopping_metadata(raw_url, *, resolve_image=True, timeout=ENRICH_TIMEOUT_SECONDS):
+    """Best-effort, SSRF-guarded redirect unwrap and HTML product image extraction."""
+    deadline = time.monotonic() + max(timeout, ENRICH_TOTAL_BUDGET_SECONDS)
+    current_url = raw_url
+    last_safe_url = None
+    ssl_context = ssl.create_default_context()
+    method = "GET" if resolve_image else "HEAD"
+
+    for _hop in range(MAX_ENRICH_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            return {"final_url": last_safe_url, "image_url": None, "error": "timeout"}
+        try:
+            parsed, host, port, pinned_ip = _resolve_public_target(current_url)
+        except ValueError as exc:
+            return {"final_url": last_safe_url, "image_url": None, "error": str(exc)}
+
+        last_safe_url = current_url
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        headers = {
+            "Host": host if (port in (80, 443)) else f"{host}:{port}",
+            "User-Agent": ENRICH_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-GB,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "close",
+        }
+        hop_timeout = min(timeout, remaining)
+        conn = None
+        try:
+            if parsed.scheme.lower() == "https":
+                conn = _PinnedHTTPSConnection(
+                    host, port, pinned_ip=pinned_ip, timeout=hop_timeout, context=ssl_context,
+                )
+            else:
+                conn = _PinnedHTTPConnection(host, port, pinned_ip=pinned_ip, timeout=hop_timeout)
+            conn.request(method, path, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            if status in (301, 302, 303, 307, 308):
+                location = resp.getheader("Location")
+                resp.read(1024)
+                if not location:
+                    return {"final_url": last_safe_url, "image_url": None, "error": "empty_redirect"}
+                next_url = urljoin(current_url, location.strip())
+                if sanitize_web_url(next_url) is None:
+                    return {"final_url": last_safe_url, "image_url": None, "error": "unsafe_redirect"}
+                current_url = next_url
+                continue
+            if method == "HEAD" and status in (405, 501):
+                resp.read(1024)
+                method = "GET"
+                continue
+            if not (200 <= status < 300):
+                return {"final_url": last_safe_url, "image_url": None, "error": f"http_{status}"}
+            if not resolve_image:
+                return {"final_url": last_safe_url, "image_url": None, "error": None}
+            content_type = (resp.getheader("Content-Type") or "").lower()
+            if content_type and not any(t in content_type for t in ("text/html", "application/xhtml", "text/plain")):
+                return {"final_url": last_safe_url, "image_url": None, "error": "non_html"}
+            body = _read_bounded_body(resp, resp.getheader("Content-Encoding"))
+            charset = "utf-8"
+            charset_match = re.search(r"charset=([A-Za-z0-9._-]+)", content_type)
+            if charset_match:
+                charset = charset_match.group(1)
+            try:
+                html_text = body.decode(charset, errors="replace")
+            except LookupError:
+                html_text = body.decode("utf-8", errors="replace")
+            image_url = extract_product_image_from_html(html_text, last_safe_url)
+            return {
+                "final_url": last_safe_url,
+                "image_url": image_url,
+                "error": None if image_url else "no_image_found",
+            }
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            return {"final_url": last_safe_url, "image_url": None, "error": type(exc).__name__}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+    return {"final_url": last_safe_url, "image_url": None, "error": "too_many_redirects"}
+
+
+def _parse_shopping_item(raw, index, *, seen_ids):
+    if not isinstance(raw, dict):
+        raise ValueError(f"Shopping item at index {index} must be a JSON object.")
+    unknown = set(raw) - ALLOWED_SHOPPING_ITEM_KEYS
+    if unknown:
+        raise ValueError(f"Unexpected shopping item field(s) at index {index}: {', '.join(sorted(unknown))}.")
+
+    title = _clean_line(raw.get("title"), MAX_SHOPPING_ITEM_TITLE_LEN)
+    if not title:
+        raise ValueError(f"Shopping item at index {index} requires a non-empty `title`.")
+
+    price = _clean_line(raw.get("price"), MAX_SHOPPING_PRICE_LEN)
+    if not price:
+        raise ValueError(f"Shopping item {title!r} requires a non-empty `price`.")
+
+    summary = _clean_line(raw.get("summary"), MAX_SHOPPING_SUMMARY_LEN)
+    if not summary:
+        raise ValueError(f"Shopping item {title!r} requires a non-empty `summary`.")
+
+    raw_url = raw.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"Shopping item {title!r} requires a valid http:// or https:// `url`.")
+    url = sanitize_web_url(raw_url, require_https=False)
+    if url is None:
+        raise ValueError(f"Shopping item {title!r} has an invalid `url` (must be http:// or https://).")
+
+    raw_id = raw.get("id")
+    if raw_id is None or (isinstance(raw_id, str) and not raw_id.strip()):
+        item_id = f"item_{index + 1}"
+        while item_id in seen_ids:
+            item_id = f"item_{index + 1}_{len(seen_ids) + 1}"
+    elif isinstance(raw_id, str) and CARD_ID_RE.fullmatch(raw_id.strip()):
+        item_id = raw_id.strip()
+        if item_id in seen_ids:
+            raise ValueError(f"Duplicate shopping item `id`: {item_id!r}.")
+    else:
+        raise ValueError("Shopping item `id` must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$.")
+    seen_ids.add(item_id)
+
+    for opt_key in ("merchant", "image_url", "badge", "variant", "rating"):
+        if opt_key in raw and raw[opt_key] is not None and not isinstance(raw[opt_key], str):
+            raise ValueError(f"Shopping item {item_id!r} `{opt_key}` must be a string.")
+
+    raw_image = raw.get("image_url")
+    image_url = None
+    if isinstance(raw_image, str) and raw_image.strip():
+        image_url = sanitize_web_url(raw_image, require_https=True)
+        if image_url is None:
+            raise ValueError(
+                f"Shopping item {item_id!r} `image_url` must be a valid https:// URL (or omit it for auto-discovery)."
+            )
+
+    explicit_merchant = _clean_line(raw.get("merchant"), MAX_SHOPPING_MERCHANT_LEN)
+    item = {
+        "id": item_id,
+        "title": title,
+        "price": price,
+        "merchant": explicit_merchant or _display_host(url)[:MAX_SHOPPING_MERCHANT_LEN],
+        "summary": summary,
+        "url": url,
+    }
+    if image_url is not None:
+        item["image_url"] = image_url
+    for key, max_len in (
+        ("badge", MAX_SHOPPING_BADGE_LEN),
+        ("variant", MAX_SHOPPING_VARIANT_LEN),
+        ("rating", MAX_SHOPPING_RATING_LEN),
+    ):
+        cleaned = _clean_line(raw.get(key), max_len)
+        if cleaned:
+            item[key] = cleaned
+    return item, explicit_merchant is None
+
+
+def build_shopping_cards_payload(arguments, *, fetcher=None):
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+    unknown = set(arguments) - ALLOWED_SHOPPING_ARG_KEYS
+    if unknown:
+        raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unknown))}.")
+
+    if "title" in arguments and arguments["title"] is not None and not isinstance(arguments["title"], str):
+        raise ValueError("`title` must be a string.")
+    shelf_title = _clean_line(arguments.get("title"), MAX_SHOPPING_TITLE_LEN)
+
+    enrich = arguments.get("enrich", True)
+    if not isinstance(enrich, bool):
+        raise ValueError("`enrich` must be a boolean.")
+
+    raw_items = arguments.get("items")
+    if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= MAX_SHOPPING_ITEMS):
+        raise ValueError(f"`items` must be a list of 1 to {MAX_SHOPPING_ITEMS} products.")
+
+    seen_ids = set()
+    parsed_entries = [_parse_shopping_item(entry, idx, seen_ids=seen_ids) for idx, entry in enumerate(raw_items)]
+    items = [entry[0] for entry in parsed_entries]
+    derived_merchant = [entry[1] for entry in parsed_entries]
+
+    resolved_urls = 0
+    resolved_images = 0
+    enrichment_attempted = False
+    enrichment_errors = {}
+
+    if enrich:
+        fetch_fn = fetcher if callable(fetcher) else _fetch_shopping_metadata
+        targets = []
+        for idx, item in enumerate(items):
+            needs_image = "image_url" not in item
+            needs_unwrap = _looks_like_redirect_url(item["url"])
+            if needs_image or needs_unwrap:
+                targets.append((idx, item["url"], needs_image))
+        if targets:
+            enrichment_attempted = True
+
+            def _run_one(target):
+                idx, url, needs_image = target
+                try:
+                    return idx, fetch_fn(url, resolve_image=needs_image)
+                except Exception as exc:
+                    return idx, {"final_url": None, "image_url": None, "error": type(exc).__name__}
+
+            max_workers = min(4, len(targets))
+            if max_workers == 1:
+                results = [_run_one(targets[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    results = list(pool.map(_run_one, targets))
+
+            for idx, meta in results:
+                if not isinstance(meta, dict):
+                    continue
+                item = items[idx]
+                final_url = sanitize_web_url(meta.get("final_url"), require_https=False)
+                if final_url and final_url != item["url"]:
+                    item["url"] = final_url
+                    resolved_urls += 1
+                    if derived_merchant[idx]:
+                        item["merchant"] = _display_host(final_url)[:MAX_SHOPPING_MERCHANT_LEN]
+                if "image_url" not in item:
+                    discovered_img = sanitize_web_url(meta.get("image_url"), require_https=True)
+                    if discovered_img:
+                        item["image_url"] = discovered_img
+                        resolved_images += 1
+                    elif meta.get("error"):
+                        enrichment_errors[item["id"]] = str(meta["error"])
+
+    shelf = {"items": items}
+    if shelf_title:
+        shelf = {"title": shelf_title, "items": items}
+
+    serialized = json.dumps(shelf, ensure_ascii=False, indent=2).replace("```", r"\u0060\u0060\u0060")
+    result = {
+        "item_count": len(items),
+        "card_block": f"```shopping\n{serialized}\n```",
+        "instruction": "Include card_block verbatim in your reply.",
+    }
+    unresolved_images = [item["id"] for item in items if "image_url" not in item]
+    if unresolved_images:
+        result["unresolved_images"] = unresolved_images
+    if enrichment_attempted:
+        enrichment_info = {
+            "resolved_urls": resolved_urls,
+            "resolved_images": resolved_images,
+        }
+        if enrichment_errors:
+            enrichment_info["notes"] = enrichment_errors
+        result["enrichment"] = enrichment_info
+    return result
+
+
 def connector(python_executable=None, host_dir=None, *, workspace=None, media_dir=None):
     base = Path(host_dir).resolve() if host_dir is not None else Path(__file__).resolve().parent
     py = str(python_executable or sys.executable)
@@ -1042,6 +1707,8 @@ def make_call_tool(*, workspace=None, media_dir=None):
                 return build_demo_payload(arguments, workspace=workspace, media_dir=media_dir)
             if name == PRESENT_JOB_CARD:
                 return build_job_card_payload(arguments)
+            if name == PRESENT_SHOPPING_CARDS:
+                return build_shopping_cards_payload(arguments)
             return {"error": f"Unknown tool: {name}"}
         except ValueError as error:
             return {"error": str(error)}

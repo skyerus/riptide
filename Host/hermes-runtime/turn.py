@@ -33,6 +33,10 @@ from .antigravity_session import (
     clear_binding, prior_turns_before_user, read_binding, resumable_conversation,
     turns_after_reply, turns_after_rows, write_binding,
 )
+from .antigravity_skills import (
+    adapt_hermes_instructions_for_antigravity,
+    sync_antigravity_skills,
+)
 from .owner import CURRENT, acp_argv
 from .profile_mcp import hydrate_signet_turn_context, profile_signet_env
 from .transport import ACPFailure, ACPProcess, TurnOutput
@@ -99,11 +103,16 @@ def _approve(tool):
     return decision.get("choice") if decision.get("resolved") else None
 
 
-def _context(agent, messages):
+def _context(agent, messages, *, profile_home=None, native_skills_registered=False):
     from agent.codex_runtime import _codex_developer_instructions
     from agent.codex_runtime_history_seed import render_history_seed
-    return "\n\n".join(part for part in (
+    instructions = adapt_hermes_instructions_for_antigravity(
         _codex_developer_instructions(agent),
+        profile_home=Path(profile_home) if profile_home else None,
+        native_skills_registered=native_skills_registered,
+    )
+    return "\n\n".join(part for part in (
+        instructions,
         render_history_seed(messages),
     ) if part)
 
@@ -488,7 +497,12 @@ def run_selected_turn(agent, state):
 
         def seeded_blocks():
             blocks = list(prompt_blocks)
-            if context := _context(agent, state.messages):
+            if context := _context(
+                agent,
+                state.messages,
+                profile_home=profile_home,
+                native_skills_registered=native_skills_registered,
+            ):
                 blocks.insert(0, {"type": "text", "text": context})
             return blocks
 
@@ -507,11 +521,26 @@ def run_selected_turn(agent, state):
         mcp_servers = config.get("mcp_servers") or []
         settings = config["settings"]
         bypass = _approval_bypass_active()
-        argv = acp_argv(config["argv"], bypass=bypass)
+        profile_home = config.get("profile_home")
+        skill_sync = None
+        if profile_home:
+            with suppress(OSError):
+                skill_sync = sync_antigravity_skills(
+                    Path(profile_home),
+                    workspace=Path(workspace) if workspace else None,
+                )
+        argv = acp_argv(
+            config["argv"],
+            bypass=bypass,
+            add_dirs=skill_sync.add_dirs if skill_sync else (),
+        )
+        argv_honored_add_dirs = bool(skill_sync and skill_sync.add_dirs and "--add-dir" in argv)
+        native_skills_registered = bool(
+            skill_sync and (skill_sync.workspace_manifest_written or argv_honored_add_dirs)
+        )
         pre_brain_dir = conversation_brain_dir(resume_id, argv=argv) if resume_id else None
         pre_brain_snapshot = snapshot_brain_images(pre_brain_dir)
         touch = lambda description: _touch_activity(agent, description)
-        profile_home = config.get("profile_home")
         extra_env = _browser_signet_env(mcp_servers, profile_home=profile_home)
         if profile_home:
             hydrate_signet_turn_context(
@@ -560,7 +589,14 @@ def run_selected_turn(agent, state):
                     poisoned_unhealed = True
 
         if hermes_session_id and _supports_persistent_pool(ACPProcess):
-            signature = (tuple(argv), workspace, tuple(sorted(extra_env.items())), _mcp_signature(mcp_servers))
+            skills_digest = skill_sync.digest if skill_sync else ""
+            signature = (
+                tuple(argv),
+                workspace,
+                tuple(sorted(extra_env.items())),
+                _mcp_signature(mcp_servers),
+                skills_digest,
+            )
             entry = _ACP_POOL.checkout(hermes_session_id, signature, resume_id)
 
             def _run_persistent(blocks, target_resume_id, existing_entry=None, target_output=None):

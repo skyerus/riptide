@@ -47,9 +47,26 @@ OFFICIAL_ACP_COMMAND = _official_acp_command(resolve_antigravity_bin(), bypass=F
 OFFICIAL_ACP_BYPASS_COMMAND = _official_acp_command(resolve_antigravity_bin(), bypass=True)
 
 
-def acp_argv(argv, *, bypass=False):
-    if bypass and len(argv) >= 3 and tuple(argv) == _official_acp_command(str(argv[2]), bypass=False):
-        return _official_acp_command(str(argv[2]), bypass=True)
+def acp_argv(argv, *, bypass=False, add_dirs=()):
+    base = tuple(argv)
+    if bypass and len(base) >= 3 and base == _official_acp_command(str(base[2]), bypass=False):
+        base = _official_acp_command(str(base[2]), bypass=True)
+    is_official = (
+        len(base) >= 3
+        and (
+            base == _official_acp_command(str(base[2]), bypass=False)
+            or base == _official_acp_command(str(base[2]), bypass=True)
+        )
+    )
+    if is_official and add_dirs:
+        extra = []
+        for directory in add_dirs:
+            if isinstance(directory, str) and directory:
+                extra.extend(("--add-dir", directory))
+        if extra:
+            return (*base, *extra)
+    if base != tuple(argv):
+        return base
     return argv
 
 

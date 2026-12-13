@@ -165,7 +165,10 @@ def verify(argv, verify_talk=False):
         require(result.returncode == 0, "The staged Riptide UI card tool could not start.")
         tools = json.loads(result.stdout).get("result", {}).get("tools", [])
         names = {tool.get("name") for tool in tools}
-        require({"present_ui_card", "present_demo", "present_job_card"} <= names, "The staged Riptide UI tools are missing.")
+        require(
+            {"present_ui_card", "present_demo", "present_job_card", "present_shopping_cards"} <= names,
+            "The staged Riptide UI tools are missing.",
+        )
     if "--hermes-groups" in argv:
         probe = {"jsonrpc": "2.0", "id": "verify-groups", "method": "groups.capabilities", "params": {}}
         groups = json.loads(run("riptide-hermes-groups", json.dumps(probe) + "\n"))

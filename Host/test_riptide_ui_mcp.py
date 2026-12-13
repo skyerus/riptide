@@ -1,13 +1,16 @@
 import base64
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from riptide_demo_media import (
     MEDIA_CHUNK_SIZE,
@@ -15,15 +18,19 @@ from riptide_demo_media import (
     read_media_chunk,
     stage_media_bytes,
 )
+import riptide_ui_mcp
 from riptide_ui_mcp import (
     DEFAULT_ACTIONS,
     PRESENT_DEMO,
     PRESENT_JOB_CARD,
+    PRESENT_SHOPPING_CARDS,
     PRESENT_UI_CARD,
     SERVER,
     build_card_payload,
     build_demo_payload,
+    build_shopping_cards_payload,
     connector,
+    extract_product_image_from_html,
     sanitize_web_url,
 )
 import update_ssh_release
@@ -47,6 +54,16 @@ def _extract_demo_json(demo_block):
     assert demo_block.startswith(prefix), demo_block
     assert demo_block.endswith(suffix), demo_block
     body = demo_block[len(prefix):-len(suffix)]
+    assert "```" not in body, "Raw triple backticks must not appear inside fenced JSON"
+    return json.loads(body)
+
+
+def _extract_shopping_json(card_block):
+    prefix = "```shopping\n"
+    suffix = "\n```"
+    assert card_block.startswith(prefix), card_block
+    assert card_block.endswith(suffix), card_block
+    body = card_block[len(prefix):-len(suffix)]
     assert "```" not in body, "Raw triple backticks must not appear inside fenced JSON"
     return json.loads(body)
 
@@ -210,7 +227,10 @@ class RiptideUIMCPTests(unittest.TestCase):
         self.send(mcp, method="notifications/initialized")
 
         tools = self.call(mcp, 2, "tools/list")["tools"]
-        self.assertEqual([tool["name"] for tool in tools], [PRESENT_UI_CARD, PRESENT_DEMO, PRESENT_JOB_CARD])
+        self.assertEqual(
+            [tool["name"] for tool in tools],
+            [PRESENT_UI_CARD, PRESENT_DEMO, PRESENT_JOB_CARD, PRESENT_SHOPPING_CARDS],
+        )
         schema = tools[0]["inputSchema"]
         self.assertEqual(schema["required"], ["title"])
         self.assertIn("actions", schema["properties"])
@@ -412,6 +432,381 @@ class RiptideUIMCPTests(unittest.TestCase):
             "pass",
         ]
         update_ssh_release.verify(argv)
+
+    def test_present_shopping_cards_full_payload_schema_parity_and_mcp_roundtrip(self):
+        result = build_shopping_cards_payload(
+            {
+                "title": "Firm hypoallergenic pillows under £50",
+                "enrich": False,
+                "items": [
+                    {
+                        "id": "jl-firm-1",
+                        "title": "John Lewis Synthetic Firm Support Pillow",
+                        "price": "£25.00",
+                        "merchant": "John Lewis",
+                        "summary": "Hypoallergenic hollowfibre fill with ```firm``` loft for side sleepers.",
+                        "url": "https://www.johnlewis.com/john-lewis-firm-pillow/p123",
+                        "image_url": "https://johnlewis.scene7.com/is/image/JohnLewis/234567",
+                        "badge": "Best pick",
+                        "variant": "Standard · Firm",
+                        "rating": "4.7 ★ (418)",
+                    },
+                    {
+                        "title": "Dunelm Fogarty Anti-Allergy Firm Pillow",
+                        "price": "£18.00",
+                        "summary": "Machine washable anti-allergy polyester fill.",
+                        "url": "https://www.dunelm.com/product/fogarty-firm-pillow",
+                    },
+                ],
+            }
+        )
+        self.assertEqual(result["item_count"], 2)
+        self.assertEqual(result["instruction"], "Include card_block verbatim in your reply.")
+        self.assertEqual(result["unresolved_images"], ["item_2"])
+        self.assertNotIn("enrichment", result)
+
+        shelf = _extract_shopping_json(result["card_block"])
+        self.assertEqual(shelf["title"], "Firm hypoallergenic pillows under £50")
+        self.assertEqual(len(shelf["items"]), 2)
+        first, second = shelf["items"]
+        self.assertEqual(first["id"], "jl-firm-1")
+        self.assertEqual(first["merchant"], "John Lewis")
+        self.assertEqual(first["summary"], "Hypoallergenic hollowfibre fill with ```firm``` loft for side sleepers.")
+        self.assertEqual(first["image_url"], "https://johnlewis.scene7.com/is/image/JohnLewis/234567")
+        self.assertEqual(first["badge"], "Best pick")
+        self.assertEqual(first["variant"], "Standard · Firm")
+        self.assertEqual(first["rating"], "4.7 ★ (418)")
+        self.assertEqual(second["id"], "item_2")
+        self.assertEqual(second["merchant"], "dunelm.com")
+        self.assertNotIn("image_url", second)
+
+        # Verify MCP stdio dispatch for present_shopping_cards.
+        mcp = self.start([sys.executable, "-B", str(HOST / "riptide_ui_mcp.py")])
+        self.call(mcp, 1, "initialize", protocolVersion="2025-11-25", capabilities={})
+        self.send(mcp, method="notifications/initialized")
+        self.send(mcp, id=2, method="tools/call", params={
+            "name": PRESENT_SHOPPING_CARDS,
+            "arguments": {
+                "title": "Coffee",
+                "enrich": False,
+                "items": [{
+                    "title": "AeroPress",
+                    "price": "£34.99",
+                    "summary": "Compact brewer.",
+                    "url": "https://www.amazon.co.uk/dp/B0047BIWSK",
+                    "image_url": "https://m.media-amazon.com/images/I/aero.jpg",
+                }],
+            },
+        })
+        reply = self.receive(mcp)
+        self.assertFalse(reply["result"]["isError"])
+        body = json.loads(reply["result"]["content"][0]["text"])
+        parsed = _extract_shopping_json(body["card_block"])
+        self.assertEqual(parsed["items"][0]["merchant"], "amazon.co.uk")
+        self.assertNotIn("unresolved_images", body)
+
+        # Invalid MCP call returns structured error.
+        self.send(mcp, id=3, method="tools/call", params={
+            "name": PRESENT_SHOPPING_CARDS,
+            "arguments": {"items": []},
+        })
+        err_reply = self.receive(mcp)
+        self.assertTrue(err_reply["result"]["isError"])
+        self.assertIn("error", json.loads(err_reply["result"]["content"][0]["text"]))
+
+    def test_present_shopping_cards_validation_and_limits(self):
+        base_item = {
+            "title": "Pillow",
+            "price": "£25",
+            "summary": "Firm hypoallergenic pillow.",
+            "url": "https://www.johnlewis.com/pillow",
+        }
+        bad_payloads = [
+            "not a dict",
+            {},
+            {"items": []},
+            {"items": [dict(base_item, id=f"i{i}") for i in range(21)]},
+            {"items": [base_item], "unknown": 1},
+            {"items": [base_item], "enrich": "yes"},
+            {"items": [base_item], "title": 123},
+            {"items": ["not an item"]},
+            {"items": [{**base_item, "extra": True}]},
+            {"items": [{**base_item, "title": "   "}]},
+            {"items": [{**base_item, "price": ""}]},
+            {"items": [{**base_item, "summary": ""}]},
+            {"items": [{**base_item, "url": "javascript:alert(1)"}]},
+            {"items": [{**base_item, "url": "file:///etc/passwd"}]},
+            {"items": [{**base_item, "image_url": "http://insecure.example/img.jpg"}]},
+            {"items": [{**base_item, "image_url": "javascript:alert(1)"}]},
+            {"items": [{**base_item, "id": "bad id!"}]},
+            {"items": [{**base_item, "id": "dup"}, {**base_item, "id": "dup"}]},
+            {"items": [{**base_item, "badge": 42}]},
+        ]
+        for payload in bad_payloads:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {payload!r}"):
+                build_shopping_cards_payload(payload)
+
+        # Field truncation mirrors Sources/RiptideCore/ShoppingCards.swift.
+        long_res = build_shopping_cards_payload({
+            "title": "T" * 200,
+            "enrich": False,
+            "items": [{
+                "title": "A" * 220,
+                "price": "£" + ("9" * 60),
+                "merchant": "M" * 120,
+                "summary": "S" * 350,
+                "url": "https://example.com/item",
+                "badge": "B" * 80,
+                "variant": "V" * 150,
+                "rating": "R" * 60,
+            }],
+        })
+        shelf = _extract_shopping_json(long_res["card_block"])
+        self.assertEqual(len(shelf["title"]), 120)
+        item = shelf["items"][0]
+        self.assertEqual(len(item["title"]), 160)
+        self.assertEqual(len(item["price"]), 40)
+        self.assertEqual(len(item["merchant"]), 80)
+        self.assertEqual(len(item["summary"]), 280)
+        self.assertEqual(len(item["badge"]), 40)
+        self.assertEqual(len(item["variant"]), 100)
+        self.assertEqual(len(item["rating"]), 32)
+
+    def test_shopping_html_image_extraction_priority_and_jsonld(self):
+        # og:image takes priority and resolves protocol-relative URLs.
+        html_og = (
+            '<html><head>'
+            '<meta property="og:image" content="//cdn.example.com/img/main.jpg">'
+            '<meta name="twitter:image" content="https://cdn.example.com/img/tw.jpg">'
+            '</head></html>'
+        )
+        self.assertEqual(
+            extract_product_image_from_html(html_og, "https://www.example.com/p/1"),
+            "https://cdn.example.com/img/main.jpg",
+        )
+
+        # JSON-LD Product.image inside @graph works when og:image is missing or insecure http://.
+        html_jsonld = (
+            '<html><head>'
+            '<meta property="og:image" content="http://insecure.example.com/logo.png">'
+            '<script type="application/ld+json">'
+            '{"@graph":[{"@type":"Organization","name":"Shop"},'
+            '{"@type":["Product"],"image":[{"@type":"ImageObject","url":"/media/pillow.webp"}]}]}'
+            '</script>'
+            '</head></html>'
+        )
+        self.assertEqual(
+            extract_product_image_from_html(html_jsonld, "https://www.johnlewis.com/p/123"),
+            "https://www.johnlewis.com/media/pillow.webp",
+        )
+
+        # Falls back to twitter:image when og:image and JSON-LD are absent.
+        html_tw = '<html><head><meta name="twitter:image" content="https://cdn.shop.co.uk/pic.png"></head></html>'
+        self.assertEqual(
+            extract_product_image_from_html(html_tw, "https://shop.co.uk/item"),
+            "https://cdn.shop.co.uk/pic.png",
+        )
+
+        # Rejects non-https extracted images (iOS parser enforces requireHTTPS=true).
+        html_http_only = '<html><head><meta property="og:image" content="http://shop.co.uk/pic.png"></head></html>'
+        self.assertIsNone(extract_product_image_from_html(html_http_only, "http://shop.co.uk/item"))
+
+    def test_shopping_ssrf_guardrails_and_redirect_blocking(self):
+        for blocked_ip in (
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.4.1",
+            "192.168.1.20",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ):
+            self.assertFalse(riptide_ui_mcp._is_public_ip(blocked_ip), f"Should block {blocked_ip}")
+        self.assertTrue(riptide_ui_mcp._is_public_ip("93.184.216.34"))
+        self.assertTrue(riptide_ui_mcp._is_public_ip("2606:2800:220:1:248:1893:25c8:1946"))
+
+        for blocked_url in (
+            "http://localhost/admin",
+            "https://foo.localhost/p",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://printer.local/status",
+            "http://127.0.0.1/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://user:pass@example.com/item",
+            "http://93.184.216.34:8787/v1/evaluate",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should block {blocked_url}"):
+                riptide_ui_mcp._resolve_public_target(blocked_url)
+
+        # DNS returning a private IP must be rejected before any socket connects.
+        with mock.patch.object(
+            socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 443))],
+        ):
+            with self.assertRaises(ValueError):
+                riptide_ui_mcp._resolve_public_target("https://rebind.example.com/product")
+
+        # Redirect from a public host to a loopback IP must abort without connecting to loopback.
+        class _FakeResponse:
+            def __init__(self, status, headers, body=b""):
+                self.status = status
+                self._headers = {k.lower(): v for k, v in headers.items()}
+                self._body = body
+                self._pos = 0
+
+            def getheader(self, name, default=None):
+                return self._headers.get(name.lower(), default)
+
+            def read(self, amt=-1):
+                if amt is None or amt < 0:
+                    chunk = self._body[self._pos:]
+                    self._pos = len(self._body)
+                    return chunk
+                chunk = self._body[self._pos:self._pos + amt]
+                self._pos += len(chunk)
+                return chunk
+
+        connected_ips = []
+
+        class _FakeHTTPSConn:
+            def __init__(self, host, port, *, pinned_ip, timeout, context):
+                connected_ips.append((host, pinned_ip))
+
+            def request(self, method, path, headers=None):
+                pass
+
+            def getresponse(self):
+                return _FakeResponse(302, {"Location": "http://169.254.169.254/latest/meta-data/"})
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(
+                socket,
+                "getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            mock.patch.object(riptide_ui_mcp, "_PinnedHTTPSConnection", _FakeHTTPSConn),
+        ):
+            meta = riptide_ui_mcp._fetch_shopping_metadata("https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc")
+        self.assertEqual(connected_ips, [("vertexaisearch.cloud.google.com", "93.184.216.34")])
+        self.assertEqual(meta["final_url"], "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc")
+        self.assertIsNone(meta["image_url"])
+        self.assertIn("Blocked", meta["error"])
+
+    def test_shopping_enrichment_unwraps_redirects_extracts_gzip_html_and_falls_back_on_403(self):
+        class _FakeResponse:
+            def __init__(self, status, headers, body=b""):
+                self.status = status
+                self._headers = {k.lower(): v for k, v in headers.items()}
+                self._body = body
+                self._pos = 0
+
+            def getheader(self, name, default=None):
+                return self._headers.get(name.lower(), default)
+
+            def read(self, amt=-1):
+                if amt is None or amt < 0:
+                    chunk = self._body[self._pos:]
+                    self._pos = len(self._body)
+                    return chunk
+                chunk = self._body[self._pos:self._pos + amt]
+                self._pos += len(chunk)
+                return chunk
+
+        gzip_html = gzip.compress(
+            b'<html><head><meta property="og:image" content="https://johnlewis.scene7.com/pillow1.jpg"></head></html>'
+        )
+        responses = {
+            "vertexaisearch.cloud.google.com": _FakeResponse(
+                302, {"Location": "https://www.johnlewis.com/firm-pillow/p1"},
+            ),
+            "www.johnlewis.com": _FakeResponse(
+                200,
+                {"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"},
+                gzip_html,
+            ),
+            "blocked.retailer.example": _FakeResponse(403, {"Content-Type": "text/html"}, b"Forbidden"),
+        }
+
+        class _FakeHTTPSConn:
+            def __init__(self, host, port, *, pinned_ip, timeout, context):
+                self._host = host
+
+            def request(self, method, path, headers=None):
+                pass
+
+            def getresponse(self):
+                return responses[self._host]
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(
+                socket,
+                "getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            ),
+            mock.patch.object(riptide_ui_mcp, "_PinnedHTTPSConnection", _FakeHTTPSConn),
+        ):
+            res = build_shopping_cards_payload({
+                "title": "Pillows",
+                "items": [
+                    {
+                        "id": "p1",
+                        "title": "Firm Pillow",
+                        "price": "£25",
+                        "summary": "Firm hypoallergenic pillow.",
+                        "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/xyz",
+                    },
+                    {
+                        "id": "p2",
+                        "title": "Blocked Retailer Pillow",
+                        "price": "£30",
+                        "summary": "Retailer blocks bots with 403.",
+                        "url": "https://blocked.retailer.example/pillow",
+                    },
+                ],
+            })
+
+        shelf = _extract_shopping_json(res["card_block"])
+        self.assertEqual(shelf["items"][0]["url"], "https://www.johnlewis.com/firm-pillow/p1")
+        self.assertEqual(shelf["items"][0]["merchant"], "johnlewis.com")
+        self.assertEqual(shelf["items"][0]["image_url"], "https://johnlewis.scene7.com/pillow1.jpg")
+        # Blocked retailer still succeeds gracefully and reports unresolved image.
+        self.assertEqual(shelf["items"][1]["url"], "https://blocked.retailer.example/pillow")
+        self.assertNotIn("image_url", shelf["items"][1])
+        self.assertEqual(res["unresolved_images"], ["p2"])
+        self.assertEqual(res["enrichment"]["resolved_urls"], 1)
+        self.assertEqual(res["enrichment"]["resolved_images"], 1)
+        self.assertEqual(res["enrichment"]["notes"]["p2"], "http_403")
+
+        # Direct product URL with explicit image_url skips network calls completely.
+        called = []
+        direct = build_shopping_cards_payload(
+            {
+                "items": [{
+                    "title": "Direct Item",
+                    "price": "£19",
+                    "summary": "Already complete.",
+                    "url": "https://www.johnlewis.com/direct",
+                    "image_url": "https://johnlewis.scene7.com/direct.jpg",
+                }],
+            },
+            fetcher=lambda *a, **kw: called.append((a, kw)),
+        )
+        self.assertEqual(called, [])
+        self.assertNotIn("enrichment", direct)
+        self.assertNotIn("unresolved_images", direct)
 
 
 if __name__ == "__main__":
