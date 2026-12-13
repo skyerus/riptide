@@ -121,7 +121,7 @@ struct MoonpoolPearl: View {
             let animate = working && appeared && clock.motion && !reduceMotion && phase == .active && !clock.lowPower
             GeometryReader { proxy in
                 if animate {
-                    TimelineView(.animation(minimumInterval: 1 / 12, paused: false)) { context in
+                    TimelineView(.animation(minimumInterval: 1 / 60, paused: false)) { context in
                         let elapsed = Float(context.date.timeIntervalSince(Self.epoch))
                         PearlSurface(identity: identity, photo: photo, diameter: proxy.size.width,
                                      elapsed: elapsed, activity: 1)
@@ -366,8 +366,7 @@ private final class PoolView: MTKView {
 
     func refresh() {
         let active = window != nil && configuration.running
-        preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 15 :
-            (configuration.layout == .call ? 30 : 20)
+        preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 60
         isPaused = !active || !configuration.motion
         if active && isPaused && bounds.width > 0 { draw() }
     }
@@ -457,7 +456,7 @@ struct MoonpoolBars: View {
 
     var body: some View {
         let animated = appeared && MoonpoolClock.shared.motion && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1 / 20, paused: !animated)) { timeline in
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: !animated)) { timeline in
             let t = animated ? timeline.date.timeIntervalSinceReferenceDate : 0
             Canvas { context, size in
                 let dx = size.width / CGFloat(count)
