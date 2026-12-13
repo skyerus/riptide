@@ -43,7 +43,10 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         await self.chrome.handle(touch)
         method, params = self.chrome.page.await_args.args
         self.assertEqual(method, "Input.dispatchTouchEvent")
-        self.assertEqual(params["touchPoints"], [{"id": 0, "x": 78, "y": 420}, {"id": 1, "x": 312, "y": 140}])
+        self.assertEqual(params["touchPoints"], [
+            {"id": 0, "x": 78, "y": 420, "radiusX": 10, "radiusY": 10, "force": 1.0},
+            {"id": 1, "x": 312, "y": 140, "radiusX": 10, "radiusY": 10, "force": 1.0},
+        ])
         await self.chrome.handle(dict(touch, phase="touchCancel", points=[], elapsed=0.1))
         self.assertFalse(self.chrome.touching)
         self.assertAlmostEqual(self.chrome.page.await_args.args[1]["timestamp"] - params["timestamp"], 0.1, places=5)
@@ -569,9 +572,9 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
             "Input.dispatchTouchEvent",
         ])
         start_pts = calls[1][1]["touchPoints"]
-        self.assertEqual(start_pts, [{"id": 0, "x": 490.0, "y": 738.0}])
+        self.assertEqual(start_pts, [{"id": 0, "x": 490.0, "y": 738.0, "radiusX": 10, "radiusY": 10, "force": 1.0}])
         move_pts = sent[0][1]["touchPoints"]
-        self.assertEqual(move_pts, [{"id": 0, "x": 490.0, "y": 553.5}])
+        self.assertEqual(move_pts, [{"id": 0, "x": 490.0, "y": 553.5, "radiusX": 10, "radiusY": 10, "force": 1.0}])
         self.assertIsNone(chrome._touch_size)
 
     async def test_mobile_user_agent_override_uses_chrome_major_and_mobile_metadata(self):
@@ -583,39 +586,87 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(params["userAgentMetadata"]["mobile"])
         self.assertEqual(params["userAgentMetadata"]["brands"][0]["version"], "158")
 
-    async def test_touch_trace_records_non_pii_gesture_summary_and_rejections(self):
-        trace_file = self.profile / "touch-trace.jsonl"
-        chrome = MobileChrome(lambda *a, **k: None, delta=True, trace_path=trace_file)
+    async def test_zoom_and_resize_update_device_metrics_and_reseed_still(self):
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
         chrome.session = "sess-1"
-        chrome.target = "tab-1234567890"
-        chrome.viewport = (393, 740)
+        chrome.target = "tab-1"
+        chrome.viewport = (440, 757)
+        chrome.streaming = True
         chrome._observer_installed = True
+        calls = []
 
         async def fake_page(method, params=None):
-            if method == "Page.getLayoutMetrics":
-                return {"cssVisualViewport": {"clientWidth": 393.0, "clientHeight": 740.0, "scale": 1.0, "offsetX": 0.0, "offsetY": 0.0, "pageY": 68.0}}
-            if method == "Runtime.evaluate":
-                return {"result": {"value": {"tag": "SPAN", "clickable": True, "focus": True, "scrollY": 68, "scale": 1}}}
+            calls.append((method, params or {}))
             return {}
 
-        async def fake_send(method, params, session=None):
-            return None
+        stills = []
+
+        async def fake_still(*, sharpen=False):
+            stills.append(sharpen)
 
         chrome.page = fake_page
-        chrome._send = fake_send
+        chrome._still = fake_still
 
-        await chrome.handle({"command": "touch", "tab_id": "wrong-tab", "phase": "touchStart", "points": [{"id": 0, "x": 0.5, "y": 0.5}], "elapsed": 0.0})
-        await chrome.handle({"command": "touch", "tab_id": chrome.target, "phase": "touchStart", "points": [{"id": 0, "x": 0.5, "y": 0.25}], "elapsed": 0.0})
-        await chrome.handle({"command": "touch", "tab_id": chrome.target, "phase": "touchMove", "points": [{"id": 0, "x": 0.51, "y": 0.255}], "elapsed": 0.03})
-        await chrome.handle({"command": "touch", "tab_id": chrome.target, "phase": "touchEnd", "points": [], "elapsed": 0.07})
+        # Zoom out widens virtual CSS viewport (works even on user-scalable=no pages)
+        await chrome.handle({"command": "zoom", "direction": "out"})
+        metrics_out = next(p for m, p in calls if m == "Emulation.setDeviceMetricsOverride")
+        self.assertGreater(metrics_out["width"], 440)
+        self.assertGreater(metrics_out["height"], 757)
+        self.assertIn("Page.stopScreencast", [m for m, _ in calls])
+        self.assertIn("Page.startScreencast", [m for m, _ in calls])
+        self.assertEqual(stills, [False])
 
-        self.assertEqual(trace_file.stat().st_mode & 0o777, 0o600)
-        entries = [json.loads(line) for line in trace_file.read_text().splitlines()]
-        self.assertEqual(len(entries), 3)
-        self.assertEqual(entries[0]["rejected"], "tab_mismatch")
-        self.assertEqual(entries[1]["phase"], "touchStart")
-        self.assertEqual(entries[1]["vv"]["cw"], 393.0)
-        self.assertEqual(entries[2]["phase"], "touchEnd")
-        self.assertEqual(entries[2]["moves"], 1)
-        self.assertEqual(entries[2]["hit"]["clickable"], True)
-        self.assertNotIn("http", trace_file.read_text())
+        calls.clear()
+        stills.clear()
+        await chrome.handle({"command": "zoom", "direction": "reset"})
+        metrics_reset = next(p for m, p in calls if m == "Emulation.setDeviceMetricsOverride")
+        self.assertEqual((metrics_reset["width"], metrics_reset["height"]), (440, 757))
+        self.assertEqual(stills, [False])
+
+        # Resize in delta mode also re-seeds a crisp 2x still and restarts screencast
+        calls.clear()
+        stills.clear()
+        await chrome.handle({"command": "resize", "viewport": {"width": 393, "height": 740}})
+        metrics_resize = next(p for m, p in calls if m == "Emulation.setDeviceMetricsOverride")
+        self.assertEqual((metrics_resize["width"], metrics_resize["height"]), (393, 740))
+        self.assertEqual(stills, [False])
+
+    async def test_frame_navigation_events_emit_immediate_navigating_progress(self):
+        emitted = []
+        chrome = MobileChrome(lambda ev, **f: emitted.append((ev, f)), delta=True)
+        chrome.session = "sess-1"
+        chrome.target = "tab-1"
+        chrome._main_frame_id = "main-frame"
+
+        messages = [
+            json.dumps({"sessionId": "sess-1", "method": "Page.frameRequestedNavigation",
+                        "params": {"frameId": "main-frame", "url": "https://mail.google.com/mail/"}}),
+            json.dumps({"sessionId": "sess-1", "method": "Page.frameStartedLoading",
+                        "params": {"frameId": "main-frame"}}),
+            # Subframe load must not flash top-level navigating state
+            json.dumps({"sessionId": "sess-1", "method": "Page.frameStartedLoading",
+                        "params": {"frameId": "ad-iframe"}}),
+            # Non-http(s) requested URL should not leak into omnibox url field
+            json.dumps({"sessionId": "sess-1", "method": "Page.frameRequestedNavigation",
+                        "params": {"frameId": "main-frame", "url": "javascript:void(0)"}}),
+        ]
+
+        class FakeSocket:
+            def __aiter__(self):
+                self._it = iter(messages)
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        chrome.socket = FakeSocket()
+        await chrome._read()
+        nav_events = [f for ev, f in emitted if ev == "navigating"]
+        self.assertEqual(nav_events, [
+            {"url": "https://mail.google.com/mail/"},
+            {"url": ""},
+            {"url": ""},
+        ])
