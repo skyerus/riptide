@@ -201,31 +201,21 @@ private struct HarnessMark: View {
         Group {
             switch harness {
             case .antigravity:
-                AntigravityMarkShape()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.24, green: 0.52, blue: 0.98),
-                                Color(red: 0.35, green: 0.72, blue: 1.0),
-                            ],
-                            startPoint: .bottomLeading,
-                            endPoint: .topTrailing
-                        )
-                    )
+                Image(.harnessAntigravity)
+                    .resizable()
+                    .scaledToFit()
                     .frame(width: size, height: size)
             case .codex:
-                CodexMarkShape()
-                    .stroke(
-                        ChatTheme.ink.opacity(0.82),
-                        style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
-                    )
+                Image(.harnessOpenAI)
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(ChatTheme.ink.opacity(0.84))
                     .frame(width: size, height: size)
             case .claude:
-                ClaudeMarkShape()
-                    .stroke(
-                        Color(red: 0.85, green: 0.46, blue: 0.33),
-                        style: StrokeStyle(lineWidth: 1.55, lineCap: .round)
-                    )
+                Image(.harnessClaude)
+                    .resizable()
+                    .scaledToFit()
                     .frame(width: size, height: size)
             case .generic:
                 RiptideIcon(glyph: .agents, size: size, weight: 1.5)
@@ -233,67 +223,6 @@ private struct HarnessMark: View {
             }
         }
         .accessibilityHidden(true)
-    }
-}
-
-private struct AntigravityMarkShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height)
-        let ox = rect.minX + (rect.width - s) * 0.5
-        let oy = rect.minY + (rect.height - s) * 0.5
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
-
-        var p = Path()
-        p.move(to: pt(0.50, 0.10))
-        p.addCurve(to: pt(0.89, 0.86), control1: pt(0.64, 0.10), control2: pt(0.82, 0.56))
-        p.addCurve(to: pt(0.74, 0.88), control1: pt(0.91, 0.92), control2: pt(0.81, 0.93))
-        p.addCurve(to: pt(0.50, 0.62), control1: pt(0.66, 0.79), control2: pt(0.59, 0.62))
-        p.addCurve(to: pt(0.26, 0.88), control1: pt(0.41, 0.62), control2: pt(0.34, 0.79))
-        p.addCurve(to: pt(0.11, 0.86), control1: pt(0.19, 0.93), control2: pt(0.09, 0.92))
-        p.addCurve(to: pt(0.50, 0.10), control1: pt(0.18, 0.56), control2: pt(0.36, 0.10))
-        p.closeSubpath()
-        return p
-    }
-}
-
-private struct CodexMarkShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height)
-        let cx = rect.midX
-        let cy = rect.midY
-        let outerR = s * 0.41
-        let innerR = s * 0.17
-
-        var p = Path()
-        for i in 0..<6 {
-            let a0 = CGFloat(i) * (.pi / 3) - .pi / 2
-            let a1 = a0 + .pi / 3
-            let aMid = a0 + .pi / 6
-            let start = CGPoint(x: cx + cos(a0) * innerR, y: cy + sin(a0) * innerR)
-            let tip = CGPoint(x: cx + cos(aMid) * outerR, y: cy + sin(aMid) * outerR)
-            let end = CGPoint(x: cx + cos(a1) * outerR * 0.86, y: cy + sin(a1) * outerR * 0.86)
-            p.move(to: start)
-            p.addQuadCurve(to: end, control: tip)
-        }
-        return p
-    }
-}
-
-private struct ClaudeMarkShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let s = min(rect.width, rect.height)
-        let cx = rect.midX
-        let cy = rect.midY
-        let innerR = s * 0.10
-        let outerR = s * 0.44
-
-        var p = Path()
-        for i in 0..<8 {
-            let angle = CGFloat(i) * (.pi / 4) - .pi / 8
-            p.move(to: CGPoint(x: cx + cos(angle) * innerR, y: cy + sin(angle) * innerR))
-            p.addLine(to: CGPoint(x: cx + cos(angle) * outerR, y: cy + sin(angle) * outerR))
-        }
-        return p
     }
 }
 
