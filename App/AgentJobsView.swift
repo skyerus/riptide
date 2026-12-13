@@ -558,6 +558,7 @@ struct JobDetailSheet: View {
     let onDeleted: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var detent: PresentationDetent = .large
 
     var body: some View {
         NavigationStack {
@@ -575,7 +576,7 @@ struct JobDetailSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)
         .moonpoolColorScheme()
     }
@@ -601,10 +602,116 @@ private struct JobDetailContent: View {
     private var canMutate: Bool { model.jobsSnapshot?.canMutate ?? true }
     private var canRunNow: Bool { model.jobsSnapshot?.canRunNow ?? false }
 
+    private struct DetailRowItem: Identifiable {
+        let id: String
+        let label: String
+        let value: String
+        let valueColor: Color?
+        let monospaced: Bool
+        let monospacedDigits: Bool
+
+        init(
+            _ label: String,
+            value: String,
+            valueColor: Color? = nil,
+            monospaced: Bool = false,
+            monospacedDigits: Bool = false
+        ) {
+            self.id = label
+            self.label = label
+            self.value = value
+            self.valueColor = valueColor
+            self.monospaced = monospaced
+            self.monospacedDigits = monospacedDigits
+        }
+    }
+
+    private var parsedOutput: AgentJobOutput? { currentJob.parsedLastOutput }
+
+    private var trimmedError: String? {
+        guard let raw = currentJob.lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private var trimmedPrompt: String? {
+        guard let raw = currentJob.prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private var hasOutputContent: Bool {
+        trimmedError != nil || !(parsedOutput?.body.isEmpty ?? true)
+    }
+
+    private var activityRows: [DetailRowItem] {
+        var rows: [DetailRowItem] = []
+        if let last = currentJob.lastRunAt {
+            rows.append(DetailRowItem("Last run", value: AgentJobFormatters.absoluteDateTime(last), monospacedDigits: true))
+        }
+        if let result = currentJob.lastStatusLabel {
+            rows.append(DetailRowItem(
+                "Result",
+                value: result,
+                valueColor: currentJob.hasLastRunFailure ? ChatTheme.warning : ChatTheme.ink
+            ))
+        }
+        if let count = currentJob.repeatCompleted {
+            let value = currentJob.repeatTimes.map { "\(count) of \($0)" } ?? "\(count)"
+            rows.append(DetailRowItem("Completed runs", value: value, monospacedDigits: true))
+        }
+        if let delivery = currentJob.deliveryLabel {
+            rows.append(DetailRowItem("Delivery", value: delivery))
+        }
+        return rows
+    }
+
+    private var activitySectionTitle: String {
+        let hasRunInfo = currentJob.lastRunAt != nil || currentJob.lastStatusLabel != nil || currentJob.repeatCompleted != nil
+        return hasRunInfo ? "Activity" : "Details"
+    }
+
+    private var technicalRows: [DetailRowItem] {
+        var rows: [DetailRowItem] = [
+            DetailRowItem("Job ID", value: currentJob.id, monospaced: true),
+        ]
+        if let mode = currentJob.executionModeLabel {
+            rows.append(DetailRowItem("Mode", value: mode))
+        }
+        if let expr = currentJob.schedule.expr {
+            rows.append(DetailRowItem("Schedule", value: expr, monospaced: true))
+        }
+        if let name = currentJob.model {
+            rows.append(DetailRowItem("Model", value: name))
+        }
+        if !currentJob.skills.isEmpty {
+            rows.append(DetailRowItem("Skills", value: currentJob.skills.joined(separator: ", ")))
+        }
+        if let script = currentJob.script {
+            rows.append(DetailRowItem("Script", value: script, monospaced: true))
+        }
+        if let deliverRaw = currentJob.deliverRaw,
+           deliverRaw.caseInsensitiveCompare(currentJob.deliveryLabel ?? "") != .orderedSame {
+            rows.append(DetailRowItem("Delivery target", value: deliverRaw, monospaced: true))
+        }
+        if let rawStatus = currentJob.lastStatus,
+           rawStatus.caseInsensitiveCompare(currentJob.lastStatusLabel ?? "") != .orderedSame {
+            rows.append(DetailRowItem("Raw status", value: rawStatus, monospaced: true))
+        }
+        if let extra = parsedOutput?.extraMetadata {
+            for item in extra {
+                rows.append(DetailRowItem(item.key, value: item.value))
+            }
+        }
+        return rows
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
-                VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         JobLight(color: statusColor)
                         Text(currentJob.status.label)
@@ -620,57 +727,132 @@ private struct JobDetailContent: View {
                     if let next = currentJob.nextRunAt, !currentJob.isPaused {
                         Text(AgentJobFormatters.nextRunShort(next, timezone: currentJob.schedule.timezone))
                             .font(.subheadline)
+                            .foregroundStyle(ChatTheme.muted)
                     }
                 }
+
                 actionsBar
-                if let errorMessage { Text(errorMessage).foregroundStyle(ChatTheme.warning) }
-                if let prompt = currentJob.prompt, !prompt.isEmpty {
+
+                if let errorMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .padding(.top, 2)
+                        Text(errorMessage)
+                            .font(.subheadline)
+                    }
+                    .foregroundStyle(ChatTheme.warning)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ChatTheme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                if hasOutputContent {
+                    detailSection("Latest output") {
+                        detailCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                if let error = trimmedError {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.footnote)
+                                            .padding(.top, 2)
+                                        Text(error)
+                                            .font(.subheadline)
+                                            .textSelection(.enabled)
+                                    }
+                                    .foregroundStyle(ChatTheme.warning)
+                                }
+                                if trimmedError != nil, let body = parsedOutput?.body, !body.isEmpty {
+                                    Rectangle()
+                                        .fill(ChatTheme.sidebarDivider)
+                                        .frame(height: 0.5)
+                                }
+                                if let body = parsedOutput?.body, !body.isEmpty {
+                                    ChatMarkdown(source: body)
+                                        .font(.subheadline)
+                                        .foregroundStyle(ChatTheme.ink)
+                                        .accessibilityIdentifier("job-detail-output-markdown")
+                                }
+                            }
+                            .padding(16)
+                        }
+                    }
+                }
+
+                if let prompt = trimmedPrompt {
                     detailSection("Instructions") {
-                        Text(prompt).font(.body).foregroundStyle(ChatTheme.ink)
-                            .textSelection(.enabled).lineSpacing(3)
+                        detailCard {
+                            ChatMarkdown(source: prompt)
+                                .font(.subheadline)
+                                .foregroundStyle(ChatTheme.ink)
+                                .padding(16)
+                                .accessibilityIdentifier("job-detail-instructions-markdown")
+                        }
                     }
                 }
-                if currentJob.lastRunAt != nil || currentJob.lastError != nil || currentJob.lastOutputPreview != nil || currentJob.repeatCompleted != nil {
-                    detailSection("Activity") {
-                        if let last = currentJob.lastRunAt {
-                            LabeledContent("Last run", value: AgentJobFormatters.absoluteDateTime(last))
+
+                if !activityRows.isEmpty {
+                    detailSection(activitySectionTitle) {
+                        detailCard {
+                            VStack(spacing: 0) {
+                                ForEach(Array(activityRows.enumerated()), id: \.element.id) { index, row in
+                                    if index > 0 {
+                                        Rectangle()
+                                            .fill(ChatTheme.sidebarDivider)
+                                            .frame(height: 0.5)
+                                            .padding(.leading, 16)
+                                    }
+                                    detailRow(row)
+                                }
+                            }
                         }
-                        if let result = currentJob.lastStatus {
-                            LabeledContent("Result", value: result)
-                                .foregroundStyle(currentJob.hasLastRunFailure ? ChatTheme.warning : ChatTheme.ink)
-                        }
-                        if let count = currentJob.repeatCompleted {
-                            LabeledContent("Completed runs", value: currentJob.repeatTimes.map { "\(count) of \($0)" } ?? "\(count)")
-                        }
-                        if let error = currentJob.lastError { Text(error).foregroundStyle(ChatTheme.warning) }
-                        if let preview = currentJob.lastOutputPreview { Text(preview).textSelection(.enabled) }
                     }
                 }
-                if let delivery = currentJob.deliver { LabeledContent("Delivery", value: delivery) }
+
+                detailCard {
+                    DisclosureGroup {
+                        VStack(spacing: 0) {
+                            ForEach(Array(technicalRows.enumerated()), id: \.element.id) { index, row in
+                                Rectangle()
+                                    .fill(ChatTheme.sidebarDivider)
+                                    .frame(height: 0.5)
+                                detailRow(row, horizontalPadding: 0)
+                            }
+                        }
+                        .textSelection(.enabled)
+                        .padding(.top, 8)
+                    } label: {
+                        Text("Technical details")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ChatTheme.muted)
+                    }
+                    .tint(ChatTheme.muted)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                }
+
                 if canMutate {
-                    Button("Delete job", systemImage: "trash", role: .destructive) { confirmingDelete = true }
-                        .foregroundStyle(ChatTheme.warning)
-                        .disabled(busyAction != nil)
-                        .accessibilityIdentifier("job-detail-delete")
-                }
-                DisclosureGroup("Technical details") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        LabeledContent("Job ID", value: currentJob.id)
-                        if let expr = currentJob.schedule.expr { LabeledContent("Schedule expression", value: expr) }
-                        if !currentJob.skills.isEmpty { LabeledContent("Skills", value: currentJob.skills.joined(separator: ", ")) }
-                        if let name = currentJob.model { LabeledContent("Model", value: name) }
-                        if let script = currentJob.script { LabeledContent("Script", value: script) }
+                    Button(role: .destructive) {
+                        confirmingDelete = true
+                    } label: {
+                        Label("Delete job", systemImage: "trash")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ChatTheme.warning)
+                            .frame(maxWidth: .infinity, minHeight: 46)
                     }
-                    .textSelection(.enabled)
-                    .padding(.top, 12)
+                    .buttonStyle(.plain)
+                    .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                    }
+                    .disabled(busyAction != nil)
+                    .accessibilityIdentifier("job-detail-delete")
                 }
-                .tint(ChatTheme.muted)
             }
-            .font(.subheadline)
-            .foregroundStyle(ChatTheme.muted)
             .frame(maxWidth: ChatTheme.readingWidth, alignment: .leading)
-            .padding(.horizontal, 26)
-            .padding(.vertical, 24)
+            .padding(.horizontal, ChatTheme.gutter)
+            .padding(.vertical, 20)
         }
         .background {
             ChatTheme.background.ignoresSafeArea()
@@ -693,12 +875,49 @@ private struct JobDetailContent: View {
     }
 
     private func detailSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Rectangle().fill(ChatTheme.sidebarDivider).frame(height: 0.5)
-                .padding(.bottom, 4)
-            Text(title).font(.footnote.weight(.semibold))
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ChatTheme.muted)
+                .padding(.horizontal, 4)
             content()
         }
+    }
+
+    private func detailCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ChatTheme.surface, in: shape)
+            .overlay {
+                shape.strokeBorder(ChatTheme.border, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    private func detailRow(_ row: DetailRowItem, horizontalPadding: CGFloat = 16) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(row.label)
+                .font(.subheadline)
+                .foregroundStyle(ChatTheme.muted)
+            Spacer(minLength: 8)
+            Group {
+                if row.monospaced {
+                    Text(row.value)
+                        .font(.system(.footnote, design: .monospaced))
+                } else if row.monospacedDigits {
+                    Text(row.value)
+                        .font(.subheadline.monospacedDigit())
+                } else {
+                    Text(row.value)
+                        .font(.subheadline)
+                }
+            }
+            .foregroundStyle(row.valueColor ?? ChatTheme.ink)
+            .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, 12)
     }
 
     private var actionsBar: some View {

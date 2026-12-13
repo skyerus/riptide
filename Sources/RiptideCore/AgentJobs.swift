@@ -157,10 +157,11 @@ private enum ScheduleText {
                        "@yearly": "Every January 1 at midnight", "@annually": "Every January 1 at midnight", "@reboot": "At startup"]
         if lower.hasPrefix("@") { return aliases[lower] ?? "Custom schedule" }
         if let match = lower.wholeMatch(of: /(?:(every|once in|in)\s+)?(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)/) {
-            let count = String(match.2)
-            let unit = ["s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"][String(match.3.prefix(1))]!
+            let rawCount = Int(match.2) ?? 0
+            let unitCode = String(match.3.prefix(1))
+            let (count, unit) = normalizedInterval(count: rawCount, unitCode: unitCode)
             let delay = match.1 == "in" || match.1 == "once in" || (match.1 == nil && kind != .interval)
-            if count == "1" { return delay ? "Once in 1 \(unit)" : "Every \(unit)" }
+            if count == 1 { return delay ? "Once in 1 \(unit)" : "Every \(unit)" }
             return (delay ? "Once in " : "Every ") + "\(count) \(unit)s"
         }
         let iso = value.replacingOccurrences(of: "Once · ", with: "")
@@ -189,6 +190,35 @@ private enum ScheduleText {
                 .replacingOccurrences(of: "Daily at ", with: "Every day at ")
         }
         return value.isEmpty ? "Scheduled" : value
+    }
+
+    private static func normalizedInterval(count: Int, unitCode: String) -> (Int, String) {
+        let baseSeconds: Int
+        switch unitCode {
+        case "s": baseSeconds = 1
+        case "m": baseSeconds = 60
+        case "h": baseSeconds = 3600
+        case "d": baseSeconds = 86_400
+        case "w": baseSeconds = 604_800
+        default: return (count, "minute")
+        }
+        guard count > 0 else {
+            let fallback = ["s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"][unitCode] ?? "minute"
+            return (count, fallback)
+        }
+        let total = count * baseSeconds
+        let units: [(Int, String)] = [
+            (604_800, "week"),
+            (86_400, "day"),
+            (3600, "hour"),
+            (60, "minute"),
+            (1, "second"),
+        ]
+        for (size, name) in units where size >= baseSeconds && total % size == 0 {
+            return (total / size, name)
+        }
+        let fallback = ["s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"][unitCode] ?? "minute"
+        return (count, fallback)
     }
 }
 
@@ -370,7 +400,136 @@ public struct AgentJob: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var hasLastRunFailure: Bool {
         if status == .error { return true }
         guard let lower = lastStatus?.lowercased() else { return false }
-        return lower == "error" || lower == "failed" || lower == "timeout"
+        return lower == "error" || lower == "failed" || lower == "timeout" || lower == "timed_out"
+            || lower == "blocked" || lower == "blocked_config"
+    }
+
+    /// Clean human-readable label for raw backend status values (e.g. `delivery_queued` → `Delivery queued`).
+    public var lastStatusLabel: String? {
+        guard let raw = lastStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        switch raw.lowercased() {
+        case "ok", "success", "succeeded", "completed":
+            return "Succeeded"
+        case "delivery_queued", "queued":
+            return "Delivery queued"
+        case "delivered":
+            return "Delivered"
+        case "skipped":
+            return "Skipped"
+        case "running", "in_progress":
+            return "Running"
+        case "error", "failed":
+            return "Failed"
+        case "timeout", "timed_out":
+            return "Timed out"
+        case "blocked", "blocked_config":
+            return "Blocked"
+        default:
+            return Self.humanizeToken(raw)
+        }
+    }
+
+    /// Clean human-readable delivery target (e.g. `Bot-chat · default` → `Bot chat`).
+    public var deliveryLabel: String? {
+        Self.formatDeliveryLabel(deliver ?? deliverRaw)
+    }
+
+    /// Parsed last run output with redundant Hermes cron wrapper headers stripped.
+    public var parsedLastOutput: AgentJobOutput? {
+        AgentJobOutput.parse(lastOutputPreview)
+    }
+
+    /// Human-readable execution mode for technical details (e.g. `Script (no agent)`).
+    public var executionModeLabel: String? {
+        if let rawMode = parsedLastOutput?.metadataValue(for: "mode") {
+            return Self.formatExecutionMode(rawMode)
+        }
+        if noAgent {
+            return script != nil ? "Script (no agent)" : "No agent"
+        }
+        if script != nil {
+            return "Script"
+        }
+        return nil
+    }
+
+    public static func formatDeliveryLabel(_ rawValue: String?) -> String? {
+        guard let trimmed = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if lower == "local" || lower == "local:main" || lower == "main chat" {
+            return "Main Chat"
+        }
+        if lower == "origin" || lower == "origin chat" {
+            return "Origin chat"
+        }
+        if lower.hasPrefix("local:") {
+            let target = trimmed.dropFirst("local:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if target.isEmpty || target.lowercased() == "main" || target.lowercased() == "default" {
+                return "Main Chat"
+            }
+            return "Chat · \(target)"
+        }
+        let separator: String?
+        if trimmed.contains(" · ") {
+            separator = " · "
+        } else if trimmed.contains(":") {
+            separator = ":"
+        } else {
+            separator = nil
+        }
+        if let separator, let range = trimmed.range(of: separator) {
+            let rawPlatform = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTarget = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let platform = humanizeDeliveryPlatform(rawPlatform)
+            if rawTarget.isEmpty || rawTarget.lowercased() == "default" {
+                return platform
+            }
+            return "\(platform) · \(rawTarget)"
+        }
+        return humanizeDeliveryPlatform(trimmed)
+    }
+
+    private static func humanizeDeliveryPlatform(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        switch lower {
+        case "bot-chat", "bot_chat", "bot chat":
+            return "Bot chat"
+        case "local", "main", "main chat":
+            return "Main Chat"
+        case "origin":
+            return "Origin chat"
+        default:
+            if raw.contains("-") || raw.contains("_") {
+                return humanizeToken(raw)
+            }
+            return raw.prefix(1).uppercased() + raw.dropFirst()
+        }
+    }
+
+    private static func formatExecutionMode(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "no_agent (script)" || lower == "no_agent(script)" {
+            return "Script (no agent)"
+        }
+        if lower == "no_agent" {
+            return "No agent"
+        }
+        return humanizeToken(raw)
+    }
+
+    private static func humanizeToken(_ raw: String) -> String {
+        let words = raw
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard let first = words.first else { return raw }
+        let head = first.prefix(1).uppercased() + first.dropFirst().lowercased()
+        return ([head] + words.dropFirst().map { $0.lowercased() }).joined(separator: " ")
     }
 
     public var editDraftPrompt: String {
@@ -385,6 +544,141 @@ public struct AgentJob: Identifiable, Codable, Equatable, Hashable, Sendable {
         let standard = ISO8601DateFormatter()
         standard.formatOptions = [.withInternetDateTime]
         return standard.date(from: raw)
+    }
+}
+
+/// Structured view of a job's latest output with Hermes cron wrapper headers separated from the Markdown body.
+public struct AgentJobOutput: Equatable, Hashable, Sendable {
+    public struct KeyValue: Identifiable, Equatable, Hashable, Sendable {
+        public let key: String
+        public let value: String
+        public var id: String { "\(key)=\(value)" }
+
+        public init(key: String, value: String) {
+            self.key = key
+            self.value = value
+        }
+    }
+
+    public let body: String
+    public let metadata: [KeyValue]
+
+    public init(body: String, metadata: [KeyValue] = []) {
+        self.body = body
+        self.metadata = metadata
+    }
+
+    public func metadataValue(for key: String) -> String? {
+        let target = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return metadata.first { $0.key.lowercased() == target }?.value
+    }
+
+    /// Metadata keys from a Hermes output header that are not already surfaced in dedicated UI fields.
+    public var extraMetadata: [KeyValue] {
+        let handled: Set<String> = ["job id", "run time", "mode"]
+        return metadata.filter { !handled.contains($0.key.lowercased()) }
+    }
+
+    public static func parse(_ raw: String?) -> AgentJobOutput? {
+        guard let raw else { return nil }
+        var normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+
+        // Strip optional YAML frontmatter (`---\n...\n---`)
+        if normalized.hasPrefix("---\n") {
+            if let endRange = normalized.range(of: "\n---\n", range: normalized.index(normalized.startIndex, offsetBy: 4)..<normalized.endIndex) {
+                normalized = String(normalized[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if normalized.hasSuffix("\n---") {
+                return nil
+            }
+        }
+        guard !normalized.isEmpty else { return nil }
+
+        let lines = normalized.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        var index = 0
+        while index < lines.count, lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
+            index += 1
+        }
+        guard index < lines.count else { return nil }
+
+        let firstTrimmed = lines[index].trimmingCharacters(in: .whitespaces)
+        let hasCronHeading = firstTrimmed.wholeMatch(of: /(?i)^#{1,2}\s+cron\s+job:\s*.*$/) != nil
+
+        if hasCronHeading {
+            index += 1
+            var metadata: [KeyValue] = []
+            while index < lines.count {
+                let line = lines[index].trimmingCharacters(in: .whitespaces)
+                if line.isEmpty {
+                    index += 1
+                    continue
+                }
+                if let kv = parseBoldMetadataLine(line) {
+                    metadata.append(kv)
+                    index += 1
+                    continue
+                }
+                if isHorizontalRule(line) {
+                    index += 1
+                }
+                break
+            }
+            let body = lines[index...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.isEmpty && metadata.isEmpty { return nil }
+            return AgentJobOutput(body: body, metadata: metadata)
+        }
+
+        // Also catch boilerplate headers missing the `# Cron Job:` line if they start with `**Job ID:**` and end with `---`.
+        if let firstKV = parseBoldMetadataLine(firstTrimmed), firstKV.key.lowercased() == "job id" {
+            var scan = index
+            var metadata: [KeyValue] = []
+            var sawRule = false
+            while scan < lines.count {
+                let line = lines[scan].trimmingCharacters(in: .whitespaces)
+                if line.isEmpty {
+                    scan += 1
+                    continue
+                }
+                if let kv = parseBoldMetadataLine(line) {
+                    metadata.append(kv)
+                    scan += 1
+                    continue
+                }
+                if isHorizontalRule(line) {
+                    sawRule = true
+                    scan += 1
+                }
+                break
+            }
+            if sawRule {
+                let body = lines[scan...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if body.isEmpty && metadata.isEmpty { return nil }
+                return AgentJobOutput(body: body, metadata: metadata)
+            }
+        }
+
+        return AgentJobOutput(body: normalized, metadata: [])
+    }
+
+    private static func parseBoldMetadataLine(_ line: String) -> KeyValue? {
+        guard let match = line.wholeMatch(of: /^\*\*([^*\n:]+):?\*\*:?\s+(.+)$/) else {
+            return nil
+        }
+        let key = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(match.2).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !value.isEmpty else { return nil }
+        return KeyValue(key: key, value: value)
+    }
+
+    private static func isHorizontalRule(_ line: String) -> Bool {
+        let stripped = line.filter { !$0.isWhitespace }
+        guard stripped.count >= 3, let marker = stripped.first, marker == "-" || marker == "*" || marker == "_" else {
+            return false
+        }
+        return stripped.allSatisfy { $0 == marker }
     }
 }
 

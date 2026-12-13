@@ -30,7 +30,7 @@ MUTATION_ACTIONS = frozenset({"pause", "resume", "delete", "run"})
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _MAX_JOBS_FILE_BYTES = 4 * 1024 * 1024
 _MAX_JOBS_COUNT = 200
-_MAX_OUTPUT_PREVIEW = 480
+_MAX_OUTPUT_PREVIEW = 2400
 _POLL_INTERVAL_SECONDS = 0.75
 _CLI_TIMEOUT_SECONDS = 15.0
 
@@ -203,7 +203,16 @@ def _describe_interval(expr: str) -> str:
     if not match:
         return expr.strip()
     n = int(match[1])
-    unit = {"s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"}[match[2][0].lower()]
+    code = match[2][0].lower()
+    base_seconds = {"s": 1, "m": 60, "h": 3600, "d": 86_400, "w": 604_800}[code]
+    unit = {"s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"}[code]
+    if n > 0:
+        total = n * base_seconds
+        for size, label in ((604_800, "week"), (86_400, "day"), (3600, "hour"), (60, "minute"), (1, "second")):
+            if size >= base_seconds and total % size == 0:
+                n = total // size
+                unit = label
+                break
     return f"Every {unit}" if n == 1 else f"Every {n} {unit}s"
 
 
@@ -307,6 +316,21 @@ def _normalize_schedule(raw_schedule: Any, raw_job: dict[str, Any]) -> dict[str,
     return result
 
 
+def _humanize_delivery_platform(raw: str) -> str:
+    lower = raw.strip().lower()
+    if lower in ("bot-chat", "bot_chat", "bot chat"):
+        return "Bot chat"
+    if lower in ("local", "main", "main chat"):
+        return "Main Chat"
+    if lower == "origin":
+        return "Origin chat"
+    if "-" in raw or "_" in raw:
+        words = [w for w in re.split(r"[\s_-]+", raw.strip()) if w]
+        if words:
+            return " ".join([words[0].capitalize()] + [w.lower() for w in words[1:]])
+    return raw.strip().capitalize()
+
+
 def _format_deliver(deliver: Any) -> tuple[str | None, str | None]:
     if not isinstance(deliver, str):
         return None, None
@@ -316,15 +340,54 @@ def _format_deliver(deliver: Any) -> tuple[str | None, str | None]:
     lower = raw.lower()
     if lower == "local" or lower.startswith("local:"):
         target = raw.split(":", 1)[1].strip() if ":" in raw else ""
-        if not target or target.lower() == "main":
+        if not target or target.lower() in ("main", "default"):
             return "Main Chat", raw
         return f"Chat · {target[:40]}", raw
     if lower == "origin":
         return "Origin chat", raw
     if ":" in raw:
         platform, dest = raw.split(":", 1)
-        return f"{platform.strip().capitalize()} · {dest.strip()[:40]}", raw
-    return raw[:80], raw
+        label = _humanize_delivery_platform(platform)
+        dest_clean = dest.strip()[:40]
+        if not dest_clean or dest_clean.lower() == "default":
+            return label, raw
+        return f"{label} · {dest_clean}", raw
+    return _humanize_delivery_platform(raw)[:80], raw
+
+
+_CRON_HEADING_RE = re.compile(r"^#{1,2}\s+cron\s+job:\s*.*$", re.IGNORECASE)
+_CRON_META_LINE_RE = re.compile(r"^\*\*([^*\n:]+):?\*\*:?\s+(.+)$")
+_HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
+
+
+def _strip_cron_output_header(raw: str) -> str:
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    # Strip optional YAML frontmatter (`---\n...\n---`)
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            text = text[end + 5:]
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i >= len(lines):
+        return ""
+    if _CRON_HEADING_RE.match(lines[i].strip()):
+        i += 1
+        while i < len(lines):
+            stripped = lines[i].strip()
+            if not stripped:
+                i += 1
+                continue
+            if _CRON_META_LINE_RE.match(stripped):
+                i += 1
+                continue
+            if _HR_RE.match(stripped):
+                i += 1
+            break
+        return "\n".join(lines[i:]).strip()
+    return text.strip()
 
 
 _OUTPUT_PREVIEW_CACHE: dict[str, tuple[int, str | None]] = {}
@@ -357,13 +420,9 @@ def _read_last_output_preview(profile_home: Path | None, job_id: str) -> str | N
             _OUTPUT_PREVIEW_CACHE[cache_key] = (dir_stat.st_mtime_ns, None)
             return None
         with open(latest_path, "rb") as handle:
-            raw = handle.read(4096).decode("utf-8", errors="replace")
-        # Strip optional markdown frontmatter if Hermes writes metadata headers
-        if raw.startswith("---\n"):
-            end = raw.find("\n---\n", 4)
-            if end != -1:
-                raw = raw[end + 5:]
-        preview = _clean_text(raw, _MAX_OUTPUT_PREVIEW, multiline=True)
+            raw = handle.read(8192).decode("utf-8", errors="replace")
+        cleaned = _strip_cron_output_header(raw)
+        preview = _clean_text(cleaned, _MAX_OUTPUT_PREVIEW, multiline=True)
         if len(_OUTPUT_PREVIEW_CACHE) > 256:
             _OUTPUT_PREVIEW_CACHE.clear()
         _OUTPUT_PREVIEW_CACHE[cache_key] = (dir_stat.st_mtime_ns, preview)

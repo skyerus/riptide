@@ -1688,7 +1688,7 @@ public actor FixtureTransport: ACPTransport {
                 [
                     "id": "job_morning_brief",
                     "name": "Morning GitHub & Gmail briefing",
-                    "prompt": "Check open GitHub PRs awaiting review, unread VIP Gmail threads, and Slack mentions from overnight. Send a concise bulleted summary.",
+                    "prompt": "Check open **GitHub PRs** awaiting review, unread VIP **Gmail** threads, and **Slack** mentions from overnight.\n\n- Group blockers first\n- Include direct PR numbers and links",
                     "schedule": [
                         "kind": "cron",
                         "expr": "30 8 * * 1-5",
@@ -1699,8 +1699,24 @@ public actor FixtureTransport: ACPTransport {
                     "enabled": .boolean(true),
                     "nextRunAt": .string(nextLondonMorning(hour: 8, minute: 30, weekdaysOnly: true)),
                     "lastRunAt": .string(yesterday),
-                    "lastStatus": "ok",
-                    "lastOutputPreview": "2 PRs awaiting review in riptide, 1 client email from Sarah, zero Slack alerts.",
+                    "lastStatus": "delivery_queued",
+                    "lastOutputPreview": """
+                    # Cron Job: Morning GitHub & Gmail briefing
+
+                    **Job ID:** job_morning_brief
+                    **Run Time:** 2026-12-13 08:30:04
+                    **Mode:** agent
+
+                    ---
+
+                    ## Overnight Highlights
+
+                    - **GitHub (`riptide`):** 2 PRs ready for review — `#214` (live audio latency) and `#215` (UI perf)
+                    - **Gmail:** 1 client reply from Sarah requesting Q1 roadmap confirmation
+                    - **Slack:** Zero urgent alerts
+
+                    View full queue on [GitHub](https://github.com/skyerus/riptide/pulls).
+                    """,
                     "deliver": "Main Chat",
                     "skills": .array(["github-ops", "gmail-triage"]),
                     "repeatCompleted": .integer(19),
@@ -1708,20 +1724,33 @@ public actor FixtureTransport: ACPTransport {
                 [
                     "id": "job_supabase_health",
                     "name": "Supabase latency & backup check",
-                    "prompt": "Query database health metrics and verify the nightly Supabase backup completed cleanly. Only alert if p95 latency exceeds 180ms or backup failed.",
+                    "prompt": "Query database health metrics and verify the nightly Supabase backup completed cleanly. Only alert if p95 latency exceeds `180ms` or backup failed.",
                     "schedule": [
                         "kind": "interval",
-                        "expr": "every 4h",
-                        "display": "Every 4 hours",
+                        "expr": "every 720m",
+                        "display": "Every 720 minutes",
                         "timezone": "UTC",
                     ],
                     "status": "active",
                     "enabled": .boolean(true),
                     "nextRunAt": .string(inFourHours),
                     "lastRunAt": .string(threeHoursAgo),
-                    "lastStatus": "ok",
-                    "lastOutputPreview": "p95 42ms · backup verified 03:04 UTC.",
-                    "deliver": "Main Chat",
+                    "lastStatus": "delivery_queued",
+                    "lastOutputPreview": """
+                    # Cron Job: Supabase latency & backup check
+
+                    **Job ID:** job_supabase_health
+                    **Run Time:** 2026-12-13 14:22:49
+                    **Mode:** no_agent (script)
+
+                    ---
+
+                    **Supabase check:** p95 `42ms` (target ≤ `180ms`), nightly backup verified at **03:04 UTC**.
+                    """,
+                    "deliver": "Bot-chat · default",
+                    "deliverRaw": "bot-chat:default",
+                    "noAgent": .boolean(true),
+                    "script": "scripts/check_supabase.py",
                     "repeatCompleted": .integer(64),
                 ],
                 [
