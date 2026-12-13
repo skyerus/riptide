@@ -602,56 +602,56 @@ final class WorkspaceState {
                 }
             }
 
+            var tasks: [Task<Void, Never>] = []
             for hostKey in hostOrder {
-                guard !Task.isCancelled, let items = byHost[hostKey], let primary = items.first else { continue }
-                let muxReady = await primary.profile.prepareSSHHost(credential: primary.bearer)
-                guard !Task.isCancelled else { return }
-                if muxReady {
-                    // Shared host mux connection is ready (WSS or SSH). Give the visible primary
-                    // profile a brief 150 ms head start so a warm cache hit completes with zero
-                    // contention, then warm sibling profiles concurrently without waiting for a
-                    // slow cache miss on primary.
-                    await warmPrimaryWithSiblingHeadStart(
-                        primary: primary.model,
-                        siblings: Array(items.dropFirst().map(\.model)),
-                        skipIfConnected: true
-                    )
-                    continue
-                }
-                if case .connected = primary.model.connectionPhase {
-                    // Already connected.
-                } else {
-                    await primary.model.warmUp()
-                }
-                guard !Task.isCancelled else { return }
+                guard let items = byHost[hostKey], let primary = items.first else { continue }
                 let siblings = Array(items.dropFirst().map(\.model))
-                guard !siblings.isEmpty else { continue }
-                if await SSHHostPool.shared.isMuxSupported(for: hostKey) {
-                    await runConcurrently(siblings) { sibling in
-                        switch sibling.connectionPhase {
-                        case .connected, .connecting: return
-                        case .idle, .reconnecting, .offline: await sibling.warmUp()
+                tasks.append(Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    let muxReady = await primary.profile.prepareSSHHost(credential: primary.bearer)
+                    guard !Task.isCancelled else { return }
+                    if muxReady {
+                        await self.warmPrimaryWithSiblingHeadStart(
+                            primary: primary.model,
+                            siblings: siblings,
+                            skipIfConnected: true
+                        )
+                        return
+                    }
+                    if case .connected = primary.model.connectionPhase {
+                        // Already connected.
+                    } else {
+                        await primary.model.warmUp()
+                    }
+                    guard !Task.isCancelled, !siblings.isEmpty else { return }
+                    if await SSHHostPool.shared.isMuxSupported(for: hostKey) {
+                        await self.runConcurrently(siblings) { sibling in
+                            switch sibling.connectionPhase {
+                            case .connected, .connecting: return
+                            case .idle, .reconnecting, .offline: await sibling.warmUp()
+                            }
+                        }
+                    } else {
+                        for sibling in siblings {
+                            try? await Task.sleep(for: .milliseconds(150))
+                            guard !Task.isCancelled else { return }
+                            if case .connected = sibling.connectionPhase { continue }
+                            await sibling.warmUp()
                         }
                     }
-                } else {
-                    // Legacy non-multiplexed host: stagger sequentially to avoid SSH/CPU stampedes.
-                    for sibling in siblings {
-                        try? await Task.sleep(for: .milliseconds(150))
-                        guard !Task.isCancelled else { return }
-                        if case .connected = sibling.connectionPhase { continue }
-                        await sibling.warmUp()
-                    }
-                }
+                })
             }
-
-            for (index, model) in standalone.enumerated() {
-                guard !Task.isCancelled else { return }
-                if index > 0 {
-                    try? await Task.sleep(for: .milliseconds(150))
+            for model in standalone {
+                tasks.append(Task { @MainActor in
                     guard !Task.isCancelled else { return }
-                }
-                if case .connected = model.connectionPhase { continue }
-                await model.warmUp()
+                    if case .connected = model.connectionPhase { return }
+                    await model.warmUp()
+                })
+            }
+            await withTaskCancellationHandler {
+                for task in tasks { await task.value }
+            } onCancel: {
+                for task in tasks { task.cancel() }
             }
         }
     }
@@ -710,74 +710,65 @@ final class WorkspaceState {
                 }
             }
 
+            var tasks: [Task<Void, Never>] = []
             for hostKey in hostOrder {
-                guard !Task.isCancelled, let items = byHost[hostKey], let primary = items.first else { continue }
+                guard let items = byHost[hostKey], let primary = items.first else { continue }
                 let models = items.map(\.model)
-                let muxSupported = await SSHHostPool.shared.isMuxSupported(for: hostKey)
-                if muxSupported {
-                    // T3 Code-style foreground wakeup: ping the existing mux socket and, if silent
-                    // past 75–150 ms, speculatively dial a replacement (WSS-first with SSH fallback)
-                    // in parallel without tearing down the UI while racing.
-                    let replacementDelay: Duration = wakeup == .reconnect ? .milliseconds(75) : .milliseconds(150)
-                    let outcome: HostWakeupResult
-                    if let bearer = primary.bearer {
-                        outcome = await primary.profile.probeOrReplaceSSHHost(
-                            credential: bearer,
-                            replacementDelay: replacementDelay,
-                            probeTimeout: .milliseconds(1500)
-                        )
-                    } else {
-                        let alive = await SSHHostPool.shared.probeHostLiveness(for: hostKey, timeout: .milliseconds(500))
-                        outcome = alive ? .alive : .failed
-                    }
-                    guard !Task.isCancelled else { return }
-                    switch outcome {
-                    case .alive:
-                        await runConcurrently(models) { model in
-                            await model.confirmHostAlive(refreshCatalog: wakeup == .reconnect)
+                let siblings = Array(models.dropFirst())
+                tasks.append(Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    let muxSupported = await SSHHostPool.shared.isMuxSupported(for: hostKey)
+                    if muxSupported {
+                        let replacementDelay: Duration = wakeup == .reconnect ? .milliseconds(75) : .milliseconds(150)
+                        let outcome: HostWakeupResult
+                        if let bearer = primary.bearer {
+                            outcome = await primary.profile.probeOrReplaceSSHHost(
+                                credential: bearer,
+                                replacementDelay: replacementDelay,
+                                probeTimeout: .milliseconds(1500)
+                            )
+                        } else {
+                            let alive = await SSHHostPool.shared.probeHostLiveness(for: hostKey, timeout: .milliseconds(500))
+                            outcome = alive ? .alive : .failed
                         }
-                    case .replaced:
-                        // The replacement mux connection (typically WSS) is ALREADY open and
-                        // handshaken. Place models into clean reconnect state so view-driven
-                        // `open()` cannot race, give primary a 150 ms head start, then warm
-                        // sibling profiles concurrently.
-                        for model in models {
-                            model.prepareForHostReconnect()
-                        }
-                        await warmPrimaryWithSiblingHeadStart(
-                            primary: primary.model,
-                            siblings: Array(models.dropFirst()),
-                            skipIfConnected: false
-                        )
-                    case .failed:
-                        for model in models {
-                            model.prepareForHostReconnect()
-                        }
-                        await warmPrimaryWithSiblingHeadStart(
-                            primary: primary.model,
-                            siblings: Array(models.dropFirst()),
-                            skipIfConnected: false
-                        )
-                    }
-                } else {
-                    for (index, model) in models.enumerated() {
                         guard !Task.isCancelled else { return }
-                        if index > 0 {
-                            try? await Task.sleep(for: .milliseconds(150))
-                            guard !Task.isCancelled else { return }
+                        switch outcome {
+                        case .alive:
+                            await self.runConcurrently(models) { model in
+                                await model.confirmHostAlive(refreshCatalog: wakeup == .reconnect)
+                            }
+                        case .replaced, .failed:
+                            for model in models {
+                                model.prepareForHostReconnect()
+                            }
+                            await self.warmPrimaryWithSiblingHeadStart(
+                                primary: primary.model,
+                                siblings: siblings,
+                                skipIfConnected: false
+                            )
                         }
-                        await model.handleForegroundWakeup(wakeup)
+                    } else {
+                        for (index, model) in models.enumerated() {
+                            guard !Task.isCancelled else { return }
+                            if index > 0 {
+                                try? await Task.sleep(for: .milliseconds(150))
+                                guard !Task.isCancelled else { return }
+                            }
+                            await model.handleForegroundWakeup(wakeup)
+                        }
                     }
-                }
+                })
             }
-
-            for (index, model) in standalone.enumerated() {
-                guard !Task.isCancelled else { return }
-                if index > 0 {
-                    try? await Task.sleep(for: .milliseconds(150))
+            for model in standalone {
+                tasks.append(Task { @MainActor in
                     guard !Task.isCancelled else { return }
-                }
-                await model.handleForegroundWakeup(wakeup)
+                    await model.handleForegroundWakeup(wakeup)
+                })
+            }
+            await withTaskCancellationHandler {
+                for task in tasks { await task.value }
+            } onCancel: {
+                for task in tasks { task.cancel() }
             }
         }
     }
@@ -1069,29 +1060,99 @@ final class WorkspaceState {
     }
 
     var liveActivitySnapshotInputs: [AgentActivityInput] {
+        // Read coarse per-model state (`workingChats`, `pendingApprovalSince`, `queuedChats`,
+        // `sessionActivityDates`) instead of `threadItems` so high-frequency streaming deltas
+        // never invalidate root `WorkspaceNavigation` or rebuild the entire thread list.
         var inputs: [AgentActivityInput] = []
-        for item in threadItems {
-            let phase: AgentActivityPhase?
-            switch item.status {
-            case .approval:
-                phase = .waitingForApproval
-            case .input:
-                phase = .waitingForInput
-            case .working:
-                phase = .running
-            case .queued:
-                phase = .starting
-            case .done, .offline, .connecting, .reconnecting, .failed, nil:
-                phase = nil
+        var seen = Set<WorkspaceChatID>()
+        let agentNames = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0.name) })
+
+        for model in models {
+            let workspaceID = model.target.id
+            guard let agentName = agentNames[workspaceID] else { continue }
+            var activeSessions = Set<String>()
+            activeSessions.formUnion(model.pendingApprovalSince.keys)
+            activeSessions.formUnion(model.workingChats)
+            activeSessions.formUnion(model.queuedChats)
+            for sessionID in activeSessions {
+                let chat = WorkspaceChatID(workspace: workspaceID, chat: sessionID)
+                guard seen.insert(chat).inserted else { continue }
+                let phase: AgentActivityPhase
+                if model.pendingApprovalSince[sessionID] != nil {
+                    phase = .waitingForApproval
+                } else if model.workingChats.contains(sessionID) {
+                    phase = .running
+                } else {
+                    phase = .starting
+                }
+                inputs.append(AgentActivityInput(
+                    chat: chat,
+                    agentName: agentName,
+                    threadTitle: model.title(for: sessionID),
+                    phase: phase,
+                    updatedAt: model.lastActivityDate(for: sessionID) ?? .distantPast
+                ))
             }
-            guard let phase else { continue }
+        }
+
+        for (workspaceID, chats) in codexChats {
+            guard let agentName = agentNames[workspaceID] else { continue }
+            for chat in chats {
+                let locator = WorkspaceChatID(workspace: workspaceID, chat: chat.id)
+                let phase: AgentActivityPhase?
+                switch chat.status {
+                case .approval:
+                    phase = .waitingForApproval
+                case .input:
+                    phase = .waitingForInput
+                case .active:
+                    phase = .running
+                default:
+                    phase = runningCodexChats.contains(locator) ? .running : nil
+                }
+                guard let phase, seen.insert(locator).inserted else { continue }
+                inputs.append(AgentActivityInput(
+                    chat: locator,
+                    agentName: agentName,
+                    threadTitle: chat.title,
+                    phase: phase,
+                    updatedAt: chat.updatedAt ?? .distantPast
+                ))
+            }
+        }
+
+        for locator in runningCodexChats where seen.insert(locator).inserted {
+            guard let agentName = agentNames[locator.workspace] else { continue }
             inputs.append(AgentActivityInput(
-                chat: item.id,
-                agentName: item.agentName,
-                threadTitle: item.title,
-                phase: phase,
-                updatedAt: item.lastActivityAt ?? .distantPast
+                chat: locator,
+                agentName: agentName,
+                threadTitle: displayName(for: locator),
+                phase: .running,
+                updatedAt: .distantPast
             ))
+        }
+
+        for entry in relayedInbox where !clearedRelayEvents.contains(entry.receipt) {
+            guard let agentName = agentNames[entry.workspace] else { continue }
+            let phase: AgentActivityPhase?
+            switch entry.reason {
+            case .approval: phase = .waitingForApproval
+            case .input: phase = .waitingForInput
+            default: phase = nil
+            }
+            guard let phase, seen.insert(entry.locator).inserted else { continue }
+            inputs.append(AgentActivityInput(
+                chat: entry.locator,
+                agentName: agentName,
+                threadTitle: displayName(for: entry.locator),
+                phase: phase,
+                updatedAt: Date(timeIntervalSince1970: entry.observedAt)
+            ))
+        }
+
+        inputs.sort { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.chat.chat < rhs.chat.chat
         }
         return inputs
     }
@@ -1460,8 +1521,14 @@ final class WorkspaceState {
     }
 
     func updateRelayInbox(_ entries: [RelayedAttention]) {
-        relayedInbox = entries
-        clearedRelayEvents.formIntersection(entries.map(\.receipt))
+        if relayedInbox != entries {
+            relayedInbox = entries
+        }
+        let nextCleared = clearedRelayEvents.intersection(entries.map(\.receipt))
+        if nextCleared != clearedRelayEvents {
+            clearedRelayEvents = nextCleared
+        }
+        guard !entries.isEmpty else { return }
         if sceneIsActive, let visibleChat { acknowledgeRelayReply(visibleChat) }
         for entry in entries where agent(entry.workspace) != nil
             && !readRelayReplies.contains(entry.receipt)

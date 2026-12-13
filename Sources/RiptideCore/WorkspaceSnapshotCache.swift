@@ -217,131 +217,181 @@ public struct WorkspaceSnapshotCache: Sendable {
         shellFile = workspaceDir.appending(path: "shell.json")
     }
 
+    private static let ioQueue = DispatchQueue(label: "app.riptide.workspace-snapshot-cache", qos: .utility)
+
     public func loadShell() -> WorkspaceShellSnapshot? {
-        guard let size = try? shellFile.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= Self.maxShellBytes,
-              let data = try? Data(contentsOf: shellFile) else { return nil }
-        do {
-            let decoded = try Self.decoder().decode(WorkspaceShellSnapshot.self, from: data)
-            guard decoded.schemaVersion == WorkspaceShellSnapshot.currentSchemaVersion else {
+        Self.ioQueue.sync {
+            guard let size = try? shellFile.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size <= Self.maxShellBytes,
+                  let data = try? Data(contentsOf: shellFile) else { return nil }
+            do {
+                let decoded = try Self.decoder().decode(WorkspaceShellSnapshot.self, from: data)
+                guard decoded.schemaVersion == WorkspaceShellSnapshot.currentSchemaVersion else {
+                    try? FileManager.default.removeItem(at: shellFile)
+                    return nil
+                }
+                return decoded
+            } catch {
                 try? FileManager.default.removeItem(at: shellFile)
                 return nil
             }
-            return decoded
-        } catch {
-            try? FileManager.default.removeItem(at: shellFile)
-            return nil
         }
     }
 
     public func saveShell(_ snapshot: WorkspaceShellSnapshot) {
-        guard let data = try? Self.encoder().encode(snapshot), data.count <= Self.maxShellBytes else {
-            try? FileManager.default.removeItem(at: shellFile)
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: shellFile, options: [.atomic, .completeFileProtection])
-        } catch {
-            // A locked or unavailable disk cache never prevents connecting to the live chat.
+        let directory = self.directory
+        let shellFile = self.shellFile
+        Self.ioQueue.async {
+            guard let data = try? Self.encoder().encode(snapshot), data.count <= Self.maxShellBytes else {
+                try? FileManager.default.removeItem(at: shellFile)
+                return
+            }
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try data.write(to: shellFile, options: [.atomic, .completeFileProtection])
+            } catch {
+                // A locked or unavailable disk cache never prevents connecting to the live chat.
+            }
         }
     }
 
     public func hasTranscript(for sessionID: String) -> Bool {
-        FileManager.default.fileExists(atPath: chatFile(sessionID).path)
+        Self.ioQueue.sync {
+            FileManager.default.fileExists(atPath: chatFile(sessionID).path)
+        }
+    }
+
+    public func transcriptModifiedAt(for sessionID: String) -> Date? {
+        Self.ioQueue.sync {
+            try? chatFile(sessionID).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
     }
 
     public func loadTranscript(for sessionID: String) -> CachedChatTranscript? {
-        let url = chatFile(sessionID)
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= Self.maxChatBytes,
-              let data = try? Data(contentsOf: url) else { return nil }
-        do {
-            let decoded = try Self.decoder().decode(CachedChatTranscript.self, from: data)
-            guard decoded.schemaVersion == CachedChatTranscript.currentSchemaVersion else {
+        Self.ioQueue.sync {
+            let url = chatFile(sessionID)
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size <= Self.maxChatBytes,
+                  let data = try? Data(contentsOf: url) else { return nil }
+            do {
+                let decoded = try Self.decoder().decode(CachedChatTranscript.self, from: data)
+                guard decoded.schemaVersion == CachedChatTranscript.currentSchemaVersion else {
+                    try? FileManager.default.removeItem(at: url)
+                    return nil
+                }
+                return decoded
+            } catch {
                 try? FileManager.default.removeItem(at: url)
                 return nil
             }
-            return decoded
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            return nil
         }
     }
 
     public func saveTranscript(_ snapshot: CachedChatTranscript, for sessionID: String) {
-        let url = chatFile(sessionID)
-        guard !snapshot.entries.isEmpty else {
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
-        let encoder = Self.encoder()
-        guard let data = Self.encodeBoundedTranscript(snapshot, encoder: encoder) else {
-            // An older copy of a thread now too large to keep would paint stale on reopen.
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(at: chatsDirectory, withIntermediateDirectories: true)
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
-            enforceChatLRU(keeping: url)
-        } catch {
-            // A locked or unavailable disk cache never prevents connecting to the live chat.
+        let copy = self
+        Self.ioQueue.async {
+            let url = copy.chatFile(sessionID)
+            guard !snapshot.entries.isEmpty else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            let encoder = Self.encoder()
+            guard let data = Self.encodeBoundedTranscript(snapshot, encoder: encoder) else {
+                // An older copy of a thread now too large to keep would paint stale on reopen.
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            do {
+                try FileManager.default.createDirectory(at: copy.chatsDirectory, withIntermediateDirectories: true)
+                try data.write(to: url, options: [.atomic, .completeFileProtection])
+                copy.enforceChatLRU(keeping: url)
+            } catch {
+                // A locked or unavailable disk cache never prevents connecting to the live chat.
+            }
         }
     }
 
     public func saveTranscript(_ transcript: Transcript, for sessionID: String, savedAt: Date = .now) {
-        let snapshot = CachedChatTranscript(transcript: transcript, savedAt: savedAt)
-        saveTranscript(snapshot, for: sessionID)
+        let copy = self
+        Self.ioQueue.async {
+            let snapshot = CachedChatTranscript(transcript: transcript, savedAt: savedAt)
+            let url = copy.chatFile(sessionID)
+            guard !snapshot.entries.isEmpty else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            let encoder = Self.encoder()
+            guard let data = Self.encodeBoundedTranscript(snapshot, encoder: encoder) else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            do {
+                try FileManager.default.createDirectory(at: copy.chatsDirectory, withIntermediateDirectories: true)
+                try data.write(to: url, options: [.atomic, .completeFileProtection])
+                copy.enforceChatLRU(keeping: url)
+            } catch {
+                // A locked or unavailable disk cache never prevents connecting to the live chat.
+            }
+        }
     }
 
     public func removeTranscript(for sessionID: String) {
-        try? FileManager.default.removeItem(at: chatFile(sessionID))
+        Self.ioQueue.sync {
+            try? FileManager.default.removeItem(at: chatFile(sessionID))
+        }
     }
 
     public func removeWorkspace() {
-        try? FileManager.default.removeItem(at: directory)
+        Self.ioQueue.sync {
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 
     public static func totalCacheBytes(root: URL = defaultRoot) -> Int64 {
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else { return 0 }
-        var total: Int64 = 0
-        for case let url as URL in enumerator {
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  values.isRegularFile == true,
-                  let size = values.fileSize else { continue }
-            total += Int64(size)
+        ioQueue.sync {
+            guard let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { return 0 }
+            var total: Int64 = 0
+            for case let url as URL in enumerator {
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true,
+                      let size = values.fileSize else { continue }
+                total += Int64(size)
+            }
+            return total
         }
-        return total
     }
 
     public static func cachedChatCount(root: URL = defaultRoot) -> Int {
-        guard let workspaces = try? FileManager.default.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { return 0 }
-        var count = 0
-        for workspace in workspaces {
-            let chatsDir = workspace.appending(path: "chats", directoryHint: .isDirectory)
-            guard let files = try? FileManager.default.contentsOfDirectory(
-                at: chatsDir,
-                includingPropertiesForKeys: [.isRegularFileKey],
+        ioQueue.sync {
+            guard let workspaces = try? FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
                 options: [.skipsHiddenFiles]
-            ) else { continue }
-            count += files.count { url in
-                (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            ) else { return 0 }
+            var count = 0
+            for workspace in workspaces {
+                let chatsDir = workspace.appending(path: "chats", directoryHint: .isDirectory)
+                guard let files = try? FileManager.default.contentsOfDirectory(
+                    at: chatsDir,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+                count += files.count { url in
+                    (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                }
             }
+            return count
         }
-        return count
     }
 
     public static func clearAllCaches(root: URL = defaultRoot) {
-        try? FileManager.default.removeItem(at: root)
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: root)
+        }
     }
 
     private func chatFile(_ sessionID: String) -> URL {

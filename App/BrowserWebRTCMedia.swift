@@ -23,6 +23,7 @@ final class BrowserWebRTCMedia: NSObject {
     private var peer: RTCPeerConnection?
     private var dataChannel: RTCDataChannel?
     private(set) var videoTrack: RTCVideoTrack?
+    private var iceGatheringWaiter: CheckedContinuation<Void, Never>?
     private let onState: @MainActor (State) -> Void
     private let onVideoTrack: @MainActor (RTCVideoTrack?) -> Void
 
@@ -60,18 +61,43 @@ final class BrowserWebRTCMedia: NSObject {
         try await peer.setLocalDescription(offer)
 
         // Direct VPS host candidates gather in ~20-50ms when no STUN servers are configured.
-        // Poll tightly and cap at 600ms so WebRTC starts nearly instantly.
-        for _ in 0..<30 {
-            try Task.checkCancellation()
-            if peer.iceGatheringState == .complete, let sdp = peer.localDescription?.sdp {
-                return sdp
-            }
-            try await Task.sleep(for: .milliseconds(20))
+        // Wait for the delegate callback directly (0ms polling overhead), capped at 600ms.
+        if peer.iceGatheringState != .complete {
+            await waitForICEGathering(timeout: .milliseconds(600))
         }
+        try Task.checkCancellation()
         if let sdp = peer.localDescription?.sdp {
             return sdp
         }
         throw BrowserMediaError.timeout
+    }
+
+    private func waitForICEGathering(timeout: Duration) async {
+        guard peer?.iceGatheringState != .complete else { return }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if peer?.iceGatheringState == .complete {
+                    continuation.resume()
+                    return
+                }
+                iceGatheringWaiter?.resume()
+                iceGatheringWaiter = continuation
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    self?.finishICEGatheringWait()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishICEGatheringWait()
+            }
+        }
+    }
+
+    private func finishICEGatheringWait() {
+        let waiter = iceGatheringWaiter
+        iceGatheringWaiter = nil
+        waiter?.resume()
     }
 
     func acceptAnswer(_ sdp: String) async throws {
@@ -88,6 +114,7 @@ final class BrowserWebRTCMedia: NSObject {
     }
 
     func close() {
+        finishICEGatheringWait()
         videoTrack = nil
         onVideoTrack(nil)
         dataChannel?.delegate = nil
@@ -116,7 +143,13 @@ extension BrowserWebRTCMedia: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
+        if newState == .complete {
+            Task { @MainActor [weak self] in
+                self?.finishICEGatheringWait()
+            }
+        }
+    }
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}

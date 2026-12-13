@@ -107,7 +107,7 @@ class ProxySession:
         self.reader = reader
         self.writer = writer
         self.allow_private = allow_private
-        self.streams = {}  # stream_id -> (writer, pump_task)
+        self.streams = {}  # stream_id -> (writer, pump_task, send_queue, write_task)
         self.opening = set()
         self.write_lock = asyncio.Lock()
         self.closed = False
@@ -137,14 +137,33 @@ class ProxySession:
         finally:
             self._drop_stream(stream_id, close_writer=False)
 
+    async def _write_remote(self, stream_id, remote_writer, send_queue):
+        try:
+            while not self.closed:
+                item = await send_queue.get()
+                if item is None:
+                    with contextlib.suppress(OSError, NotImplementedError):
+                        if remote_writer.can_write_eof():
+                            remote_writer.write_eof()
+                    break
+                remote_writer.write(item)
+                await remote_writer.drain()
+        except (OSError, asyncio.CancelledError):
+            with contextlib.suppress(Exception):
+                if not self.closed and stream_id in self.streams:
+                    self._drop_stream(stream_id, close_writer=True, cancel_task=True)
+                    await self.send_frame(MSG_RESET, stream_id)
+
     def _drop_stream(self, stream_id, *, close_writer=True, cancel_task=False):
         entry = self.streams.pop(stream_id, None)
         self.opening.discard(stream_id)
         if not entry:
             return
-        remote_writer, task = entry
+        remote_writer, task, _send_queue, write_task = entry
         if cancel_task and task is not None and not task.done():
             task.cancel()
+        if write_task is not None and not write_task.done():
+            write_task.cancel()
         if close_writer and remote_writer is not None:
             with contextlib.suppress(Exception):
                 remote_writer.close()
@@ -172,8 +191,10 @@ class ProxySession:
                     await self.send_frame(MSG_OPEN_ERR, stream_id, (err or "unreachable").encode("ascii"))
                 return
             remote_reader, remote_writer = conn
+            send_queue = asyncio.Queue(maxsize=64)
             task = asyncio.create_task(self._pump_remote(stream_id, remote_reader))
-            self.streams[stream_id] = (remote_writer, task)
+            write_task = asyncio.create_task(self._write_remote(stream_id, remote_writer, send_queue))
+            self.streams[stream_id] = (remote_writer, task, send_queue, write_task)
             self.opening.discard(stream_id)
             await self.send_frame(MSG_OPEN_OK, stream_id)
         except asyncio.CancelledError:
@@ -209,20 +230,18 @@ class ProxySession:
                 elif msg_type == MSG_DATA:
                     entry = self.streams.get(stream_id)
                     if entry:
-                        remote_writer = entry[0]
+                        send_queue = entry[2]
                         try:
-                            remote_writer.write(payload)
-                            await remote_writer.drain()
-                        except OSError:
+                            send_queue.put_nowait(payload)
+                        except asyncio.QueueFull:
                             self._drop_stream(stream_id, close_writer=True, cancel_task=True)
                             await self.send_frame(MSG_RESET, stream_id)
                 elif msg_type == MSG_EOF:
                     entry = self.streams.get(stream_id)
                     if entry:
-                        remote_writer = entry[0]
-                        with contextlib.suppress(OSError, NotImplementedError):
-                            if remote_writer.can_write_eof():
-                                remote_writer.write_eof()
+                        send_queue = entry[2]
+                        with contextlib.suppress(asyncio.QueueFull):
+                            send_queue.put_nowait(None)
                 elif msg_type == MSG_RESET:
                     self._drop_stream(stream_id, close_writer=True, cancel_task=True)
         finally:

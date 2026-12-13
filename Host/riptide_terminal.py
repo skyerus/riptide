@@ -101,10 +101,13 @@ def _set_winsize(fd: int, cols: int, rows: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
 
 
+from collections import deque
+
+
 class _HistoryBuffer:
     def __init__(self, limit: int = MAX_HISTORY_BYTES):
         self.limit = limit
-        self._chunks: list[bytes] = []
+        self._chunks: deque[bytes] = deque()
         self._size = 0
 
     def append(self, text: str) -> None:
@@ -117,7 +120,7 @@ class _HistoryBuffer:
             idx = 0
             while idx < len(trimmed) and (trimmed[idx] & 0xC0) == 0x80:
                 idx += 1
-            self._chunks = [trimmed[idx:]]
+            self._chunks = deque([trimmed[idx:]])
             self._size = len(self._chunks[0])
             return
         self._chunks.append(raw)
@@ -126,7 +129,7 @@ class _HistoryBuffer:
             overflow = self._size - self.limit
             head = self._chunks[0]
             if len(head) <= overflow:
-                self._chunks.pop(0)
+                self._chunks.popleft()
                 self._size -= len(head)
             else:
                 kept = head[overflow:]

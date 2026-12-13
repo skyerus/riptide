@@ -253,6 +253,8 @@ enum CitationAttributedTextBuilder {
         return (attachment.source, attachment.citation, NSRange(location: start, length: length))
     }
 
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     static func sentMessageAttributedString(
         from parsed: ParsedCitationMessage,
         font: UIFont,
@@ -267,21 +269,23 @@ enum CitationAttributedTextBuilder {
             .foregroundColor: textColor,
             .paragraphStyle: paragraph,
         ]
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        let detector = linkDetector
         let result = NSMutableAttributedString()
 
         for segment in parsed.segments {
             switch segment {
             case .text(let value):
                 let chunk = NSMutableAttributedString(string: value, attributes: baseAttributes)
-                let nsValue = value as NSString
-                for match in detector?.matches(in: value, range: NSRange(location: 0, length: nsValue.length)) ?? [] {
-                    guard let url = match.url, ChatLinks.isWebLink(url) else { continue }
-                    chunk.addAttributes([
-                        .link: url,
-                        .foregroundColor: linkColor,
-                        .underlineStyle: NSUnderlineStyle.single.rawValue,
-                    ], range: match.range)
+                if ChatLinks.mightContainWebLink(value) {
+                    let nsValue = value as NSString
+                    for match in detector?.matches(in: value, range: NSRange(location: 0, length: nsValue.length)) ?? [] {
+                        guard let url = match.url, ChatLinks.isWebLink(url) else { continue }
+                        chunk.addAttributes([
+                            .link: url,
+                            .foregroundColor: linkColor,
+                            .underlineStyle: NSUnderlineStyle.single.rawValue,
+                        ], range: match.range)
+                    }
                 }
                 result.append(chunk)
             case .citation(let citation):
@@ -680,6 +684,8 @@ private struct CitationDisplayTextView: UIViewRepresentable {
         var signature: DisplaySignature?
         var onTapCitation: ((AssistantCitation) -> Void)?
         private var cachedElements: [Any]?
+        private var lastAccessibilitySize: CGSize = .zero
+        private var lastAccessibilitySignature: DisplaySignature?
 
         override var accessibilityElements: [Any]? {
             get { cachedElements }
@@ -688,7 +694,11 @@ private struct CitationDisplayTextView: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            rebuildAccessibilityElements()
+            if bounds.size != lastAccessibilitySize || signature != lastAccessibilitySignature {
+                lastAccessibilitySize = bounds.size
+                lastAccessibilitySignature = signature
+                rebuildAccessibilityElements()
+            }
         }
 
         func rebuildAccessibilityElements() {
@@ -859,19 +869,26 @@ struct SelectableMarkdownTextView: UIViewRepresentable {
         guard view.renderedKey != nextKey else { return }
         view.renderedKey = nextKey
 
-        let mutable = NSMutableAttributedString(attributedString: attributedText)
-        if textAlignment != .natural && textAlignment != .left {
-            mutable.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: mutable.length), options: []) { value, range, _ in
-                let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
-                style.alignment = textAlignment
-                mutable.addAttribute(.paragraphStyle, value: style, range: range)
+        let needsAlignment = textAlignment != .natural && textAlignment != .left
+        let highlightRange = highlightCitation.flatMap {
+            AssistantCitation.findRawUTF16Range(in: attributedText.string, selector: $0.selector)
+        }
+        if !needsAlignment && highlightRange == nil {
+            view.attributedText = attributedText
+        } else {
+            let mutable = NSMutableAttributedString(attributedString: attributedText)
+            if needsAlignment {
+                mutable.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: mutable.length), options: []) { value, range, _ in
+                    let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+                    style.alignment = textAlignment
+                    mutable.addAttribute(.paragraphStyle, value: style, range: range)
+                }
             }
+            if let highlightRange {
+                mutable.addAttribute(.backgroundColor, value: CitationTheme.highlightUI, range: highlightRange)
+            }
+            view.attributedText = mutable
         }
-        if let highlightCitation,
-           let highlightRange = AssistantCitation.findRawUTF16Range(in: mutable.string, selector: highlightCitation.selector) {
-            mutable.addAttribute(.backgroundColor, value: CitationTheme.highlightUI, range: highlightRange)
-        }
-        view.attributedText = mutable
         view.invalidateIntrinsicContentSize()
     }
 

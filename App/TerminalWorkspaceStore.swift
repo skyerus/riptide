@@ -21,18 +21,23 @@ final class DeviceTerminalController {
     }
 
     struct StreamBuffer {
+        static let maxBytes = 512 * 1024
         var resetGeneration: Int = 0
         var chunks: [String] = []
+        var totalBytes: Int = 0
         var baseSequence: Int = 0
         var endSequence: Int = 0
 
         mutating func reset(with text: String) {
             resetGeneration += 1
             chunks.removeAll(keepingCapacity: true)
+            totalBytes = 0
             baseSequence = 0
             endSequence = 0
             if !text.isEmpty {
-                chunks.append(text)
+                let bounded = text.utf8.count > Self.maxBytes ? String(text.utf8.suffix(Self.maxBytes)) ?? text : text
+                chunks.append(bounded)
+                totalBytes = bounded.utf8.count
                 endSequence = 1
             }
         }
@@ -40,12 +45,13 @@ final class DeviceTerminalController {
         mutating func append(_ text: String) {
             guard !text.isEmpty else { return }
             chunks.append(text)
+            totalBytes += text.utf8.count
             endSequence += 1
-            // Keep bounded chunk count in memory while preserving latest output.
-            if chunks.count > 2000 {
-                let overflow = chunks.count - 1500
-                chunks.removeFirst(overflow)
-                baseSequence += overflow
+            // Keep bounded memory and chunk count while preserving latest output.
+            while chunks.count > 1 && (totalBytes > Self.maxBytes || chunks.count > 1500) {
+                let removed = chunks.removeFirst()
+                totalBytes = max(0, totalBytes - removed.utf8.count)
+                baseSequence += 1
             }
         }
 
@@ -65,7 +71,7 @@ final class DeviceTerminalController {
     private(set) var connectionState: ConnectionState = .idle
     private(set) var sessions: [TerminalSessionSummary] = []
     private(set) var activeTerminalID: String = TerminalMenuLogic.defaultTerminalID
-    private(set) var buffers: [String: StreamBuffer] = [:]
+    @ObservationIgnored private var buffers: [String: StreamBuffer] = [:]
     private(set) var sessionErrors: [String: String] = [:]
     var pendingModifier: TerminalPendingModifier? = nil
     var resetInputToken: Int = 0
@@ -75,6 +81,11 @@ final class DeviceTerminalController {
 
     @ObservationIgnored private var transport: (any JSONMessageTransport)?
     @ObservationIgnored private var readerTask: Task<Void, Never>?
+    @ObservationIgnored private var writerTask: Task<Void, Never>?
+    @ObservationIgnored private var writeContinuation: AsyncStream<Data>.Continuation?
+    @ObservationIgnored private var surfaceSink: (terminalID: String, handler: (String, Bool) -> Void)?
+    @ObservationIgnored private var cachedAccessoryKey: (TerminalHostPlatform, TerminalPendingModifier?, Bool)?
+    @ObservationIgnored private var cachedAccessoryJSONValue: String = ""
     @ObservationIgnored private var lastGridByTerminal: [String: (cols: Int, rows: Int)] = [:]
     @ObservationIgnored private var currentGrid: (cols: Int, rows: Int) = (80, 24)
     @ObservationIgnored private var openedOnConnection = Set<String>()
@@ -134,12 +145,29 @@ final class DeviceTerminalController {
         return [summary.cols, summary.rows]
     }
 
+    func attachSurface(terminalID: String, handler: @escaping (String, Bool) -> Void) {
+        surfaceSink = (terminalID, handler)
+        let snapshotText = (buffers[terminalID] ?? StreamBuffer()).slice(after: 0)
+        handler(snapshotText, true)
+    }
+
+    func detachSurface() {
+        surfaceSink = nil
+    }
+
     var accessoryJSON: String {
-        TerminalAccessoryLayout.itemsJSON(
-            hostPlatform: hostPlatform,
-            pendingModifier: pendingModifier,
-            canOperate: isActiveRunning
+        let key = (hostPlatform, pendingModifier, isActiveRunning)
+        if let cached = cachedAccessoryKey, cached.0 == key.0 && cached.1 == key.1 && cached.2 == key.2 {
+            return cachedAccessoryJSONValue
+        }
+        let encoded = TerminalAccessoryLayout.itemsJSON(
+            hostPlatform: key.0,
+            pendingModifier: key.1,
+            canOperate: key.2
         )
+        cachedAccessoryKey = key
+        cachedAccessoryJSONValue = encoded
+        return encoded
     }
 
     func ensureConnected(
@@ -174,19 +202,31 @@ final class DeviceTerminalController {
         sessionErrors.removeAll()
         pendingInitialOpen = true
 
-        readerTask = Task { [weak self] in
-            guard let self else { return }
+        let (outboundStream, outboundContinuation) = AsyncStream<Data>.makeStream()
+        writeContinuation = outboundContinuation
+        writerTask = Task.detached(priority: .userInitiated) {
+            for await payload in outboundStream {
+                if Task.isCancelled { break }
+                try? await newTransport.send(payload)
+            }
+        }
+
+        readerTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 for try await frame in newTransport.incoming {
                     if Task.isCancelled { break }
                     guard let event = try? TerminalWireEvent.decodeJSON(frame) else { continue }
-                    self.handle(event: event)
+                    await MainActor.run { [weak self] in
+                        self?.handle(event: event)
+                    }
                 }
-                if !Task.isCancelled && !self.isDisconnecting {
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, !self.isDisconnecting else { return }
                     self.connectionState = .failed("The terminal connection closed.")
                 }
             } catch {
-                if !Task.isCancelled && !self.isDisconnecting {
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, !self.isDisconnecting else { return }
                     self.connectionState = .failed(error.localizedDescription)
                 }
             }
@@ -197,6 +237,10 @@ final class DeviceTerminalController {
         isDisconnecting = true
         readerTask?.cancel()
         readerTask = nil
+        writeContinuation?.finish()
+        writeContinuation = nil
+        writerTask?.cancel()
+        writerTask = nil
         let existing = transport
         transport = nil
         openedOnConnection.removeAll()
@@ -353,10 +397,8 @@ final class DeviceTerminalController {
     }
 
     private func send(_ command: TerminalWireCommand) {
-        guard let transport, let payload = try? command.encodeJSON() else { return }
-        Task {
-            try? await transport.send(payload)
-        }
+        guard let writeContinuation, let payload = try? command.encodeJSON() else { return }
+        writeContinuation.yield(payload)
     }
 
     private func handle(event: TerminalWireEvent) {
@@ -383,16 +425,25 @@ final class DeviceTerminalController {
             buffer.reset(with: history)
             buffers[summary.terminalId] = buffer
             sessionErrors[summary.terminalId] = nil
+            if surfaceSink?.terminalID == summary.terminalId {
+                surfaceSink?.handler(history, true)
+            }
 
         case .output(let terminalID, let data):
             var buffer = buffers[terminalID] ?? StreamBuffer()
             buffer.append(data)
             buffers[terminalID] = buffer
+            if !data.isEmpty, surfaceSink?.terminalID == terminalID {
+                surfaceSink?.handler(data, false)
+            }
 
         case .cleared(let terminalID):
             var buffer = buffers[terminalID] ?? StreamBuffer()
             buffer.reset(with: "")
             buffers[terminalID] = buffer
+            if surfaceSink?.terminalID == terminalID {
+                surfaceSink?.handler("", true)
+            }
 
         case .exited(let terminalID, let exitCode):
             if let index = sessions.firstIndex(where: { $0.terminalId == terminalID }) {

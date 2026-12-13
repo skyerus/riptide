@@ -411,6 +411,9 @@ public enum TerminalWireCommand: Sendable, Equatable {
     case close(terminalId: String)
     case ping
 
+    private static let encodeLock = NSLock()
+    private static let sharedEncoder = JSONEncoder()
+
     public func encodeJSON() throws -> Data {
         struct Payload: Encodable {
             let op: String
@@ -438,7 +441,9 @@ public enum TerminalWireCommand: Sendable, Equatable {
         case .ping:
             payload = Payload(op: "ping")
         }
-        return try JSONEncoder().encode(payload)
+        Self.encodeLock.lock()
+        defer { Self.encodeLock.unlock() }
+        return try Self.sharedEncoder.encode(payload)
     }
 }
 
@@ -452,6 +457,9 @@ public enum TerminalWireEvent: Sendable, Equatable {
     case closed(terminalId: String)
     case error(terminalId: String?, message: String)
     case pong
+
+    private static let decodeLock = NSLock()
+    private static let sharedDecoder = JSONDecoder()
 
     public static func decodeJSON(_ data: Data) throws -> TerminalWireEvent {
         struct Envelope: Decodable {
@@ -473,7 +481,11 @@ public enum TerminalWireEvent: Sendable, Equatable {
             let data: String?
             let message: String?
         }
-        let raw = try JSONDecoder().decode(Envelope.self, from: data)
+        let raw: Envelope = try {
+            Self.decodeLock.lock()
+            defer { Self.decodeLock.unlock() }
+            return try Self.sharedDecoder.decode(Envelope.self, from: data)
+        }()
         switch raw.event {
         case "ready":
             return .ready(

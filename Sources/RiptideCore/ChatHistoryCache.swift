@@ -30,39 +30,54 @@ public struct ChatHistoryCache: Sendable {
         directory = root.appending(path: Self.key(workspace))
     }
 
+    private static let ioQueue = DispatchQueue(label: "app.riptide.chat-history-cache", qos: .utility)
+
     func read(_ chat: String) -> ChatHistorySnapshot? {
-        let url = file(chat)
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.byteLimit,
-              let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(ChatHistorySnapshot.self, from: data)
+        Self.ioQueue.sync {
+            let url = file(chat)
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.byteLimit,
+                  let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(ChatHistorySnapshot.self, from: data)
+        }
     }
 
     func modifiedAt(_ chat: String) -> Date? {
-        try? file(chat).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        Self.ioQueue.sync {
+            try? file(chat).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
     }
 
     func write(_ snapshot: ChatHistorySnapshot, chat: String) {
-        let url = file(chat)
-        guard let data = try? JSONEncoder().encode(snapshot), data.count <= Self.byteLimit else {
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
-            let keys: Set<URLResourceKey> = [.contentModificationDateKey]
-            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
-            let others = files.filter { $0 != url }.sorted {
-                ((try? $0.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast) >
-                    ((try? $1.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast)
+        let copy = self
+        let writtenAt = Date.now
+        Self.ioQueue.async {
+            let url = copy.file(chat)
+            guard let data = try? JSONEncoder().encode(snapshot), data.count <= Self.byteLimit else {
+                try? FileManager.default.removeItem(at: url)
+                return
             }
-            for old in others.dropFirst(Self.chatLimit - 1) { try? FileManager.default.removeItem(at: old) }
-        } catch {
-            // A locked or unavailable cache never prevents connecting to the live chat.
+            do {
+                try FileManager.default.createDirectory(at: copy.directory, withIntermediateDirectories: true)
+                try data.write(to: url, options: [.atomic, .completeFileProtection])
+                try? FileManager.default.setAttributes([.modificationDate: writtenAt], ofItemAtPath: url.path)
+                let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+                let files = try FileManager.default.contentsOfDirectory(at: copy.directory, includingPropertiesForKeys: Array(keys))
+                let others = files.filter { $0 != url }.sorted {
+                    ((try? $0.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast) >
+                        ((try? $1.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast)
+                }
+                for old in others.dropFirst(Self.chatLimit - 1) { try? FileManager.default.removeItem(at: old) }
+            } catch {
+                // A locked or unavailable cache never prevents connecting to the live chat.
+            }
         }
     }
 
-    public func removeWorkspace() { try? FileManager.default.removeItem(at: directory) }
+    public func removeWorkspace() {
+        Self.ioQueue.sync {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
 
     private func file(_ chat: String) -> URL { directory.appending(path: Self.key(chat)) }
 

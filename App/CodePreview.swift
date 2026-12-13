@@ -41,10 +41,24 @@ struct CodePreview: View {
         .contentPanel()
         .task(id: HighlightRequest(source: source, language: language, streaming: streaming)) {
             copied = false
-            if streaming { try? await Task.sleep(for: .milliseconds(100)) }
+            if let cached = NativeHighlighterCache.get(source: source, language: language) {
+                highlighted = HighlightResult(source: source, language: language, text: cached)
+                return
+            }
+            if streaming { try? await Task.sleep(for: .milliseconds(250)) }
             guard !Task.isCancelled else { return }
-            highlighted = NativeHighlighter.highlight(source, language: language, byteLimit: highlightByteLimit)
-                .map { HighlightResult(source: source, language: language, text: $0) }
+            let result = await NativeHighlighter.shared.highlight(
+                source,
+                language: language,
+                byteLimit: highlightByteLimit
+            )
+            guard !Task.isCancelled else { return }
+            if let result {
+                NativeHighlighterCache.set(result, source: source, language: language)
+                highlighted = HighlightResult(source: source, language: language, text: result)
+            } else {
+                highlighted = nil
+            }
         }
     }
 
@@ -94,7 +108,7 @@ struct DiffPreview: View {
     @State private var copied = false
 
     var body: some View {
-        let diff = UnifiedDiff(source)
+        let diff = UnifiedDiffCache.diff(for: source)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "plus.forwardslash.minus").accessibilityHidden(true)
@@ -117,7 +131,7 @@ struct DiffPreview: View {
             Divider()
             GeometryReader { geometry in
                 ScrollView([.horizontal, .vertical]) {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(diff.lines.enumerated()), id: \.offset) { _, line in
                             HStack(spacing: 0) {
                                 number(line.oldNumber)
@@ -194,8 +208,59 @@ extension View {
 }
 
 @MainActor
-private enum NativeHighlighter {
-    private static let context: JSContext? = {
+private enum UnifiedDiffCache {
+    private final class Box {
+        let diff: UnifiedDiff
+        init(_ diff: UnifiedDiff) { self.diff = diff }
+    }
+
+    private static let cache: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 48
+        return cache
+    }()
+
+    static func diff(for source: String) -> UnifiedDiff {
+        let key = source as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached.diff
+        }
+        let parsed = UnifiedDiff(source)
+        cache.setObject(Box(parsed), forKey: key)
+        return parsed
+    }
+}
+
+@MainActor
+private enum NativeHighlighterCache {
+    private final class Box {
+        let text: AttributedString
+        init(_ text: AttributedString) { self.text = text }
+    }
+
+    private static let cache: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    private static func key(source: String, language: String) -> NSString {
+        "\(language)\u{0}\(source)" as NSString
+    }
+
+    static func get(source: String, language: String) -> AttributedString? {
+        cache.object(forKey: key(source: source, language: language))?.text
+    }
+
+    static func set(_ text: AttributedString, source: String, language: String) {
+        cache.setObject(Box(text), forKey: key(source: source, language: language))
+    }
+}
+
+private actor NativeHighlighter {
+    static let shared = NativeHighlighter()
+
+    private lazy var context: JSContext? = {
         guard let url = Bundle.main.url(forResource: "highlight", withExtension: "js", subdirectory: "RichContent"),
               let script = try? String(contentsOf: url, encoding: .utf8),
               let context = JSContext() else { return nil }
@@ -203,7 +268,7 @@ private enum NativeHighlighter {
         return context
     }()
 
-    static func highlight(_ text: String, language: String, byteLimit: Int) -> AttributedString? {
+    func highlight(_ text: String, language: String, byteLimit: Int) -> AttributedString? {
         guard !language.isEmpty, text.utf8.count <= byteLimit,
               let value = context?.objectForKeyedSubscript("highlightCode")?.call(withArguments: [text, language]),
               !value.isNull, !value.isUndefined, let html = value.toString() else { return nil }
@@ -215,33 +280,60 @@ private enum NativeHighlighter {
 }
 
 private final class HighlightSpans: NSObject, XMLParserDelegate {
+    private static func adaptive(day: UIColor, night: UIColor) -> Color {
+        Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? night : day })
+    }
+
+    private static let commentColor = adaptive(
+        day: UIColor(red: 0.29, green: 0.37, blue: 0.41, alpha: 1),
+        night: UIColor(red: 0.57, green: 0.63, blue: 0.68, alpha: 1)
+    )
+    private static let keywordColor = adaptive(
+        day: UIColor(red: 0.42, green: 0.18, blue: 0.62, alpha: 1),
+        night: UIColor(red: 0.85, green: 0.69, blue: 1, alpha: 1)
+    )
+    private static let stringColor = adaptive(
+        day: UIColor(red: 0.11, green: 0.36, blue: 0.16, alpha: 1),
+        night: UIColor(red: 0.67, green: 0.89, blue: 0.67, alpha: 1)
+    )
+    private static let numberColor = adaptive(
+        day: UIColor(red: 0.57, green: 0.23, blue: 0.1, alpha: 1),
+        night: UIColor(red: 1, green: 0.75, blue: 0.57, alpha: 1)
+    )
+    private static let titleColor = adaptive(
+        day: UIColor(red: 0.05, green: 0.34, blue: 0.56, alpha: 1),
+        night: UIColor(red: 0.60, green: 0.83, blue: 1, alpha: 1)
+    )
+
     var output = AttributedString()
     private var colors: [Color?] = []
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName: String?, attributes: [String: String]) {
-        let scopes = Set((attributes["class"] ?? "").split(separator: " "))
-        func adaptive(day: UIColor, night: UIColor) -> Color {
-            Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? night : day })
-        }
+        let classAttr = attributes["class"] ?? ""
         let color: Color?
-        if !scopes.isDisjoint(with: ["hljs-comment", "hljs-quote"]) {
-            color = adaptive(day: UIColor(red: 0.29, green: 0.37, blue: 0.41, alpha: 1),
-                             night: UIColor(red: 0.57, green: 0.63, blue: 0.68, alpha: 1))
-        } else if !scopes.isDisjoint(with: ["hljs-keyword", "hljs-selector-tag", "hljs-meta"]) {
-            color = adaptive(day: UIColor(red: 0.42, green: 0.18, blue: 0.62, alpha: 1),
-                             night: UIColor(red: 0.85, green: 0.69, blue: 1, alpha: 1))
-        } else if !scopes.isDisjoint(with: ["hljs-string", "hljs-regexp", "hljs-addition"]) {
-            color = adaptive(day: UIColor(red: 0.11, green: 0.36, blue: 0.16, alpha: 1),
-                             night: UIColor(red: 0.67, green: 0.89, blue: 0.67, alpha: 1))
-        } else if !scopes.isDisjoint(with: ["hljs-number", "hljs-literal", "hljs-deletion"]) {
-            color = adaptive(day: UIColor(red: 0.57, green: 0.23, blue: 0.1, alpha: 1),
-                             night: UIColor(red: 1, green: 0.75, blue: 0.57, alpha: 1))
-        } else if !scopes.isDisjoint(with: ["hljs-title", "hljs-type", "hljs-built_in", "hljs-attr"]) {
-            color = adaptive(day: UIColor(red: 0.05, green: 0.34, blue: 0.56, alpha: 1),
-                             night: UIColor(red: 0.60, green: 0.83, blue: 1, alpha: 1))
-        } else {
+        if classAttr.isEmpty {
             color = nil
+        } else {
+            var matched: Color?
+            for token in classAttr.split(separator: " ") {
+                switch token {
+                case "hljs-comment", "hljs-quote":
+                    matched = Self.commentColor
+                case "hljs-keyword", "hljs-selector-tag", "hljs-meta":
+                    matched = Self.keywordColor
+                case "hljs-string", "hljs-regexp", "hljs-addition":
+                    matched = Self.stringColor
+                case "hljs-number", "hljs-literal", "hljs-deletion":
+                    matched = Self.numberColor
+                case "hljs-title", "hljs-type", "hljs-built_in", "hljs-attr":
+                    matched = Self.titleColor
+                default:
+                    continue
+                }
+                break
+            }
+            color = matched
         }
         colors.append(color ?? colors.last.flatMap { $0 })
     }

@@ -5,7 +5,8 @@ import UIKit
 
 struct TerminalSurfaceRepresentable: UIViewRepresentable {
     let terminalKey: String
-    let buffer: DeviceTerminalController.StreamBuffer
+    let terminalID: String
+    let controller: DeviceTerminalController
     let sharedGrid: [Int]
     let fontSize: Double
     let theme: TerminalThemeSpec
@@ -55,11 +56,14 @@ struct TerminalSurfaceRepresentable: UIViewRepresentable {
         applyProps(to: view, coordinator: coordinator)
     }
 
+    static func dismantleUIView(_ view: TerminalSurfaceView, coordinator: Coordinator) {
+        coordinator.parent.controller.detachSurface()
+    }
+
     private func applyProps(to view: TerminalSurfaceView, coordinator: Coordinator) {
+        let terminalChanged = view.terminalKey != terminalKey || coordinator.attachedTerminalID != terminalID
         if view.terminalKey != terminalKey {
             view.terminalKey = terminalKey
-            coordinator.lastResetGeneration = -1
-            coordinator.deliveredSequence = 0
         }
         if view.fontSize != CGFloat(fontSize) {
             view.fontSize = CGFloat(fontSize)
@@ -70,9 +74,12 @@ struct TerminalSurfaceRepresentable: UIViewRepresentable {
         if view.appearanceScheme != appearance.rawValue {
             view.appearanceScheme = appearance.rawValue
         }
-        let config = theme.ghosttyThemeConfig()
-        if view.themeConfig != config {
-            view.themeConfig = config
+        if coordinator.lastTheme != theme {
+            coordinator.lastTheme = theme
+            let config = theme.ghosttyThemeConfig()
+            if view.themeConfig != config {
+                view.themeConfig = config
+            }
         }
         if view.backgroundColorHex != theme.background {
             view.backgroundColorHex = theme.background
@@ -90,16 +97,10 @@ struct TerminalSurfaceRepresentable: UIViewRepresentable {
             view.accessoryJson = accessoryJSON
         }
 
-        if coordinator.lastResetGeneration != buffer.resetGeneration {
-            coordinator.lastResetGeneration = buffer.resetGeneration
-            coordinator.deliveredSequence = buffer.endSequence
-            let snapshotText = buffer.slice(after: 0)
-            view.writeOutput(snapshotText, reset: true)
-        } else if buffer.endSequence > coordinator.deliveredSequence {
-            let delta = buffer.slice(after: coordinator.deliveredSequence)
-            coordinator.deliveredSequence = buffer.endSequence
-            if !delta.isEmpty {
-                view.writeOutput(delta, reset: false)
+        if terminalChanged {
+            coordinator.attachedTerminalID = terminalID
+            controller.attachSurface(terminalID: terminalID) { [weak view] data, reset in
+                view?.writeOutput(data, reset: reset)
             }
         }
 
@@ -132,8 +133,8 @@ struct TerminalSurfaceRepresentable: UIViewRepresentable {
     @MainActor
     final class Coordinator {
         var parent: TerminalSurfaceRepresentable
-        var lastResetGeneration = -1
-        var deliveredSequence = 0
+        var attachedTerminalID: String?
+        var lastTheme: TerminalThemeSpec?
         var lastFocusRequestToken = 0
         var lastCaptureRequestToken = 0
         var lastResetInputToken = 0

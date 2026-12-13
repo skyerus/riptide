@@ -265,7 +265,8 @@ struct TerminalScreen: View {
                 ZStack(alignment: .bottom) {
                     TerminalSurfaceRepresentable(
                         terminalKey: "\(presentation.workspaceID):\(controller.activeTerminalID)",
-                        buffer: controller.activeBuffer,
+                        terminalID: controller.activeTerminalID,
+                        controller: controller,
                         sharedGrid: controller.sharedGrid,
                         fontSize: fontSize,
                         theme: theme,

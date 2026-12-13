@@ -662,97 +662,135 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
     async def send_profile(packet):
         write(json.dumps(packet).encode() + b"\n")
 
+    side_tasks = set()
+
+    def spawn_side_task(coro):
+        task = asyncio.create_task(coro)
+        side_tasks.add(task)
+        task.add_done_callback(side_tasks.discard)
+        return task
+
+    async def handle_stage_attachments(packet):
+        reply = await asyncio.to_thread(stage_attachments, packet)
+        write(json.dumps(reply).encode() + b"\n")
+
+    async def handle_read_media(packet):
+        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+        try:
+            if set(params) != {"assetId", "offset"}:
+                raise ValueError("Invalid media read parameters.")
+            result = await asyncio.to_thread(
+                read_media_chunk, demo_media_dir, params["assetId"], params["offset"]
+            )
+            write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+        except (ValueError, OSError) as error:
+            write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": packet["id"],
+                "error": {"code": -32602, "message": str(error)},
+            }).encode() + b"\n")
+
+    async def handle_usage_read(packet):
+        from agent_usage import read_usage
+        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+        runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
+        result = await read_usage(usage_config, runtime=runtime)
+        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+
+    async def handle_jobs_list(packet):
+        from agent_jobs import list_jobs
+        result = await asyncio.to_thread(list_jobs, jobs_config)
+        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+
+    async def handle_jobs_mutate(packet):
+        from agent_jobs import mutate_job
+        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+        result = await mutate_job(
+            jobs_config,
+            job_id=params.get("jobId", ""),
+            action=params.get("action", ""),
+        )
+        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+
+    async def handle_purchase_read(packet):
+        from purchase_approval import read_purchase
+        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+        result = await read_purchase(purchase_config, params.get("mandateId", ""))
+        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+
+    async def handle_purchase_decide(packet):
+        from purchase_approval import decide_purchase
+        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+        result = await decide_purchase(
+            purchase_config,
+            mandate_id=params.get("mandateId", ""),
+            decision=params.get("decision", ""),
+            mandate_sha256=params.get("mandateSha256", ""),
+            signature_b64=params.get("signatureBase64", ""),
+            public_key_b64=params.get("publicKeyBase64", ""),
+            device_id=params.get("deviceId", ""),
+            auth_method=params.get("authMethod", "face_id_secure_enclave"),
+            note=params.get("note", ""),
+        )
+        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+
+    async def handle_signet_rpc_packet(method, packet):
+        from signet_oauth import handle_signet_rpc
+        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+        result = await handle_signet_rpc(method, params, purchase_config)
+        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+
+    async def notify_attention_watch(session_id):
+        from hermes_attention import exchange
+        try:
+            request = {"operation": "watch", "chat": session_id}
+            if attention_scope is not None:
+                request["scope"] = attention_scope
+            await exchange(attention_socket, request)
+        except (OSError, ValueError, TimeoutError):
+            pass  # Alert availability must never interrupt a chat.
+
     async def to_agent():
         nonlocal initialize_id
         while line := await read_line():
             packet = json.loads(line)
             method = packet.get("method") if isinstance(packet, dict) else None
             if method == STAGE_ATTACHMENTS and initialized.is_set() and packet.get("jsonrpc") == "2.0":
-                reply = stage_attachments(packet)
-                write(json.dumps(reply).encode() + b"\n")
+                # Keep attachment staging off the event loop; await inline so a subsequent
+                # session/prompt referencing the staged attachment sees the file on disk.
+                await handle_stage_attachments(packet)
             elif (method == READ_MEDIA and initialized.is_set()
                   and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-                try:
-                    if set(params) != {"assetId", "offset"}:
-                        raise ValueError("Invalid media read parameters.")
-                    result = await asyncio.to_thread(
-                        read_media_chunk, demo_media_dir, params["assetId"], params["offset"]
-                    )
-                    write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
-                except (ValueError, OSError) as error:
-                    write(json.dumps({
-                        "jsonrpc": "2.0",
-                        "id": packet["id"],
-                        "error": {"code": -32602, "message": str(error)},
-                    }).encode() + b"\n")
+                spawn_side_task(handle_read_media(packet))
             elif (method == USAGE_READ and usage_config is not None and usage_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                from agent_usage import read_usage
-                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-                runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
-                result = await read_usage(usage_config, runtime=runtime)
-                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+                spawn_side_task(handle_usage_read(packet))
             elif (method == JOBS_LIST and jobs_config is not None and jobs_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                from agent_jobs import list_jobs
-                result = await asyncio.to_thread(list_jobs, jobs_config)
-                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+                spawn_side_task(handle_jobs_list(packet))
             elif (method == JOBS_MUTATE and jobs_config is not None and jobs_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                from agent_jobs import mutate_job
-                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-                result = await mutate_job(
-                    jobs_config,
-                    job_id=params.get("jobId", ""),
-                    action=params.get("action", ""),
-                )
-                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+                spawn_side_task(handle_jobs_mutate(packet))
             elif (method == PURCHASE_READ and purchase_config is not None and purchase_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                from purchase_approval import read_purchase
-                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-                result = await read_purchase(purchase_config, params.get("mandateId", ""))
-                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+                spawn_side_task(handle_purchase_read(packet))
             elif (method == PURCHASE_DECIDE and purchase_config is not None and purchase_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                from purchase_approval import decide_purchase
-                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-                result = await decide_purchase(
-                    purchase_config,
-                    mandate_id=params.get("mandateId", ""),
-                    decision=params.get("decision", ""),
-                    mandate_sha256=params.get("mandateSha256", ""),
-                    signature_b64=params.get("signatureBase64", ""),
-                    public_key_b64=params.get("publicKeyBase64", ""),
-                    device_id=params.get("deviceId", ""),
-                    auth_method=params.get("authMethod", "face_id_secure_enclave"),
-                    note=params.get("note", ""),
-                )
-                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+                spawn_side_task(handle_purchase_decide(packet))
             elif (method in SIGNET_METHODS and purchase_config is not None and purchase_config.enabled
                   and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                from signet_oauth import handle_signet_rpc
-                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-                result = await handle_signet_rpc(method, params, purchase_config)
-                write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+                spawn_side_task(handle_signet_rpc_packet(method, packet))
             elif admitted(packet, workspace, pending, session_settings):
                 if method == "initialize":
                     initialize_id = packet["id"]
                 if method in (*SESSION_OPENINGS, "session/set_config_option") and len(config_requests) < 128:
                     config_requests[packet["id"]] = packet["params"].get("sessionId")
+                should_watch_attention = False
                 if attention_socket:
                     if method in SESSION_OPENINGS and len(openings) < 128:
                         openings[packet["id"]] = packet["params"].get("sessionId")
                     if method == "session/prompt" and packet["params"]["sessionId"] in opened:
-                        from hermes_attention import exchange
-                        try:
-                            request = {"operation": "watch", "chat": packet["params"]["sessionId"]}
-                            if attention_scope is not None:
-                                request["scope"] = attention_scope
-                            await exchange(attention_socket, request)
-                        except (OSError, ValueError, TimeoutError):
-                            pass  # Alert availability must never interrupt a chat.
+                        should_watch_attention = True
                 if connectors and method in SESSION_OPENINGS:
                     # Only the host can attach connectors to a validated ACP request.
                     packet["params"]["mcpServers"] = connectors
@@ -760,6 +798,9 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                     packet = stamp_sender_packet(packet, sender)
                 agent.stdin.write(json.dumps(packet, allow_nan=False).encode() + b"\n")
                 await agent.stdin.drain()
+                if should_watch_attention:
+                    # Never delay prompt dispatch waiting for the attention daemon socket RTT.
+                    spawn_side_task(notify_attention_watch(packet["params"]["sessionId"]))
             elif isinstance(packet, dict) and rpc_id(packet.get("id")):
                 write(json.dumps({
                     "jsonrpc": "2.0", "id": packet["id"],
@@ -840,9 +881,11 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
     finally:
         if audio_probe_task is not None:
             audio_probe_task.cancel()
+        for task in list(side_tasks):
+            task.cancel()
         for task in pumps:
             task.cancel()
-        await asyncio.gather(*pumps, *([audio_probe_task] if audio_probe_task is not None else []),
+        await asyncio.gather(*pumps, *list(side_tasks), *([audio_probe_task] if audio_probe_task is not None else []),
                              return_exceptions=True)
         if getattr(agent, "is_daemon", False):
             await agent.close()

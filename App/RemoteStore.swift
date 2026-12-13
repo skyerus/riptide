@@ -364,6 +364,19 @@ enum PairingFailure: LocalizedError {
 }
 
 enum KeychainToken {
+    private struct CacheKey: Hashable {
+        let id: UUID
+        let purpose: String?
+    }
+
+    private enum CachedValue {
+        case present(String)
+        case missing
+    }
+
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cache: [CacheKey: CachedValue] = [:]
+
     private static func query(_ id: UUID, purpose: String?) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "app.riptide.client.remote" + (purpose.map { ".\($0)" } ?? ""),
@@ -385,20 +398,49 @@ enum KeychainToken {
         } else if status != errSecSuccess {
             throw PairingFailure.keychain
         }
+        cacheLock.lock()
+        cache[CacheKey(id: id, purpose: purpose)] = .present(token)
+        cacheLock.unlock()
     }
 
     static func read(_ id: UUID, purpose: String? = nil) -> String? {
+        let cacheKey = CacheKey(id: id, purpose: purpose)
+        cacheLock.lock()
+        if let cached = cache[cacheKey] {
+            cacheLock.unlock()
+            switch cached {
+            case .present(let token): return token
+            case .missing: return nil
+            }
+        }
+        cacheLock.unlock()
+
         var attributes = query(id, purpose: purpose)
         attributes[kSecReturnData as String] = true
         attributes[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(attributes as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
+        let value: String?
+        if status == errSecSuccess, let data = result as? Data {
+            value = String(data: data, encoding: .utf8)
+        } else {
+            value = nil
+        }
+
+        // Only cache definitive hits or definitive item-not-found so transient lock-state errors can retry.
+        if status == errSecSuccess || status == errSecItemNotFound {
+            cacheLock.lock()
+            cache[cacheKey] = value.map(CachedValue.present) ?? .missing
+            cacheLock.unlock()
+        }
+        return value
     }
 
     static func remove(_ id: UUID, purpose: String? = nil) throws {
         let status = SecItemDelete(query(id, purpose: purpose) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw PairingFailure.keychain }
+        cacheLock.lock()
+        cache[CacheKey(id: id, purpose: purpose)] = .missing
+        cacheLock.unlock()
     }
 }

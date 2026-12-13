@@ -953,7 +953,7 @@ final class RemoteBrowserConnection {
         self.pendingHandoffURL = handoffURL
         self.pendingHandoffCookies = handoffCookies
         let (commands, sender) = AsyncStream.makeStream(of: RemoteBrowserCommand.self, bufferingPolicy: .bufferingOldest(256))
-        let (frames, frameSink) = AsyncStream.makeStream(of: RemoteBrowserEvent.self, bufferingPolicy: .bufferingOldest(16))
+        let (frames, frameSink) = AsyncStream.makeStream(of: RemoteBrowserEvent.self, bufferingPolicy: .unbounded)
         self.sender = sender
         self.frameSink = frameSink
         send(RemoteBrowserCommand(
@@ -1031,10 +1031,12 @@ final class RemoteBrowserConnection {
     private func consumeFrames(_ frames: AsyncStream<RemoteBrowserEvent>) async {
         for await event in frames {
             if closed || closing { break }
-            let output = await compositor.apply(event)
+            // Ack on decode start so the server's 3-frame pipeline overlaps capture/encode
+            // with client decode/composite without starving scroll frame rate.
             if let id = event.frameID, !closing, !closed {
                 send(RemoteBrowserCommand(command: "frame_ack", frameID: id))
             }
+            let output = await compositor.apply(event)
             guard let output, !closing, !closed else { continue }
             latestTouchImage = output.image
             latestTouchTabID = output.tabID
@@ -1425,11 +1427,13 @@ final class RemoteBrowserConnection {
         }
     }
 
+    @ObservationIgnored private let inputEncoder = JSONEncoder()
+
     private func sendInput(_ command: RemoteBrowserCommand) {
         guard isInteractive, !closed, !closing else { return }
         // Mobile touch_v1 always uses strict FIFO ordered SSH delivery so tap/scroll
         // phases never race out of order; desktop X11 WebRTC uses its DataChannel.
-        if !usesTouch, usesWebRTC, let encoded = try? JSONEncoder().encode(command),
+        if !usesTouch, usesWebRTC, let encoded = try? inputEncoder.encode(command),
            webrtcMedia?.sendInput(encoded) == true {
             return
         }
@@ -1510,13 +1514,24 @@ private struct RemoteBrowserSurfaceView: UIViewRepresentable {
         private var lastPanLocation: CGPoint?
         private var pullStartAtTop = false
         private var accumulatedPullY: CGFloat = 0
+        private var pendingScrollDX: CGFloat = 0
+        private var pendingScrollDY: CGFloat = 0
+        private var lastScrollSentAt: CFTimeInterval = 0
+        private var cachedRectBounds: CGRect = .zero
+        private var cachedRectFrameSize: CGSize = .zero
+        private var cachedContentRect: CGRect = .zero
 
         init(parent: RemoteBrowserSurfaceView) {
             self.parent = parent
         }
 
         private func normalized(_ location: CGPoint, in view: UIView) -> CGPoint? {
-            let rect = RemoteBrowserViewport.contentRect(for: parent.frameSize, in: view.bounds)
+            if cachedRectBounds != view.bounds || cachedRectFrameSize != parent.frameSize {
+                cachedRectBounds = view.bounds
+                cachedRectFrameSize = parent.frameSize
+                cachedContentRect = RemoteBrowserViewport.contentRect(for: parent.frameSize, in: view.bounds)
+            }
+            let rect = cachedContentRect
             guard rect.contains(location) else { return nil }
             return CGPoint(x: (location.x - rect.minX) / rect.width, y: (location.y - rect.minY) / rect.height)
         }
@@ -1541,6 +1556,9 @@ private struct RemoteBrowserSurfaceView: UIViewRepresentable {
                 lastPanLocation = loc
                 pullStartAtTop = loc.y < 120
                 accumulatedPullY = 0
+                pendingScrollDX = 0
+                pendingScrollDY = 0
+                lastScrollSentAt = 0
             case .changed:
                 guard let prev = lastPanLocation else {
                     lastPanLocation = loc
@@ -1552,16 +1570,32 @@ private struct RemoteBrowserSurfaceView: UIViewRepresentable {
                 if pullStartAtTop && dy < 0 {
                     accumulatedPullY += -dy
                 }
-                if abs(dx) >= 3 || abs(dy) >= 3, let point = normalized(loc, in: view) {
-                    parent.onScroll(point, CGPoint(x: dx, y: dy))
+                pendingScrollDX += dx
+                pendingScrollDY += dy
+                let now = CACurrentMediaTime()
+                if now - lastScrollSentAt >= 1.0 / 60.0 - 0.001,
+                   (abs(pendingScrollDX) >= 3 || abs(pendingScrollDY) >= 3),
+                   let point = normalized(loc, in: view) {
+                    let sendDX = pendingScrollDX
+                    let sendDY = pendingScrollDY
+                    pendingScrollDX = 0
+                    pendingScrollDY = 0
+                    lastScrollSentAt = now
+                    parent.onScroll(point, CGPoint(x: sendDX, y: sendDY))
                 }
             case .ended:
+                if (abs(pendingScrollDX) >= 3 || abs(pendingScrollDY) >= 3),
+                   let point = normalized(loc, in: view) {
+                    parent.onScroll(point, CGPoint(x: pendingScrollDX, y: pendingScrollDY))
+                }
                 if pullStartAtTop && accumulatedPullY > 140 {
                     parent.onPullToRefresh()
                 }
                 lastPanLocation = nil
                 pullStartAtTop = false
                 accumulatedPullY = 0
+                pendingScrollDX = 0
+                pendingScrollDY = 0
             default:
                 lastPanLocation = nil
                 pullStartAtTop = false

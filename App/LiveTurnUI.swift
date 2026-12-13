@@ -331,16 +331,24 @@ private struct TranscriptViewportModifier: ViewModifier {
                 .accessibilityHidden(true)
             }
             .onScrollGeometryChange(for: Layout.self, of: Layout.init) { _, layout in
-                viewport.follow.geometryChanged(nearBottom: layout.atLatest)
-                if !layout.atLatest && viewport.follow.canScrollAutomatically { scrollToLatest() }
+                var next = viewport.follow
+                next.geometryChanged(nearBottom: layout.atLatest)
+                if next != viewport.follow {
+                    viewport.follow = next
+                }
+                if !layout.atLatest && next.canScrollAutomatically { scrollToLatest() }
             }
             .onScrollPhaseChange { _, phase, context in
                 let scrolling = phase == .interacting || phase == .decelerating
                 let interaction: TranscriptFollow.Interaction = scrolling ? .scrolling : fingerDown ? .touching : .idle
                 let previous = viewport.follow.interaction
                 let geometry = context.geometry
-                viewport.follow.phaseChanged(interaction, nearBottom: Self.isAtLatest(geometry))
-                if previous == .scrolling && viewport.follow.canScrollAutomatically { scrollToLatest() }
+                var next = viewport.follow
+                next.phaseChanged(interaction, nearBottom: Self.isAtLatest(geometry))
+                if next != viewport.follow {
+                    viewport.follow = next
+                }
+                if previous == .scrolling && next.canScrollAutomatically { scrollToLatest() }
             }
             .contentShape(Rectangle())
             .gesture(TranscriptContact { down in

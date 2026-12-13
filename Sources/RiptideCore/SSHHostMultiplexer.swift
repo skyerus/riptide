@@ -140,7 +140,7 @@ public actor SSHHostMultiplexer {
         let supportsPipelining: Bool
         let viaWebSocket: Bool
         let reader: Task<Void, Never>
-        let watchdog: Task<Void, Never>
+        var watchdog: Task<Void, Never>?
     }
 
     private struct EstablishedHandshake {
@@ -508,6 +508,7 @@ public actor SSHHostMultiplexer {
             if awaitingInboundSince == nil {
                 awaitingInboundSince = .now
                 awaitingInboundBaseline = inboundFrameCount
+                armSilentWatchdogIfNeeded(for: conn.id)
             }
         } catch {
             await resetConnection(expectedID: conn.id, error: error)
@@ -557,19 +558,6 @@ public actor SSHHostMultiplexer {
                 await self?.resetConnection(expectedID: connID, error: error)
             }
         }
-        let checkInterval = silentSocketThreshold
-        let watchdog = Task { [weak self] in
-            let tick = checkInterval < .milliseconds(500) ? checkInterval : .milliseconds(500)
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: tick)
-                } catch {
-                    return
-                }
-                guard let self else { return }
-                await self.checkSilentSocket(connectionID: connID)
-            }
-        }
         let established = ActiveConnection(
             id: connID,
             transport: handshake.transport,
@@ -577,7 +565,7 @@ public actor SSHHostMultiplexer {
             supportsPipelining: handshake.supportsPipelining,
             viaWebSocket: handshake.viaWebSocket,
             reader: reader,
-            watchdog: watchdog
+            watchdog: nil
         )
         connection = established
         consecutiveChannelErrors = 0
@@ -588,12 +576,41 @@ public actor SSHHostMultiplexer {
         return established
     }
 
+    private func armSilentWatchdogIfNeeded(for connID: UUID) {
+        guard var conn = connection, conn.id == connID, conn.watchdog == nil else { return }
+        let threshold = silentSocketThreshold
+        let task = Task { [weak self] in
+            do {
+                try await Task.sleep(for: threshold)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            await self.checkSilentSocket(connectionID: connID)
+        }
+        conn.watchdog = task
+        connection = conn
+    }
+
+    private func disarmSilentWatchdog() {
+        guard var conn = connection, let existing = conn.watchdog else { return }
+        existing.cancel()
+        conn.watchdog = nil
+        connection = conn
+    }
+
     private func checkSilentSocket(connectionID: UUID) async {
-        guard let conn = connection, conn.id == connectionID,
-              !silentProbeInFlight, !channels.isEmpty,
+        guard var conn = connection, conn.id == connectionID else { return }
+        conn.watchdog = nil
+        connection = conn
+        guard !silentProbeInFlight, !channels.isEmpty,
               let since = awaitingInboundSince,
-              inboundFrameCount == awaitingInboundBaseline,
-              since.duration(to: .now) >= silentSocketThreshold else {
+              inboundFrameCount == awaitingInboundBaseline else {
+            return
+        }
+        let elapsed = since.duration(to: .now)
+        if elapsed < silentSocketThreshold {
+            armSilentWatchdogIfNeeded(for: connectionID)
             return
         }
         silentProbeInFlight = true
@@ -793,6 +810,17 @@ public actor SSHHostMultiplexer {
 
     private func handleInbound(_ frame: Data, connectionID: UUID) {
         guard connection?.id == connectionID else { return }
+        // Fast path for hot-path `{"mux":"data","ch":...,"msg":...}` frames:
+        // extract raw UTF-8 `"msg"` bytes directly without ObjC JSONSerialization decode + re-encode.
+        if let fast = Self.extractMuxDataFrame(frame) {
+            guard let continuation = channels[fast.channel] else { return }
+            inboundFrameCount &+= 1
+            awaitingInboundSince = nil
+            disarmSilentWatchdog()
+            consecutiveChannelErrors = 0
+            continuation.yield(fast.payload)
+            return
+        }
         guard let envelope = (try? JSONSerialization.jsonObject(with: frame)) as? [String: Any],
               let op = envelope["mux"] as? String else {
             return
@@ -805,6 +833,7 @@ public actor SSHHostMultiplexer {
                   let payload = try? JSONSerialization.data(withJSONObject: msg) else { return }
             inboundFrameCount &+= 1
             awaitingInboundSince = nil
+            disarmSilentWatchdog()
             consecutiveChannelErrors = 0
             continuation.yield(payload)
         case "opened":
@@ -835,11 +864,174 @@ public actor SSHHostMultiplexer {
         case "pong":
             inboundFrameCount &+= 1
             awaitingInboundSince = nil
+            disarmSilentWatchdog()
             if let id = envelope["id"] as? String {
                 pendingPings.removeValue(forKey: id)?.resume()
             }
         default:
             break
+        }
+    }
+
+    /// Fast zero-reencode extractor for `{"mux":"data","ch":"...","msg":{...}}` envelopes.
+    /// Slices the raw UTF-8 JSON bytes of `"msg"` directly without `JSONSerialization` decode + re-encode.
+    static func extractMuxDataFrame(_ frame: Data) -> (channel: String, payload: Data)? {
+        frame.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var i = 0
+
+            @inline(__always)
+            func skipWhitespace() {
+                while i < count {
+                    let b = bytes[i]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            func readSimpleString() -> (start: Int, end: Int)? {
+                guard i < count, bytes[i] == 0x22 /* " */ else { return nil }
+                i += 1
+                let start = i
+                while i < count {
+                    let b = bytes[i]
+                    if b == 0x5C /* \ */ { return nil } // Fall back to JSONSerialization for escaped keys/values.
+                    if b == 0x22 /* " */ {
+                        let end = i
+                        i += 1
+                        return (start, end)
+                    }
+                    i += 1
+                }
+                return nil
+            }
+
+            func skipValue() -> (start: Int, end: Int)? {
+                skipWhitespace()
+                guard i < count else { return nil }
+                let start = i
+                let first = bytes[i]
+                if first == 0x7B /* { */ || first == 0x5B /* [ */ {
+                    var depth = 0
+                    var inString = false
+                    while i < count {
+                        let b = bytes[i]
+                        if inString {
+                            if b == 0x5C /* \ */ {
+                                i += 2
+                                continue
+                            }
+                            if b == 0x22 /* " */ {
+                                inString = false
+                            }
+                        } else {
+                            if b == 0x22 /* " */ {
+                                inString = true
+                            } else if b == 0x7B || b == 0x5B {
+                                depth += 1
+                            } else if b == 0x7D || b == 0x5D {
+                                depth -= 1
+                                if depth == 0 {
+                                    i += 1
+                                    return (start, i)
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                    return nil
+                } else if first == 0x22 /* " */ {
+                    i += 1
+                    while i < count {
+                        let b = bytes[i]
+                        if b == 0x5C {
+                            i += 2
+                            continue
+                        }
+                        if b == 0x22 {
+                            i += 1
+                            return (start, i)
+                        }
+                        i += 1
+                    }
+                    return nil
+                } else {
+                    while i < count {
+                        let b = bytes[i]
+                        if b == 0x2C /* , */ || b == 0x7D /* } */ || b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                            break
+                        }
+                        i += 1
+                    }
+                    return i > start ? (start, i) : nil
+                }
+            }
+
+            skipWhitespace()
+            guard i < count, bytes[i] == 0x7B /* { */ else { return nil }
+            i += 1
+
+            var isDataOp = false
+            var channelRange: (Int, Int)?
+            var msgRange: (Int, Int)?
+
+            while true {
+                skipWhitespace()
+                if i < count, bytes[i] == 0x7D /* } */ {
+                    i += 1
+                    break
+                }
+                guard let key = readSimpleString() else { return nil }
+                skipWhitespace()
+                guard i < count, bytes[i] == 0x3A /* : */ else { return nil }
+                i += 1
+                skipWhitespace()
+
+                let keyLen = key.end - key.start
+                if keyLen == 3 && bytes[key.start] == 0x6D /* m */ && bytes[key.start + 1] == 0x75 /* u */ && bytes[key.start + 2] == 0x78 /* x */ {
+                    guard let val = readSimpleString() else { return nil }
+                    if val.end - val.start == 4
+                        && bytes[val.start] == 0x64 /* d */
+                        && bytes[val.start + 1] == 0x61 /* a */
+                        && bytes[val.start + 2] == 0x74 /* t */
+                        && bytes[val.start + 3] == 0x61 /* a */ {
+                        isDataOp = true
+                    } else {
+                        return nil
+                    }
+                } else if keyLen == 2 && bytes[key.start] == 0x63 /* c */ && bytes[key.start + 1] == 0x68 /* h */ {
+                    guard let val = readSimpleString() else { return nil }
+                    channelRange = val
+                } else if keyLen == 3 && bytes[key.start] == 0x6D /* m */ && bytes[key.start + 1] == 0x73 /* s */ && bytes[key.start + 2] == 0x67 /* g */ {
+                    guard let val = skipValue() else { return nil }
+                    // Only take the fast path for JSON object/array payloads (matching JSONSerialization.data).
+                    let firstByte = bytes[val.start]
+                    guard firstByte == 0x7B || firstByte == 0x5B else { return nil }
+                    msgRange = val
+                } else {
+                    guard skipValue() != nil else { return nil }
+                }
+
+                skipWhitespace()
+                if i < count, bytes[i] == 0x2C /* , */ {
+                    i += 1
+                    continue
+                }
+                if i < count, bytes[i] == 0x7D /* } */ {
+                    i += 1
+                    break
+                }
+                return nil
+            }
+
+            guard isDataOp, let channelRange, let msgRange else { return nil }
+            let channel = String(decoding: bytes[channelRange.0..<channelRange.1], as: UTF8.self)
+            let payload = frame.subdata(in: msgRange.0..<msgRange.1)
+            return (channel, payload)
         }
     }
 
@@ -857,7 +1049,7 @@ public actor SSHHostMultiplexer {
         consecutiveChannelErrors = 0
         awaitingInboundSince = nil
         silentProbeInFlight = false
-        conn.watchdog.cancel()
+        conn.watchdog?.cancel()
         conn.reader.cancel()
         let activeChannels = channels
         channels.removeAll()
@@ -925,6 +1117,7 @@ private final class BoundMultiplexedChannel: ACPTransport {
 final class SSHMultiplexedChannelTransport: ACPTransport {
     let incoming: AsyncThrowingStream<Data, any Error>
     private let resolveTask: Task<any ACPTransport, any Error>
+    private let forwardTask: Task<Void, Never>
 
     init(
         pool: SSHHostPool,
@@ -945,7 +1138,7 @@ final class SSHMultiplexedChannelTransport: ACPTransport {
         self.resolveTask = resolve
         let (stream, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()
         self.incoming = stream
-        Task {
+        self.forwardTask = Task {
             do {
                 let inner = try await resolve.value
                 for try await frame in inner.incoming {
@@ -975,7 +1168,7 @@ final class SSHMultiplexedChannelTransport: ACPTransport {
         self.resolveTask = resolve
         let (stream, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()
         self.incoming = stream
-        Task {
+        self.forwardTask = Task {
             do {
                 let inner = try await resolve.value
                 for try await frame in inner.incoming {
@@ -989,6 +1182,7 @@ final class SSHMultiplexedChannelTransport: ACPTransport {
     }
 
     deinit {
+        forwardTask.cancel()
         let task = resolveTask
         task.cancel()
         Task {
@@ -1004,6 +1198,7 @@ final class SSHMultiplexedChannelTransport: ACPTransport {
     }
 
     func close() async {
+        forwardTask.cancel()
         resolveTask.cancel()
         if let inner = try? await resolveTask.value {
             await inner.close()
