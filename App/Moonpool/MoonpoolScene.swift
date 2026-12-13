@@ -49,7 +49,7 @@ struct MoonpoolScene: View {
             running: visible && appeared && phase == .active
         )
         ZStack {
-            if let renderer = MoonpoolRenderer.shared {
+            if let renderer = MoonpoolRendererLoader.shared.renderer {
                 MetalScene(renderer: renderer, configuration: configuration)
             } else {
                 fallback(lighting, photo: photo)
@@ -110,21 +110,29 @@ struct MoonpoolPearl: View {
     var working = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
     private static let epoch = Date()
+    private static let hasMetalDevice = MTLCreateSystemDefaultDevice() != nil
 
     var body: some View {
         let identity = id.map(MoonpoolIdentity.init)
-        if let identity, MoonpoolRenderer.shared != nil {
+        if let identity, Self.hasMetalDevice {
             let clock = MoonpoolClock.shared
-            let animate = clock.motion && !reduceMotion && phase == .active && !clock.lowPower
+            let animate = working && appeared && clock.motion && !reduceMotion && phase == .active && !clock.lowPower
             GeometryReader { proxy in
-                TimelineView(.animation(minimumInterval: 1 / 12, paused: !animate)) { context in
-                    let elapsed = animate ? Float(context.date.timeIntervalSince(Self.epoch)) : 0
+                if animate {
+                    TimelineView(.animation(minimumInterval: 1 / 12, paused: false)) { context in
+                        let elapsed = Float(context.date.timeIntervalSince(Self.epoch))
+                        PearlSurface(identity: identity, photo: photo, diameter: proxy.size.width,
+                                     elapsed: elapsed, activity: 1)
+                    }
+                } else {
                     PearlSurface(identity: identity, photo: photo, diameter: proxy.size.width,
-                                 elapsed: elapsed, activity: working ? 1 : 0)
-                        .animation(animate ? .easeInOut(duration: 0.38) : nil, value: working)
+                                 elapsed: 0, activity: working ? 1 : 0)
                 }
             }
+            .onAppear { appeared = true }
+            .onDisappear { appeared = false }
         } else {
             GeometryReader { proxy in
                 Circle().fill(RadialGradient(
@@ -190,27 +198,55 @@ private struct MoonpoolUniforms {
 }
 
 @MainActor
-private final class MoonpoolRenderer {
-    static let shared = MoonpoolRenderer()
+@Observable
+private final class MoonpoolRendererLoader {
+    static let shared = MoonpoolRendererLoader()
+    private(set) var renderer: MoonpoolRenderer?
+    @ObservationIgnored private var started = false
+
+    private init() {
+        startIfNeeded()
+    }
+
+    func startIfNeeded() {
+        guard !started else { return }
+        started = true
+        Task.detached(priority: .userInitiated) {
+            let built = MoonpoolRenderer.make()
+            await MainActor.run {
+                self.renderer = built
+            }
+        }
+    }
+}
+
+private final class MoonpoolRenderer: @unchecked Sendable {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
     let textures: [MTLTexture]
+    private let portraitCacheLock = NSLock()
+    private var portraitCache: [ObjectIdentifier: MTLTexture] = [:]
 
-    private init?() {
+    private init(device: MTLDevice, queue: MTLCommandQueue, pipeline: MTLRenderPipelineState, textures: [MTLTexture]) {
+        self.device = device
+        self.queue = queue
+        self.pipeline = pipeline
+        self.textures = textures
+    }
+
+    static func make() -> MoonpoolRenderer? {
         guard let gpu = MTLCreateSystemDefaultDevice(), let queue = gpu.makeCommandQueue(),
               let library = gpu.makeDefaultLibrary() else { return nil }
-        device = gpu
-        self.queue = queue
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "moonpoolVertex")
         descriptor.fragmentFunction = library.makeFunction(name: "moonpoolFragment")
         descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
         guard let state = try? gpu.makeRenderPipelineState(descriptor: descriptor) else { return nil }
-        pipeline = state
 
         let loader = MTKTextureLoader(device: gpu)
         var maps: [MTLTexture] = []
+        maps.reserveCapacity(4)
         for name in ["sky", "dawn", "day", "sunset"] {
             guard let url = Bundle.main.url(forResource: "moonpool-\(name)", withExtension: "webp"),
                   let image = UIImage(contentsOfFile: url.path)?.cgImage,
@@ -221,14 +257,35 @@ private final class MoonpoolRenderer {
                                                             height: 256, mipmapped: false)
         guard let field = gpu.makeTexture(descriptor: noise) else { return nil }
         var seed: UInt32 = 29338
-        let bytes = (0..<(256 * 256 * 4)).map { _ -> UInt8 in
+        var bytes = [UInt8](repeating: 0, count: 256 * 256 * 4)
+        for idx in bytes.indices {
             seed = seed &* 1664525 &+ 1013904223
-            return UInt8(seed >> 24)
+            bytes[idx] = UInt8(seed >> 24)
         }
         field.replace(region: MTLRegionMake2D(0, 0, 256, 256), mipmapLevel: 0, withBytes: bytes, bytesPerRow: 1024)
-        textures = maps + [field]
+        return MoonpoolRenderer(device: gpu, queue: queue, pipeline: state, textures: maps + [field])
     }
 
+    func portraitTexture(for photo: UIImage) -> MTLTexture? {
+        let key = ObjectIdentifier(photo)
+        portraitCacheLock.lock()
+        if let cached = portraitCache[key] {
+            portraitCacheLock.unlock()
+            return cached
+        }
+        portraitCacheLock.unlock()
+        guard let cg = photo.cgImage,
+              let texture = try? MTKTextureLoader(device: device).newTexture(cgImage: cg, options: [.SRGB: false]) else {
+            return nil
+        }
+        portraitCacheLock.lock()
+        if portraitCache.count > 32 { portraitCache.removeAll(keepingCapacity: true) }
+        portraitCache[key] = texture
+        portraitCacheLock.unlock()
+        return texture
+    }
+
+    @MainActor
     func render(_ uniforms: inout MoonpoolUniforms, portrait: MTLTexture?, in view: MTKView) {
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let command = queue.makeCommandBuffer(), let encoder = command.makeRenderCommandEncoder(descriptor: pass)
@@ -285,11 +342,9 @@ private final class PoolView: MTKView {
         updatePortrait()
     }
 
-    // Keep the texture local to this scene, uploading only on a photo change.
+    // Keep the texture cached per photo across scenes to avoid repeated GPU uploads.
     private func updatePortrait() {
-        portrait = configuration.photo?.cgImage.flatMap {
-            try? MTKTextureLoader(device: renderer.device).newTexture(cgImage: $0, options: [.SRGB: false])
-        }
+        portrait = configuration.photo.flatMap { renderer.portraitTexture(for: $0) }
     }
 
     required init(coder: NSCoder) { fatalError("PoolView is created in SwiftUI") }
@@ -297,7 +352,8 @@ private final class PoolView: MTKView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let scale = min(2, 860 / bounds.width)
+        let maxWidth: CGFloat = configuration.layout == .conversation ? 600 : 860
+        let scale = min(2, maxWidth / bounds.width)
         let target = CGSize(width: ceil(bounds.width * scale), height: ceil(bounds.height * scale))
         if target != drawableSize { drawableSize = target }
         refresh()
@@ -397,9 +453,10 @@ struct MoonpoolBars: View {
     var height: CGFloat = 15
     var energy: Float = 0.8
     @Environment(\.scenePhase) private var scenePhase
+    @State private var appeared = false
 
     var body: some View {
-        let animated = MoonpoolClock.shared.motion && scenePhase == .active
+        let animated = appeared && MoonpoolClock.shared.motion && scenePhase == .active
         TimelineView(.animation(minimumInterval: 1 / 20, paused: !animated)) { timeline in
             let t = animated ? timeline.date.timeIntervalSinceReferenceDate : 0
             Canvas { context, size in
@@ -414,6 +471,8 @@ struct MoonpoolBars: View {
             }
         }
         .frame(width: CGFloat(count) * 4, height: height)
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
         .accessibilityHidden(true)
     }
 }

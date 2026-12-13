@@ -82,7 +82,8 @@ struct ChatMarkdown: View {
 
     private func hasCompleteLink(in tail: String) -> Bool {
         guard openLink != nil, tail.last == ")" || tail.last == ">",
-              let paragraph = Array(Document(parsing: source).children).last as? Paragraph else { return false }
+              tail.contains("](") || tail.contains("://"),
+              let paragraph = Array(Document(parsing: tail).children).last as? Paragraph else { return false }
         return paragraph.children.contains { $0 is Markdown.Link }
     }
 }
@@ -131,7 +132,7 @@ private struct FormattedMarkdown: View, Equatable {
     }
 
     var body: some View {
-        let blocks = Array(Document(parsing: source).children)
+        let blocks = MarkdownParseCache.blocks(for: source)
         let footer = streaming ? nil : ChatSourceFooter(blocks: blocks)
         let handleURL: (URL) -> Void = { url in
             if url.scheme == "riptide-citation" {
@@ -457,10 +458,9 @@ private struct MarkdownBlocks: View {
 
     @ViewBuilder
     private func renderTextRun(_ run: [any Markup]) -> some View {
-        let styled = attributedRun(run)
         if onCiteSelection != nil || highlightedCitation != nil {
             let nsAttributed = nsAttributedRun(run)
-            let sig = "\(String(styled.characters))|\(inBlockQuote)|\(dynamicTypeSize)|\(footer != nil)"
+            let sig = "\(nsAttributed.string)|\(inBlockQuote)|\(dynamicTypeSize)|\(footer != nil)"
             SelectableMarkdownTextView(
                 attributedText: nsAttributed,
                 signature: sig,
@@ -474,15 +474,15 @@ private struct MarkdownBlocks: View {
             )
             .accessibilityRepresentation {
                 if let footer {
-                    footer.citing(styled).textRenderer(ChatCitationRenderer())
+                    footer.citing(attributedRun(run)).textRenderer(ChatCitationRenderer())
                 } else {
-                    SwiftUI.Text(styled)
+                    SwiftUI.Text(nsAttributed.string)
                 }
             }
         } else if let footer {
-            footer.citing(styled).textRenderer(ChatCitationRenderer())
+            footer.citing(attributedRun(run)).textRenderer(ChatCitationRenderer())
         } else {
-            SwiftUI.Text(styled)
+            SwiftUI.Text(attributedRun(run))
         }
     }
 
@@ -856,10 +856,55 @@ private struct MarkdownBlocks: View {
     }
 
     private func inlineAttributed(_ value: String) -> AttributedString {
+        MarkdownParseCache.inlineAttributed(for: value)
+    }
+}
+
+@MainActor
+private enum MarkdownParseCache {
+    private final class BlocksBox {
+        let blocks: [any Markup]
+        init(_ blocks: [any Markup]) { self.blocks = blocks }
+    }
+
+    private final class AttributedBox {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private static let documentCache: NSCache<NSString, BlocksBox> = {
+        let cache = NSCache<NSString, BlocksBox>()
+        cache.countLimit = 96
+        return cache
+    }()
+
+    private static let inlineCache: NSCache<NSString, AttributedBox> = {
+        let cache = NSCache<NSString, AttributedBox>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    static func blocks(for source: String) -> [any Markup] {
+        let key = source as NSString
+        if let cached = documentCache.object(forKey: key) {
+            return cached.blocks
+        }
+        let parsed = Array(Document(parsing: source).children)
+        documentCache.setObject(BlocksBox(parsed), forKey: key)
+        return parsed
+    }
+
+    static func inlineAttributed(for value: String) -> AttributedString {
+        let key = value as NSString
+        if let cached = inlineCache.object(forKey: key) {
+            return cached.value
+        }
         let rich = (try? AttributedString(
             markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(value)
-        return ChatLinks.styled(rich)
+        let styled = ChatLinks.styled(rich)
+        inlineCache.setObject(AttributedBox(styled), forKey: key)
+        return styled
     }
 }
 
@@ -867,21 +912,50 @@ enum ChatLinks {
     private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
     @MainActor static let openURL = OpenURLAction { url in isWebLink(url) ? .systemAction : .discarded }
 
+    static func mightContainWebLink(_ plain: String) -> Bool {
+        let bytes = Array(plain.utf8)
+        let count = bytes.count
+        guard count >= 4 else { return false }
+        var i = 0
+        while i < count {
+            let b = bytes[i]
+            if b == 58 /* : */, i + 2 < count, bytes[i + 1] == 47 /* / */, bytes[i + 2] == 47 /* / */ {
+                return true
+            }
+            if b == 46 /* . */, i > 0, i + 1 < count {
+                let prev = bytes[i - 1]
+                let next = bytes[i + 1]
+                let prevAlnum = (prev >= 48 && prev <= 57) || (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122)
+                let nextAlpha = (next >= 65 && next <= 90) || (next >= 97 && next <= 122)
+                if prevAlnum && nextAlpha {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
     @MainActor static func styled(_ text: AttributedString) -> AttributedString {
         var result = text
         let plain = String(text.characters)
-        for match in detector?.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) ?? [] {
-            guard let url = match.url, isWebLink(url),
-                  let range = Range(match.range, in: plain),
-                  let start = AttributedString.Index(range.lowerBound, within: text),
-                  let end = AttributedString.Index(range.upperBound, within: text),
-                  text[start..<end].runs.allSatisfy({
-                      $0.link == nil && $0.inlinePresentationIntent?.contains(.code) != true
-                  }) else { continue }
-            result[start..<end].link = url
+        if mightContainWebLink(plain) {
+            for match in detector?.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) ?? [] {
+                guard let url = match.url, isWebLink(url),
+                      let range = Range(match.range, in: plain),
+                      let start = AttributedString.Index(range.lowerBound, within: text),
+                      let end = AttributedString.Index(range.upperBound, within: text),
+                      text[start..<end].runs.allSatisfy({
+                          $0.link == nil && $0.inlinePresentationIntent?.contains(.code) != true
+                      }) else { continue }
+                result[start..<end].link = url
+            }
         }
-        let webLinks = result.runs.compactMap { run in
-            run.link.flatMap { isWebLink($0) ? run.range : nil }
+        var webLinks: [Range<AttributedString.Index>] = []
+        for run in result.runs {
+            if let link = run.link, isWebLink(link) {
+                webLinks.append(run.range)
+            }
         }
         for range in webLinks {
             result[range].foregroundColor = ChatTheme.sidebarAccent

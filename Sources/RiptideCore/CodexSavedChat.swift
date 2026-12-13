@@ -297,11 +297,18 @@ public struct CodexTranscriptTurn: Identifiable, Sendable {
     }
 
     public mutating func appendReply(_ text: String, id: String) {
-        let current = entries.first { $0.id == .message(id) }?.message
-        guard current?.streaming != false else { return }
-        var message = current ?? CodexChatMessage(id: id, role: .assistant, text: "", streaming: true)
-        message.text += text
-        upsert(message)
+        if let index = entries.lastIndex(where: { $0.id == .message(id) }),
+           case .message(var message) = entries[index] {
+            guard message.streaming else { return }
+            entries[index] = .message(CodexChatMessage(id: id, role: message.role, text: "", streaming: true))
+            message.text.append(text)
+            entries[index] = .message(message)
+            if message.role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                markPromptsSeen(before: index)
+            }
+            return
+        }
+        upsert(CodexChatMessage(id: id, role: .assistant, text: text, streaming: true))
     }
 
     public mutating func upsert(_ artifact: CodexTurnArtifact) {
@@ -319,11 +326,15 @@ public struct CodexTranscriptTurn: Identifiable, Sendable {
     }
 
     public mutating func appendPlan(_ text: String, id: String) {
-        if let index = entries.firstIndex(where: { $0.id == .artifact(.plan, id) }),
+        if let index = entries.lastIndex(where: { $0.id == .artifact(.plan, id) }),
            case .artifact(var plan) = entries[index] {
             guard plan.streaming else { return }
-            plan.text += text
-            upsert(plan)
+            entries[index] = .artifact(CodexTurnArtifact(id: id, kind: .plan, text: "", streaming: true))
+            plan.text.append(text)
+            entries[index] = .artifact(plan)
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                markPromptsSeen(before: index)
+            }
         } else {
             upsert(CodexTurnArtifact(id: id, kind: .plan, text: text, streaming: true))
         }

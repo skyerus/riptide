@@ -104,8 +104,12 @@ final class WorkspaceAlerts {
         policy = (try? JSONDecoder().decode(AttentionPolicy.self,
                                            from: defaults.data(forKey: "alerts.policy") ?? Data())) ?? .init()
         relayAddress = defaults.string(forKey: "alerts.relay-address") ?? ""
-        deviceID = defaults.string(forKey: "alerts.device-id").flatMap(UUID.init(uuidString:)) ?? UUID()
-        defaults.set(deviceID.uuidString, forKey: "alerts.device-id")
+        if let storedID = defaults.string(forKey: "alerts.device-id").flatMap(UUID.init(uuidString:)) {
+            deviceID = storedID
+        } else {
+            deviceID = UUID()
+            defaults.set(deviceID.uuidString, forKey: "alerts.device-id")
+        }
     }
 
     var pushAvailable: Bool { pushEnvironment != nil }
@@ -298,7 +302,8 @@ final class WorkspaceAlerts {
     }
 
     private var relay: AttentionRelay? {
-        guard let bearer = KeychainToken.read(credentialID, purpose: "desktop-attention") else { return nil }
+        guard !relayAddress.isEmpty,
+              let bearer = KeychainToken.read(credentialID, purpose: "desktop-attention") else { return nil }
         return AttentionRelay(origin: relayAddress, bearer: bearer)
     }
 

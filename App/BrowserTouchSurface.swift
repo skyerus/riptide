@@ -131,6 +131,15 @@ struct BrowserTouchSurface: UIViewRepresentable {
                     if dx < 0 && edge == .right { browser.goForward() }
                 }
             } else {
+                // Emit final finger position if it moved since the last throttled touchMove
+                // so inertial flick velocity is never truncated on release.
+                let finalPoints = currentPoints(origin: nil)
+                let moved = finalPoints.count != lastSentPoints.count || zip(finalPoints, lastSentPoints).contains {
+                    abs($0.x - $1.x) >= 0.0008 || abs($0.y - $1.y) >= 0.0008
+                }
+                if moved {
+                    send("touchMove", at: touch.timestamp, precomputed: finalPoints)
+                }
                 send("touchEnd", at: touch.timestamp)
             }
             fingers.removeAll()

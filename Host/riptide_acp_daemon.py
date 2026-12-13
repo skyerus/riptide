@@ -489,7 +489,7 @@ class ACPWorker:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
 
     def invalidate_session(self, session_id):
-        if not session_id:
+        if not session_id or not self.resume_cache:
             return
         stale = [key for key in self.resume_cache if key[0] == session_id]
         for key in stale:

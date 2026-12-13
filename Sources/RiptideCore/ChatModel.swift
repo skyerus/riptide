@@ -81,6 +81,16 @@ public struct Transcript: Equatable, Sendable {
     private var latestPromptIndex: Int?
     private var activePromptIndex: Int?
     private var visibleProgress: Set<UUID> = []
+    private var cachedLatestActivityTimestamp: Date?
+
+    private mutating func noteTimestamp(_ date: Date?) {
+        guard let date else { return }
+        if let existing = cachedLatestActivityTimestamp {
+            if date > existing { cachedLatestActivityTimestamp = date }
+        } else {
+            cachedLatestActivityTimestamp = date
+        }
+    }
 
     public init() {}
 
@@ -151,7 +161,7 @@ public struct Transcript: Equatable, Sendable {
     }
 
     fileprivate var latestActivityTimestamp: Date? {
-        entries.compactMap(\.timestamp).max()
+        cachedLatestActivityTimestamp
     }
 
     /// Timestamp of the first user prompt in the current unanswered turn, if any.
@@ -200,6 +210,7 @@ public struct Transcript: Equatable, Sendable {
         )
         entry.id = id
         entries.append(entry)
+        noteTimestamp(entry.timestamp)
         if role == .assistant, !resolvedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let latestPromptIndex, index > latestPromptIndex {
             markPromptSeen()
@@ -213,6 +224,7 @@ public struct Transcript: Equatable, Sendable {
         var entry = ChatEntry(content: .tool(activity))
         entry.id = id
         entries.append(entry)
+        noteTimestamp(entry.timestamp)
         if let latestPromptIndex, index > latestPromptIndex {
             markPromptSeen()
         }
@@ -225,6 +237,7 @@ public struct Transcript: Equatable, Sendable {
         var entry = ChatEntry(content: .contextCompaction(compaction))
         entry.id = id
         entries.append(entry)
+        noteTimestamp(entry.timestamp)
     }
 
     fileprivate func containsReplyPreview(_ preview: String) -> Bool {
@@ -253,6 +266,7 @@ public struct Transcript: Equatable, Sendable {
         var display = self
         if let latestPromptIndex { display.entries[latestPromptIndex].receipt = .seen }
         display.entries.append(preview)
+        display.noteTimestamp(preview.timestamp)
         return display
     }
 
@@ -293,6 +307,7 @@ public struct Transcript: Equatable, Sendable {
                 entries.append(ChatEntry(messageID: entry.messageID, content: .message(role, text),
                                          sender: entry.sender, receipt: role == .user ? .delivered : nil,
                                          timestamp: entry.timestamp))
+                noteTimestamp(entry.timestamp)
                 if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    let latestPromptIndex, messageIndex > latestPromptIndex {
                     markPromptSeen()
@@ -311,7 +326,10 @@ public struct Transcript: Equatable, Sendable {
             guard let old = previous.messageIndices[messageID],
                   !entries[index].isAssistantProgress, !previous.entries[old].isAssistantProgress else { continue }
             entries[index].id = previous.entries[old].id
-            if entries[index].timestamp == nil { entries[index].timestamp = previous.entries[old].timestamp }
+            if entries[index].timestamp == nil {
+                entries[index].timestamp = previous.entries[old].timestamp
+                noteTimestamp(previous.entries[old].timestamp)
+            }
             matched.insert(index)
         }
         for (toolID, index) in toolIndices {
@@ -355,8 +373,10 @@ public struct Transcript: Equatable, Sendable {
         openMessage = nil
         latestPromptIndex = entries.count
         activePromptIndex = entries.count
+        let now = Date.now
         entries.append(ChatEntry(content: .message(.user, text), sender: SenderAttribution.validName(sender),
-                                 photos: photos, timestamp: .now))
+                                 photos: photos, timestamp: now))
+        noteTimestamp(now)
     }
 
     fileprivate mutating func restorePhotos(from store: SentPhotoStore, in sessionID: String) {
@@ -386,7 +406,9 @@ public struct Transcript: Equatable, Sendable {
 
     fileprivate mutating func addJobChange(_ card: JobCard) {
         openMessage = nil
-        entries.append(ChatEntry(content: .jobChange(card), timestamp: .now))
+        let now = Date.now
+        entries.append(ChatEntry(content: .jobChange(card), timestamp: now))
+        noteTimestamp(now)
     }
 
     fileprivate func hasRecentJobCard(for jobID: String, action: AgentJobChangeEventKind) -> Bool {
@@ -463,8 +485,10 @@ public struct Transcript: Equatable, Sendable {
     fileprivate mutating func addSteering(_ text: String, photos: [TranscriptPhoto] = [], sender: String? = nil) {
         openMessage = nil
         latestPromptIndex = entries.count
+        let now = Date.now
         entries.append(ChatEntry(content: .message(.user, text), sender: SenderAttribution.validName(sender),
-                                 photos: photos, receipt: .delivered, timestamp: .now))
+                                 photos: photos, receipt: .delivered, timestamp: now))
+        noteTimestamp(now)
     }
 
     public mutating func apply(_ event: ACPEvent) {
@@ -472,16 +496,22 @@ public struct Transcript: Equatable, Sendable {
         case .message(_, let messageID, let role, let text, let timestamp):
             let index = messageID.flatMap { messageIndices[$0] } ?? (messageID == nil ? openMessage : nil)
             let messageIndex: Int
-            if let index, case .message(let existingRole, let existing) = entries[index].content, existingRole == role {
+            if let index, case .message(let existingRole, var existing) = entries[index].content, existingRole == role {
                 messageIndex = index
+                // Release the array's reference to `existing` before appending so Swift mutates in-place (O(1) amortized).
+                entries[index].content = .message(role, "")
+                existing.append(text)
                 if role == .user && entries[index].sender == nil {
-                    let parsed = SenderAttribution.parse(existing + text)
+                    let parsed = SenderAttribution.parse(existing)
                     entries[index].sender = parsed.sender
                     entries[index].content = .message(role, parsed.body)
                 } else {
-                    entries[index].content = .message(role, existing + text)
+                    entries[index].content = .message(role, existing)
                 }
-                if entries[index].timestamp == nil { entries[index].timestamp = timestamp }
+                if entries[index].timestamp == nil {
+                    entries[index].timestamp = timestamp
+                    noteTimestamp(timestamp)
+                }
             } else {
                 messageIndex = entries.count
                 openMessage = messageIndex
@@ -491,6 +521,7 @@ public struct Transcript: Equatable, Sendable {
                 entries.append(ChatEntry(messageID: messageID, content: .message(role, parsed.body),
                                          sender: parsed.sender,
                                          receipt: role == .user ? .delivered : nil, timestamp: timestamp))
+                noteTimestamp(timestamp)
             }
             if role == .assistant, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let latestPromptIndex, messageIndex > latestPromptIndex {
@@ -499,7 +530,10 @@ public struct Transcript: Equatable, Sendable {
         case .photo(_, let messageID, let role, let photo, let timestamp):
             if let messageID, let index = messageIndices[messageID],
                case .message(let existingRole, _) = entries[index].content, existingRole == role {
-                if entries[index].timestamp == nil { entries[index].timestamp = timestamp }
+                if entries[index].timestamp == nil {
+                    entries[index].timestamp = timestamp
+                    noteTimestamp(timestamp)
+                }
                 if !entries[index].photos.contains(photo) { entries[index].photos.append(photo) }
             } else {
                 let index = entries.count
@@ -507,6 +541,7 @@ public struct Transcript: Equatable, Sendable {
                 if role == .user { latestPromptIndex = index }
                 entries.append(ChatEntry(messageID: messageID, content: .message(role, ""), photos: [photo],
                                          receipt: role == .user ? .delivered : nil, timestamp: timestamp))
+                noteTimestamp(timestamp)
             }
             // ID-less images are complete blocks. The next text chunk starts its own message.
             openMessage = nil
@@ -584,6 +619,8 @@ public final class AgentChatModel {
     public private(set) var completedReplies: [String: CompletedReply] = [:]
     public private(set) var pendingApprovalSince: [String: Date] = [:]
     public private(set) var workingChats = Set<String>()
+    public private(set) var queuedChats = Set<String>()
+    public private(set) var sessionActivityDates: [String: Date] = [:]
     public private(set) var connectionPhase: ConnectionPhase = .idle
     public private(set) var lastSyncedAt: Date?
     public private(set) var localSender: String?
@@ -618,6 +655,9 @@ public final class AgentChatModel {
     private var photoStore: SentPhotoStore { SentPhotoStore(workspace: target.id) }
     @ObservationIgnored private var attachmentDeliveries: [String: @MainActor () -> Void] = [:]
     @ObservationIgnored private var prompts: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingDelta: (sessionID: String, messageID: String?, role: ChatRole, text: String, timestamp: Date?)?
+    @ObservationIgnored private var lastDeltaFlush: ContinuousClock.Instant?
+    @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
 
     public struct CompletedReply: Equatable, Sendable {
         public let date: Date
@@ -854,15 +894,11 @@ public final class AgentChatModel {
         if let preview = cachedSessionMetadata[sessionID]?.lastMessagePreview {
             return preview
         }
-        if let cached = snapshotCache?.loadTranscript(for: sessionID),
-           let last = cached.messages.last(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            return WorkspaceAttention.preview(last.text)
-        }
         return nil
     }
 
     public func lastActivityDate(for sessionID: String) -> Date? {
-        let liveDate = chats[sessionID]?.availableHistory.latestActivityTimestamp
+        let liveDate = sessionActivityDates[sessionID]
         let sessionDate = sessions.first(where: { $0.id == sessionID })?.updatedAt
         let replyDate = completedReplies[sessionID]?.date
         if let authoritative = [liveDate, sessionDate, replyDate].compactMap(\.self).max() {
@@ -1299,18 +1335,25 @@ public final class AgentChatModel {
 
     private func hydrateCachedTranscript(for sessionID: String) {
         guard chats[sessionID]?.loaded != true, chats[sessionID]?.hasDisplayHistory != true else { return }
-        let fastHistory = readCachedHistory(sessionID)
         let fastDate = historyCache?.modifiedAt(sessionID)
-        let snapshot = snapshotCache?.loadTranscript(for: sessionID)
-        if let fastHistory, snapshot == nil || (fastDate ?? .distantPast) >= (snapshot?.savedAt ?? .distantPast) {
-            showCachedHistory(fastHistory, in: sessionID)
+        let snapshotDate = snapshotCache?.transcriptModifiedAt(for: sessionID)
+
+        if fastDate != nil && (snapshotDate == nil || (fastDate ?? .distantPast) >= (snapshotDate ?? .distantPast)) {
+            if let fastHistory = readCachedHistory(sessionID) {
+                showCachedHistory(fastHistory, in: sessionID)
+                return
+            }
+            if let snapshot = snapshotCache?.loadTranscript(for: sessionID) {
+                showSnapshotTranscript(snapshot, in: sessionID)
+            }
             return
         }
-        if let snapshot {
+
+        if let snapshot = snapshotCache?.loadTranscript(for: sessionID) {
             showSnapshotTranscript(snapshot, in: sessionID)
             return
         }
-        if let fastHistory {
+        if let fastHistory = readCachedHistory(sessionID) {
             showCachedHistory(fastHistory, in: sessionID)
         }
     }
@@ -1321,6 +1364,7 @@ public final class AgentChatModel {
         transcript.restorePhotos(from: photoStore, in: sessionID)
         hydratedHistoryCheckpoints.removeValue(forKey: sessionID)
         chats[sessionID, default: ChatState()].provisionalTranscript = transcript
+        recordActivityDate(sessionID)
     }
 
     private func persistTranscriptSnapshot(for sessionID: String, savedAt: Date = .now) {
@@ -1545,6 +1589,7 @@ public final class AgentChatModel {
         transcript.restorePhotos(from: photoStore, in: sessionID)
         hydratedHistoryCheckpoints[sessionID] = cached.checkpoint
         chats[sessionID, default: ChatState()].provisionalTranscript = transcript
+        recordActivityDate(sessionID)
     }
 
     private func showRecentHistory(_ events: [ACPEvent], in sessionID: String) {
@@ -1870,6 +1915,7 @@ public final class AgentChatModel {
                     var followUp = QueuedChatMessage(text: text, attachments: attachments)
                     followUp.confirmedUndelivered = true
                     chats[sessionID]?.queuedMessages.append(followUp)
+                    recordQueuedState(sessionID)
                     return true
                 }
                 await prompt?.value
@@ -1912,6 +1958,7 @@ public final class AgentChatModel {
         var message = QueuedChatMessage(text: text, attachments: attachments)
         message.waitingForConnection = waitingForConnection
         chats[sessionID, default: ChatState()].queuedMessages.append(message)
+        recordQueuedState(sessionID)
         chats[sessionID]?.steeringError = nil
         if waitingForConnection, chats[sessionID]?.loading != true, openings[sessionID] == nil {
             reconnectTask?.cancel()
@@ -1931,6 +1978,7 @@ public final class AgentChatModel {
         guard chats[sessionID]?.sendingQueuedID != id else { return }
         chats[sessionID]?.queuedMessages.removeAll { $0.id == id }
         if chats[sessionID]?.queuedMessages.isEmpty == true { chats[sessionID]?.queuePaused = false }
+        recordQueuedState(sessionID)
     }
 
     public func resumeQueue(in sessionID: String) {
@@ -2027,6 +2075,7 @@ public final class AgentChatModel {
         }
         observe(client)
         chats[sessionID]?.transcript.addPrompt(text, photos: photos, sender: localSender)
+        recordActivityDate(sessionID)
         let turnStart = Date.now
         chats[sessionID]?.submittingPrompt = true
         chats[sessionID]?.turnStartedAt = turnStart
@@ -2045,6 +2094,7 @@ public final class AgentChatModel {
 
     private func finishPrompt(_ sessionID: String, from client: ACPClient, advanceQueue: Bool) {
         guard self.client === client else { return }
+        flushPendingDelta()
         prompts[sessionID] = nil
         attachmentDeliveries.removeValue(forKey: sessionID)
         guard var chat = chats[sessionID] else { return }
@@ -2295,6 +2345,29 @@ public final class AgentChatModel {
         try await client.resolveSignetEscalation(escalationID: escalationID, approve: approve, note: note)
     }
 
+    private func flushPendingDelta() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        guard let pending = pendingDelta else { return }
+        pendingDelta = nil
+        lastDeltaFlush = .now
+        receiveLive(.message(
+            sessionID: pending.sessionID,
+            messageID: pending.messageID,
+            role: pending.role,
+            text: pending.text,
+            timestamp: pending.timestamp
+        ))
+    }
+
+    private func schedulePendingDeltaFlush() {
+        guard deltaFlushTask == nil else { return }
+        deltaFlushTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(24)) } catch { return }
+            self?.flushPendingDelta()
+        }
+    }
+
     private func observe(_ client: ACPClient) {
         guard observer == nil else { return }
         scheduleIdleExpiration()
@@ -2302,17 +2375,38 @@ public final class AgentChatModel {
             for await event in client.events {
                 guard let self, self.client === client, !Task.isCancelled else { break }
                 if case .jobsChanged(let snapshot, let events) = event {
+                    flushPendingDelta()
                     handleJobsChanged(snapshot, events: events)
                     continue
                 }
                 if liveEventsDuringLoad[event.sessionID] != nil {
                     // The stream can reach the model before the task awaiting session/load.
                     liveEventsDuringLoad[event.sessionID]?.append(event)
+                } else if case .message(let sessionID, let messageID, let role, let text, let timestamp) = event {
+                    if let pending = pendingDelta,
+                       pending.sessionID == sessionID,
+                       pending.messageID == messageID,
+                       pending.role == role {
+                        pendingDelta?.text.append(text)
+                        if pendingDelta?.timestamp == nil { pendingDelta?.timestamp = timestamp }
+                        schedulePendingDeltaFlush()
+                    } else {
+                        flushPendingDelta()
+                        if let last = lastDeltaFlush, last.duration(to: .now) < .milliseconds(24) {
+                            pendingDelta = (sessionID, messageID, role, text, timestamp)
+                            schedulePendingDeltaFlush()
+                        } else {
+                            lastDeltaFlush = .now
+                            receiveLive(event)
+                        }
+                    }
                 } else {
+                    flushPendingDelta()
                     receiveLive(event)
                 }
             }
             guard let self, self.makeClient != nil, self.client === client, !Task.isCancelled else { return }
+            self.flushPendingDelta()
             self.clearConnection()
             if self.sceneActive && (self.connectionInUse || self.autoReconnectActive) {
                 self.scheduleAutoReconnect()
@@ -2349,6 +2443,9 @@ public final class AgentChatModel {
     }
 
     private func clearConnection(expired: Bool = false, reason: String? = nil, suppressError: Bool = false) {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        pendingDelta = nil
         client = nil
         observer = nil
         if expired {
@@ -2424,6 +2521,7 @@ public final class AgentChatModel {
         if case .agentActivity = event, chats[sessionID]?.transcript.hasUnseenPrompt != true { return }
         let wasWorking = chats[sessionID]?.working == true
         chats[sessionID, default: ChatState()].receive(event, localSender: localSender)
+        recordActivityDate(sessionID)
         switch event {
         case .message, .photo, .assistantProgress:
             attachmentDeliveries.removeValue(forKey: sessionID)?()
@@ -2520,13 +2618,34 @@ public final class AgentChatModel {
     }
 
     private func recordWorkingState(_ sessionID: String) {
-        if chats[sessionID]?.working == true { workingChats.insert(sessionID) }
-        else { workingChats.remove(sessionID) }
+        if chats[sessionID]?.working == true {
+            if !workingChats.contains(sessionID) { workingChats.insert(sessionID) }
+        } else if workingChats.contains(sessionID) {
+            workingChats.remove(sessionID)
+        }
     }
 
     private func recordApprovalState(_ sessionID: String) {
-        if chats[sessionID]?.permissions.isEmpty != false { pendingApprovalSince[sessionID] = nil }
-        else if pendingApprovalSince[sessionID] == nil { pendingApprovalSince[sessionID] = .now }
+        if chats[sessionID]?.permissions.isEmpty != false {
+            if pendingApprovalSince[sessionID] != nil { pendingApprovalSince[sessionID] = nil }
+        } else if pendingApprovalSince[sessionID] == nil {
+            pendingApprovalSince[sessionID] = .now
+        }
+    }
+
+    private func recordQueuedState(_ sessionID: String) {
+        if chats[sessionID]?.queuedMessages.isEmpty == false {
+            if !queuedChats.contains(sessionID) { queuedChats.insert(sessionID) }
+        } else if queuedChats.contains(sessionID) {
+            queuedChats.remove(sessionID)
+        }
+    }
+
+    private func recordActivityDate(_ sessionID: String) {
+        guard let date = chats[sessionID]?.availableHistory.latestActivityTimestamp else { return }
+        if sessionActivityDates[sessionID] != date {
+            sessionActivityDates[sessionID] = date
+        }
     }
 
     private func markLoaded(_ opened: OpenedSession, snapshotSavedAt: Date = .now) {
@@ -2590,6 +2709,8 @@ public final class AgentChatModel {
         chats[opened.id] = chat
         recordWorkingState(opened.id)
         recordApprovalState(opened.id)
+        recordQueuedState(opened.id)
+        recordActivityDate(opened.id)
         var observedTurnFinishedDuringLoad = false
         for event in liveEventsDuringLoad.removeValue(forKey: opened.id) ?? [] {
             let wasWorking = chats[opened.id]?.working == true

@@ -135,13 +135,27 @@ private struct TranscriptTimestamp: ViewModifier {
         }()
         let opacity = min(1, max(0, (reveal - 2) / max(1, width * 0.35)))
 
-        content
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
-            .offset(x: -shift * direction)
-            .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
-            .overlay(alignment: Alignment(horizontal: .trailing, vertical: alignment)) {
+        Group {
+            if outgoing {
+                content
+                    .offset(x: -shift * direction)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                content
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+                        if abs(contentWidth - $0) > 0.5 { contentWidth = $0 }
+                    }
+                    .offset(x: -shift * direction)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+                        if abs(rowWidth - $0) > 0.5 { rowWidth = $0 }
+                    }
+            }
+        }
+        .overlay(alignment: Alignment(horizontal: .trailing, vertical: alignment)) {
+            if opacity > 0.001 {
                 TranscriptTimestampLabel(date: date)
+                    .equatable()
                     .padding(.top, alignment == .top ? 2 : 0)
                     .frame(width: labelWidth, alignment: .trailing)
                     .offset(x: (width - reveal) * direction)
@@ -149,15 +163,20 @@ private struct TranscriptTimestamp: ViewModifier {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            .accessibilityCustomContent(
-                "Date and time",
-                Text(date, format: .dateTime.year().month().day().hour().minute())
-            )
+        }
+        .accessibilityCustomContent(
+            "Date and time",
+            Text(date, format: .dateTime.year().month().day().hour().minute())
+        )
     }
 }
 
-private struct TranscriptTimestampLabel: View {
+private struct TranscriptTimestampLabel: View, Equatable {
     let date: Date
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.date == rhs.date
+    }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 1) {

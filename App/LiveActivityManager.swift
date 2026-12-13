@@ -222,17 +222,34 @@ final class WorkspaceLiveActivityCoordinator {
         scheduleSync(enabled: enabled, payload: payload, preferPushToken: preferPushToken, alerts: workspace.alerts)
     }
 
+    private struct PendingSync {
+        let enabled: Bool
+        let payload: AgentActivityPayload?
+        let preferPushToken: Bool
+        weak var alerts: WorkspaceAlerts?
+    }
+
+    private var pendingSync: PendingSync?
+
     private func scheduleSync(
         enabled: Bool,
         payload: AgentActivityPayload?,
         preferPushToken: Bool,
         alerts: WorkspaceAlerts
     ) {
-        let previous = syncTask
-        syncTask = Task { [weak self, weak alerts] in
-            await previous?.value
-            guard let self else { return }
-            await self.apply(enabled: enabled, payload: payload, preferPushToken: preferPushToken, alerts: alerts)
+        pendingSync = PendingSync(enabled: enabled, payload: payload, preferPushToken: preferPushToken, alerts: alerts)
+        guard syncTask == nil else { return }
+        syncTask = Task { [weak self] in
+            while let self, let next = self.pendingSync {
+                self.pendingSync = nil
+                await self.apply(
+                    enabled: next.enabled,
+                    payload: next.payload,
+                    preferPushToken: next.preferPushToken,
+                    alerts: next.alerts
+                )
+            }
+            self?.syncTask = nil
         }
     }
 

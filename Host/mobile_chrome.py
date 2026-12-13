@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import io
 import json
@@ -635,6 +636,8 @@ class MobileChrome:
         self._webrtc_motion_sent = False
         self._nav_refresh_task = None
         self._chrome_major = "131"
+        self._encode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="riptide-chrome-enc")
+        self._encode_task = None
 
     def _mobile_user_agent_params(self):
         major = self._chrome_major or "131"
@@ -697,12 +700,13 @@ class MobileChrome:
 
     async def close(self):
         self.streaming = False
-        for task in (self.refinement, self._pace_task, self._nav_refresh_task, self.reader):
+        for task in (self.refinement, self._pace_task, self._nav_refresh_task, self._encode_task, self.reader):
             if task:
                 task.cancel()
-        tasks = [t for t in (self.refinement, self._pace_task, self._nav_refresh_task, self.reader) if t]
+        tasks = [t for t in (self.refinement, self._pace_task, self._nav_refresh_task, self._encode_task, self.reader) if t]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._encode_pool.shutdown(wait=False, cancel_futures=True)
         if self.socket:
             # Chrome drops session-scoped emulation when the debugger disconnects.
             await self.socket.close()
@@ -943,15 +947,17 @@ class MobileChrome:
                 data = still["data"]
                 if session == self.session and len(data) < 2_000_000:
                     enc = self._encoder(target)
+                    loop = asyncio.get_running_loop()
                     if sharpen:
-                        payload = enc.encode_sharpen_still(data)
-                        if payload:
+                        payload = await loop.run_in_executor(self._encode_pool, enc.encode_sharpen_still, data)
+                        if payload and session == self.session:
                             self.latest = payload
                             self.flush_frame(immediate=True)
                     else:
-                        enc.seed_still(data)
-                        self.latest = {"data": data}
-                        self.flush_frame(immediate=True)
+                        await loop.run_in_executor(self._encode_pool, enc.seed_still, data)
+                        if session == self.session:
+                            self.latest = {"data": data}
+                            self.flush_frame(immediate=True)
             else:
                 still = await self.page("Page.captureScreenshot", {
                     "format": "jpeg", "quality": 95, "fromSurface": True, "captureBeyondViewport": False,
@@ -1006,19 +1012,44 @@ class MobileChrome:
             if not immediate and elapsed < self.FRAME_MIN_INTERVAL:
                 self._schedule_paced_flush(self.FRAME_MIN_INTERVAL - elapsed)
                 return
+            if self._encode_task is not None and not self._encode_task.done():
+                return
             raw_sc = self._pending_sc
             self._pending_sc = None
-            enc = self._encoder()
-            payload = enc.encode_screencast(raw_sc)
-            if payload is None:
-                return
-            self.frame_id += 1
-            self.in_flight.add(self.frame_id)
-            self._last_emit_time = now
-            self._remember_frame()
-            self.emit("viewport_frame", frame_id=self.frame_id, tab_id=self.target, **payload)
-            if (self.refinement is None or self.refinement.done()) and enc.needs_sharpen():
-                self.refinement = asyncio.create_task(self._sharpen())
+            target = self.target
+            session = self.session
+            enc = self._encoder(target)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                async def encode_and_emit():
+                    payload = await loop.run_in_executor(self._encode_pool, enc.encode_screencast, raw_sc)
+                    if payload is None or not self.streaming or self.session != session or self.target != target:
+                        if self._pending_sc is not None:
+                            self.flush_frame(immediate=True)
+                        return
+                    self.frame_id += 1
+                    self.in_flight.add(self.frame_id)
+                    self._last_emit_time = time.monotonic()
+                    self._remember_frame()
+                    self.emit("viewport_frame", frame_id=self.frame_id, tab_id=target, **payload)
+                    if (self.refinement is None or self.refinement.done()) and enc.needs_sharpen():
+                        self.refinement = asyncio.create_task(self._sharpen())
+                    if self._pending_sc is not None and len(self.in_flight) < 3:
+                        self.flush_frame()
+
+                self._encode_task = loop.create_task(encode_and_emit())
+            else:
+                payload = enc.encode_screencast(raw_sc)
+                if payload is None:
+                    return
+                self.frame_id += 1
+                self.in_flight.add(self.frame_id)
+                self._last_emit_time = now
+                self._remember_frame()
+                self.emit("viewport_frame", frame_id=self.frame_id, tab_id=target, **payload)
 
     async def _targets(self):
         result = await self.call("Target.getTargets")
@@ -1166,6 +1197,7 @@ class MobileChrome:
                 await self.page("Page.startScreencast", self._screencast_params())
 
     async def _select(self, target, session):
+        self._touch_size = None
         old_session = self.session
         old_target = self.target
         if not old_session and not self.context:
@@ -1272,6 +1304,7 @@ class MobileChrome:
         })
 
     async def _apply_viewport_change(self):
+        self._touch_size = None
         eff_vp = self._effective_viewport()
         self._encoder().reset()
         self._pending_sc = None
@@ -1620,6 +1653,7 @@ class MobileChrome:
                 self.emit("cookies_applied", count=len(raw_cookies) if isinstance(raw_cookies, list) else 0)
                 return
             elif name == "zoom":
+                self._touch_size = None
                 if command.get("direction") == "reset":
                     await self.page("Emulation.resetPageScaleFactor")
                 else:

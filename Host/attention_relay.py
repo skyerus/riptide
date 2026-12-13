@@ -8,10 +8,11 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
@@ -625,9 +626,12 @@ class APNs:
         return "refused"
 
 
-class Relay(HTTPServer):
+class Relay(ThreadingHTTPServer):
+    daemon_threads = True
+
     def __init__(self, port, state, client_token, publisher_token):
         self.state, self.client_token, self.publisher_token = state, client_token, publisher_token
+        self.state_lock = threading.RLock()
         super().__init__(("127.0.0.1", port), Handler)
 
     def get_request(self):
@@ -636,7 +640,8 @@ class Relay(HTTPServer):
         return connection, address
 
     def service_actions(self):
-        self.state.flush()
+        with self.state_lock:
+            self.state.flush()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -675,10 +680,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.reply(400, {"ok": False})
             else:
-                self.reply(200, self.server.state.effective_presence(workspace))
+                with self.server.state_lock:
+                    payload = self.server.state.effective_presence(workspace)
+                self.reply(200, payload)
         else:
-            self.reply(200, self.server.state.latest_presence() if path == "/v1/presence"
-                       else self.server.state.entries())
+            with self.server.state_lock:
+                payload = self.server.state.latest_presence() if path == "/v1/presence" else self.server.state.entries()
+            self.reply(200, payload)
 
     def do_POST(self):
         handlers = {
@@ -701,7 +709,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError("Expected an object.")
-            handler(body)
+            with self.server.state_lock:
+                handler(body)
         except (ValueError, TimeoutError):
             self.reply(400, {"ok": False})
         except (RuntimeError, OSError):

@@ -242,7 +242,13 @@ struct ChatScreen: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let moonpoolVisible = workspace.calls.presentation == nil
+            && activeBrowserSession == nil
+            && !showUsage
+            && !showJobsSheet
+            && !showQueueSheet
+            && !showVoiceSettings
+        return VStack(spacing: 0) {
             if couldNotOpen {
                 ContentUnavailableView {
                     Label("Chat unavailable", systemImage: "bubble.left")
@@ -260,7 +266,7 @@ struct ChatScreen: View {
                 chat
             }
         }
-        .moonpoolChat(agentID: chatKey.workspace, working: chatState.working, visible: workspace.calls.presentation == nil)
+        .moonpoolChat(agentID: chatKey.workspace, working: chatState.working, visible: moonpoolVisible)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
@@ -692,21 +698,6 @@ struct ChatScreen: View {
         let settings = isSelected ? composerSettings : ChatComposerSettings()
         let selected = chatState
         let loading = awaitingHistory
-        let attachments = Binding(get: { workspace.drafts[attachments: chatKey] },
-                                  set: { workspace.drafts[attachments: chatKey] = $0 })
-        let canSteer = selected.canSteer(attachments: attachments.wrappedValue)
-        let followUpPlan = FollowUpPolicy.resolve(
-            working: selected.working,
-            canSteer: canSteer,
-            alwaysSteer: workspace.alwaysSteer
-        )
-        let submission = ChatComposer.Submission(followUpPlan.primary.submission)
-        let prompt = switch submission {
-        case .send: "Message \(agentName)"
-        case .steer: "Follow up"
-        case .queue: "Queue a message"
-        }
-        let draft = Binding(get: { workspace.drafts[chatKey] }, set: { workspace.drafts[chatKey] = $0 })
         return transcript
         .accessibilityHidden(loading || pickerIsOpen)
         .allowsHitTesting(!loading)
@@ -717,76 +708,39 @@ struct ChatScreen: View {
                 }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                FloatingWorkingControl(
-                    status: floatingStatus,
-                    queuedCount: selected.queuedMessages.count,
-                    showScrollToEnd: !pickerIsOpen && !viewport.follow.following,
-                    onRetryConnection: { Task { await model.reconnectNow() } },
-                    onOpenQueue: { showQueueSheet = true },
-                    onScrollToEnd: { viewport.jumpToLatest() }
-                )
-                .padding(.bottom, 8)
-                if let error = selected.steeringError, !selected.replyTimedOut {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                        .accessibilityIdentifier("chat-steering-status")
+            ChatComposerInset(
+                workspace: workspace,
+                model: model,
+                chatKey: chatKey,
+                agentName: agentName,
+                selected: selected,
+                isSelected: isSelected,
+                settings: settings,
+                floatingStatus: floatingStatus,
+                showScrollToEnd: !pickerIsOpen && !viewport.follow.following,
+                showModelPicker: $showModelPicker,
+                composerFocused: $composerFocused,
+                usageRoute: usageRoute,
+                chatActionsAvailable: chatActionsAvailable,
+                canSubmit: canSubmit(in: chatKey.chat),
+                transcribe: dictationTranscriber,
+                onRetryConnection: { Task { await model.reconnectNow() } },
+                onOpenQueue: { showQueueSheet = true },
+                onScrollToEnd: { viewport.jumpToLatest() },
+                onOpenUsage: {
+                    showModelPicker = false
+                    composerFocused = false
+                    showUsage = true
+                },
+                onStop: { Task { await model.stop() } },
+                onOpenCitationSource: { openCitationSource($0) },
+                onSubmitDraft: { draft, attachments, action in
+                    submitDraft(draft, attachments: attachments, in: chatKey, action: action)
                 }
-                if selected.replyTimedOut && !selected.working {
-                    HStack {
-                        Text("Reply timed out").foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Continue") {
-                            let followUp = selected.uncertainFollowUp
-                            if model.continueAfterTimeout(in: chatKey.chat),
-                               let followUp, draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == followUp {
-                                draft.wrappedValue = ""
-                            }
-                        }
-                        .accessibilityIdentifier("chat-continue-after-timeout")
-                        .disabled(selected.steering || !selected.loaded || !isSelected)
-                    }
-                    .font(.footnote)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 6)
-                }
-                ChatComposer(
-                    prompt: prompt,
-                    chatID: chatKey.chat,
-                    draft: draft,
-                    attachments: attachments,
-                    modelPickerVisible: $showModelPicker,
-                    editorFocus: $composerFocused,
-                    acceptsImages: selected.acceptsImages,
-                    attachmentByteLimit: ChatAttachment.acpByteLimit,
-                    attachmentsAvailable: isSelected && selected.loaded,
-                    privateFileTransfer: workspace.privateFileTransfer(for: chatKey.workspace),
-                    settings: settings,
-                    context: selected.context,
-                    contextChat: chatKey,
-                    usageRoute: usageRoute,
-                    onOpenUsage: chatActionsAvailable ? {
-                        showModelPicker = false
-                        composerFocused = false
-                        showUsage = true
-                    } : nil,
-                    ready: true,
-                    waitingForConnection: !selected.loaded && model.connectionPhase.isOffline,
-                    canDictate: isSelected && (selected.loaded || OnDeviceSpeechTranscriber.isAvailable),
-                    canSubmit: canSubmit(in: chatKey.chat),
-                    transcribe: dictationTranscriber,
-                    submission: submission, stopping: selected.stopping,
-                    stop: isSelected && selected.canStop ? { Task { await model.stop() } } : nil,
-                    enqueue: followUpPlan.alternate == .queue ? { submitDraft(draft, attachments: attachments, in: chatKey, action: .queue) } : nil,
-                    onOpenCitationSource: { openCitationSource($0) }
-                ) {
-                    submitDraft(draft, attachments: attachments, in: chatKey, action: followUpPlan.primary)
-                }
+            )
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                if abs(composerHeight - $0) > 0.5 { composerHeight = $0 }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
         }
         .modifier(ChatModelPicker(settings: settings, composerHeight: composerHeight,
                                   chatID: chatKey.chat, isExpanded: $showModelPicker))
@@ -1004,6 +958,17 @@ struct ChatScreen: View {
         let blocks = built.blocks
         let messageCount = built.messageCount
         let calls = workspace.calls.records(in: chatKey)
+        let callsByAnchor = calls.isEmpty ? [:] : Dictionary(grouping: calls) { record in
+            if case .acpMessages(let count) = record.anchor { return count }
+            return -1
+        }
+        let trailingCalls = calls.isEmpty ? [] : calls.filter {
+            if case .acpMessages(let count) = $0.anchor { return count > messageCount }
+            return false
+        }
+        let canOpenBrowser = canOpenVPSBrowser
+        let latestAssistantID = chat.transcript.latestAssistantEntryID
+        let endsWithRunningTool = transcriptEndsWithRunningTool
         let agent = workspace.agent(chatKey.workspace) ?? WorkspaceAgent(
             id: chatKey.workspace,
             name: agentName,
@@ -1015,7 +980,7 @@ struct ChatScreen: View {
                 if chat.loaded && chat.transcript.entries.isEmpty && calls.isEmpty {
                     VStack(spacing: 16) {
                         MoonpoolScene(layout: .preview, agentID: agent.id, working: chat.working,
-                                      visible: workspace.calls.presentation == nil)
+                                      visible: workspace.calls.presentation == nil && activeBrowserSession == nil)
                             .frame(height: 228)
                             .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
                                                          .init(color: .black, location: 0.28)],
@@ -1031,7 +996,9 @@ struct ChatScreen: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("empty-chat")
                 }
-                ForEach(calls.filter { $0.anchor == .acpMessages(0) }) { ChatCallReceipt(record: $0) }
+                if let leadingCalls = callsByAnchor[0] {
+                    ForEach(leadingCalls) { ChatCallReceipt(record: $0) }
+                }
                 ForEach(Array(blocks.enumerated()), id: \.element.id) { blockIndex, block in
                     switch block {
                     case .toolGroup(let groupID, let tools):
@@ -1069,8 +1036,8 @@ struct ChatScreen: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 TranscriptAssistantMessage(
                                     text: text, photos: entry.photos,
-                                    streaming: !entry.isAssistantProgress && chat.working && !transcriptEndsWithRunningTool &&
-                                        chat.transcript.latestAssistantEntryID == entry.id,
+                                    streaming: !entry.isAssistantProgress && chat.working && !endsWithRunningTool &&
+                                        latestAssistantID == entry.id,
                                     imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
                                     openLink: { openURL($0) },
                                     requestBuy: chat.loaded && !chat.working ? { item in
@@ -1087,7 +1054,7 @@ struct ChatScreen: View {
                                     onActionCardSubmit: chat.loaded ? { submission in
                                         deliverFollowUpPrompt(submission.formattedPrompt())
                                     } : nil,
-                                    onOpenBrowser: canOpenVPSBrowser ? { card in
+                                    onOpenBrowser: canOpenBrowser ? { card in
                                         openBrowserFromCard(card)
                                     } : nil,
                                     onOpenJobs: { jobID in
@@ -1107,7 +1074,7 @@ struct ChatScreen: View {
                                     highlightedCitation: highlightedCitation
                                 )
                                 .id("citation-msg-\(entry.stableMessageID)")
-                                if precedingBrowserTools && !hasExplicitBrowserCard && canOpenVPSBrowser {
+                                if precedingBrowserTools && !hasExplicitBrowserCard && canOpenBrowser {
                                     Button {
                                         openCurrentVPSBrowser()
                                     } label: {
@@ -1157,15 +1124,14 @@ struct ChatScreen: View {
                             )
                             .id(jobCard.id)
                         }
-                        if entry.isConversationMessage {
-                            ForEach(calls.filter { $0.anchor == .acpMessages(position) }) { ChatCallReceipt(record: $0) }
+                        if entry.isConversationMessage, let anchoredCalls = callsByAnchor[position] {
+                            ForEach(anchoredCalls) { ChatCallReceipt(record: $0) }
                         }
                     }
                 }
-                ForEach(calls.filter {
-                    if case .acpMessages(let count) = $0.anchor { return count > messageCount }
-                    return false
-                }) { ChatCallReceipt(record: $0) }
+                if !trailingCalls.isEmpty {
+                    ForEach(trailingCalls) { ChatCallReceipt(record: $0) }
+                }
                 if workspace.calls.saveFailure == chatKey {
                     Text("This call couldn’t be saved on this device.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -1606,6 +1572,122 @@ private struct ChatQueueSheet: View {
                 model.removeQueuedMessage(message.id, in: sessionID)
             }
             steeringID = nil
+        }
+    }
+}
+
+/// Isolates `workspace.drafts` observation from `ChatScreen` so typing in the composer
+/// never invalidates or re-evaluates the message transcript.
+private struct ChatComposerInset: View {
+    let workspace: WorkspaceState
+    let model: AgentChatModel
+    let chatKey: WorkspaceChatID
+    let agentName: String
+    let selected: AgentChatModel.ChatState
+    let isSelected: Bool
+    let settings: ChatComposerSettings
+    let floatingStatus: FloatingTurnStatus?
+    let showScrollToEnd: Bool
+    @Binding var showModelPicker: Bool
+    @Binding var composerFocused: Bool
+    let usageRoute: ChatUsageRoute
+    let chatActionsAvailable: Bool
+    let canSubmit: Bool
+    let transcribe: DictationTranscriber?
+    let onRetryConnection: () -> Void
+    let onOpenQueue: () -> Void
+    let onScrollToEnd: () -> Void
+    let onOpenUsage: () -> Void
+    let onStop: () -> Void
+    let onOpenCitationSource: (AssistantCitation) -> Void
+    let onSubmitDraft: (Binding<String>, Binding<[ChatAttachment]>, FollowUpAction) -> Void
+
+    var body: some View {
+        let attachments = Binding(
+            get: { workspace.drafts[attachments: chatKey] },
+            set: { workspace.drafts[attachments: chatKey] = $0 }
+        )
+        let canSteer = selected.canSteer(attachments: attachments.wrappedValue)
+        let followUpPlan = FollowUpPolicy.resolve(
+            working: selected.working,
+            canSteer: canSteer,
+            alwaysSteer: workspace.alwaysSteer
+        )
+        let submission = ChatComposer.Submission(followUpPlan.primary.submission)
+        let prompt = switch submission {
+        case .send: "Message \(agentName)"
+        case .steer: "Follow up"
+        case .queue: "Queue a message"
+        }
+        let draft = Binding(
+            get: { workspace.drafts[chatKey] },
+            set: { workspace.drafts[chatKey] = $0 }
+        )
+
+        VStack(spacing: 0) {
+            FloatingWorkingControl(
+                status: floatingStatus,
+                queuedCount: selected.queuedMessages.count,
+                showScrollToEnd: showScrollToEnd,
+                onRetryConnection: onRetryConnection,
+                onOpenQueue: onOpenQueue,
+                onScrollToEnd: onScrollToEnd
+            )
+            .padding(.bottom, 8)
+            if let error = selected.steeringError, !selected.replyTimedOut {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("chat-steering-status")
+            }
+            if selected.replyTimedOut && !selected.working {
+                HStack {
+                    Text("Reply timed out").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Continue") {
+                        let followUp = selected.uncertainFollowUp
+                        if model.continueAfterTimeout(in: chatKey.chat),
+                           let followUp, draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == followUp {
+                            draft.wrappedValue = ""
+                        }
+                    }
+                    .accessibilityIdentifier("chat-continue-after-timeout")
+                    .disabled(selected.steering || !selected.loaded || !isSelected)
+                }
+                .font(.footnote)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 6)
+            }
+            ChatComposer(
+                prompt: prompt,
+                chatID: chatKey.chat,
+                draft: draft,
+                attachments: attachments,
+                modelPickerVisible: $showModelPicker,
+                editorFocus: $composerFocused,
+                acceptsImages: selected.acceptsImages,
+                attachmentByteLimit: ChatAttachment.acpByteLimit,
+                attachmentsAvailable: isSelected && selected.loaded,
+                privateFileTransfer: workspace.privateFileTransfer(for: chatKey.workspace),
+                settings: settings,
+                context: selected.context,
+                contextChat: chatKey,
+                usageRoute: usageRoute,
+                onOpenUsage: chatActionsAvailable ? onOpenUsage : nil,
+                ready: true,
+                waitingForConnection: !selected.loaded && model.connectionPhase.isOffline,
+                canDictate: isSelected && (selected.loaded || OnDeviceSpeechTranscriber.isAvailable),
+                canSubmit: canSubmit,
+                transcribe: transcribe,
+                submission: submission, stopping: selected.stopping,
+                stop: isSelected && selected.canStop ? onStop : nil,
+                enqueue: followUpPlan.alternate == .queue ? { onSubmitDraft(draft, attachments, .queue) } : nil,
+                onOpenCitationSource: onOpenCitationSource
+            ) {
+                onSubmitDraft(draft, attachments, followUpPlan.primary)
+            }
         }
     }
 }

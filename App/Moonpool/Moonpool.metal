@@ -121,8 +121,12 @@ struct Scene {
     float3 accent;
 
     float3 clouds(float2 uv) {
-        return sky.sample(skySampler, uv).rgb * weights.r + sunrise.sample(skySampler, uv).rgb * weights.g +
-               noon.sample(skySampler, uv).rgb * weights.b + sunset.sample(skySampler, uv).rgb * weights.a;
+        float3 total = float3(0.);
+        if (weights.r > 0.001) total += sky.sample(skySampler, uv).rgb * weights.r;
+        if (weights.g > 0.001) total += sunrise.sample(skySampler, uv).rgb * weights.g;
+        if (weights.b > 0.001) total += noon.sample(skySampler, uv).rgb * weights.b;
+        if (weights.a > 0.001) total += sunset.sample(skySampler, uv).rgb * weights.a;
+        return total;
     }
     float sq(float x) { return x * x; }
     float noise(float2 uv) { return field.sample(repeatSampler, (uv + .5) / 256.).r; }

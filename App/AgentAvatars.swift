@@ -35,44 +35,92 @@ final class AgentAvatarStore {
         return sampled
     }
 
+    @ObservationIgnored private var loadingIDs: Set<String> = []
+
     func load(_ id: String) {
+        guard !loaded.contains(id), !loadingIDs.contains(id) else { return }
+        loadingIDs.insert(id)
+        let avatarURL = file(for: id, extension: "avatar")
+        let legacyURL = file(for: id, extension: "jpg")
+        Task.detached(priority: .userInitiated) {
+            let result = Self.readStoredAvatar(avatarURL: avatarURL, legacyURL: legacyURL)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.loadingIDs.remove(id)
+                guard !self.loaded.contains(id) else { return }
+                switch result {
+                case .loaded(let image, let aura, let revision):
+                    self.images[id] = image
+                    self.auraColors[id] = aura
+                    self.agentRevisions[id] = revision
+                    self.loaded.insert(id)
+                case .missing:
+                    self.loaded.insert(id)
+                case .retryableError:
+                    break
+                }
+            }
+        }
+    }
+
+    private func loadSynchronouslyIfNeeded(_ id: String) {
         guard !loaded.contains(id) else { return }
+        switch Self.readStoredAvatar(avatarURL: file(for: id, extension: "avatar"),
+                                     legacyURL: file(for: id, extension: "jpg")) {
+        case .loaded(let image, let aura, let revision):
+            images[id] = image
+            auraColors[id] = aura
+            agentRevisions[id] = revision
+            loaded.insert(id)
+        case .missing:
+            loaded.insert(id)
+        case .retryableError:
+            break
+        }
+    }
+
+    private enum LoadResult: Sendable {
+        case loaded(UIImage?, Color?, UUID?)
+        case missing
+        case retryableError
+    }
+
+    nonisolated private static func readStoredAvatar(avatarURL: URL, legacyURL: URL) -> LoadResult {
         do {
-            let data = try Data(contentsOf: file(for: id, extension: "avatar"))
+            let data = try Data(contentsOf: avatarURL)
             let record = try PropertyListDecoder().decode(Record.self, from: data)
             let img = record.jpeg.flatMap(UIImage.init(data:))
-            images[id] = img
-            auraColors[id] = img.map(Self.sampleAuraColor(from:))
-            agentRevisions[id] = record.agentRevision
-            loaded.insert(id)
+            let aura = img.map(Self.sampleAuraColor(from:))
+            return .loaded(img, aura, record.agentRevision)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             do {
-                let img = UIImage(data: try Data(contentsOf: file(for: id, extension: "jpg")))
-                images[id] = img
-                auraColors[id] = img.map(Self.sampleAuraColor(from:))
-                loaded.insert(id)
+                let img = UIImage(data: try Data(contentsOf: legacyURL))
+                let aura = img.map(Self.sampleAuraColor(from:))
+                return .loaded(img, aura, nil)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                loaded.insert(id)
-            } catch { }
+                return .missing
+            } catch {
+                return .retryableError
+            }
         } catch {
-            // Allow another read if the device is locked or the file is temporarily inaccessible.
+            return .retryableError
         }
     }
 
     func setPhoto(_ data: Data, for id: String) async throws {
         let bytes = try await Task.detached(priority: .userInitiated) { try Self.avatarJPEG(from: data) }.value
         try Task.checkCancellation()
-        load(id)
+        loadSynchronouslyIfNeeded(id)
         try save(Record(jpeg: bytes, agentRevision: agentRevisions[id]), for: id)
     }
 
     func removePhoto(for id: String) throws {
-        load(id)
+        loadSynchronouslyIfNeeded(id)
         try save(Record(jpeg: nil, agentRevision: agentRevisions[id]), for: id)
     }
 
     func applyProfilePhoto(_ data: Data, revision: UUID, for id: String) async {
-        load(id)
+        loadSynchronouslyIfNeeded(id)
         guard agentRevisions[id] != revision else { return }
         do {
             let bytes = try await Task.detached(priority: .utility) {
@@ -99,8 +147,8 @@ final class AgentAvatarStore {
 
     /// Extracts a restrained, obsidian-compatible dominant hue from an agent's profile photo
     /// so its floating orb halo harmonizes naturally with the image.
-    private static func sampleAuraColor(from image: UIImage) -> Color {
-        guard let cg = image.cgImage else { return ChatTheme.sidebarAccent }
+    nonisolated private static func sampleAuraColor(from image: UIImage) -> Color {
+        guard let cg = image.cgImage else { return Color(red: 0.22, green: 0.94, blue: 0.70) }
         let dim = 8
         var pixels = [UInt8](repeating: 0, count: dim * dim * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -113,7 +161,7 @@ final class AgentAvatarStore {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return ChatTheme.sidebarAccent
+            return Color(red: 0.22, green: 0.94, blue: 0.70)
         }
         ctx.interpolationQuality = .low
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: dim, height: dim))
@@ -205,8 +253,16 @@ struct AgentAvatar: View {
             .overlay { Circle().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.5) }
             .background {
                 if photo != nil {
-                    Circle().fill(Color(moonpool: MoonpoolIdentity(agent.id).tint).opacity(0.39))
-                        .blur(radius: size * 0.14)
+                    let tint = Color(moonpool: MoonpoolIdentity(agent.id).tint)
+                    Circle()
+                        .fill(RadialGradient(
+                            colors: [tint.opacity(0.42), tint.opacity(0.14), .clear],
+                            center: .center,
+                            startRadius: size * 0.22,
+                            endRadius: size * 0.68
+                        ))
+                        .frame(width: size * 1.36, height: size * 1.36)
+                        .allowsHitTesting(false)
                 }
             }
             .task(id: agent.id) { avatars.load(agent.id) }
@@ -230,9 +286,17 @@ struct AgentEtherealOrb: View {
             .opacity(isOffline ? 0.55 : 1)
             .background {
                 if needsAttention || hasReplyWaiting || isWorking {
-                    Circle().fill(glow.opacity(0.44)).blur(radius: diameter * 0.24)
+                    Circle()
+                        .fill(RadialGradient(
+                            colors: [glow.opacity(0.46), glow.opacity(0.16), .clear],
+                            center: .center,
+                            startRadius: diameter * 0.2,
+                            endRadius: diameter * 0.85
+                        ))
+                        .frame(width: diameter * 1.7, height: diameter * 1.7)
+                        .allowsHitTesting(false)
                         .phaseAnimator(MoonpoolClock.shared.motion ? [false, true] : [false]) { view, pulse in
-                            view.scaleEffect(pulse ? 1.2 : 1)
+                            view.scaleEffect(pulse ? 1.15 : 0.96)
                         } animation: { _ in .easeInOut(duration: 1.6) }
                 }
             }

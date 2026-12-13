@@ -117,17 +117,42 @@ def open_state(path):
     return file
 
 
-def read_name(path):
+_TEXT_STATE_CACHE: dict[str, tuple[tuple[int, int, int], str]] = {}
+
+
+def _read_cached_text_state(path, validator):
+    key = str(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        _TEXT_STATE_CACHE.pop(key, None)
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        _TEXT_STATE_CACHE.pop(key, None)
+        with open_state(path) as file:
+            return validator(json.loads(file.read(4096)))
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = _TEXT_STATE_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
     try:
         with open_state(path) as file:
-            return display_name(json.loads(file.read(4096)))
+            value = validator(json.loads(file.read(4096)))
+        _TEXT_STATE_CACHE[key] = (stamp, value)
+        return value
     except FileNotFoundError:
+        _TEXT_STATE_CACHE.pop(key, None)
         return None
+
+
+def read_name(path):
+    return _read_cached_text_state(path, display_name)
 
 
 def write_name(path, name):
     read_name(path)
     write_state(path, json.dumps(name).encode())
+    _TEXT_STATE_CACHE.pop(str(path), None)
 
 
 def activity_title_state(path):
@@ -135,16 +160,14 @@ def activity_title_state(path):
 
 
 def read_activity_title(path):
-    try:
-        with open_state(activity_title_state(path)) as file:
-            return activity_title(json.loads(file.read(4096)))
-    except FileNotFoundError:
-        return None
+    return _read_cached_text_state(activity_title_state(path), activity_title)
 
 
 def write_activity_title(path, title):
     read_activity_title(path)
-    write_state(activity_title_state(path), json.dumps(title).encode())
+    target = activity_title_state(path)
+    write_state(target, json.dumps(title).encode())
+    _TEXT_STATE_CACHE.pop(str(target), None)
 
 
 def write_state(path, data):

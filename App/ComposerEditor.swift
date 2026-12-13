@@ -51,42 +51,51 @@ struct ComposerEditor: UIViewRepresentable {
             view.textColor = UIColor(ChatTheme.ink)
         }
 
-        let currentSerialized = CitationAttributedTextBuilder.serializeDraft(from: view.attributedText)
         let font = UIFont.preferredFont(forTextStyle: .body)
         let widthBucket = Int(max(160, view.bounds.width) / 24)
-        let needsChipRefresh = AssistantCitation.containsCitation(text) &&
+        let hasCitations = AssistantCitation.containsCitation(text)
+        let needsChipRefresh = hasCitations &&
             (view.lastChipWidthBucket != widthBucket || view.lastFontSize != font.pointSize ||
              view.lastLightAppearance != ChatTheme.light.isLight)
 
-        if (currentSerialized != text || needsChipRefresh), view.markedTextRange == nil {
-            let previousVisualOffset = view.selectedRange.location
-            let previousSerialized = currentSerialized
-            let maxChipWidth = max(140, (view.bounds.width > 0 ? view.bounds.width : 280) - 12)
-            let rendered = CitationAttributedTextBuilder.draftAttributedString(
-                from: text,
-                font: font,
-                textColor: UIColor(ChatTheme.ink),
-                maxChipWidth: maxChipWidth
-            )
-            coordinator.isSyncingFromBinding = true
-            view.attributedText = rendered
-            view.lastChipWidthBucket = widthBucket
-            view.lastFontSize = font.pointSize
-            view.lastLightAppearance = ChatTheme.light.isLight
-            view.restoreBaseTypingAttributes(font: font)
+        if coordinator.lastSyncedText == text && !needsChipRefresh {
+            // Fast path: binding matches the UITextView contents without re-serializing attributes.
+        } else if view.markedTextRange == nil {
+            let currentSerialized = CitationAttributedTextBuilder.serializeDraft(from: view.attributedText)
+            if currentSerialized != text || needsChipRefresh {
+                let previousVisualOffset = view.selectedRange.location
+                let previousSerialized = currentSerialized
+                let maxChipWidth = max(140, (view.bounds.width > 0 ? view.bounds.width : 280) - 12)
+                let rendered = CitationAttributedTextBuilder.draftAttributedString(
+                    from: text,
+                    font: font,
+                    textColor: UIColor(ChatTheme.ink),
+                    maxChipWidth: maxChipWidth
+                )
+                coordinator.isSyncingFromBinding = true
+                view.attributedText = rendered
+                view.lastChipWidthBucket = widthBucket
+                view.lastFontSize = font.pointSize
+                view.lastLightAppearance = ChatTheme.light.isLight
+                view.restoreBaseTypingAttributes(font: font)
 
-            if text.count > previousSerialized.count, text.hasPrefix(previousSerialized) {
-                let end = view.attributedText.length
-                view.selectedRange = NSRange(location: end, length: 0)
+                if text.count > previousSerialized.count, text.hasPrefix(previousSerialized) {
+                    let end = view.attributedText.length
+                    view.selectedRange = NSRange(location: end, length: 0)
+                } else {
+                    let clamped = min(previousVisualOffset, view.attributedText.length)
+                    view.selectedRange = NSRange(location: clamped, length: 0)
+                }
+                coordinator.isSyncingFromBinding = false
+                coordinator.lastSyncedText = text
+                if hasCitations || coordinator.hadCitations {
+                    coordinator.hadCitations = hasCitations
+                    view.refreshCitationAccessibilityActions()
+                }
+                view.invalidateIntrinsicContentSize()
             } else {
-                let clamped = min(previousVisualOffset, view.attributedText.length)
-                view.selectedRange = NSRange(location: clamped, length: 0)
+                coordinator.lastSyncedText = text
             }
-            coordinator.isSyncingFromBinding = false
-            view.refreshCitationAccessibilityActions()
-            view.invalidateIntrinsicContentSize()
-        } else {
-            view.refreshCitationAccessibilityActions()
         }
 
         view.isEditable = enabled
@@ -112,6 +121,9 @@ struct ComposerEditor: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var editor: ComposerEditor
         var isSyncingFromBinding = false
+        var lastSyncedText: String?
+        var hadCitations = false
+        var lastMeasuredHeight: CGFloat = 0
 
         init(editor: ComposerEditor) { self.editor = editor }
 
@@ -132,18 +144,26 @@ struct ComposerEditor: UIViewRepresentable {
         func textViewDidChange(_ textView: UITextView) {
             guard !isSyncingFromBinding else { return }
             let pasteView = textView as? PasteTextView
-            let serialized = CitationAttributedTextBuilder.serializeDraft(from: textView.attributedText)
+            let serialized: String
+            if hadCitations || textView.attributedText.string.contains("\u{FFFC}") {
+                serialized = CitationAttributedTextBuilder.serializeDraft(from: textView.attributedText)
+            } else {
+                serialized = textView.text ?? ""
+            }
+            lastSyncedText = serialized
             if serialized != editor.text {
                 editor.text = serialized
             }
+            let font = UIFont.preferredFont(forTextStyle: .body)
+            let rawString = textView.attributedText.string
             // If plain-text paste inserted raw `[Assistant quote](t3-citation://...)` text, immediately chip it.
             if textView.markedTextRange == nil,
-               AssistantCitation.collect(in: textView.attributedText.string).isEmpty == false {
+               rawString.contains(AssistantCitation.hrefPrefix),
+               AssistantCitation.collect(in: rawString).isEmpty == false {
                 let rawCaret = CitationAttributedTextBuilder.serializeDraft(
                     from: textView.attributedText,
                     in: NSRange(location: 0, length: textView.selectedRange.location)
                 )
-                let font = UIFont.preferredFont(forTextStyle: .body)
                 let maxChipWidth = max(140, (textView.bounds.width > 0 ? textView.bounds.width : 280) - 12)
                 isSyncingFromBinding = true
                 textView.attributedText = CitationAttributedTextBuilder.draftAttributedString(
@@ -159,11 +179,26 @@ struct ComposerEditor: UIViewRepresentable {
                 textView.selectedRange = NSRange(location: min(visualCaret, textView.attributedText.length), length: 0)
                 pasteView?.restoreBaseTypingAttributes(font: font)
                 isSyncingFromBinding = false
+                hadCitations = true
+                pasteView?.refreshCitationAccessibilityActions()
             } else {
-                pasteView?.restoreBaseTypingAttributes(font: UIFont.preferredFont(forTextStyle: .body))
+                pasteView?.restoreBaseTypingAttributes(font: font)
+                let nowHasCitations = AssistantCitation.containsCitation(serialized)
+                if nowHasCitations || hadCitations {
+                    hadCitations = nowHasCitations
+                    pasteView?.refreshCitationAccessibilityActions()
+                }
             }
-            pasteView?.refreshCitationAccessibilityActions()
-            textView.invalidateIntrinsicContentSize()
+            let width = textView.bounds.width
+            if width > 0 {
+                let measuredHeight = ceil(textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+                if abs(measuredHeight - lastMeasuredHeight) > 0.5 {
+                    lastMeasuredHeight = measuredHeight
+                    textView.invalidateIntrinsicContentSize()
+                }
+            } else {
+                textView.invalidateIntrinsicContentSize()
+            }
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {

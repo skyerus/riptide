@@ -110,6 +110,13 @@ private struct TranscriptPhotoImage: View {
             }
         }
         .task(id: photo.source) {
+            let maxPixelSize = thumbnail ? Int(86 * displayScale) : 0
+            let cacheKey = TranscriptPhotoDecodeCache.key(for: photo.source, maxPixelSize: maxPixelSize)
+            if let cacheKey, let cached = TranscriptPhotoDecodeCache.get(cacheKey) {
+                image = cached
+                loading = false
+                return
+            }
             loading = true
             image = nil
             let data: Data? = switch photo.source {
@@ -119,18 +126,25 @@ private struct TranscriptPhotoImage: View {
             case .agentImage, .unavailable: nil
             }
             if let data, !Task.isCancelled {
-                if thumbnail {
-                    let options = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: Int(86 * displayScale)
-                    ] as CFDictionary
-                    if let source = CGImageSourceCreateWithData(data as CFData, nil),
-                       let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options) {
-                        image = UIImage(cgImage: thumb)
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    if maxPixelSize > 0 {
+                        let options = [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                        ] as CFDictionary
+                        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                              let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil as UIImage? }
+                        return UIImage(cgImage: thumb)
+                    } else {
+                        return UIImage(data: data)
                     }
-                } else {
-                    image = UIImage(data: data)
+                }.value
+                if !Task.isCancelled {
+                    if let decoded, let cacheKey {
+                        TranscriptPhotoDecodeCache.set(decoded, for: cacheKey)
+                    }
+                    image = decoded
                 }
             }
             if !Task.isCancelled { loading = false }
@@ -193,6 +207,7 @@ private struct AssistantPhoto: View {
     let photo: TranscriptPhoto
     let client: CodexLiveClient?
     let imageLoader: ((UUID) async throws -> Data)?
+    @Environment(\.displayScale) private var displayScale
     @State private var image: UIImage?
     @State private var loading = true
     @State private var showingPreview = false
@@ -237,6 +252,13 @@ private struct AssistantPhoto: View {
         }
         .task(id: Load(available: canLoad, retry: retry)) {
             guard image == nil, canLoad else { return }
+            let maxPixelSize = min(1536, max(720, Int(ceil(340 * displayScale * 1.5))))
+            let cacheKey = TranscriptPhotoDecodeCache.key(for: photo.source, maxPixelSize: maxPixelSize)
+            if let cacheKey, let cached = TranscriptPhotoDecodeCache.get(cacheKey) {
+                image = cached
+                loading = false
+                return
+            }
             loading = true
             let data: Data? = switch photo.source {
             case .data(let bytes): bytes
@@ -252,12 +274,16 @@ private struct AssistantPhoto: View {
                     let options = [
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 4096
+                        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
                     ] as CFDictionary
                     return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
                 }.value
                 guard !Task.isCancelled else { return }
-                image = decoded.map { UIImage(cgImage: $0) }
+                let uiImage = decoded.map { UIImage(cgImage: $0) }
+                if let uiImage, let cacheKey {
+                    TranscriptPhotoDecodeCache.set(uiImage, for: cacheKey)
+                }
+                image = uiImage
             }
             loading = false
         }
@@ -269,5 +295,43 @@ private struct AssistantPhoto: View {
         case .codexPath, .codexGeneratedPath: client != nil
         case .data, .unavailable: true
         }
+    }
+}
+
+@MainActor
+private enum TranscriptPhotoDecodeCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    static func key(for source: TranscriptPhoto.Source, maxPixelSize: Int) -> NSString? {
+        switch source {
+        case .agentImage(let id):
+            return "agent|\(id.uuidString)|\(maxPixelSize)" as NSString
+        case .codexPath(let path):
+            return "codex|\(path)|\(maxPixelSize)" as NSString
+        case .codexGeneratedPath(let path):
+            return "codex-gen|\(path)|\(maxPixelSize)" as NSString
+        case .data(let bytes):
+            var hasher = Hasher()
+            hasher.combine(bytes.count)
+            hasher.combine(bytes.prefix(64))
+            hasher.combine(bytes.suffix(64))
+            return "data|\(bytes.count)|\(hasher.finalize())|\(maxPixelSize)" as NSString
+        case .unavailable:
+            return nil
+        }
+    }
+
+    static func get(_ key: NSString) -> UIImage? {
+        cache.object(forKey: key)
+    }
+
+    static func set(_ image: UIImage, for key: NSString) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key, cost: max(1, cost))
     }
 }

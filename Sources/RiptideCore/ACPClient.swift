@@ -1248,12 +1248,15 @@ public actor ACPClient {
         }
     }
 
+    private let wireEncoder = JSONEncoder()
+    private let wireDecoder = JSONDecoder()
+
     private func send(_ message: JSON) async throws {
-        try await transport.send(JSONEncoder().encode(message))
+        try await transport.send(wireEncoder.encode(message))
     }
 
     private func receive(_ data: Data) async {
-        guard let message = try? JSONDecoder().decode(JSON.self, from: data),
+        guard let message = try? wireDecoder.decode(JSON.self, from: data),
               message["jsonrpc"] == "2.0" else { return }
         if let method = message["method"]?.string {
             let params = message["params"] ?? [:]
@@ -1340,15 +1343,25 @@ public actor ACPClient {
         return Date(timeIntervalSince1970: seconds)
     }
 
+    private static let isoDateLock = NSLock()
+    private nonisolated(unsafe) static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private nonisolated(unsafe) static let isoPlainFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
     private static func sessionUpdatedAt(_ value: JSON?) -> Date? {
         if let numeric = messageTimestamp(value) { return numeric }
         guard let raw = value?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: raw) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: raw)
+        isoDateLock.lock()
+        defer { isoDateLock.unlock() }
+        if let date = isoFractionalFormatter.date(from: raw) { return date }
+        return isoPlainFormatter.date(from: raw)
     }
 
     private static func event(_ update: JSON, sessionID: String, replaying: Bool) -> ACPEvent? {

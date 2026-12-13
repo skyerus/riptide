@@ -327,30 +327,49 @@ def _format_deliver(deliver: Any) -> tuple[str | None, str | None]:
     return raw[:80], raw
 
 
+_OUTPUT_PREVIEW_CACHE: dict[str, tuple[int, str | None]] = {}
+
+
 def _read_last_output_preview(profile_home: Path | None, job_id: str) -> str | None:
     if profile_home is None or not _JOB_ID_RE.fullmatch(job_id):
         return None
     output_dir = profile_home / "cron" / "output" / job_id
+    cache_key = str(output_dir)
     try:
-        if not output_dir.is_dir():
+        dir_stat = os.stat(output_dir)
+        if not stat.S_ISDIR(dir_stat.st_mode):
+            _OUTPUT_PREVIEW_CACHE.pop(cache_key, None)
             return None
-        files = sorted(
-            (p for p in output_dir.iterdir() if p.is_file() and not p.is_symlink()),
-            key=lambda p: p.stat().st_mtime_ns,
-            reverse=True,
-        )
-        if not files:
+        cached = _OUTPUT_PREVIEW_CACHE.get(cache_key)
+        if cached is not None and cached[0] == dir_stat.st_mtime_ns:
+            return cached[1]
+        latest_path: str | None = None
+        latest_mtime = -1
+        with os.scandir(output_dir) as entries:
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue
+                mtime = entry.stat(follow_symlinks=False).st_mtime_ns
+                if mtime > latest_mtime:
+                    latest_mtime = mtime
+                    latest_path = entry.path
+        if latest_path is None:
+            _OUTPUT_PREVIEW_CACHE[cache_key] = (dir_stat.st_mtime_ns, None)
             return None
-        latest = files[0]
-        with latest.open("rb") as handle:
+        with open(latest_path, "rb") as handle:
             raw = handle.read(4096).decode("utf-8", errors="replace")
         # Strip optional markdown frontmatter if Hermes writes metadata headers
         if raw.startswith("---\n"):
             end = raw.find("\n---\n", 4)
             if end != -1:
                 raw = raw[end + 5:]
-        return _clean_text(raw, _MAX_OUTPUT_PREVIEW, multiline=True)
+        preview = _clean_text(raw, _MAX_OUTPUT_PREVIEW, multiline=True)
+        if len(_OUTPUT_PREVIEW_CACHE) > 256:
+            _OUTPUT_PREVIEW_CACHE.clear()
+        _OUTPUT_PREVIEW_CACHE[cache_key] = (dir_stat.st_mtime_ns, preview)
+        return preview
     except OSError:
+        _OUTPUT_PREVIEW_CACHE.pop(cache_key, None)
         return None
 
 
