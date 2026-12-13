@@ -24,11 +24,20 @@ final class RemoteStore {
             .flatMap { try? JSONDecoder().decode(Pairings.self, from: $0) }
         let loadedProfiles = stored?.profiles ?? defaults.data(forKey: legacyMetadataKey)
             .flatMap { try? JSONDecoder().decode([RemoteProfile].self, from: $0) } ?? []
-        profiles = loadedProfiles.filter { $0.kind != .retiredCodex }
+        var migrated = loadedProfiles.filter { $0.kind != .retiredCodex }
+        let wsStore = UserDefaultsSSHHostWSMuxStore(defaults: defaults)
+        var migratedWSMux = false
+        for index in migrated.indices {
+            if migrated[index].wsMuxURL == nil, let resolved = migrated[index].resolvedWSMuxURL(wsMuxStore: wsStore) {
+                migrated[index].updateWSMuxURL(resolved.absoluteString)
+                migratedWSMux = true
+            }
+        }
+        profiles = migrated
         codexHosts = []
         voices = defaults.data(forKey: voiceKey)
             .flatMap { try? JSONDecoder().decode([UUID: NativeVoiceProfile].self, from: $0) } ?? [:]
-        if profiles.count != loadedProfiles.count || !(stored?.codexHosts ?? []).isEmpty {
+        if profiles.count != loadedProfiles.count || !(stored?.codexHosts ?? []).isEmpty || migratedWSMux {
             try? savePairings(profiles, [])
         }
     }
@@ -86,6 +95,16 @@ final class RemoteStore {
         var updated = profiles
         updated[index].updateSenderName(sender)
         guard updated[index].senderName != profiles[index].senderName,
+              let metadata = try? encodePairings(updated, codexHosts) else { return }
+        defaults.set(metadata, forKey: metadataKey)
+        profiles = updated
+    }
+
+    func updateWSMuxURL(_ url: String?, for id: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        var updated = profiles
+        updated[index].updateWSMuxURL(url)
+        guard updated[index].wsMuxURL != profiles[index].wsMuxURL,
               let metadata = try? encodePairings(updated, codexHosts) else { return }
         defaults.set(metadata, forKey: metadataKey)
         profiles = updated
@@ -296,7 +315,7 @@ final class RemoteStore {
     func forget(_ profile: RemoteProfile) throws {
         let remaining = profiles.filter { $0.id != profile.id }
         let metadata = try encodePairings(remaining, codexHosts)
-        let notificationCredential = profile.kind == .hermes && profile.sshHostFingerprint != nil ? bearer(for: profile) : nil
+        let notificationCredential = profile.kind == .hermes && profile.isMuxPaired ? bearer(for: profile) : nil
         if profile.codexHostID == nil, !codexHosts.contains(where: { $0.id == profile.id }) {
             try KeychainToken.remove(profile.id)
         }

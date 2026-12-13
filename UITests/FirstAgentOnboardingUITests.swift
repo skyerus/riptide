@@ -12,7 +12,8 @@ final class FirstAgentOnboardingUITests: XCTestCase {
         for connector in ["hermes", "openClaw"] {
             app.buttons["connect-\(connector)"].tap()
             XCTAssertTrue(form.waitForExistence(timeout: 5))
-            XCTAssertTrue(app.textFields["pair-ssh-fingerprint"].exists)
+            XCTAssertTrue(app.buttons["pair-ssh-public-key"].exists)
+            XCTAssertFalse(app.textFields["pair-ssh-fingerprint"].exists)
             form.buttons["Cancel"].tap()
             XCTAssertTrue(title.waitForExistence(timeout: 5))
         }

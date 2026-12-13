@@ -445,6 +445,193 @@ for line in sys.stdin:
                 proc.stdin.close()
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
 
+    async def test_websocket_mux_multiplexes_attention_notification_reply_and_terminal_services(self):
+        import socket as sock_mod
+        import uuid
+        import websockets
+        from riptide_acp_daemon import ACPDaemon
+
+        with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            ws_port = probe.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws1 = root / "ws1"
+            ws1.mkdir()
+            agent1 = root / "agent1.py"
+            agent1.write_text(FAKE_AGENT)
+
+            # Fake attention relay Unix socket handling both register and reply lookup.
+            att_dir = Path(tempfile.mkdtemp(prefix="rt-att-", dir="/tmp"))
+            att_sock = att_dir / "att.sock"
+            received_attention = []
+
+            async def handle_attention(reader, writer):
+                try:
+                    raw = await reader.readline()
+                    req = json.loads(raw)
+                    received_attention.append(req)
+                    if req.get("operation") == "reply":
+                        reply = {"ok": True, "text": f"Full reply for {req['chat']}:{req['eventID']}"}
+                    else:
+                        reply = {"ok": True}
+                    writer.write(json.dumps(reply).encode("utf-8") + b"\n")
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            att_server = await asyncio.start_unix_server(handle_attention, path=str(att_sock))
+
+            priv1, pub1 = _make_keypair()
+            notif_priv, notif_pub = _make_keypair()
+            notif_device_id = str(uuid.uuid4())
+            host_dir = Path(__file__).resolve().parent
+            ssh_acp_path = host_dir / "ssh_acp.py"
+            cmd1 = [sys.executable, str(agent1), "ws-svc-agent"]
+            sock_path = Path(tempfile.mkdtemp(prefix="rt-ws-svc-", dir="/tmp")) / "d.sock"
+
+            acp_line_argv = [
+                sys.executable, str(ssh_acp_path),
+                "--workspace", str(ws1),
+                "--attention-socket", str(att_sock),
+                "--daemon-socket", str(sock_path),
+                "--", *cmd1,
+            ]
+            notif_line_argv = [
+                sys.executable, str(ssh_acp_path),
+                "--attention-socket", str(att_sock),
+                "--notification-device", notif_device_id,
+                "--workspace", str(ws1),
+            ]
+            auth_keys = root / "authorized_keys"
+            auth_keys.write_text(
+                f'restrict,command="{shlex.join(acp_line_argv).replace(chr(34), chr(92)+chr(34))}" {pub1} main-profile\n'
+                f'restrict,command="{shlex.join(notif_line_argv).replace(chr(34), chr(92)+chr(34))}" {notif_pub} notif-device\n',
+                encoding="utf-8",
+            )
+            os.chmod(auth_keys, 0o600)
+
+            daemon = ACPDaemon(
+                sock_path,
+                profiles=[(str(ws1), tuple(cmd1))],
+                enforce_allowlist=True,
+                replenish_delay=0.05,
+                ws_listen_host="127.0.0.1",
+                ws_listen_port=ws_port,
+                ws_mux_url="wss://riptide.example.com/mux",
+                authorized_keys_path=auth_keys,
+            )
+            await daemon.start()
+            try:
+                def sign_svc(priv, challenge, ch, workspace, service):
+                    sig = priv.sign(ssh_acp_mux.mux_challenge_message(challenge, ch, workspace, service=service))
+                    return base64.b64encode(sig).decode("ascii")
+
+                async with websockets.connect(f"ws://127.0.0.1:{ws_port}/mux") as ws:
+                    hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    self.assertEqual(hello["mux"], "hello")
+                    self.assertIn("attention", hello.get("services", []))
+                    self.assertIn("terminal", hello.get("services", []))
+                    self.assertIn("notification-reply", hello.get("services", []))
+                    challenge = hello["challenge"]
+
+                    # 1. In-process attention channel (zero subprocess spawn!)
+                    await ws.send(json.dumps({
+                        "mux": "open", "ch": "att1", "workspace": str(ws1),
+                        "service": "attention",
+                        "publicKey": pub1,
+                        "signature": sign_svc(priv1, challenge, "att1", str(ws1), "attention"),
+                    }))
+                    await ws.send(json.dumps({
+                        "mux": "data", "ch": "att1",
+                        "msg": {"operation": "register", "body": {"id": notif_device_id, "workspace": notif_device_id, "policy": {"delivery": "all"}}},
+                    }))
+                    att_reply = None
+                    for _ in range(4):
+                        pkt = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                        if pkt.get("mux") == "data" and pkt.get("ch") == "att1":
+                            att_reply = pkt["msg"]
+                            break
+                    self.assertEqual(att_reply, {"ok": True})
+
+                    # 2. Normal key MUST NOT open notification-reply service
+                    await ws.send(json.dumps({
+                        "mux": "open", "ch": "bad-nr", "workspace": str(ws1),
+                        "service": "notification-reply",
+                        "publicKey": pub1,
+                        "signature": sign_svc(priv1, challenge, "bad-nr", str(ws1), "notification-reply"),
+                    }))
+                    err_nr = None
+                    for _ in range(4):
+                        pkt = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                        if pkt.get("ch") == "bad-nr":
+                            err_nr = pkt
+                            break
+                    self.assertIsNotNone(err_nr)
+                    self.assertEqual(err_nr["mux"], "error")
+                    self.assertEqual(err_nr["code"], "unauthorized")
+
+                    # 3. Notification-reply key MUST NOT open ACP service
+                    await ws.send(json.dumps({
+                        "mux": "open", "ch": "bad-acp", "workspace": str(ws1),
+                        "publicKey": notif_pub,
+                        "signature": sign_svc(notif_priv, challenge, "bad-acp", str(ws1), "acp"),
+                    }))
+                    err_acp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    self.assertEqual(err_acp["ch"], "bad-acp")
+                    self.assertEqual(err_acp["mux"], "error")
+                    self.assertEqual(err_acp["code"], "unauthorized")
+
+                    # 4. Notification-reply key opens notification-reply in-process over WSS
+                    await ws.send(json.dumps({
+                        "mux": "open", "ch": "nr1", "workspace": str(ws1),
+                        "service": "notification-reply",
+                        "publicKey": notif_pub,
+                        "signature": sign_svc(notif_priv, challenge, "nr1", str(ws1), "notification-reply"),
+                    }))
+                    await ws.send(json.dumps({
+                        "mux": "data", "ch": "nr1",
+                        "msg": {"chat": "main", "eventID": "evt-42"},
+                    }))
+                    nr_reply = None
+                    for _ in range(4):
+                        pkt = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                        if pkt.get("mux") == "data" and pkt.get("ch") == "nr1":
+                            nr_reply = pkt["msg"]
+                            break
+                    self.assertEqual(nr_reply, {"ok": True, "text": "Full reply for main:evt-42"})
+
+                    # 5. Terminal service opens over the same WSS connection without SSH
+                    await ws.send(json.dumps({
+                        "mux": "open", "ch": "term1", "workspace": str(ws1),
+                        "service": "terminal",
+                        "publicKey": pub1,
+                        "signature": sign_svc(priv1, challenge, "term1", str(ws1), "terminal"),
+                    }))
+                    await ws.send(json.dumps({
+                        "mux": "data", "ch": "term1",
+                        "msg": {"type": "start", "cols": 80, "rows": 24},
+                    }))
+                    term_started = False
+                    for _ in range(8):
+                        pkt = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                        if pkt.get("mux") == "data" and pkt.get("ch") == "term1":
+                            term_started = True
+                            break
+                    self.assertTrue(term_started)
+                    await ws.send(json.dumps({"mux": "close", "ch": "term1"}))
+            finally:
+                await daemon.stop()
+                att_server.close()
+                await att_server.wait_closed()
+                for folder in (sock_path.parent, att_dir):
+                    if folder.exists():
+                        for p in folder.iterdir():
+                            p.unlink(missing_ok=True)
+                        folder.rmdir()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -158,7 +158,7 @@ public struct HermesGroupsClient: Sendable {
         self.exchange = exchange
     }
 
-    init(transport: @escaping @Sendable () -> SSHACPTransport?) {
+    init(transport: @escaping @Sendable () -> (any JSONMessageTransport)?) {
         let channel = HermesGroupsChannel(makeTransport: transport)
         self.init { try await channel.request($0) }
     }
@@ -316,16 +316,16 @@ public struct HermesGroupsClient: Sendable {
 
 private actor HermesGroupsChannel {
     private struct Link {
-        let transport: SSHACPTransport
+        let transport: any JSONMessageTransport
         var reader: AsyncThrowingStream<Data, any Error>.Iterator
         var lastUse = ContinuousClock.now
     }
 
-    let makeTransport: @Sendable () -> SSHACPTransport?
+    let makeTransport: @Sendable () -> (any JSONMessageTransport)?
     private var link: Link?
     private var previous: Task<Void, Never>?
 
-    init(makeTransport: @escaping @Sendable () -> SSHACPTransport?) {
+    init(makeTransport: @escaping @Sendable () -> (any JSONMessageTransport)?) {
         self.makeTransport = makeTransport
     }
 

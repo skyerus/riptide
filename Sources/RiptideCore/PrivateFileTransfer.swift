@@ -7,7 +7,7 @@ public struct PrivateFileTransfer: Sendable {
     private static let idleTimeout = Duration.seconds(60)
 
     public let destination: String
-    let makeTransport: @Sendable () -> SSHACPTransport?
+    let makeTransport: @Sendable () -> (any JSONMessageTransport)?
 
     @concurrent public func send(file url: URL, progress: @Sendable (Int, Int) async -> Void) async throws -> String {
         let scoped = url.startAccessingSecurityScopedResource()

@@ -42,6 +42,8 @@ PREWARM_INIT_TIMEOUT_SECONDS = 12.0
 PREWARM_LIST_TIMEOUT_SECONDS = 6.0
 PREWARM_RESUME_TIMEOUT_SECONDS = 25.0
 PREWARM_RETRY_DELAY_SECONDS = 5.0
+PREWARM_RETRY_DELAYS = (3.0, 6.0, 10.0, 15.0, 20.0, 30.0)
+SWEEP_INTERVAL_SECONDS = 30.0
 SUPERSEDE_WAIT_TIMEOUT_SECONDS = 0.5
 
 _READ_ONLY_INFLIGHT_METHODS = frozenset({
@@ -988,7 +990,7 @@ class ACPDaemon:
             worker._pop_in_flight("__daemon_prewarm_resume__")
 
     def _schedule_prewarm_retry(self, key, worker):
-        if self._stopping or not (self.profile_meta.get(key) or {}).get("mcp_servers"):
+        if self._stopping or not isinstance((self.profile_meta.get(key) or {}).get("mcp_servers"), list):
             return
         existing = self._prewarm_retry_tasks.get(key)
         if existing is not None and not existing.done():
@@ -997,36 +999,44 @@ class ACPDaemon:
 
     async def _retry_prewarm_resume(self, key, worker):
         try:
-            await asyncio.sleep(PREWARM_RETRY_DELAY_SECONDS)
-            async with self._replenish_sem:
-                if (self._stopping or self.pool.get(key) is not worker
-                        or worker.attached or not worker.can_park() or worker.resume_cache):
-                    return
-                # Temporarily pop from pool while warming so an incoming client cannot race mid-RPC.
-                self.pool.pop(key, None)
-                t0 = time.monotonic()
-                try:
-                    if not worker._last_list_sessions:
-                        list_req = json.dumps({
-                            "jsonrpc": "2.0", "id": "__daemon_prewarm_list__", "method": "session/list",
-                            "params": {"cwd": worker.workspace},
-                        }, separators=(",", ":")).encode("utf-8") + b"\n"
-                        worker._set_in_flight("__daemon_prewarm_list__", "session/list", worker.workspace)
-                        worker.process.stdin.write(list_req)
-                        await worker.process.stdin.drain()
-                        await worker._wait_req("__daemon_prewarm_list__", PREWARM_LIST_TIMEOUT_SECONDS)
-                        worker._pop_in_flight("__daemon_prewarm_list__")
-                    await self._prewarm_resume(worker)
-                except BaseException:
-                    await worker.close()
-                    raise
-                elapsed_ms = int((time.monotonic() - t0) * 1000)
-                if not self._stopping and worker.can_park():
-                    await self._park_worker(worker)
-                    _log("prewarm_retry", ws=Path(worker.workspace).name, status="ready",
-                         ms=elapsed_ms, cached_resumes=len(worker.resume_cache))
-                else:
-                    await worker.close()
+            for attempt, delay in enumerate(PREWARM_RETRY_DELAYS, start=1):
+                await asyncio.sleep(delay)
+                async with self._replenish_sem:
+                    if (self._stopping or self.pool.get(key) is not worker
+                            or worker.attached or not worker.can_park() or worker.resume_cache):
+                        return
+                    # Temporarily pop from pool while warming so an incoming client cannot race mid-RPC.
+                    self.pool.pop(key, None)
+                    t0 = time.monotonic()
+                    try:
+                        if not worker._init_cache:
+                            await self._prewarm_gateway(worker)
+                        else:
+                            if not worker._last_list_sessions:
+                                list_req = json.dumps({
+                                    "jsonrpc": "2.0", "id": "__daemon_prewarm_list__", "method": "session/list",
+                                    "params": {"cwd": worker.workspace},
+                                }, separators=(",", ":")).encode("utf-8") + b"\n"
+                                worker._set_in_flight("__daemon_prewarm_list__", "session/list", worker.workspace)
+                                worker.process.stdin.write(list_req)
+                                await worker.process.stdin.drain()
+                                await worker._wait_req("__daemon_prewarm_list__", PREWARM_LIST_TIMEOUT_SECONDS)
+                                worker._pop_in_flight("__daemon_prewarm_list__")
+                            await self._prewarm_resume(worker)
+                    except BaseException:
+                        await worker.close()
+                        raise
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    if not self._stopping and worker.can_park():
+                        await self._park_worker(worker)
+                        _log("prewarm_retry", ws=Path(worker.workspace).name, attempt=attempt,
+                             status="ready" if worker.resume_cache else "incomplete",
+                             ms=elapsed_ms, cached_resumes=len(worker.resume_cache))
+                        if worker.resume_cache:
+                            return
+                    else:
+                        await worker.close()
+                        return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1355,7 +1365,7 @@ class ACPDaemon:
     async def _sweep_idle_workers(self):
         try:
             while not self._stopping:
-                await asyncio.sleep(300)
+                await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
                 now = time.monotonic()
                 for key, worker in list(self.pool.items()):
                     if not worker.is_alive() or (now - worker.last_used_at > IDLE_RECYCLE_SECONDS):
@@ -1364,6 +1374,39 @@ class ACPDaemon:
                             await worker.close()
                             if not self._stopping and (self.allowlist is None or key in self.allowlist):
                                 self._schedule_replenish(key, delay=0.2)
+                        continue
+                    # Keep parked standby workers fresh when gateway restarted or a background/cron
+                    # turn updated SQLite while nobody was connected, so cold open stays a cache hit.
+                    if not isinstance((self.profile_meta.get(key) or {}).get("mcp_servers"), list):
+                        continue
+                    if not worker.resume_cache:
+                        self._schedule_prewarm_retry(key, worker)
+                        continue
+                    current_db_stamp = _profile_db_stamp(worker.workspace)
+                    if current_db_stamp is None:
+                        continue
+                    stale_sessions = [
+                        cache_key[0]
+                        for cache_key, entry in list(worker.resume_cache.items())
+                        if entry[1] is not None and entry[1] != current_db_stamp
+                    ]
+                    if stale_sessions:
+                        changed = False
+                        for sid in set(stale_sessions):
+                            for cache_key, entry in list(worker.resume_cache.items()):
+                                if cache_key[0] != sid:
+                                    continue
+                                cached_at, _, session_stamp, meta_lines, result = entry
+                                current_sess_stamp = _session_db_stamp(worker.workspace, sid) if session_stamp is not None else None
+                                if current_sess_stamp is not None and current_sess_stamp == session_stamp:
+                                    worker.resume_cache[cache_key] = (
+                                        cached_at, current_db_stamp, session_stamp, meta_lines, result
+                                    )
+                                else:
+                                    worker.invalidate_session(sid)
+                                    changed = True
+                        if changed and not worker.resume_cache:
+                            self._schedule_prewarm_retry(key, worker)
         except asyncio.CancelledError:
             pass
 

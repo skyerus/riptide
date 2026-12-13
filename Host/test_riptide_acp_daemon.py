@@ -745,6 +745,53 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
         }))
         self.assertFalse(_is_non_invalidating_update({"sessionUpdate": "agent_message_chunk"}))
 
+    async def test_prewarm_retry_recovers_across_multiple_attempts_after_gateway_startup(self):
+        import riptide_acp_daemon
+        flaky_agent = self.root / "flaky_gateway_agent.py"
+        marker = self.root / "gateway_ready_count.txt"
+        flaky_agent.write_text(
+            "import json, os, sys\n"
+            f"marker = {str(marker)!r}\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == 'session/list':\n"
+            "        count = int(open(marker).read()) + 1 if os.path.exists(marker) else 1\n"
+            "        open(marker, 'w').write(str(count))\n"
+            "        # First two calls simulate gateway restarting (no sessions yet); third succeeds.\n"
+            "        sessions = [] if count < 3 else [{'sessionId':'main','cwd':os.getcwd()}]\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessions':sessions}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'checkpoint':{'rows':2,'digest':'b'*64},'reuseHistory':False,'configOptions':[]}}), flush=True)\n"
+        )
+        cmd = [sys.executable, str(flaky_agent)]
+        key = (str(self.root), tuple(cmd))
+        orig_delays = riptide_acp_daemon.PREWARM_RETRY_DELAYS
+        riptide_acp_daemon.PREWARM_RETRY_DELAYS = (0.04, 0.04, 0.04)
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.01,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                worker = daemon.pool.get(key)
+                if worker is not None and worker.resume_cache:
+                    break
+                await asyncio.sleep(0.03)
+            worker = daemon.pool.get(key)
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.resume_cache, "Daemon should retry prewarm until gateway is ready")
+        finally:
+            riptide_acp_daemon.PREWARM_RETRY_DELAYS = orig_delays
+            await daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -621,7 +621,14 @@ public final class AgentChatModel {
     public private(set) var workingChats = Set<String>()
     public private(set) var queuedChats = Set<String>()
     public private(set) var sessionActivityDates: [String: Date] = [:]
-    public private(set) var connectionPhase: ConnectionPhase = .idle
+    public private(set) var connectionPhase: ConnectionPhase = .idle {
+        didSet {
+            if case .connected = connectionPhase {
+                hasConnectedOnce = true
+            }
+        }
+    }
+    @ObservationIgnored public private(set) var hasConnectedOnce = false
     public private(set) var lastSyncedAt: Date?
     public private(set) var localSender: String?
     public private(set) var jobsSnapshot: AgentJobsSnapshot?
@@ -1061,6 +1068,20 @@ public final class AgentChatModel {
             await reconnectNow()
         case .idle, .connecting, .connected:
             break
+        }
+    }
+
+    /// Mark a never-connected model as connecting (or a previously connected model as reconnecting)
+    /// before an externally coordinated host handshake starts, preventing competing view-driven opens
+    /// without falsely labeling a fresh cold launch as "Reconnecting…".
+    public func markCoordinatedConnectPending() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        autoReconnectActive = true
+        if !connectionPhase.isConnected {
+            connectionPhase = (hasConnectedOnce || reconnectAttempt > 0)
+                ? .reconnecting(attempt: max(1, reconnectAttempt))
+                : .connecting
         }
     }
 
