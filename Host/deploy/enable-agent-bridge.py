@@ -40,6 +40,7 @@ DEFAULT_RIPTIDE_TOKEN = Path("/etc/riptide/riptide-bridge.token")
 DEFAULT_PEERS_FILE = Path("/etc/riptide/t3-peers.json")
 DEFAULT_PEERS_TOKEN_DIR = Path("/etc/riptide/t3-peers")
 DEFAULT_HERMES_HOME = Path("/root/.hermes")
+DEFAULT_SSHD_DROPIN = Path("/etc/ssh/sshd_config.d/70-riptide-agent-bridge.conf")
 DEFAULT_PORT = 8792
 DEFAULT_T3_PORT = 8791
 PEER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -169,6 +170,42 @@ def upsert_t3_local_mcp(config_path: Path, entry: dict) -> bool:
     return True
 
 
+def configure_sshd_keepalive(
+    dropin_path: Path,
+    *,
+    interval: int = 15,
+    count_max: int = 3,
+    reload: bool = True,
+) -> bool:
+    """Install an idempotent sshd drop-in so dead reverse-tunnel sessions are reaped promptly."""
+    content = (
+        "# Managed by Riptide Host/deploy/enable-agent-bridge.py\n"
+        "# Reap half-open SSH tunnel sessions promptly so reverse forwards (e.g. T3 bridge)\n"
+        "# can rebind without getting stuck behind dead sockets.\n"
+        f"ClientAliveInterval {interval}\n"
+        f"ClientAliveCountMax {count_max}\n"
+    )
+    previous = dropin_path.read_text(encoding="utf-8") if dropin_path.is_file() else None
+    if previous == content:
+        return False
+
+    _write_mode(dropin_path, content, 0o644)
+    if reload:
+        check = subprocess.run(["sshd", "-t"], capture_output=True, text=True)
+        if check.returncode != 0:
+            if previous is None:
+                dropin_path.unlink(missing_ok=True)
+            else:
+                _write_mode(dropin_path, previous, 0o644)
+            raise RuntimeError(f"sshd -t failed after updating {dropin_path}: {check.stderr.strip()}")
+        for unit in ("ssh.service", "sshd.service"):
+            active = subprocess.run(["systemctl", "is-active", "--quiet", unit])
+            if active.returncode == 0:
+                subprocess.run(["systemctl", "reload", unit], check=True)
+                break
+    return True
+
+
 def wait_for_health(port: int, timeout: float = 10.0) -> dict:
     deadline = time.monotonic() + timeout
     url = f"http://127.0.0.1:{port}/health"
@@ -203,6 +240,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Read the workstation peer bearer token from stdin and save it under --peers-token-dir")
     parser.add_argument("--hermes-home", type=Path, default=DEFAULT_HERMES_HOME)
     parser.add_argument("--include-browser-profile", action="store_true")
+    parser.add_argument("--sshd-dropin", type=Path, default=DEFAULT_SSHD_DROPIN)
+    parser.add_argument("--skip-sshd", action="store_true",
+                        help="Skip configuring sshd ClientAlive keepalive drop-in")
     parser.add_argument("--skip-systemd", action="store_true",
                         help="Update configs and tokens without calling systemctl (for tests)")
     args = parser.parse_args(argv)
@@ -245,8 +285,10 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(["systemctl", "enable", "riptide-agent-bridge.service"], check=True)
         subprocess.run(["systemctl", "restart", "riptide-agent-bridge.service"], check=True)
         health = wait_for_health(args.port)
+        sshd_updated = False if args.skip_sshd else configure_sshd_keepalive(args.sshd_dropin, reload=True)
     else:
         health = {"ok": True, "skipped": True}
+        sshd_updated = False
 
     entry = t3_local_mcp_entry(release_dir, args.peers_file)
     updated_configs: list[str] = []
@@ -261,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         "defaultPeer": registry["defaultPeer"],
         "peers": sorted(registry["peers"]),
         "health": health,
+        "sshdKeepaliveUpdated": sshd_updated,
         "hermesConfigs": updated_configs,
     }))
     return 0

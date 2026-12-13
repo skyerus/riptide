@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import secrets
 import shutil
 import subprocess
@@ -61,12 +62,19 @@ def ensure_token(path: Path) -> str:
 
 
 def patch_tunnel_script(script_text: str, t3_port: int, riptide_port: int) -> str:
-    """Add -R (t3_port) and -L (riptide_port) to the existing ssh exec line idempotently."""
+    """Add -R (t3_port), -L (riptide_port), and self-healing SSH options idempotently."""
     reverse_flag = f"-R 127.0.0.1:{t3_port}:127.0.0.1:{t3_port}"
     local_flag = f"-L 127.0.0.1:{riptide_port}:127.0.0.1:{riptide_port}"
 
     lines = script_text.splitlines()
     to_add = []
+    for opt_name, opt_val in (
+        ("ServerAliveInterval", "15"),
+        ("ServerAliveCountMax", "3"),
+        ("ExitOnForwardFailure", "yes"),
+    ):
+        if not re.search(rf"(?i)\b{opt_name}\s*(?:=|\s)", script_text):
+            to_add.append(f"  -o {opt_name}={opt_val} \\")
     if reverse_flag not in script_text:
         to_add.append(f"  {reverse_flag} \\")
     if local_flag not in script_text:
@@ -216,13 +224,21 @@ def main(argv: list[str] | None = None) -> int:
         plistlib.dump(plist_data, handle)
     os.chmod(plist_path, 0o600)
 
+    tunnel_script = args.tunnel_script
+    if not tunnel_script.is_file() and args.tunnel_plist.is_file():
+        prog_args = plistlib.loads(args.tunnel_plist.read_bytes()).get("ProgramArguments")
+        if isinstance(prog_args, list) and prog_args and isinstance(prog_args[0], str):
+            candidate = Path(prog_args[0])
+            if candidate.is_file():
+                tunnel_script = candidate
+
     tunnel_updated = False
-    if args.tunnel_script.is_file():
-        original = args.tunnel_script.read_text(encoding="utf-8")
+    if tunnel_script.is_file():
+        original = tunnel_script.read_text(encoding="utf-8")
         patched = patch_tunnel_script(original, args.t3_port, args.riptide_port)
         if patched != original:
-            mode = args.tunnel_script.stat().st_mode & 0o777
-            _write_mode(args.tunnel_script, patched, mode or 0o755)
+            mode = tunnel_script.stat().st_mode & 0o777
+            _write_mode(tunnel_script, patched, mode or 0o755)
             tunnel_updated = True
 
     health = {"ok": True, "skipped": True}

@@ -370,8 +370,38 @@ class DeployHelpersTests(unittest.TestCase):
         self.assertIn("-L 127.0.0.1:8787:127.0.0.1:8787", patched)
         self.assertIn("-R 127.0.0.1:8791:127.0.0.1:8791", patched)
         self.assertIn("-L 127.0.0.1:8792:127.0.0.1:8792", patched)
+        self.assertIn("-o ExitOnForwardFailure=yes", patched)
+        self.assertIn("-o ServerAliveInterval=15", patched)
+        self.assertIn("-o ServerAliveCountMax=3", patched)
         self.assertTrue(patched.strip().endswith("root@169.58.118.175"))
         self.assertEqual(mod.patch_tunnel_script(patched, 8791, 8792), patched)
+
+        custom = (
+            "#!/bin/sh\n"
+            "exec /usr/bin/ssh -N -F /dev/null \\\n"
+            "  -o ServerAliveInterval=30 \\\n"
+            "  -o ServerAliveCountMax=2 \\\n"
+            "  -L 127.0.0.1:8787:127.0.0.1:8787 \\\n"
+            "  ops@169.58.118.175\n"
+        )
+        patched_custom = mod.patch_tunnel_script(custom, 8791, 8792)
+        self.assertEqual(patched_custom.count("ServerAliveInterval"), 1)
+        self.assertEqual(patched_custom.count("ServerAliveCountMax"), 1)
+        self.assertIn("-o ExitOnForwardFailure=yes", patched_custom)
+
+    def test_configure_sshd_keepalive_is_idempotent(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML not installed in local test interpreter")
+        mod = _load_deploy_module("enable-agent-bridge.py")
+        with tempfile.TemporaryDirectory(prefix="riptide-sshd-test-") as tmp:
+            dropin = Path(tmp) / "70-riptide-agent-bridge.conf"
+            self.assertTrue(mod.configure_sshd_keepalive(dropin, reload=False))
+            text = dropin.read_text(encoding="utf-8")
+            self.assertIn("ClientAliveInterval 15\n", text)
+            self.assertIn("ClientAliveCountMax 3\n", text)
+            self.assertFalse(mod.configure_sshd_keepalive(dropin, reload=False))
 
     def test_enable_agent_bridge_yaml_preserves_existing_mcp_servers(self):
         try:
