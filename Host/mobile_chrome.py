@@ -6,6 +6,8 @@ from collections import Counter
 import contextlib
 import io
 import json
+import os
+from pathlib import Path
 import re
 import secrets
 import time
@@ -38,6 +40,34 @@ def debug_endpoint(profile):
             and re.fullmatch(r"/devtools/browser/[0-9a-fA-F-]+", path)):
         raise ChromeError("Invalid Chrome endpoint")
     return f"ws://127.0.0.1:{port}{path}"
+
+
+def _append_touch_trace(trace_path, entry):
+    """Append a single bounded, non-PII diagnostic JSON line (mode 0600, max ~120 lines)."""
+    if not trace_path:
+        return
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        path = Path(trace_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = dict(entry)
+        record.setdefault("t", round(time.time(), 3))
+        line = json.dumps(record, separators=(",", ":")) + "\n"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, line.encode("utf-8"))
+            size = os.fstat(fd).st_size
+        finally:
+            os.close(fd)
+        if size > 32768:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-100:]
+            tmp = path.with_suffix(".jsonl.tmp")
+            tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(tfd, ("\n".join(lines) + "\n").encode("utf-8"))
+            finally:
+                os.close(tfd)
+            os.replace(tmp, path)
 
 
 def viewport_size(viewport):
@@ -589,9 +619,10 @@ class MobileChrome:
     FRAME_MIN_INTERVAL = 1.0 / 60.0
     MAX_CACHED_TABS = 6  # RemoteBrowserFrameCompositor's per-connection limit
 
-    def __init__(self, emit, *, delta=False):
+    def __init__(self, emit, *, delta=False, trace_path=None):
         self.emit = emit
         self.delta = bool(delta and Image is not None)
+        self.trace_path = trace_path
         self.socket = self.reader = None
         self.sequence = 0
         self.pending = {}
@@ -602,6 +633,7 @@ class MobileChrome:
         self.touching = False
         self.touch_start = 0
         self._touch_size = None
+        self._touch_trace = None
         self.last_state = None
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
@@ -691,6 +723,12 @@ class MobileChrome:
         # An action card can be stale or contain a one-time redirect. Attaching
         # must never reload a form, navigate the active tab or replay its URL.
         await self._follow_active()
+        _append_touch_trace(self.trace_path, {
+            "ev": "open", "mode": "touch_v1", "delta": self.delta,
+            "req_vp": [viewport.get("width"), viewport.get("height"), viewport.get("scale")] if isinstance(viewport, dict) else None,
+            "vp": list(self.viewport), "target": (self.target or "")[:8],
+            "major": self._chrome_major,
+        })
         return await self.page_state()
 
     async def close(self):
@@ -1182,6 +1220,7 @@ class MobileChrome:
         self._observer_installed = bool(warm.get("observer")) if is_warm else False
         self.touching = False
         self._touch_size = None
+        self._touch_trace = None
         self.latest = None
         self._pending_sc = None
         self._doc_hidden = False
@@ -1333,28 +1372,63 @@ class MobileChrome:
                     if (isinstance(cw, (int, float)) and isinstance(ch, (int, float))
                             and not isinstance(cw, bool) and not isinstance(ch, bool)
                             and cw > 0 and ch > 0):
-                        return float(cw), float(ch)
-        return self.viewport
+                        return float(cw), float(ch), {
+                            "cw": round(float(cw), 1),
+                            "ch": round(float(ch), 1),
+                            "scale": round(float(vv.get("scale", 1)), 3),
+                            "ox": round(float(vv.get("offsetX", 0)), 1),
+                            "oy": round(float(vv.get("offsetY", 0)), 1),
+                            "py": round(float(vv.get("pageY", 0)), 1),
+                        }
+        return self.viewport[0], self.viewport[1], None
+
+    async def _touch_hit_summary(self, x, y):
+        if not self.trace_path:
+            return None
+        with contextlib.suppress(ChromeError, TimeoutError, KeyError, TypeError, ValueError):
+            async with asyncio.timeout(0.35):
+                res = await self.page("Runtime.evaluate", {
+                    "expression": (
+                        f"(() => {{ const el = document.elementFromPoint({x:.2f}, {y:.2f}); "
+                        "return {tag: el ? el.tagName : null, "
+                        "clickable: Boolean(el && el.closest('a,button,input,textarea,select,label,[role=button],[role=link]')), "
+                        "focus: document.hasFocus(), scrollY: Math.round(window.scrollY), "
+                        "scale: window.visualViewport ? Math.round(window.visualViewport.scale * 1000) / 1000 : 1}; })()"
+                    ),
+                    "returnByValue": True,
+                })
+                val = res.get("result", {}).get("value")
+                if isinstance(val, dict):
+                    return val
+        return None
 
     async def _touch(self, command):
         phase = command.get("phase")
         points = command.get("points")
+        was_touching = self.touching
         if phase not in ("touchStart", "touchMove", "touchCancel", "touchEnd"):
+            _append_touch_trace(self.trace_path, {"ev": "touch", "phase": str(phase)[:24], "rejected": "bad_phase"})
             return
         if not self.touching and phase != "touchStart":
+            _append_touch_trace(self.trace_path, {"ev": "touch", "phase": phase, "rejected": "not_touching"})
             return
         if not isinstance(points, list) or len(points) > 5 or bool(points) != (phase in ("touchStart", "touchMove")):
+            _append_touch_trace(self.trace_path, {"ev": "touch", "phase": phase, "rejected": "bad_points", "n": len(points) if isinstance(points, list) else -1})
             return
         for point in points:
             if not isinstance(point, dict) or type(point.get("id")) is not int or not all(
                     type(point.get(k)) in (int, float) and 0 <= point[k] <= 1 for k in ("x", "y")):
+                _append_touch_trace(self.trace_path, {"ev": "touch", "phase": phase, "rejected": "bad_point_coord"})
                 return
         elapsed = command.get("elapsed", 0)
         if type(elapsed) not in (int, float) or not 0 <= elapsed <= 3600:
+            _append_touch_trace(self.trace_path, {"ev": "touch", "phase": phase, "rejected": "bad_elapsed"})
             return
+        vv_meta = None
         if not self.touching:
             self.touch_start = time.time()
-            self._touch_size = await self._touch_viewport()
+            tw_f, th_f, vv_meta = await self._touch_viewport()
+            self._touch_size = (tw_f, th_f)
         tw, th = self._touch_size or self.viewport
         mapped = [
             {"id": point["id"], "x": point["x"] * tw, "y": point["y"] * th}
@@ -1362,12 +1436,59 @@ class MobileChrome:
         ]
         self.touching = bool(mapped)
         payload = {"type": phase, "touchPoints": mapped, "timestamp": self.touch_start + elapsed}
+        t0 = time.monotonic()
         if phase == "touchMove":
             # Chrome acknowledges moves after compositor work. Keep delivering
             # samples in order without waiting an extra frame for every move.
             await self._send("Input.dispatchTouchEvent", payload, self.session)
+            if self._touch_trace is not None and mapped:
+                self._touch_trace["moves"] += 1
+                sx, sy = self._touch_trace["start_pt"]
+                lx, ly = mapped[0]["x"], mapped[0]["y"]
+                self._touch_trace["last_pt"] = (lx, ly)
+                self._touch_trace["max_dx"] = max(self._touch_trace["max_dx"], abs(lx - sx))
+                self._touch_trace["max_dy"] = max(self._touch_trace["max_dy"], abs(ly - sy))
+                self._touch_trace["max_fingers"] = max(self._touch_trace["max_fingers"], len(mapped))
         else:
             await self.page("Input.dispatchTouchEvent", payload)
+            cdp_ms = round((time.monotonic() - t0) * 1000, 1)
+            if phase == "touchStart":
+                if not was_touching and mapped:
+                    self._touch_trace = {
+                        "start_norm": (round(points[0]["x"], 4), round(points[0]["y"], 4)),
+                        "start_pt": (mapped[0]["x"], mapped[0]["y"]),
+                        "last_pt": (mapped[0]["x"], mapped[0]["y"]),
+                        "moves": 0, "max_dx": 0.0, "max_dy": 0.0,
+                        "max_fingers": len(mapped), "vv": vv_meta,
+                    }
+                _append_touch_trace(self.trace_path, {
+                    "ev": "touch", "phase": "touchStart", "was_touching": was_touching,
+                    "n": len(mapped),
+                    "norm": [[p["id"], round(p["x"], 4), round(p["y"], 4)] for p in points],
+                    "mapped": [[p["id"], round(p["x"], 1), round(p["y"], 1)] for p in mapped],
+                    "vv": vv_meta, "vp": list(self.viewport), "cdp_ms": cdp_ms,
+                })
+            else:
+                tr = self._touch_trace
+                self._touch_trace = None
+                entry = {
+                    "ev": "touch", "phase": phase, "elapsed": round(float(elapsed), 3),
+                    "cdp_ms": cdp_ms,
+                }
+                if tr is not None:
+                    entry.update({
+                        "moves": tr["moves"],
+                        "max_dx": round(tr["max_dx"], 1),
+                        "max_dy": round(tr["max_dy"], 1),
+                        "max_fingers": tr["max_fingers"],
+                        "start_pt": [round(tr["start_pt"][0], 1), round(tr["start_pt"][1], 1)],
+                        "last_pt": [round(tr["last_pt"][0], 1), round(tr["last_pt"][1], 1)],
+                    })
+                    if phase == "touchEnd" and tr["max_fingers"] == 1 and tr["max_dx"] < 25 and tr["max_dy"] < 25:
+                        hit = await self._touch_hit_summary(tr["last_pt"][0], tr["last_pt"][1])
+                        if hit is not None:
+                            entry["hit"] = hit
+                _append_touch_trace(self.trace_path, entry)
         if not self.touching:
             self._touch_size = None
             # Isolated-world focusin/title listeners push state automatically when installed.
@@ -1439,7 +1560,11 @@ class MobileChrome:
             if name == "resize":
                 size = viewport_size(command.get("viewport") or {})
                 if self.viewport != size:
+                    old_vp = self.viewport
                     self.viewport = size
+                    _append_touch_trace(self.trace_path, {
+                        "ev": "resize", "old_vp": list(old_vp) if old_vp else None, "new_vp": list(size),
+                    })
                     self._encoder().reset()
                     self._pending_sc = None
                     self.latest = None
@@ -1463,6 +1588,13 @@ class MobileChrome:
             if name == "touch":
                 if command.get("tab_id") == self.target:
                     await self._touch(command)
+                else:
+                    _append_touch_trace(self.trace_path, {
+                        "ev": "touch", "phase": str(command.get("phase"))[:24],
+                        "rejected": "tab_mismatch",
+                        "got": str(command.get("tab_id") or "")[:8],
+                        "want": str(self.target or "")[:8],
+                    })
                 return
             if name in ("type_text", "press_key", "blur"):
                 await self._keyboard(command)
