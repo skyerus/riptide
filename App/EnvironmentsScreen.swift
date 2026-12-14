@@ -5,6 +5,7 @@ import UIKit
 struct EnvironmentsScreen: View {
     @Environment(WorkspaceState.self) private var workspace
     @State private var pairing = false
+    @State private var recovering = false
     @State private var forgetting: RemoteProfile?
     @State private var issue: String?
 
@@ -81,6 +82,28 @@ struct EnvironmentsScreen: View {
                 .accessibilityIdentifier("environments-pair-remote")
                 .listRowBackground(ChatTheme.surface)
 
+                if workspace.remotes.recoverableKeyCount > 0 {
+                    let count = workspace.remotes.recoverableKeyCount
+                    Button {
+                        recovering = true
+                    } label: {
+                        HStack(spacing: 13) {
+                            Image(systemName: "key.horizontal")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                                .frame(width: 22, height: 22)
+                            Text("Recover saved connections")
+                                .foregroundStyle(ChatTheme.ink)
+                            Spacer(minLength: 8)
+                            Text("\(count) \(count == 1 ? "key" : "keys")")
+                                .font(.subheadline)
+                                .foregroundStyle(ChatTheme.muted)
+                        }
+                    }
+                    .accessibilityIdentifier("environments-recover-connections")
+                    .listRowBackground(ChatTheme.surface)
+                }
+
                 if !pairedProfiles.isEmpty {
                     Button {
                         workspace.reconnectAllWorkspaces()
@@ -107,6 +130,31 @@ struct EnvironmentsScreen: View {
                         .foregroundStyle(ChatTheme.muted)
                 }
             }
+
+            Section {
+                HStack(spacing: 13) {
+                    Image(systemName: workspace.remotes.vaultSyncMode == .iCloudKeychain ? "key.icloud" : "key")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(ChatTheme.sidebarAccent)
+                        .frame(width: 22, height: 22)
+                    Text("Saved in Keychain")
+                        .foregroundStyle(ChatTheme.ink)
+                    Spacer(minLength: 8)
+                    Text(workspace.remotes.vaultSyncMode.title)
+                        .font(.subheadline)
+                        .foregroundStyle(ChatTheme.muted)
+                }
+                .accessibilityIdentifier("environments-keychain-status")
+                .listRowBackground(ChatTheme.surface)
+            } header: {
+                Text("Backup")
+                    .textCase(nil)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChatTheme.muted)
+            } footer: {
+                Text(workspace.remotes.vaultSyncMode.summary)
+                    .foregroundStyle(ChatTheme.muted)
+            }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -129,6 +177,11 @@ struct EnvironmentsScreen: View {
             workspace.warmAllWorkspaces()
         }) {
             PairRemoteScreen(store: workspace.remotes)
+        }
+        .sheet(isPresented: $recovering, onDismiss: {
+            workspace.warmAllWorkspaces()
+        }) {
+            RecoverConnectionsSheet(store: workspace.remotes)
         }
         .confirmationDialog(
             "Forget this remote?",

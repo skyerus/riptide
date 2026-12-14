@@ -1492,6 +1492,7 @@ class ACPDaemon:
                 websocket,
                 self.authorized_keys_path,
                 daemon_socket=self.socket_path,
+                profile_meta=self.profile_meta,
                 ws_mux_url=self.ws_mux_url,
             )
         except asyncio.CancelledError:

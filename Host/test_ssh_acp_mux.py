@@ -632,6 +632,164 @@ for line in sys.stdin:
                             p.unlink(missing_ok=True)
                         folder.rmdir()
 
+    async def test_websocket_mux_discover_recovers_authorized_profiles_and_rejects_forged_or_notification_keys(self):
+        import socket as sock_mod
+        import uuid
+        import websockets
+        from riptide_acp_daemon import ACPDaemon
+
+        with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            ws_port = probe.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_main = root / ".hermes"
+            ws_sub = root / "profiles" / "sable-house" / "workspace"
+            ws_main.mkdir(parents=True)
+            ws_sub.mkdir(parents=True)
+            profile_state_dir = root / "profile-state"
+            profile_state_dir.mkdir(mode=0o700)
+            os.chmod(profile_state_dir, 0o700)
+            main_state = profile_state_dir / "default.json"
+            main_state.write_text(json.dumps("Oriel"), encoding="utf-8")
+            os.chmod(main_state, 0o600)
+
+            manifest = root / "riptide-pairing-manifest.json"
+            manifest.write_text(json.dumps({
+                "sender": "Skye",
+                "targets": {
+                    "sable-house": {
+                        "name": "SABLE HOUSE",
+                        "workspace": str(ws_sub),
+                        "mainSessionID": "local-sable-house-main",
+                        "sender": "Skye",
+                    }
+                }
+            }), encoding="utf-8")
+            os.chmod(manifest, 0o600)
+
+            agent_script = root / "fake_hermes.py"
+            agent_script.write_text(FAKE_AGENT, encoding="utf-8")
+
+            priv_main, pub_main = _make_keypair()
+            priv_sub, pub_sub = _make_keypair()
+            priv_stale, pub_stale = _make_keypair()
+            priv_notif, pub_notif = _make_keypair()
+
+            host_dir = Path(__file__).resolve().parent
+            ssh_acp_path = host_dir / "ssh_acp.py"
+            sock_path = Path(tempfile.mkdtemp(prefix="rt-disc-", dir="/tmp")) / "d.sock"
+
+            cmd_main = [sys.executable, str(agent_script), "main-hermes"]
+            cmd_sub = [sys.executable, str(agent_script), "sable-house"]
+
+            def fmt_line(argv, pub, label):
+                quoted = shlex.join(argv).replace('"', r'\"')
+                return f'restrict,command="{quoted}" {pub} {label}\n'
+
+            auth_keys = root / "authorized_keys"
+            auth_keys.write_text(
+                fmt_line([
+                    sys.executable, str(ssh_acp_path),
+                    "--workspace", str(ws_main),
+                    "--sender", "Skye",
+                    "--pairing-config", str(manifest),
+                    "--agent-profile-state", str(main_state),
+                    "--daemon-socket", str(sock_path),
+                    "--", *cmd_main,
+                ], pub_main, "main")
+                + fmt_line([
+                    sys.executable, str(ssh_acp_path),
+                    "--workspace", str(ws_sub),
+                    "--sender", "Skye",
+                    "--pairing-config", str(manifest),
+                    "--daemon-socket", str(sock_path),
+                    "--", *cmd_sub,
+                ], pub_sub, "sable-house")
+                + fmt_line([
+                    sys.executable, str(ssh_acp_path),
+                    "--attention-socket", str(root / "att.sock"),
+                    "--notification-device", str(uuid.uuid4()),
+                    "--workspace", str(ws_main),
+                ], pub_notif, "notif"),
+                encoding="utf-8",
+            )
+            os.chmod(auth_keys, 0o600)
+
+            daemon = ACPDaemon(
+                sock_path,
+                profiles=[(str(ws_main), tuple(cmd_main)), (str(ws_sub), tuple(cmd_sub))],
+                enforce_allowlist=True,
+                replenish_delay=60.0,
+                ws_listen_host="127.0.0.1",
+                ws_listen_port=ws_port,
+                ws_mux_url="wss://riptide.example.com/mux",
+                authorized_keys_path=auth_keys,
+            )
+            await daemon.start()
+            try:
+                def sign_discover(priv, challenge, pub):
+                    sig = priv.sign(ssh_acp_mux.mux_discover_message(challenge, pub))
+                    return base64.b64encode(sig).decode("ascii")
+
+                async with websockets.connect(f"ws://127.0.0.1:{ws_port}/mux") as ws:
+                    hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    self.assertTrue(hello.get("discover"))
+                    challenge = hello["challenge"]
+
+                    # Mixed batch: 2 authorized keys + 1 stale unknown key + 1 notification-only key
+                    await ws.send(json.dumps({
+                        "mux": "discover",
+                        "id": "d1",
+                        "keys": [
+                            {"publicKey": pub_stale, "signature": sign_discover(priv_stale, challenge, pub_stale)},
+                            {"publicKey": pub_notif, "signature": sign_discover(priv_notif, challenge, pub_notif)},
+                            {"publicKey": pub_main, "signature": sign_discover(priv_main, challenge, pub_main)},
+                            {"publicKey": pub_sub, "signature": sign_discover(priv_sub, challenge, pub_sub)},
+                        ],
+                    }))
+                    reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    self.assertEqual(reply["mux"], "discovered")
+                    self.assertEqual(reply["id"], "d1")
+                    self.assertEqual(reply["wsMuxUrl"], "wss://riptide.example.com/mux")
+                    by_pub = {row["publicKey"]: row for row in reply["profiles"]}
+                    self.assertEqual(set(by_pub.keys()), {pub_main, pub_sub})
+
+                    # Main profile uses custom agent_profile_state name + ACP session/list fallback
+                    self.assertEqual(by_pub[pub_main]["name"], "Oriel")
+                    self.assertEqual(by_pub[pub_main]["workspace"], str(ws_main))
+                    self.assertEqual(by_pub[pub_main]["mainSessionID"], "main-hermes-main")
+                    self.assertEqual(by_pub[pub_main]["sender"], "Skye")
+                    self.assertEqual(by_pub[pub_main]["kind"], "hermes")
+
+                    # Sub-profile uses manifest name + manifest mainSessionID
+                    self.assertEqual(by_pub[pub_sub]["name"], "SABLE HOUSE")
+                    self.assertEqual(by_pub[pub_sub]["workspace"], str(ws_sub))
+                    self.assertEqual(by_pub[pub_sub]["mainSessionID"], "local-sable-house-main")
+                    self.assertEqual(by_pub[pub_sub]["sender"], "Skye")
+
+                # Forged signature MUST NOT return authorized profile metadata
+                async with websockets.connect(f"ws://127.0.0.1:{ws_port}/mux") as ws:
+                    hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    challenge = hello["challenge"]
+                    await ws.send(json.dumps({
+                        "mux": "discover",
+                        "id": "d-forged",
+                        "keys": [
+                            {"publicKey": pub_main, "signature": sign_discover(priv_stale, challenge, pub_main)},
+                        ],
+                    }))
+                    reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    self.assertEqual(reply["mux"], "discovered")
+                    self.assertEqual(reply["profiles"], [])
+            finally:
+                await daemon.stop()
+                if sock_path.parent.exists():
+                    for p in sock_path.parent.iterdir():
+                        p.unlink(missing_ok=True)
+                    sock_path.parent.rmdir()
+
 
 if __name__ == "__main__":
     unittest.main()

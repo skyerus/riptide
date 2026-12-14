@@ -59,7 +59,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public let codexHostID: UUID?
     public let codexProjectID: String?
 
-    public init?(kind: RemoteKind, name: String, address: String, workspace: String, mainSessionID: String?,
+    public init?(id: UUID = UUID(), kind: RemoteKind, name: String, address: String, workspace: String, mainSessionID: String?,
                  sshHostFingerprint: String? = nil, wsMuxURL: String? = nil, senderName: String? = nil) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let workspace = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -92,7 +92,7 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
                 self.wsMuxURL = nil
             }
         }
-        id = UUID()
+        self.id = id
         self.kind = kind
         self.name = name
         self.activityTitle = nil

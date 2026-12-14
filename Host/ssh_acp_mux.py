@@ -16,15 +16,18 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import sqlite3
 import stat
 import sys
 from urllib.parse import urlparse
 
+import agent_profile
 import ssh_acp
 
 
 MUX_VERSION = 1
 MAX_MUX_CHANNELS = 32
+MAX_DISCOVER_KEYS = 32
 MAX_MUX_FRAME = ssh_acp.MAX_FRAME + 8192
 DEFAULT_WS_AUTH_TIMEOUT_SECONDS = 10.0
 DEFAULT_WS_MAX_AUTH_FAILURES = 3
@@ -95,6 +98,291 @@ def mux_challenge_message(challenge: str, channel_id: str, workspace: str, servi
     if not service or service == "acp":
         return f"riptide-mux-v1\n{challenge}\n{channel_id}\n{workspace}".encode("utf-8")
     return f"riptide-mux-v1\n{challenge}\n{channel_id}\n{workspace}\n{service}".encode("utf-8")
+
+
+def mux_discover_message(challenge: str, public_key: str) -> bytes:
+    return f"riptide-mux-v1\n{challenge}\ndiscover\n{public_key}".encode("utf-8")
+
+
+def verify_discover_signature(public_key: str, challenge: str, signature_b64: str) -> bool:
+    if not isinstance(public_key, str) or not isinstance(challenge, str) or not isinstance(signature_b64, str):
+        return False
+    InvalidSignature, Ed25519PublicKey, load_ssh_public_key = _load_crypto()
+    try:
+        raw_sig = base64.b64decode(signature_b64, validate=True)
+        if len(raw_sig) != 64:
+            return False
+        key = load_ssh_public_key(public_key.encode("ascii"))
+        if not isinstance(key, Ed25519PublicKey):
+            return False
+        key.verify(raw_sig, mux_discover_message(challenge, public_key))
+        return True
+    except (ValueError, TypeError, InvalidSignature, UnicodeEncodeError):
+        return False
+
+
+def _infer_remote_kind(command: tuple[str, ...] | list[str]) -> str:
+    tokens = [Path(tok).name.lower() for tok in command if isinstance(tok, str)]
+    if any("hermes" in tok for tok in tokens):
+        return "hermes"
+    if any("openclaw" in tok for tok in tokens):
+        return "openClaw"
+    return "acp"
+
+
+def _infer_profile_slug(command: tuple[str, ...] | list[str], workspace: str, attention_profile: str | None = None) -> str:
+    if isinstance(attention_profile, str) and attention_profile.strip():
+        return attention_profile.strip()
+    for flag in ("-p", "--profile"):
+        if flag in command:
+            idx = list(command).index(flag)
+            if idx + 1 < len(command) and isinstance(command[idx + 1], str) and command[idx + 1].strip():
+                return command[idx + 1].strip()
+    ws = Path(workspace)
+    if ws.name == ".hermes":
+        return "default"
+    if ws.name == "workspace" and ws.parent.parent.name == "profiles":
+        return ws.parent.name
+    if ws.parent.name == "profiles":
+        return ws.name
+    return ws.name or "default"
+
+
+def _read_owner_json(path: Path) -> dict | None:
+    try:
+        info = path.stat()
+        if info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o022):
+            return None
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _find_manifest_target(workspace: str, profile_slug: str, explicit_manifest: Path | None) -> tuple[dict, dict]:
+    candidates: list[Path] = []
+    if explicit_manifest is not None:
+        candidates.append(Path(explicit_manifest))
+    ws = Path(workspace)
+    candidates.append(ws / "riptide-pairing-manifest.json")
+    if ws.name == "workspace" and ws.parent.parent.name == "profiles":
+        candidates.append(ws.parent.parent.parent / "riptide-pairing-manifest.json")
+    elif ws.parent.name == "profiles":
+        candidates.append(ws.parent.parent / "riptide-pairing-manifest.json")
+    ws_real = os.path.realpath(workspace)
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        manifest = _read_owner_json(path)
+        if not manifest:
+            continue
+        targets = manifest.get("targets")
+        if not isinstance(targets, dict):
+            continue
+        direct = targets.get(profile_slug)
+        if isinstance(direct, dict):
+            return direct, manifest
+        for target in targets.values():
+            if not isinstance(target, dict):
+                continue
+            target_ws = target.get("workspace")
+            if isinstance(target_ws, str) and (target_ws == workspace or os.path.realpath(target_ws) == ws_real):
+                return target, manifest
+    return {}, {}
+
+
+def _latest_session_id_from_sqlite(workspace: str) -> str | None:
+    ws = Path(workspace)
+    candidates = [ws / "state.db"]
+    if ws.name == "workspace":
+        candidates.append(ws.parent / "state.db")
+    ws_real = os.path.realpath(workspace)
+    for db_path in candidates:
+        if not db_path.is_file():
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if not {"id", "cwd"} <= cols:
+                continue
+            order_col = next(
+                (col for col in ("last_activity_at", "updated_at", "started_at") if col in cols),
+                "rowid",
+            )
+            rows = conn.execute(
+                f"SELECT id, cwd FROM sessions WHERE cwd IS NOT NULL ORDER BY {order_col} DESC LIMIT 50"
+            ).fetchall()
+            for sid, cwd in rows:
+                if (isinstance(sid, str) and sid and isinstance(cwd, str)
+                        and (cwd == workspace or os.path.realpath(cwd) == ws_real)):
+                    return sid
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if conn is not None:
+                with suppress(Exception):
+                    conn.close()
+    return None
+
+
+async def _query_main_session_via_acp(
+    workspace: str,
+    command: list[str],
+    *,
+    daemon_socket: Path | None = None,
+    timeout: float = 5.0,
+) -> str | None:
+    ws_real = os.path.realpath(workspace)
+
+    async def pick_from_stream(reader: asyncio.StreamReader, writer) -> str | None:
+        async def rpc(req_id: int, method: str, params: dict) -> dict | None:
+            frame = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+                               separators=(",", ":")).encode("utf-8") + b"\n"
+            writer.write(frame)
+            await writer.drain()
+            while True:
+                line = await reader.readline()
+                if not line:
+                    return None
+                try:
+                    pkt = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(pkt, dict) and pkt.get("id") == req_id:
+                    result = pkt.get("result")
+                    return result if isinstance(result, dict) else None
+
+        init_res = await rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        if init_res is None:
+            return None
+        list_res = await rpc(2, "session/list", {"cwd": workspace})
+        sessions = list_res.get("sessions") if isinstance(list_res, dict) else None
+        if not isinstance(sessions, list):
+            return None
+        for row in sessions:
+            if not isinstance(row, dict):
+                continue
+            sid = row.get("sessionId")
+            cwd = row.get("cwd")
+            if (isinstance(sid, str) and sid and isinstance(cwd, str)
+                    and (cwd == workspace or os.path.realpath(cwd) == ws_real)):
+                return sid
+        return None
+
+    if daemon_socket is not None:
+        writer = None
+        try:
+            async with asyncio.timeout(timeout):
+                reader, writer = await asyncio.open_unix_connection(str(daemon_socket), limit=MAX_MUX_FRAME)
+                attach = {"operation": "attach", "workspace": workspace, "command": list(command)}
+                writer.write(json.dumps(attach, separators=(",", ":")).encode("utf-8") + b"\n")
+                await writer.drain()
+                handshake_line = await reader.readline()
+                handshake = json.loads(handshake_line) if handshake_line else None
+                if not isinstance(handshake, dict) or handshake.get("ok") is not True:
+                    return None
+                return await pick_from_stream(reader, writer)
+        except (TimeoutError, OSError, ValueError):
+            return None
+        finally:
+            if writer is not None:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+
+    proc = None
+    try:
+        async with asyncio.timeout(timeout):
+            proc = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=workspace,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=ssh_acp.MAX_FRAME,
+            )
+            assert proc.stdout is not None and proc.stdin is not None
+            return await pick_from_stream(proc.stdout, proc.stdin)
+    except (TimeoutError, OSError, ValueError):
+        return None
+    finally:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(Exception):
+                    await proc.wait()
+
+
+async def resolve_discovered_profile(
+    entry: AuthorizedMuxEntry,
+    parser,
+    *,
+    daemon_socket: Path | None = None,
+    profile_meta: dict | None = None,
+) -> dict | None:
+    if entry.notification_device is not None:
+        return None
+    try:
+        parsed = parser.parse_args(list(entry.cli_args))
+    except (SystemExit, ValueError):
+        return None
+    command = parsed.command[1:] if parsed.command[:1] == ["--"] else parsed.command
+    if not command:
+        return None
+    workspace = entry.workspace
+    kind = _infer_remote_kind(command)
+    profile_slug = _infer_profile_slug(command, workspace, parsed.attention_profile)
+    manifest_target, manifest = _find_manifest_target(workspace, profile_slug, parsed.pairing_config)
+
+    resolved_name = None
+    if parsed.agent_profile_state is not None:
+        with suppress(OSError, ValueError):
+            resolved_name = agent_profile.read_name(Path(parsed.agent_profile_state))
+    if resolved_name is None:
+        resolved_name = agent_profile.display_name(manifest_target.get("name"))
+    if resolved_name is None:
+        if kind == "hermes" and profile_slug == "default":
+            resolved_name = "Main Hermes"
+        else:
+            pretty = " ".join(part.capitalize() for part in re.split(r"[-_]+", profile_slug) if part)
+            resolved_name = agent_profile.display_name(pretty) or "Agent"
+
+    resolved_sender = ssh_acp.validate_sender(
+        parsed.sender if parsed.sender is not None else manifest_target.get("sender", manifest.get("sender"))
+    )
+
+    main_session_id = manifest_target.get("mainSessionID") or manifest_target.get("mainSessionId")
+    if not isinstance(main_session_id, str) or not main_session_id.strip():
+        meta = (profile_meta or {}).get((workspace, tuple(command))) or {}
+        candidate = meta.get("primary_session_id")
+        main_session_id = candidate if isinstance(candidate, str) and candidate.strip() else None
+    if main_session_id is None:
+        main_session_id = await asyncio.to_thread(_latest_session_id_from_sqlite, workspace)
+    if main_session_id is None:
+        main_session_id = await _query_main_session_via_acp(workspace, list(command), daemon_socket=daemon_socket)
+    if not isinstance(main_session_id, str) or not main_session_id.strip():
+        return None
+
+    result = {
+        "publicKey": entry.public_key,
+        "kind": kind,
+        "profile": profile_slug,
+        "name": resolved_name,
+        "workspace": workspace,
+        "mainSessionID": main_session_id.strip(),
+    }
+    if resolved_sender is not None:
+        result["sender"] = resolved_sender
+    return result
 
 
 def verify_mux_signature(
@@ -238,6 +526,7 @@ async def serve_mux(
     authorized_keys_path: Path,
     *,
     daemon_socket=None,
+    profile_meta: dict | None = None,
     reader=None,
     writer=None,
     ws_mux_url: str | None = None,
@@ -539,17 +828,84 @@ async def serve_mux(
             pending_queues.pop(ch, None)
             pending_open_tasks.pop(ch, None)
 
+    async def handle_discover(frame: dict):
+        nonlocal authenticated
+        req_id = frame.get("id")
+        raw_keys = frame.get("keys")
+        try:
+            await crypto_warm
+            if not isinstance(raw_keys, list) or not (1 <= len(raw_keys) <= MAX_DISCOVER_KEYS):
+                send_control({"mux": "error", "id": req_id, "code": "invalid_request",
+                              "message": "Provide between 1 and 32 signed device keys to discover."})
+                note_auth_failure()
+                return
+            matched_entries: list[AuthorizedMuxEntry] = []
+            seen_keys: set[str] = set()
+            for item in raw_keys:
+                if not isinstance(item, dict):
+                    note_auth_failure()
+                    continue
+                pub_key = item.get("publicKey")
+                signature = item.get("signature")
+                if not isinstance(pub_key, str) or not isinstance(signature, str):
+                    note_auth_failure()
+                    continue
+                if pub_key in seen_keys:
+                    continue
+                seen_keys.add(pub_key)
+                if not verify_discover_signature(pub_key, challenge, signature):
+                    note_auth_failure()
+                    if abort_event.is_set():
+                        return
+                    continue
+                entry = keys_cache.lookup(pub_key)
+                if entry is None or entry.notification_device is not None:
+                    continue
+                matched_entries.append(entry)
+            if not matched_entries:
+                note_auth_failure()
+                if not closing and not abort_event.is_set():
+                    reply = {"mux": "discovered", "id": req_id, "profiles": []}
+                    if valid_ws_url is not None:
+                        reply["wsMuxUrl"] = valid_ws_url
+                    send_control(reply)
+                return
+            authenticated = True
+            auth_event.set()
+            discovered_profiles = []
+            for entry in matched_entries:
+                resolved = await resolve_discovered_profile(
+                    entry,
+                    parser,
+                    daemon_socket=daemon_socket,
+                    profile_meta=profile_meta,
+                )
+                if resolved is not None:
+                    discovered_profiles.append(resolved)
+            if not closing:
+                reply = {"mux": "discovered", "id": req_id, "profiles": discovered_profiles}
+                if valid_ws_url is not None:
+                    reply["wsMuxUrl"] = valid_ws_url
+                send_control(reply)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if not closing:
+                send_control({"mux": "error", "id": req_id, "code": "discover_failed",
+                              "message": "Could not inspect authorized profiles on this host."})
+
     crypto_warm = None
     auth_watchdog = None
+    valid_ws_url = validate_ws_mux_url(ws_mux_url)
     try:
         hello_payload = {
             "mux": "hello",
             "version": MUX_VERSION,
             "challenge": challenge,
             "pipelining": True,
+            "discover": True,
             "services": sorted(SUPPORTED_MUX_SERVICES),
         }
-        valid_ws_url = validate_ws_mux_url(ws_mux_url)
         if valid_ws_url is not None:
             hello_payload["wsMuxUrl"] = valid_ws_url
         send_control(hello_payload)
@@ -589,6 +945,10 @@ async def serve_mux(
             if op == "ping":
                 if authenticated:
                     send_control({"mux": "pong", "id": frame.get("id")})
+            elif op == "discover":
+                disc_task = asyncio.create_task(handle_discover(frame))
+                open_tasks.add(disc_task)
+                disc_task.add_done_callback(open_tasks.discard)
             elif op == "open":
                 ch = frame.get("ch")
                 if not isinstance(ch, str) or not _CHANNEL_ID.fullmatch(ch):
@@ -677,6 +1037,7 @@ async def serve_mux_websocket(
     authorized_keys_path: Path,
     *,
     daemon_socket=None,
+    profile_meta: dict | None = None,
     ws_mux_url: str | None = None,
     require_auth_timeout: float = DEFAULT_WS_AUTH_TIMEOUT_SECONDS,
     max_auth_failures: int = DEFAULT_WS_MAX_AUTH_FAILURES,
@@ -731,6 +1092,7 @@ async def serve_mux_websocket(
         await serve_mux(
             authorized_keys_path,
             daemon_socket=daemon_socket,
+            profile_meta=profile_meta,
             reader=reader,
             ws_mux_url=ws_mux_url,
             require_auth_timeout=require_auth_timeout,

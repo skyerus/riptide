@@ -75,7 +75,30 @@ struct RiptideApp: App {
         roster = []
         preferences = .standard
         #endif
-        remotes = RemoteStore(defaults: preferences)
+        #if DEBUG
+        let remoteVault: any RemoteConnectionVaultStore
+        if let keychainPrefix = environment["RIPTIDE_FIXTURE_KEYCHAIN_PREFIX"], !keychainPrefix.isEmpty {
+            let scopedVault = KeychainRemoteVault(servicePrefix: keychainPrefix)
+            if environment["RIPTIDE_FIXTURE_RECOVERY_KEYS"] == "1", scopedVault.allPrimaryCredentials().isEmpty {
+                for _ in 0..<3 {
+                    try? scopedVault.saveCredential(SSHDeviceIdentity().privateCredential, id: UUID(), purpose: nil)
+                }
+            }
+            remoteVault = scopedVault
+        } else if namespace != nil {
+            if environment["RIPTIDE_FIXTURE_RECOVERY_KEYS"] == "1" {
+                let seededCreds = (0..<3).map { _ in (UUID(), String?.none, SSHDeviceIdentity().privateCredential) }
+                remoteVault = EphemeralRemoteVault(syncMode: .iCloudKeychain, seededCredentials: seededCreds)
+            } else {
+                remoteVault = EphemeralRemoteVault()
+            }
+        } else {
+            remoteVault = KeychainRemoteVault()
+        }
+        remotes = RemoteStore(defaults: preferences, vault: remoteVault)
+        #else
+        remotes = RemoteStore(defaults: preferences, vault: KeychainRemoteVault())
+        #endif
         let state = WorkspaceState(roster: roster, localCodex: nil, remotes: remotes,
                                    defaults: preferences, avatarNamespace: namespace)
         #if DEBUG
