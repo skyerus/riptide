@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
 import json
@@ -19,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 _SAFE_CRED_RE = re.compile(r"[^A-Za-z0-9._-]")
 _CREDSTORE_DIR = Path("/etc/credstore.encrypted")
+CURRENT_CRON_MANDATE_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "riptide_signet_cron_mandate_id",
+    default=None,
+)
 
 
 def _json(value: Any) -> str:
@@ -156,7 +161,12 @@ def active_profile_home() -> Path | None:
     return Path(raw) if raw else None
 
 
-def enabled_profile_stdio_mcp_servers(home: Path, *, session_id: str | None = None) -> list[dict[str, Any]]:
+def enabled_profile_stdio_mcp_servers(
+    home: Path,
+    *,
+    session_id: str | None = None,
+    mandate_id: str | None = None,
+) -> list[dict[str, Any]]:
     cfg = load_profile_config(home)
     servers = cfg.get("mcp_servers")
     if not isinstance(servers, dict):
@@ -195,6 +205,13 @@ def enabled_profile_stdio_mcp_servers(home: Path, *, session_id: str | None = No
                     env["SIGNET_HOST_KEY_CREDENTIAL"] = host_cred
             if session_id and "SIGNET_CONVERSATION_ID" not in env:
                 env["SIGNET_CONVERSATION_ID"] = str(session_id)
+            effective_mandate_id = (
+                str(mandate_id).strip()
+                if mandate_id is not None
+                else (CURRENT_CRON_MANDATE_ID.get() or "").strip()
+            )
+            if effective_mandate_id and "SIGNET_MANDATE_ID" not in env:
+                env["SIGNET_MANDATE_ID"] = effective_mandate_id
         timeout = spec.get("timeout")
         tool_timeout = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else 120.0
         results.append(
@@ -291,10 +308,15 @@ def codex_profile_mcp_args(
     return base_args + tuple(extra)
 
 
-def acp_profile_mcp_servers(home: Path, *, session_id: str | None = None) -> list[dict[str, Any]]:
+def acp_profile_mcp_servers(
+    home: Path,
+    *,
+    session_id: str | None = None,
+    mandate_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Format per-profile config.yaml stdio MCP servers as ACP stdio server descriptors."""
     descriptors: list[dict[str, Any]] = []
-    for server in enabled_profile_stdio_mcp_servers(home, session_id=session_id):
+    for server in enabled_profile_stdio_mcp_servers(home, session_id=session_id, mandate_id=mandate_id):
         env_list = [{"name": k, "value": v} for k, v in sorted(server["env"].items())]
         descriptors.append(
             {
@@ -414,9 +436,19 @@ def hydrate_signet_turn_context(
     *,
     home: Path | None = None,
     session_id: str | None = None,
+    mandate_id: str | None = None,
     timeout: float = 2.0,
 ) -> bool:
-    """Register host-signed user/cron messages for the current turn so nested Code Mode writes are alignment-judged."""
+    """Register host-signed human messages for interactive turns; cron runs authenticate via Owner-Sealed Mandates."""
+    effective_mandate_id = (
+        str(mandate_id).strip()
+        if mandate_id is not None
+        else (CURRENT_CRON_MANDATE_ID.get() or "").strip()
+    )
+    if effective_mandate_id:
+        # Unattended cron runs must never spoof interactive human prompts; Signet evaluates them
+        # strictly against the Owner Passkey-sealed standing mandate identified by SIGNET_MANDATE_ID.
+        return False
     profile_home = home or active_profile_home()
     if profile_home is None:
         return False

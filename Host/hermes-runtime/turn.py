@@ -548,6 +548,7 @@ def run_selected_turn(agent, state):
                 getattr(state, "user_message", None) or getattr(state, "api_message", None),
                 home=Path(profile_home),
                 session_id=config.get("signet_session_id") or hermes_session_id,
+                mandate_id=config.get("signet_mandate_id"),
             )
         acp_kwargs = {"activity": touch, "skip_permissions": bypass}
         if extra_env:
