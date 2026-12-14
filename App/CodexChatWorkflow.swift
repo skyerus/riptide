@@ -352,11 +352,15 @@ struct CodexTranscriptArtifact: View {
                     .foregroundStyle(ChatTheme.muted)
                     .accessibilityIdentifier("codex-review-progress")
             case .plan, .reviewResult:
+                let copyableText = artifact.streaming ? "" : AssistantMessageCopyText.copyableText(from: artifact.text)
                 VStack(alignment: .leading, spacing: 8) {
                     Label(artifact.kind == .plan ? "Proposed Plan" : "Code Review",
                           systemImage: artifact.kind == .plan ? "list.bullet.clipboard" : "checklist")
                         .font(.subheadline.weight(.semibold))
                     ChatMarkdown(source: artifact.text, streaming: artifact.streaming)
+                    if !copyableText.isEmpty {
+                        AssistantMessageCopyButton(text: copyableText)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)

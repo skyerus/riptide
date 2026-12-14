@@ -706,6 +706,15 @@ struct CodexSavedChatScreen: View {
                     case .message(let message):
                         let showsReceipt = turn.id == latestUserMessage?.turnID &&
                             message.id == latestUserMessage?.messageID
+                        let linkedReplyAction: (() -> Void)? = {
+                            guard ready, let chatKey, chat?.canHaveAttachedChats == true,
+                                  message.role != .user, !message.streaming, !message.text.isEmpty else {
+                                return nil
+                            }
+                            return {
+                                linkedReply = LinkedReplySource(parent: chatKey, id: message.id, text: message.text)
+                            }
+                        }()
                         CodexTranscriptMessage(
                             message: message,
                             receipt: showsReceipt ? message.receipt : nil,
@@ -717,22 +726,11 @@ struct CodexSavedChatScreen: View {
                             },
                             onCite: canSubmit ? { citeAssistantText($0) } : nil,
                             highlightedCitation: highlightedCitation,
-                            onOpenCitationSource: { openCitationSource($0) }
+                            onOpenCitationSource: { openCitationSource($0) },
+                            onLinkedReply: linkedReplyAction,
+                            linkedReplyIdentifier: linkedReplyAction == nil ? nil : "codex-ask-in-linked-chat-\(message.id)"
                         )
                         .id("citation-msg-\(message.id)")
-                        if ready, let chatKey, chat?.canHaveAttachedChats == true,
-                           message.role != .user, !message.streaming, !message.text.isEmpty {
-                            Button {
-                                linkedReply = LinkedReplySource(parent: chatKey, id: message.id, text: message.text)
-                            } label: {
-                                Image(systemName: "bubble.left.and.text.bubble.right")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                                    .frame(minWidth: 44, minHeight: 36, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Ask in linked chat")
-                            .accessibilityIdentifier("codex-ask-in-linked-chat-\(message.id)")
-                        }
                         if showsReceipt, let target = session?.editableLatestPrompt,
                            target.turnID == turn.id, target.messageID == message.id {
                             Button("Revise as follow-up", systemImage: "pencil") { promptEdit = target }
@@ -888,6 +886,8 @@ private struct CodexTranscriptMessage: View {
     var onCite: ((AssistantCitation) -> Void)? = nil
     var highlightedCitation: AssistantCitation? = nil
     var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
+    var onLinkedReply: (() -> Void)? = nil
+    var linkedReplyIdentifier: String? = nil
 
     var body: some View {
         if message.role == .user {
@@ -917,7 +917,9 @@ private struct CodexTranscriptMessage: View {
                 demoMediaLoader: photoClient.map { client in { id in try await client.readDemoMedia(id) } },
                 citationSource: citationSource,
                 onCite: onCite,
-                highlightedCitation: highlightedCitation
+                highlightedCitation: highlightedCitation,
+                onLinkedReply: onLinkedReply,
+                linkedReplyIdentifier: linkedReplyIdentifier
             )
         }
     }

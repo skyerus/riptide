@@ -1084,7 +1084,8 @@ struct ChatScreen: View {
                                         messageId: entry.stableMessageID
                                     ),
                                     onCite: { citeAssistantText($0) },
-                                    highlightedCitation: highlightedCitation
+                                    highlightedCitation: highlightedCitation,
+                                    allowsCopy: !entry.isAssistantProgress || !chat.working
                                 )
                                 .id("citation-msg-\(entry.stableMessageID)")
                                 if precedingBrowserTools && !hasExplicitBrowserCard && canOpenBrowser {
