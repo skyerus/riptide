@@ -477,11 +477,17 @@ public actor ACPClient {
         }
         let delta = resumingHistory[sessionID] ?? []
         let unchanged = useCache && delta.isEmpty && cache?.checkpoint == checkpoint
+        let deltaOnHydratedBase = skipEventDecodingWhenUnchanged && useCache && !delta.isEmpty && cache != nil
         let updates = unchanged ? (cache?.updates ?? []) : ((useCache ? cache?.updates ?? [] : []) + delta)
         loadedSessions.insert(sessionID)
-        let decodedEvents = (unchanged && skipEventDecodingWhenUnchanged)
-            ? []
-            : Self.historyEvents(updates, sessionID: sessionID)
+        let decodedEvents: [ACPEvent]
+        if unchanged && skipEventDecodingWhenUnchanged {
+            decodedEvents = []
+        } else if deltaOnHydratedBase {
+            decodedEvents = Self.historyEvents(delta, sessionID: sessionID)
+        } else {
+            decodedEvents = Self.historyEvents(updates, sessionID: sessionID)
+        }
         var opened = openedSession(
             id: sessionID,
             response: response,
@@ -490,6 +496,9 @@ public actor ACPClient {
             historySnapshot: ChatHistorySnapshot(checkpoint: checkpoint, updates: updates)
         )
         opened.reusedCachedHistoryUnchanged = unchanged
+        if deltaOnHydratedBase {
+            opened.reusedCachedHistoryDeltaBase = cache?.checkpoint
+        }
         return opened
     }
 

@@ -125,6 +125,28 @@ public enum AppWakeupKind: Equatable, Sendable {
         guard let backgroundedAt else { return nil }
         return now.timeIntervalSince(backgroundedAt) >= longBackgroundThreshold ? .reconnect : .probe
     }
+
+    /// Speculative parallel replacement delay for shared host mux wakeups.
+    ///
+    /// Brief background intervals (< 10s) give the existing socket a 120ms ping head start so
+    /// healthy sockets stay untouched. Once backgrounded >= 20s (past the daemon's 15s WebSocket
+    /// ping timeout), dial a fresh replacement immediately at t=0ms in parallel with the ping.
+    public static func replacementDelay(
+        backgroundedAt: Date?,
+        now: Date = .now,
+        longBackgroundThreshold: TimeInterval = 10,
+        immediateReplacementThreshold: TimeInterval = 20
+    ) -> Duration {
+        guard let backgroundedAt else { return .milliseconds(120) }
+        let elapsed = now.timeIntervalSince(backgroundedAt)
+        if elapsed >= immediateReplacementThreshold {
+            return .zero
+        }
+        if elapsed >= longBackgroundThreshold {
+            return .milliseconds(50)
+        }
+        return .milliseconds(120)
+    }
 }
 
 public enum ReconnectBackoff: Sendable {

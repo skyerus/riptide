@@ -715,7 +715,9 @@ final class WorkspaceState {
                 ordered.append((profile, bearer, model))
             }
         }
-        guard let wakeup = AppWakeupKind.classify(backgroundedAt: since) else { return }
+        let now = Date.now
+        guard let wakeup = AppWakeupKind.classify(backgroundedAt: since, now: now) else { return }
+        let replacementDelay = AppWakeupKind.replacementDelay(backgroundedAt: since, now: now)
         // Synchronously mark disconnected models as reconnecting before the async host probe/dial
         // starts so ChatScreen.disconnectedChat cannot fire a competing `model.open()` on the same
         // frame (which would steal and then kill the daemon's warm worker when `prepareForHostReconnect`
@@ -748,7 +750,6 @@ final class WorkspaceState {
                     guard let self, !Task.isCancelled else { return }
                     let muxSupported = await SSHHostPool.shared.isMuxSupported(for: hostKey)
                     if muxSupported {
-                        let replacementDelay: Duration = wakeup == .reconnect ? .milliseconds(75) : .milliseconds(150)
                         let outcome: HostWakeupResult
                         if let bearer = primary.bearer {
                             outcome = await primary.profile.probeOrReplaceSSHHost(

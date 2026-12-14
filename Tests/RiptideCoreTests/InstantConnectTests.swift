@@ -18,6 +18,17 @@ struct InstantConnectTests {
         #expect(AppWakeupKind.classify(backgroundedAt: now.addingTimeInterval(-5), now: now, longBackgroundThreshold: 5) == .reconnect)
     }
 
+    @Test func appWakeupReplacementDelayDialsImmediatelyPastDaemonPingTimeout() {
+        let now = Date(timeIntervalSince1970: 1_800_000_100)
+        #expect(AppWakeupKind.replacementDelay(backgroundedAt: nil, now: now) == .milliseconds(120))
+        #expect(AppWakeupKind.replacementDelay(backgroundedAt: now, now: now) == .milliseconds(120))
+        #expect(AppWakeupKind.replacementDelay(backgroundedAt: now.addingTimeInterval(-9.99), now: now) == .milliseconds(120))
+        #expect(AppWakeupKind.replacementDelay(backgroundedAt: now.addingTimeInterval(-10), now: now) == .milliseconds(50))
+        #expect(AppWakeupKind.replacementDelay(backgroundedAt: now.addingTimeInterval(-19.99), now: now) == .milliseconds(50))
+        #expect(AppWakeupKind.replacementDelay(backgroundedAt: now.addingTimeInterval(-20), now: now) == .zero)
+        #expect(AppWakeupKind.replacementDelay(backgroundedAt: now.addingTimeInterval(-300), now: now) == .zero)
+    }
+
     @Test func reconnectBackoffScheduleAndCap() {
         #expect(ReconnectBackoff.delay(forAttempt: 0) == .milliseconds(500))
         #expect(ReconnectBackoff.delay(forAttempt: 1) == .milliseconds(500))
@@ -563,6 +574,95 @@ struct InstantConnectTests {
         )
     }
 
+    @Test func reconnectPreservesHydratedCheckpointForUnchangedDeltaAndMidLoadPreviewFallback() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let historyCache = ChatHistoryCache(workspace: target.id, root: root.appending(path: "history"))
+        let snapshotCache = WorkspaceSnapshotCache(workspace: target.id, root: root.appending(path: "snapshots"))
+        let chat = target.mainSessionID
+
+        let cp1 = try #require(ChatHistoryCheckpoint(wire: ["rows": .integer(2), "digest": .string(String(repeating: "1", count: 64))]))
+        let cp2 = try #require(ChatHistoryCheckpoint(wire: ["rows": .integer(3), "digest": .string(String(repeating: "2", count: 64))]))
+        let cp3 = try #require(ChatHistoryCheckpoint(wire: ["rows": .integer(4), "digest": .string(String(repeating: "3", count: 64))]))
+
+        let msg1: JSON = ["sessionUpdate": "user_message_chunk", "messageId": "1", "content": ["type": "text", "text": "Hello"]]
+        let msg2: JSON = ["sessionUpdate": "agent_message_chunk", "messageId": "2", "content": ["type": "text", "text": "Hi there"]]
+        let msg3: JSON = ["sessionUpdate": "agent_message_chunk", "messageId": "3", "content": ["type": "text", "text": "Background reply"]]
+        let msg4: JSON = ["sessionUpdate": "agent_message_chunk", "messageId": "4", "content": ["type": "text", "text": "After preview reply"]]
+
+        let t1 = FastResumeReconnectTransport(sessionID: chat, checkpoint: cp1, reuseHistory: false, delta: [msg1, msg2])
+        let t2 = FastResumeReconnectTransport(sessionID: chat, checkpoint: cp1, reuseHistory: true, delta: [])
+        let t3 = FastResumeReconnectTransport(sessionID: chat, checkpoint: cp2, reuseHistory: true, delta: [msg3])
+        let t4 = FastResumeReconnectTransport(
+            sessionID: chat,
+            checkpoint: cp3,
+            reuseHistory: true,
+            delta: [msg4],
+            holdResumeUntilPreviewSent: true,
+            recentUpdates: [msg1, msg2, msg3, msg4]
+        )
+        let transports = Mutex<[FastResumeReconnectTransport]>([t1, t2, t3, t4])
+        let model = AgentChatModel(target: target, historyCache: historyCache, snapshotCache: snapshotCache) {
+            let transport = transports.withLock { $0.removeFirst() }
+            return ACPClient(transport: transport, restrictedSSH: true, requestsFastResume: true)
+        }
+        model.setSceneActive(true)
+
+        // 1. Initial load populates transcript + cached checkpoint C1.
+        await model.warmUp()
+        #expect(model.selected.loaded)
+        #expect(model.selected.transcript.entries.map(\.content) == [
+            .message(.user, "Hello"),
+            .message(.assistant, "Hi there"),
+        ])
+        let initialIDs = model.selected.transcript.entries.map(\.id)
+
+        // 2. Unchanged reconnect preserves hydrated checkpoint across clearConnection() and reuses transcript directly.
+        model.prepareForHostReconnect()
+        #expect(model.selected.displayTranscript.entries.map(\.id) == initialIDs)
+        await model.warmUp()
+        #expect(model.selected.loaded)
+        #expect(await t2.receivedCheckpoint == cp1.wire)
+        #expect(model.selected.transcript.entries.map(\.id) == initialIDs)
+        #expect(model.selected.transcript.entries.map(\.content) == [
+            .message(.user, "Hello"),
+            .message(.assistant, "Hi there"),
+        ])
+
+        // 3. Delta reconnect appends only the new delta onto the hydrated transcript, keeping prior UUIDs intact.
+        model.prepareForHostReconnect()
+        await model.warmUp()
+        #expect(model.selected.loaded)
+        #expect(await t3.receivedCheckpoint == cp1.wire)
+        #expect(model.selected.transcript.entries.count == 3)
+        #expect(Array(model.selected.transcript.entries.prefix(2).map(\.id)) == initialIDs)
+        #expect(model.selected.transcript.entries.last?.content == .message(.assistant, "Background reply"))
+        #expect(historyCache.read(chat)?.checkpoint == cp2)
+        #expect(historyCache.read(chat)?.updates.count == 3)
+
+        // 4. Mid-load `_riptide/session/recent` preview invalidates hydratedHistoryCheckpoints while resume is in flight;
+        //    markLoaded's fallback must decode full snapshot.updates so no prior messages are lost.
+        model.prepareForHostReconnect()
+        let reconnect4 = Task { await model.warmUp() }
+        try await waitUntil(timeout: .seconds(3)) { await t4.awaitingResumeRelease }
+        try await t4.sendRecentPreviewAndWait()
+        try await waitUntil(timeout: .seconds(2)) { model.selected.displayTranscript.entries.count == 4 }
+        try await t4.releaseResume()
+        await reconnect4.value
+
+        #expect(model.selected.loaded)
+        #expect(model.selected.transcript.entries.map(\.content) == [
+            .message(.user, "Hello"),
+            .message(.assistant, "Hi there"),
+            .message(.assistant, "Background reply"),
+            .message(.assistant, "After preview reply"),
+        ])
+        #expect(historyCache.read(chat)?.checkpoint == cp3)
+        #expect(historyCache.read(chat)?.updates.count == 4)
+        model.disconnect()
+    }
+
     private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
@@ -700,6 +800,97 @@ private actor ServerCronReplyTransport: ACPTransport {
         default:
             try emit(.reply(id, result: [:]))
         }
+    }
+
+    private func emit(_ value: JSON) throws {
+        output.yield(try JSONEncoder().encode(value))
+    }
+}
+
+private actor FastResumeReconnectTransport: ACPTransport {
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private let sessionID: String
+    private let checkpoint: ChatHistoryCheckpoint
+    private let reuseHistory: Bool
+    private let delta: [JSON]
+    private let holdResumeUntilPreviewSent: Bool
+    private let recentUpdates: [JSON]
+    private var resumeID: JSON?
+    private var recentID: JSON?
+    var receivedCheckpoint: JSON?
+
+    init(
+        sessionID: String,
+        checkpoint: ChatHistoryCheckpoint,
+        reuseHistory: Bool,
+        delta: [JSON],
+        holdResumeUntilPreviewSent: Bool = false,
+        recentUpdates: [JSON] = []
+    ) {
+        self.sessionID = sessionID
+        self.checkpoint = checkpoint
+        self.reuseHistory = reuseHistory
+        self.delta = delta
+        self.holdResumeUntilPreviewSent = holdResumeUntilPreviewSent
+        self.recentUpdates = recentUpdates
+        (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    var awaitingResumeRelease: Bool {
+        resumeID != nil && recentID != nil
+    }
+
+    func close() async { output.finish() }
+
+    func send(_ message: Data) async throws {
+        let request = try JSONDecoder().decode(JSON.self, from: message)
+        guard let id = request["id"], let method = request["method"]?.string else { return }
+        switch method {
+        case "initialize":
+            try emit(.reply(id, result: [
+                "protocolVersion": .integer(1),
+                "agentCapabilities": [
+                    "loadSession": .boolean(true),
+                    "sessionCapabilities": ["list": [:]],
+                    "_meta": ["app.riptide.fastResume": .integer(1)],
+                ],
+            ]))
+        case "_riptide/session/resume":
+            receivedCheckpoint = request["params"]?["checkpoint"]
+            resumeID = id
+            if !holdResumeUntilPreviewSent {
+                try releaseResume()
+            }
+        case "_riptide/session/recent":
+            recentID = id
+        case "session/list":
+            try emit(.reply(id, result: ["sessions": .array([])]))
+        default:
+            try emit(.reply(id, result: [:]))
+        }
+    }
+
+    func sendRecentPreviewAndWait() throws {
+        guard let recentID else { return }
+        self.recentID = nil
+        try emit(.reply(recentID, result: ["updates": .array(recentUpdates)]))
+    }
+
+    func releaseResume() throws {
+        guard let resumeID else { return }
+        self.resumeID = nil
+        for update in delta {
+            try emit(.notification("_riptide/session/history", params: [
+                "sessionId": .string(sessionID),
+                "update": update,
+            ]))
+        }
+        try emit(.reply(resumeID, result: [
+            "checkpoint": checkpoint.wire,
+            "reuseHistory": .boolean(reuseHistory),
+            "configOptions": .array([]),
+        ]))
     }
 
     private func emit(_ value: JSON) throws {

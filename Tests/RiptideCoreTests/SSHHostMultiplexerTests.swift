@@ -522,6 +522,20 @@ struct SSHHostMultiplexerTests {
         #expect(elapsed < .milliseconds(700))
         #expect(await mux.isUsingWebSocket == true)
         #expect(await state.wsConnectCount == 1)
+
+        // With replacementDelay == .zero (long background past server ping timeout),
+        // speculative replacement dials immediately at t=0ms in parallel with ping.
+        let immediateStart = ContinuousClock.now
+        let immediateResult = await pool.probeOrReplaceHost(
+            for: hostKey,
+            using: identity,
+            replacementDelay: .zero,
+            probeTimeout: .seconds(2)
+        )
+        let immediateElapsed = immediateStart.duration(to: .now)
+        #expect(immediateResult == .replaced)
+        #expect(immediateElapsed < .milliseconds(500))
+        #expect(await state.wsConnectCount == 2)
     }
 
     @Test("Silent-socket watchdog pings during long replies and resets when pong times out")

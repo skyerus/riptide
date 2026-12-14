@@ -940,6 +940,308 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live, prewarm)
         self.assertNotIn("--workspace", prewarm[0]["args"])
 
+    async def test_db_backed_resume_and_list_cache_never_expire_on_ttl_while_unchanged(self):
+        import riptide_acp_daemon
+        db_file = self.root / "state.db"
+        db_file.write_bytes(b"unchanged-v1")
+        key = (str(self.root), tuple(self.command))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.05,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                worker = daemon.pool.get(key)
+                if worker is not None and worker.resume_cache:
+                    break
+                await asyncio.sleep(0.02)
+            worker = daemon.pool.get(key)
+            self.assertIsNotNone(worker)
+            # Simulate >2 hours passing while SQLite stays completely unchanged.
+            expired_at = time.monotonic() - (riptide_acp_daemon.RESUME_CACHE_TTL_SECONDS + 3600.0)
+            for ck, entry in list(worker.resume_cache.items()):
+                worker.resume_cache[ck] = (expired_at, *entry[1:])
+            for cwd_k, entry in list(worker._list_cache.items()):
+                worker._list_cache[cwd_k] = (expired_at, *entry[1:])
+
+            r1, w1, _ = await self._attach()
+            try:
+                cp = {"rows": 2, "digest": "a" * 64}
+                res, _ = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                # Must serve from daemon memory (resumeCalls still 1 from startup prewarm) and refresh cached_at!
+                self.assertEqual(res["result"]["resumeCalls"], 1)
+                self.assertTrue(res["result"]["reuseHistory"])
+                refreshed_at = next(iter(worker.resume_cache.values()))[0]
+                self.assertGreater(refreshed_at, expired_at + 100.0)
+
+                list_res, _ = await self._rpc(r1, w1, 2, "session/list", {"cwd": str(self.root)})
+                self.assertEqual(list_res["result"]["sessions"][0]["sessionId"], "main")
+                self.assertGreater(worker._list_cache[str(self.root)][0], expired_at + 100.0)
+            finally:
+                w1.close()
+                await w1.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_delta_resume_cache_serves_background_reply_without_checkpoint_miss(self):
+        state_file = self.root / "turn_state.json"
+        state_file.write_text(json.dumps({
+            "rows": 2,
+            "digest": "a" * 64,
+            "delta": [],
+        }), encoding="utf-8")
+        delta_agent = self.root / "delta_agent.py"
+        delta_agent.write_text(
+            "import json, os, sys\n"
+            f"state_file = {str(state_file)!r}\n"
+            "resume_calls = 0\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    params = pkt.get('params') or {}\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == 'session/list':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessions':[{'sessionId':'main','cwd':os.getcwd()}]}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        resume_calls += 1\n"
+            "        st = json.loads(open(state_file).read())\n"
+            "        sid = params['sessionId']\n"
+            "        req_cp = params.get('checkpoint') or {}\n"
+            "        cur_cp = {'rows': st['rows'], 'digest': st['digest']}\n"
+            "        if req_cp == cur_cp:\n"
+            "            reuse = True\n"
+            "        elif req_cp == {'rows': 2, 'digest': 'a' * 64} and st['rows'] > 2:\n"
+            "            reuse = True\n"
+            "            for item in st['delta']:\n"
+            "                print(json.dumps({'jsonrpc':'2.0','method':'_riptide/session/history','params':{'sessionId':sid,'update':item}}), flush=True)\n"
+            "        else:\n"
+            "            reuse = False\n"
+            "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':5000,'size':200000}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'checkpoint':cur_cp,'reuseHistory':reuse,'configOptions':[],'resumeCalls':resume_calls}}), flush=True)\n"
+        )
+        cmd = [sys.executable, "-u", str(delta_agent)]
+        key = (str(self.root), tuple(cmd))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.03,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                if key in daemon.pool and daemon.pool[key].resume_cache:
+                    break
+                await asyncio.sleep(0.02)
+
+            # Client 1 connects at checkpoint cp1 -> daemon learns client's checkpoint cp1!
+            cp1 = {"rows": 2, "digest": "a" * 64}
+            r1, w1, _ = await self._attach(command=cmd)
+            res1, _ = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp1,
+            })
+            self.assertEqual(res1["result"]["checkpoint"], cp1)
+            self.assertEqual(daemon._client_checkpoints[(key, "main")], (2, "a" * 64))
+
+            # Background turn completes while client is disconnected (and worker is replaced).
+            cp2 = {"rows": 4, "digest": "b" * 64}
+            state_file.write_text(json.dumps({
+                "rows": 4,
+                "digest": "b" * 64,
+                "delta": [
+                    {"sessionUpdate": "user_message_chunk", "messageId": "10", "content": {"type": "text", "text": "ping"}},
+                    {"sessionUpdate": "agent_message_chunk", "messageId": "11", "content": {"type": "text", "text": "pong while away"}},
+                ],
+            }), encoding="utf-8")
+            # Close client 1 while worker is marked unparkable (simulating active_prompt disconnect).
+            active_w = next(iter(daemon._active))
+            active_w.unparkable = True
+            w1.close()
+            await w1.wait_closed()
+
+            # Wait for fresh standby worker to replenish and prewarm BOTH cp1->cp2 delta AND cp2 exact!
+            for _ in range(150):
+                pooled = daemon.pool.get(key)
+                if pooled is not None and len(pooled.resume_cache) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            pooled = daemon.pool.get(key)
+            self.assertIsNotNone(pooled)
+            self.assertGreaterEqual(len(pooled.resume_cache), 2)
+
+            # Client 2 reconnects with OLD checkpoint cp1 -> <1ms delta cache hit (resumeCalls == 1 from prewarm)!
+            r2, w2, _ = await self._attach(command=cmd)
+            try:
+                res2, notifs2 = await self._rpc(r2, w2, 1, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp1,
+                })
+                self.assertEqual(res2["result"]["resumeCalls"], 1)
+                self.assertEqual(res2["result"]["checkpoint"], cp2)
+                self.assertTrue(res2["result"]["reuseHistory"])
+                history_texts = [
+                    n["params"]["update"]["content"]["text"]
+                    for n in notifs2 if n.get("method") == "_riptide/session/history"
+                ]
+                self.assertEqual(history_texts, ["ping", "pong while away"])
+                self.assertTrue(any(
+                    n.get("method") == "session/update"
+                    and n["params"]["update"].get("sessionUpdate") == "usage_update"
+                    for n in notifs2
+                ))
+
+                # Reconnecting with NEW checkpoint cp2 also hits daemon memory with 0 history delta!
+                res3, notifs3 = await self._rpc(r2, w2, 2, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp2,
+                })
+                self.assertEqual(res3["result"]["resumeCalls"], 1)
+                self.assertEqual(res3["result"]["checkpoint"], cp2)
+                self.assertTrue(res3["result"]["reuseHistory"])
+                self.assertEqual([n for n in notifs3 if n.get("method") == "_riptide/session/history"], [])
+            finally:
+                w2.close()
+                await w2.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_prewarm_retry_waits_on_active_turn_lease_and_warms_immediately_when_cleared(self):
+        import riptide_acp_daemon
+        db_file = self.root / "state.db"
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.executescript("""
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, message_count INTEGER, transcript_revision INTEGER,
+                    model TEXT, model_config TEXT, title TEXT, ended_at REAL, last_activity_at REAL, session_key TEXT
+                );
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT, content TEXT);
+                CREATE TABLE session_turn_leases (conversation_id TEXT PRIMARY KEY, holder TEXT, acquired_at REAL, expires_at REAL);
+                INSERT INTO sessions VALUES ('main', 2, 1, 'gpt', '{}', 'Main Chat', NULL, 100.0, 'key:main');
+                INSERT INTO messages (session_id, role, content) VALUES ('main', 'user', 'hi'), ('main', 'assistant', 'hello');
+                INSERT INTO session_turn_leases VALUES ('key:main', 'worker', 100.0, 9999999999.0);
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+
+        key = (str(self.root), tuple(self.command))
+        orig_poll = riptide_acp_daemon.PREWARM_ACTIVE_TURN_POLL_SECONDS
+        orig_delays = riptide_acp_daemon.PREWARM_RETRY_DELAYS
+        riptide_acp_daemon.PREWARM_ACTIVE_TURN_POLL_SECONDS = 0.03
+        riptide_acp_daemon.PREWARM_RETRY_DELAYS = (0.5, 1.0)
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.01,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                if key in daemon.pool:
+                    break
+                await asyncio.sleep(0.02)
+            # While the turn lease is active, the warm worker MUST stay in `daemon.pool` (never popped!)
+            # and resume_cache stays empty without burning retry attempts.
+            await asyncio.sleep(0.12)
+            worker = daemon.pool.get(key)
+            self.assertIsNotNone(worker)
+            self.assertFalse(worker.resume_cache)
+            self.assertFalse(worker.prewarm_exhausted)
+
+            # Clear the active turn lease -> prewarm_retry must warm immediately without waiting 0.5s!
+            t0 = time.monotonic()
+            conn = sqlite3.connect(str(db_file))
+            conn.execute("DELETE FROM session_turn_leases")
+            conn.commit()
+            conn.close()
+
+            for _ in range(100):
+                pooled = daemon.pool.get(key)
+                if pooled is not None and pooled.resume_cache:
+                    break
+                await asyncio.sleep(0.01)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(daemon.pool[key].resume_cache)
+            self.assertLess(elapsed, 0.4)
+        finally:
+            riptide_acp_daemon.PREWARM_ACTIVE_TURN_POLL_SECONDS = orig_poll
+            riptide_acp_daemon.PREWARM_RETRY_DELAYS = orig_delays
+            await daemon.stop()
+
+    async def test_acquire_waits_for_in_flight_prewarm_retry_instead_of_cold_booting(self):
+        import riptide_acp_daemon
+        slow_prewarm_agent = self.root / "slow_prewarm_agent.py"
+        marker = self.root / "list_count.txt"
+        slow_prewarm_agent.write_text(
+            "import json, os, sys, time\n"
+            f"marker = {str(marker)!r}\n"
+            "pid = os.getpid()\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'slow','version':str(pid)},'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == 'session/list':\n"
+            "        c = int(open(marker).read()) + 1 if os.path.exists(marker) else 1\n"
+            "        open(marker, 'w').write(str(c))\n"
+            "        sessions = [] if c == 1 else [{'sessionId':'main','cwd':os.getcwd()}]\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessions':sessions}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        time.sleep(0.18)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'checkpoint':{'rows':2,'digest':'d'*64},'reuseHistory':False,'configOptions':[],'pid':pid}}), flush=True)\n"
+        )
+        cmd = [sys.executable, "-u", str(slow_prewarm_agent)]
+        key = (str(self.root), tuple(cmd))
+        orig_delays = riptide_acp_daemon.PREWARM_RETRY_DELAYS
+        riptide_acp_daemon.PREWARM_RETRY_DELAYS = (0.04, 0.2)
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.01,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            # Wait until prewarm_retry has checked out the worker into `_prewarming`.
+            for _ in range(150):
+                if key in daemon._prewarming:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIn(key, daemon._prewarming)
+            prewarming_worker = daemon._prewarming[key][0]
+            expected_pid = str(prewarming_worker.process.pid)
+
+            # Client attaches WHILE prewarm_retry is holding the worker -> must reuse warm worker, NOT cold boot!
+            r1, w1, hs1 = await self._attach(command=cmd)
+            try:
+                self.assertTrue(hs1["ok"])
+                self.assertTrue(hs1["warm"])
+                self.assertTrue(hs1["warmGateway"])
+                res1, _ = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [],
+                    "checkpoint": {"rows": 2, "digest": "d" * 64},
+                })
+                self.assertEqual(str(res1["result"]["pid"]), expected_pid)
+                self.assertTrue(res1["result"]["reuseHistory"])
+            finally:
+                w1.close()
+                await w1.wait_closed()
+        finally:
+            riptide_acp_daemon.PREWARM_RETRY_DELAYS = orig_delays
+            await daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

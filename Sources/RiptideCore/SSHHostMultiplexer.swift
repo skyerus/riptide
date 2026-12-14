@@ -332,7 +332,12 @@ public actor SSHHostMultiplexer {
                 await resetConnection(expectedID: conn.id, error: error)
                 throw error
             }
-            return BoundMultiplexedChannel(multiplexer: self, channelID: channelID, incoming: stream)
+            return BoundMultiplexedChannel(
+                multiplexer: self,
+                channelID: channelID,
+                incoming: stream,
+                supportsInitializationPipelining: conn.supportsPipelining
+            )
         }
 
         do {
@@ -356,7 +361,12 @@ public actor SSHHostMultiplexer {
             throw error
         }
 
-        return BoundMultiplexedChannel(multiplexer: self, channelID: channelID, incoming: stream)
+        return BoundMultiplexedChannel(
+            multiplexer: self,
+            channelID: channelID,
+            incoming: stream,
+            supportsInitializationPipelining: conn.supportsPipelining
+        )
     }
 
     public func makeChannelTransport(
@@ -428,14 +438,6 @@ public actor SSHHostMultiplexer {
                 guard let self else { return .ping(false) }
                 return .ping(await self.sendPing(on: existing, timeout: probeTimeout))
             }
-            group.addTask {
-                do {
-                    try await Task.sleep(for: replacementDelay)
-                    return .replacementDue
-                } catch {
-                    return .replacementDue
-                }
-            }
 
             func startReplacementIfNeeded() {
                 guard !replacementStarted else { return }
@@ -451,6 +453,19 @@ public actor SSHHostMultiplexer {
                         return .replacement(.success(handshake))
                     } catch {
                         return .replacement(.failure(error))
+                    }
+                }
+            }
+
+            if replacementDelay <= .zero {
+                startReplacementIfNeeded()
+            } else {
+                group.addTask {
+                    do {
+                        try await Task.sleep(for: replacementDelay)
+                        return .replacementDue
+                    } catch {
+                        return .replacementDue
                     }
                 }
             }
@@ -1170,11 +1185,18 @@ private final class BoundMultiplexedChannel: ACPTransport {
     let incoming: AsyncThrowingStream<Data, any Error>
     private let multiplexer: SSHHostMultiplexer
     private let channelID: String
+    private let pipelinesInit: Bool
 
-    init(multiplexer: SSHHostMultiplexer, channelID: String, incoming: AsyncThrowingStream<Data, any Error>) {
+    init(
+        multiplexer: SSHHostMultiplexer,
+        channelID: String,
+        incoming: AsyncThrowingStream<Data, any Error>,
+        supportsInitializationPipelining: Bool
+    ) {
         self.multiplexer = multiplexer
         self.channelID = channelID
         self.incoming = incoming
+        self.pipelinesInit = supportsInitializationPipelining
     }
 
     func send(_ message: Data) async throws {
@@ -1187,7 +1209,7 @@ private final class BoundMultiplexedChannel: ACPTransport {
 
     var supportsInitializationPipelining: Bool {
         get async {
-            await multiplexer.supportsPipelining
+            pipelinesInit
         }
     }
 }

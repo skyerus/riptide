@@ -34,11 +34,28 @@ public struct ChatHistoryCache: Sendable {
 
     func read(_ chat: String) -> ChatHistorySnapshot? {
         Self.ioQueue.sync {
-            let url = file(chat)
-            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.byteLimit,
-                  let data = try? Data(contentsOf: url) else { return nil }
-            return try? JSONDecoder().decode(ChatHistorySnapshot.self, from: data)
+            readSynchronously(chat)
         }
+    }
+
+    func readAsync(_ chat: String) async -> (snapshot: ChatHistorySnapshot, modifiedAt: Date?)? {
+        await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                guard let snapshot = readSynchronously(chat) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let modifiedAt = try? file(chat).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                continuation.resume(returning: (snapshot, modifiedAt))
+            }
+        }
+    }
+
+    private func readSynchronously(_ chat: String) -> ChatHistorySnapshot? {
+        let url = file(chat)
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.byteLimit,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(ChatHistorySnapshot.self, from: data)
     }
 
     func modifiedAt(_ chat: String) -> Date? {
@@ -47,9 +64,8 @@ public struct ChatHistoryCache: Sendable {
         }
     }
 
-    func write(_ snapshot: ChatHistorySnapshot, chat: String) {
+    func write(_ snapshot: ChatHistorySnapshot, chat: String, writtenAt: Date = .now) {
         let copy = self
-        let writtenAt = Date.now
         Self.ioQueue.async {
             let url = copy.file(chat)
             guard let data = try? JSONEncoder().encode(snapshot), data.count <= Self.byteLimit else {

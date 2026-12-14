@@ -31,18 +31,23 @@ MAX_WS_CLIENTS = 64
 MAX_FRAME = 2 * 1024 * 1024
 MAX_MUX_FRAME = MAX_FRAME + 8192
 RESUME_CACHE_TTL_SECONDS = 7200.0
-REPLENISH_DELAY_SECONDS = 0.5
+MAX_CACHED_DELTA_LINES = 512
+MAX_CACHED_DELTA_BYTES = 1024 * 1024
+REPLENISH_DELAY_SECONDS = 3.0
 UNPARKABLE_REPLENISH_DELAY_SECONDS = 0.25
+REPLENISH_CONNECT_YIELD_MAX_SECONDS = 5.0
 DRAIN_PARK_TIMEOUT_SECONDS = 15.0
 IDLE_RECYCLE_SECONDS = 7200.0
-REPLENISH_CONCURRENCY = 4
+REPLENISH_CONCURRENCY = 2
 WS_PING_INTERVAL_SECONDS = 10
 WS_PING_TIMEOUT_SECONDS = 5
 PREWARM_INIT_TIMEOUT_SECONDS = 12.0
 PREWARM_LIST_TIMEOUT_SECONDS = 6.0
 PREWARM_RESUME_TIMEOUT_SECONDS = 25.0
 PREWARM_RETRY_DELAY_SECONDS = 5.0
-PREWARM_RETRY_DELAYS = (3.0, 6.0, 10.0, 15.0, 20.0, 30.0)
+PREWARM_RETRY_DELAYS = (1.0, 3.0, 6.0, 10.0, 20.0, 30.0)
+PREWARM_ACTIVE_TURN_POLL_SECONDS = 1.0
+PREWARM_CLAIM_WAIT_SECONDS = 4.0
 SWEEP_INTERVAL_SECONDS = 30.0
 SUPERSEDE_WAIT_TIMEOUT_SECONDS = 0.5
 
@@ -201,6 +206,12 @@ def _session_db_stamp(workspace, session_id):
         if conn is not None:
             with suppress(Exception):
                 conn.close()
+
+
+def _has_active_turn_lease(workspace, session_id):
+    """Fast (~0.3ms) check whether a Hermes conversation currently holds an active turn lease."""
+    stamp = _session_db_stamp(workspace, session_id)
+    return isinstance(stamp, tuple) and stamp[:1] == ("ACTIVE_TURN",)
 
 
 def _is_cron_completion_note(role, display_kind, parsed_meta):
@@ -415,11 +426,12 @@ def load_config(path):
 class ACPWorker:
     """One persistent ACP stdio subprocess that can be attached, detached, and parked."""
 
-    def __init__(self, workspace, command, on_exit=None):
+    def __init__(self, workspace, command, on_exit=None, on_client_checkpoint=None):
         self.workspace = workspace
         self.command = tuple(command)
         self.key = (workspace, self.command)
         self._on_exit = on_exit
+        self._on_client_checkpoint = on_client_checkpoint
         self.process = None
         self.reader_task = None
         self.attached_writer = None
@@ -438,8 +450,9 @@ class ACPWorker:
         self._last_list_sessions = []
         # cwd -> (cached_at, db_stamp, result_dict)
         self._list_cache = {}
-        # (session_id, cwd, mcp_hash, rows, digest) -> (cached_at, db_stamp, session_stamp, meta_lines, result_dict)
+        # (session_id, cwd, mcp_hash, rows, digest) -> (cached_at, db_stamp, session_stamp, history_lines, meta_lines, result_dict)
         self.resume_cache = {}
+        self._prewarm_checked = set()  # (session_id, known_cp) already prewarmed for current DB state
         self.last_client_session_id = None
         self.prewarm_exhausted = False
         self.prewarm_exhausted_db_stamp = None
@@ -497,7 +510,11 @@ class ACPWorker:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
 
     def invalidate_session(self, session_id):
-        if not session_id or not self.resume_cache:
+        if not session_id:
+            return
+        if self._prewarm_checked:
+            self._prewarm_checked = {entry for entry in self._prewarm_checked if entry[0] != session_id}
+        if not self.resume_cache:
             return
         stale = [key for key in self.resume_cache if key[0] == session_id]
         for key in stale:
@@ -550,36 +567,51 @@ class ACPWorker:
                 reason = "session_miss"
             _log("resume_cache", ws=Path(self.workspace).name, hit=0, reason=reason, cached=len(self.resume_cache))
             return None
-        cached_at, db_stamp, session_stamp, meta_lines, result = entry
-        if time.monotonic() - cached_at > RESUME_CACHE_TTL_SECONDS:
+        cached_at, db_stamp, session_stamp, history_lines, meta_lines, result = entry
+        now = time.monotonic()
+        if db_stamp is None and now - cached_at > RESUME_CACHE_TTL_SECONDS:
             self.resume_cache.pop(cache_key, None)
             _log("resume_cache", ws=Path(self.workspace).name, hit=0, reason="ttl_expired")
             return None
         db_check = "stat"
         current_db_stamp = _profile_db_stamp(self.workspace)
-        if db_stamp is not None and current_db_stamp != db_stamp:
-            if session_stamp is not None:
-                current_session_stamp = _session_db_stamp(self.workspace, session_id)
-                if current_session_stamp is not None and current_session_stamp == session_stamp:
-                    db_check = "sqlite"
-                    self.resume_cache[cache_key] = (
-                        cached_at, current_db_stamp, session_stamp, meta_lines, result
-                    )
+        if db_stamp is not None:
+            if current_db_stamp != db_stamp:
+                if session_stamp is not None:
+                    current_session_stamp = _session_db_stamp(self.workspace, session_id)
+                    if current_session_stamp is not None and current_session_stamp == session_stamp:
+                        db_check = "sqlite"
+                        self.resume_cache[cache_key] = (
+                            now, current_db_stamp, session_stamp, history_lines, meta_lines, result
+                        )
+                    else:
+                        self.invalidate_session(session_id)
+                        reason = "active_turn" if (
+                            isinstance(current_session_stamp, tuple)
+                            and current_session_stamp[:1] == ("ACTIVE_TURN",)
+                        ) else "session_changed"
+                        _log("resume_cache", ws=Path(self.workspace).name, hit=0, reason=reason)
+                        return None
                 else:
                     self.invalidate_session(session_id)
-                    reason = "active_turn" if (
-                        isinstance(current_session_stamp, tuple)
-                        and current_session_stamp[:1] == ("ACTIVE_TURN",)
-                    ) else "session_changed"
-                    _log("resume_cache", ws=Path(self.workspace).name, hit=0, reason=reason)
+                    _log("resume_cache", ws=Path(self.workspace).name, hit=0, reason="db_mtime_changed")
                     return None
             else:
-                self.invalidate_session(session_id)
-                _log("resume_cache", ws=Path(self.workspace).name, hit=0, reason="db_mtime_changed")
-                return None
-        _log("resume_cache", ws=Path(self.workspace).name, hit=1, db_check=db_check)
+                # DB stat confirmed unchanged: refresh cached_at so parked workers never falsely
+                # expire on a 2h TTL while the underlying SQLite session is identical.
+                self.resume_cache[cache_key] = (
+                    now, db_stamp, session_stamp, history_lines, meta_lines, result
+                )
+        result_cp = result.get("checkpoint") if isinstance(result, dict) else None
+        if (self._on_client_checkpoint is not None
+                and isinstance(result_cp, dict)
+                and type(result_cp.get("rows")) is int
+                and isinstance(result_cp.get("digest"), str)):
+            self._on_client_checkpoint(self.key, session_id, (result_cp["rows"], result_cp["digest"]))
+        _log("resume_cache", ws=Path(self.workspace).name, hit=1, db_check=db_check,
+             delta=len(history_lines) if history_lines else None)
         response = {"jsonrpc": "2.0", "id": packet["id"], "result": result}
-        return [*meta_lines, json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"]
+        return [*history_lines, *meta_lines, json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"]
 
     def _record_cached_meta_update(self, session_id, update_kind, line):
         """Keep the latest non-invalidating metadata update in cached resume metadata."""
@@ -587,7 +619,7 @@ class ACPWorker:
         for key, entry in list(self.resume_cache.items()):
             if key[0] != session_id:
                 continue
-            cached_at, db_stamp, session_stamp, meta_lines, result = entry
+            cached_at, db_stamp, session_stamp, history_lines, meta_lines, result = entry
             updated_lines = []
             replaced = False
             for existing in meta_lines:
@@ -604,7 +636,7 @@ class ACPWorker:
                     updated_lines.append(existing)
             if not replaced and len(updated_lines) < 16:
                 updated_lines.append(line)
-            self.resume_cache[key] = (cached_at, db_stamp, session_stamp, updated_lines, result)
+            self.resume_cache[key] = (cached_at, db_stamp, session_stamp, history_lines, updated_lines, result)
 
     async def forward_from_client(self, line):
         """Forward one JSON-RPC line from the attached client to the worker subprocess."""
@@ -641,9 +673,9 @@ class ACPWorker:
                         cached_list = self._list_cache.get(cwd)
                         if cached_list is not None:
                             cached_at, db_stamp, list_result = cached_list
-                            if (time.monotonic() - cached_at <= RESUME_CACHE_TTL_SECONDS
-                                    and db_stamp is not None
+                            if (db_stamp is not None
                                     and _profile_db_stamp(self.workspace) == db_stamp):
+                                self._list_cache[cwd] = (time.monotonic(), db_stamp, list_result)
                                 _log("list_cache", ws=Path(self.workspace).name, hit=1)
                                 writer = self.attached_writer
                                 if writer is not None and not writer.is_closing():
@@ -692,7 +724,25 @@ class ACPWorker:
                 if method == "initialize":
                     meta = _init_cache_key(params)
                 elif method == "_riptide/session/resume" and session_id and isinstance(params.get("cwd"), str):
-                    meta = [session_id, params["cwd"], _canonical_hash(params.get("mcpServers") or []), False, []]
+                    req_cp = None
+                    raw_cp = params.get("checkpoint")
+                    if (isinstance(raw_cp, dict) and type(raw_cp.get("rows")) is int
+                            and isinstance(raw_cp.get("digest"), str)):
+                        req_cp = (raw_cp["rows"], raw_cp["digest"])
+                        if self._on_client_checkpoint is not None:
+                            self._on_client_checkpoint(self.key, session_id, req_cp)
+                    meta = [
+                        session_id,
+                        params["cwd"],
+                        _canonical_hash(params.get("mcpServers") or []),
+                        False,
+                        [],
+                        req_cp,
+                        [],
+                        0,
+                        False,
+                        True,  # is_client_request
+                    ]
                 elif method == "session/list":
                     if params.get("cursor") is None:
                         meta = params.get("cwd") if isinstance(params.get("cwd"), str) else self.workspace
@@ -744,6 +794,25 @@ class ACPWorker:
             return
         method = packet.get("method")
         req_id = packet.get("id")
+
+        if method == "_riptide/session/history":
+            params = packet.get("params")
+            if isinstance(params, dict):
+                session_id = params.get("sessionId")
+                if isinstance(session_id, str):
+                    for inflight_method, meta in self.in_flight.values():
+                        if inflight_method != "_riptide/session/resume" or not meta or meta[0] != session_id:
+                            continue
+                        req_cp = meta[5]
+                        if req_cp is None or meta[8]:
+                            continue
+                        if len(meta[6]) < MAX_CACHED_DELTA_LINES and meta[7] + len(line) <= MAX_CACHED_DELTA_BYTES:
+                            meta[6].append(line)
+                            meta[7] += len(line)
+                        else:
+                            meta[8] = True
+                            meta[6].clear()
+            return
 
         if method == "session/update":
             params = packet.get("params")
@@ -807,21 +876,45 @@ class ACPWorker:
             elif inflight_method == "session/prompt" and isinstance(meta, str):
                 self.active_prompts.discard(meta)
             elif inflight_method == "_riptide/session/resume" and meta is not None:
-                session_id, cwd, mcp_hash, saw_live_update, meta_lines = meta
+                (
+                    session_id,
+                    cwd,
+                    mcp_hash,
+                    saw_live_update,
+                    meta_lines,
+                    req_cp,
+                    history_lines,
+                    _history_bytes,
+                    history_overflow,
+                    is_client_request,
+                ) = meta
                 result = packet.get("result")
                 if isinstance(result, dict) and not saw_live_update and not self.pending_server_requests:
                     self.warm_gateway = True
                     checkpoint = result.get("checkpoint")
                     if (isinstance(checkpoint, dict) and type(checkpoint.get("rows")) is int
                             and isinstance(checkpoint.get("digest"), str)):
+                        new_cp = (checkpoint["rows"], checkpoint["digest"])
                         self.invalidate_session(session_id)
-                        cached_result = {**result, "reuseHistory": True}
-                        cache_key = (session_id, cwd, mcp_hash, checkpoint["rows"], checkpoint["digest"])
+                        now = time.monotonic()
                         db_stamp = _profile_db_stamp(self.workspace)
                         session_stamp = _session_db_stamp(self.workspace, session_id)
-                        self.resume_cache[cache_key] = (
-                            time.monotonic(), db_stamp, session_stamp, list(meta_lines), cached_result
+                        exact_result = {**result, "reuseHistory": True}
+                        exact_key = (session_id, cwd, mcp_hash, new_cp[0], new_cp[1])
+                        self.resume_cache[exact_key] = (
+                            now, db_stamp, session_stamp, [], list(meta_lines), exact_result
                         )
+                        # Also cache the client's prior checkpoint -> new checkpoint delta so
+                        # reconnecting after a background reply hits daemon memory in <1ms!
+                        if req_cp is not None and req_cp != new_cp and not history_overflow:
+                            delta_key = (session_id, cwd, mcp_hash, req_cp[0], req_cp[1])
+                            self.resume_cache[delta_key] = (
+                                now, db_stamp, session_stamp, list(history_lines), list(meta_lines), dict(result)
+                            )
+                        self._prewarm_checked.add((session_id, req_cp))
+                        self._prewarm_checked.add((session_id, new_cp))
+                        if is_client_request and self._on_client_checkpoint is not None:
+                            self._on_client_checkpoint(self.key, session_id, new_cp)
                         self.prewarm_exhausted = False
                         self.prewarm_exhausted_db_stamp = None
                 else:
@@ -890,7 +983,9 @@ class ACPDaemon:
         self._drain_tasks = set()
         self._replenish_tasks = {}
         self._prewarm_retry_tasks = {}
+        self._prewarming = {}  # key -> (worker, done_event) currently checked out for prewarm_retry
         self._preferred_sessions = {}  # key -> last client-resumed session_id
+        self._client_checkpoints = {}  # (key, session_id) -> (rows, digest) last known client checkpoint
         self._replenish_sem = asyncio.Semaphore(REPLENISH_CONCURRENCY)
         self._server = None
         self._ws_server = None
@@ -924,18 +1019,22 @@ class ACPDaemon:
         wait = self.replenish_delay if delay is None else delay
         self._replenish_tasks[key] = asyncio.create_task(self._replenish(key, wait))
 
-    async def _prewarm_resume(self, worker):
-        """Warm the primary (and most recent, if distinct) session resume cache on an initialized worker."""
-        if not worker.is_alive() or worker.process.stdin is None or self._stopping:
+    def _record_client_checkpoint(self, key, session_id, checkpoint):
+        if not isinstance(session_id, str) or not session_id:
             return
-        meta = self.profile_meta.get(worker.key) or {}
-        mcp_servers = meta.get("mcp_servers")
-        init_result = worker._init_cache.get(worker._last_init_caps_hash) or {}
-        fast_resume_ok = (
-            init_result.get("agentCapabilities", {}).get("_meta", {}).get("app.riptide.fastResume") == 1
+        if (isinstance(checkpoint, tuple) and len(checkpoint) == 2
+                and type(checkpoint[0]) is int and isinstance(checkpoint[1], str)):
+            self._client_checkpoints[(key, session_id)] = checkpoint
+
+    def _has_active_connect_inflight(self):
+        return any(
+            method in ("initialize", "_riptide/session/resume", "session/list")
+            for worker in self._active
+            for method, _ in worker.in_flight.values()
         )
-        if not (isinstance(mcp_servers, list) and fast_resume_ok):
-            return
+
+    def _target_prewarm_sids(self, worker):
+        meta = self.profile_meta.get(worker.key) or {}
         ws_real = os.path.realpath(worker.workspace)
         first_listed_sid = None
         for sess in worker._last_list_sessions:
@@ -956,6 +1055,50 @@ class ACPDaemon:
                 target_sids.append(candidate)
             if len(target_sids) >= 2:
                 break
+        return target_sids
+
+    def _needs_prewarm(self, worker):
+        meta = self.profile_meta.get(worker.key) or {}
+        mcp_servers = meta.get("mcp_servers")
+        if not isinstance(mcp_servers, list):
+            return False
+        if not worker.resume_cache:
+            return True
+        target_sids = self._target_prewarm_sids(worker)
+        if not target_sids:
+            return False
+        mcp_hash = _canonical_hash(mcp_servers)
+        primary_sid = target_sids[0]
+        if not any(k[0] == primary_sid and k[1] == worker.workspace and k[2] == mcp_hash for k in worker.resume_cache):
+            return True
+        known_cp = self._client_checkpoints.get((worker.key, primary_sid))
+        if (known_cp is not None
+                and (primary_sid, known_cp) not in worker._prewarm_checked
+                and (primary_sid, worker.workspace, mcp_hash, known_cp[0], known_cp[1]) not in worker.resume_cache):
+            return True
+        return False
+
+    def _exhaustion_stamp(self, worker):
+        target_sids = self._target_prewarm_sids(worker)
+        if target_sids:
+            sess_stamp = _session_db_stamp(worker.workspace, target_sids[0])
+            if sess_stamp is not None:
+                return ("session", target_sids[0], sess_stamp)
+        return ("profile", _profile_db_stamp(worker.workspace))
+
+    async def _prewarm_resume(self, worker):
+        """Warm the primary (and most recent, if distinct) session resume cache on an initialized worker."""
+        if not worker.is_alive() or worker.process.stdin is None or self._stopping:
+            return
+        meta = self.profile_meta.get(worker.key) or {}
+        mcp_servers = meta.get("mcp_servers")
+        init_result = worker._init_cache.get(worker._last_init_caps_hash) or {}
+        fast_resume_ok = (
+            init_result.get("agentCapabilities", {}).get("_meta", {}).get("app.riptide.fastResume") == 1
+        )
+        if not (isinstance(mcp_servers, list) and fast_resume_ok):
+            return
+        target_sids = self._target_prewarm_sids(worker)
         if not target_sids:
             return
 
@@ -964,21 +1107,36 @@ class ACPDaemon:
         for idx, sid in enumerate(target_sids):
             if not worker.is_alive() or worker.process.stdin is None or self._stopping:
                 break
-            if any(k[0] == sid and k[1] == worker.workspace and k[2] == mcp_hash for k in worker.resume_cache):
+            known_cp = self._client_checkpoints.get((worker.key, sid))
+            has_any = any(k[0] == sid and k[1] == worker.workspace and k[2] == mcp_hash for k in worker.resume_cache)
+            needs_delta = (
+                known_cp is not None
+                and (sid, known_cp) not in worker._prewarm_checked
+                and (sid, worker.workspace, mcp_hash, known_cp[0], known_cp[1]) not in worker.resume_cache
+            )
+            if has_any and not needs_delta:
+                continue
+            # Never waste a multi-second resume RPC while SQLite already reports an active turn lease.
+            if await asyncio.to_thread(_has_active_turn_lease, worker.workspace, sid):
+                if idx == 0:
+                    break
                 continue
             req_id = f"__daemon_prewarm_resume_{idx}__"
+            params = {
+                "sessionId": sid,
+                "cwd": worker.workspace,
+                "mcpServers": mcp_servers,
+            }
+            if known_cp is not None:
+                params["checkpoint"] = {"rows": known_cp[0], "digest": known_cp[1]}
             resume_req = json.dumps({
                 "jsonrpc": "2.0", "id": req_id, "method": "_riptide/session/resume",
-                "params": {
-                    "sessionId": sid,
-                    "cwd": worker.workspace,
-                    "mcpServers": mcp_servers,
-                },
+                "params": params,
             }, separators=(",", ":")).encode("utf-8") + b"\n"
             worker._set_in_flight(
                 req_id,
                 "_riptide/session/resume",
-                [sid, worker.workspace, mcp_hash, False, []],
+                [sid, worker.workspace, mcp_hash, False, [], known_cp, [], 0, False, False],
             )
             worker.process.stdin.write(resume_req)
             await worker.process.stdin.drain()
@@ -1039,7 +1197,7 @@ class ACPDaemon:
         if self._stopping or not isinstance((self.profile_meta.get(key) or {}).get("mcp_servers"), list):
             return
         if worker.prewarm_exhausted:
-            current_stamp = _profile_db_stamp(worker.workspace)
+            current_stamp = self._exhaustion_stamp(worker)
             if current_stamp == worker.prewarm_exhausted_db_stamp:
                 return
             worker.prewarm_exhausted = False
@@ -1051,14 +1209,44 @@ class ACPDaemon:
 
     async def _retry_prewarm_resume(self, key, worker):
         try:
-            for attempt, delay in enumerate(PREWARM_RETRY_DELAYS, start=1):
-                await asyncio.sleep(delay)
+            attempt = 0
+            waited_for_active_turn = False
+            while attempt < len(PREWARM_RETRY_DELAYS):
+                if (self._stopping or self.pool.get(key) is not worker
+                        or worker.attached or not worker.can_park() or not self._needs_prewarm(worker)):
+                    return
+                target_sids = self._target_prewarm_sids(worker)
+                primary_sid = target_sids[0] if target_sids else None
+                # While a live turn lease is active in SQLite, keep the warm worker in `self.pool`
+                # and poll SQLite cheaply (~0.3ms) instead of popping the worker or burning 3s RPCs.
+                if primary_sid and await asyncio.to_thread(_has_active_turn_lease, worker.workspace, primary_sid):
+                    waited_for_active_turn = True
+                    await asyncio.sleep(PREWARM_ACTIVE_TURN_POLL_SECONDS)
+                    continue
+                if waited_for_active_turn:
+                    waited_for_active_turn = False
+                    # Turn just completed — prewarm immediately so tapping the push notification hits cache!
+                    delay = 0.0
+                else:
+                    delay = PREWARM_RETRY_DELAYS[attempt]
+                attempt += 1
+                if delay > 0:
+                    await asyncio.sleep(delay)
                 async with self._replenish_sem:
                     if (self._stopping or self.pool.get(key) is not worker
-                            or worker.attached or not worker.can_park() or worker.resume_cache):
+                            or worker.attached or not worker.can_park() or not self._needs_prewarm(worker)):
                         return
-                    # Temporarily pop from pool while warming so an incoming client cannot race mid-RPC.
+                    target_sids = self._target_prewarm_sids(worker)
+                    primary_sid = target_sids[0] if target_sids else None
+                    if primary_sid and await asyncio.to_thread(_has_active_turn_lease, worker.workspace, primary_sid):
+                        attempt -= 1
+                        waited_for_active_turn = True
+                        continue
+                    # Temporarily pop from pool while warming, but expose via `_prewarming` so
+                    # an arriving client waits briefly instead of spawning a 15s cold boot.
                     self.pool.pop(key, None)
+                    done_event = asyncio.Event()
+                    self._prewarming[key] = (worker, done_event)
                     t0 = time.monotonic()
                     try:
                         if not worker._init_cache:
@@ -1075,23 +1263,28 @@ class ACPDaemon:
                                 await worker._wait_req("__daemon_prewarm_list__", PREWARM_LIST_TIMEOUT_SECONDS)
                                 worker._pop_in_flight("__daemon_prewarm_list__")
                             await self._prewarm_resume(worker)
+                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        if not self._stopping and worker.can_park():
+                            await self._park_worker(worker)
+                            ready = not self._needs_prewarm(worker)
+                            _log("prewarm_retry", ws=Path(worker.workspace).name, attempt=attempt,
+                                 status="ready" if ready else "incomplete",
+                                 ms=elapsed_ms, cached_resumes=len(worker.resume_cache))
+                            if ready:
+                                return
+                        else:
+                            await worker.close()
+                            return
                     except BaseException:
                         await worker.close()
                         raise
-                    elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    if not self._stopping and worker.can_park():
-                        await self._park_worker(worker)
-                        _log("prewarm_retry", ws=Path(worker.workspace).name, attempt=attempt,
-                             status="ready" if worker.resume_cache else "incomplete",
-                             ms=elapsed_ms, cached_resumes=len(worker.resume_cache))
-                        if worker.resume_cache:
-                            return
-                    else:
-                        await worker.close()
-                        return
-            if not self._stopping and not worker.resume_cache:
+                    finally:
+                        if self._prewarming.get(key) == (worker, done_event):
+                            self._prewarming.pop(key, None)
+                        done_event.set()
+            if not self._stopping and self._needs_prewarm(worker):
                 worker.prewarm_exhausted = True
-                worker.prewarm_exhausted_db_stamp = _profile_db_stamp(worker.workspace)
+                worker.prewarm_exhausted_db_stamp = self._exhaustion_stamp(worker)
                 _log("prewarm_exhausted", ws=Path(worker.workspace).name)
         except asyncio.CancelledError:
             raise
@@ -1104,6 +1297,14 @@ class ACPDaemon:
         try:
             if delay > 0:
                 await asyncio.sleep(delay)
+            # When using normal post-attach replenish delays, yield briefly if any live client
+            # is still mid-handshake so spawning Python/Hermes standbys never starves reconnect CPU.
+            if delay >= 1.0:
+                yield_deadline = time.monotonic() + REPLENISH_CONNECT_YIELD_MAX_SECONDS
+                while (not self._stopping and key not in self.pool
+                       and self._has_active_connect_inflight()
+                       and time.monotonic() < yield_deadline):
+                    await asyncio.sleep(0.2)
             # Limit concurrent standby spawns so replenishing never saturates VPS CPU.
             async with self._replenish_sem:
                 if self._stopping or key in self.pool:
@@ -1112,7 +1313,12 @@ class ACPDaemon:
                 if not os.path.isdir(workspace):
                     return
                 t0 = time.monotonic()
-                worker = ACPWorker(workspace, command, on_exit=self._on_worker_exit)
+                worker = ACPWorker(
+                    workspace,
+                    command,
+                    on_exit=self._on_worker_exit,
+                    on_client_checkpoint=self._record_client_checkpoint,
+                )
                 try:
                     await worker.start()
                     await self._prewarm_gateway(worker)
@@ -1128,7 +1334,7 @@ class ACPDaemon:
                 self.pool[key] = worker
                 _log("replenish", ws=Path(workspace).name, status="ready", ms=elapsed_ms,
                      warm_gw=int(worker.warm_gateway), cached_resumes=len(worker.resume_cache))
-                if not worker.resume_cache:
+                if self._needs_prewarm(worker):
                     self._schedule_prewarm_retry(key, worker)
         except asyncio.CancelledError:
             raise
@@ -1219,8 +1425,31 @@ class ACPDaemon:
                      pool=len(self.pool), active=len(self._active))
                 return candidate, True
 
+        # If `prewarm_retry` temporarily checked out this profile's warm worker, wait briefly
+        # for it to finish and re-park instead of spawning a 12-20s cold Python process!
+        prewarm_entry = self._prewarming.get(key)
+        if prewarm_entry is not None:
+            _, done_event = prewarm_entry
+            with suppress(TimeoutError):
+                await asyncio.wait_for(done_event.wait(), timeout=PREWARM_CLAIM_WAIT_SECONDS)
+            reclaimed = self.pool.pop(key, None)
+            if reclaimed is not None and reclaimed.is_alive():
+                self._active.add(reclaimed)
+                self._schedule_replenish(key, delay=self.replenish_delay)
+                _log("attach", ws=Path(key[0]).name, warm=1, source="prewarmed",
+                     warm_gw=int(reclaimed.warm_gateway), cached_resumes=len(reclaimed.resume_cache),
+                     pool=len(self.pool), active=len(self._active))
+                return reclaimed, True
+            if reclaimed is not None:
+                asyncio.create_task(reclaimed.close())
+
         workspace, command = key
-        fresh = ACPWorker(workspace, command, on_exit=self._on_worker_exit)
+        fresh = ACPWorker(
+            workspace,
+            command,
+            on_exit=self._on_worker_exit,
+            on_client_checkpoint=self._record_client_checkpoint,
+        )
         await fresh.start()
         self._active.add(fresh)
         self._schedule_replenish(key, delay=self.replenish_delay)
@@ -1230,8 +1459,11 @@ class ACPDaemon:
     async def _park_worker(self, worker):
         existing = self.pool.get(worker.key)
         if existing is not None and existing is not worker:
-            # Prefer keeping the worker that already opened a gateway WebSocket & resume cache.
-            if worker.warm_gateway or not existing.warm_gateway:
+            # Prefer keeping the worker with a warm resume cache (then warm gateway) so an
+            # uncached active worker never evicts an already-cached standby worker.
+            worker_rank = (bool(worker.resume_cache), worker.warm_gateway)
+            existing_rank = (bool(existing.resume_cache), existing.warm_gateway)
+            if worker_rank >= existing_rank:
                 self.pool[worker.key] = worker
                 await existing.close()
             else:
@@ -1285,8 +1517,11 @@ class ACPDaemon:
             return
         if worker.can_park():
             await self._park_worker(worker)
-            _log("release", ws=ws_name, action="park", cached_resumes=len(worker.resume_cache),
+            parked = self.pool.get(worker.key)
+            _log("release", ws=ws_name, action="park", cached_resumes=len(parked.resume_cache) if parked else 0,
                  pool=len(self.pool))
+            if parked is not None and self._needs_prewarm(parked):
+                self._schedule_prewarm_retry(worker.key, parked)
             return
         if worker.can_drain_and_park():
             methods = ",".join(sorted({m for m, _ in worker.in_flight.values()}))
@@ -1437,34 +1672,32 @@ class ACPDaemon:
                     # turn updated SQLite while nobody was connected, so cold open stays a cache hit.
                     if not isinstance((self.profile_meta.get(key) or {}).get("mcp_servers"), list):
                         continue
-                    if not worker.resume_cache:
-                        self._schedule_prewarm_retry(key, worker)
-                        continue
                     current_db_stamp = _profile_db_stamp(worker.workspace)
-                    if current_db_stamp is None:
-                        continue
-                    stale_sessions = [
-                        cache_key[0]
-                        for cache_key, entry in list(worker.resume_cache.items())
-                        if entry[1] is not None and entry[1] != current_db_stamp
-                    ]
-                    if stale_sessions:
+                    if worker.resume_cache and current_db_stamp is not None:
                         changed = False
-                        for sid in set(stale_sessions):
-                            for cache_key, entry in list(worker.resume_cache.items()):
-                                if cache_key[0] != sid:
-                                    continue
-                                cached_at, _, session_stamp, meta_lines, result = entry
-                                current_sess_stamp = _session_db_stamp(worker.workspace, sid) if session_stamp is not None else None
-                                if current_sess_stamp is not None and current_sess_stamp == session_stamp:
-                                    worker.resume_cache[cache_key] = (
-                                        cached_at, current_db_stamp, session_stamp, meta_lines, result
-                                    )
-                                else:
-                                    worker.invalidate_session(sid)
-                                    changed = True
-                        if changed and not worker.resume_cache:
+                        for cache_key, entry in list(worker.resume_cache.items()):
+                            sid = cache_key[0]
+                            cached_at, db_stamp, session_stamp, history_lines, meta_lines, result = entry
+                            if db_stamp is None:
+                                continue
+                            if db_stamp == current_db_stamp:
+                                # Refresh cached_at while DB is verified unchanged.
+                                worker.resume_cache[cache_key] = (
+                                    now, db_stamp, session_stamp, history_lines, meta_lines, result
+                                )
+                                continue
+                            current_sess_stamp = _session_db_stamp(worker.workspace, sid) if session_stamp is not None else None
+                            if current_sess_stamp is not None and current_sess_stamp == session_stamp:
+                                worker.resume_cache[cache_key] = (
+                                    now, current_db_stamp, session_stamp, history_lines, meta_lines, result
+                                )
+                            else:
+                                worker.invalidate_session(sid)
+                                changed = True
+                        if changed and self._needs_prewarm(worker):
                             self._schedule_prewarm_retry(key, worker)
+                    if self._needs_prewarm(worker):
+                        self._schedule_prewarm_retry(key, worker)
         except asyncio.CancelledError:
             pass
 
