@@ -1180,8 +1180,23 @@ while True:
                 self.assertEqual(sel_cfg["settings"], {"model": "gemini-4-neon", "thought_level": "high"})
                 self.assertIsNone(sel_cfg["hermes_session_id"])
                 self.assertEqual(sel_cfg["signet_session_id"], "cron-run-123")
+                self.assertEqual(sel_cfg["signet_mandate_id"], "848fa4709662")
                 self.assertEqual(sel_cfg["profile_home"], str(profile))
                 self.assertEqual([s["name"] for s in sel_cfg["mcp_servers"]], ["agent-signet"])
+                acp_env = {item["name"]: item["value"] for item in sel_cfg["mcp_servers"][0]["env"]}
+                self.assertEqual(acp_env["SIGNET_MANDATE_ID"], "848fa4709662")
+                from riptide_execution_test import profile_mcp
+                self.assertEqual(copied.run(profile_mcp.CURRENT_CRON_MANDATE_ID.get), "848fa4709662")
+                codex_args = "\n".join(copied.run(profile_mcp.codex_profile_mcp_args, agent, home=profile))
+                self.assertIn('mcp_servers.agent-signet.env.SIGNET_MANDATE_ID="848fa4709662"', codex_args)
+                self.assertFalse(
+                    copied.run(
+                        profile_mcp.hydrate_signet_turn_context,
+                        agent,
+                        [{"role": "user", "content": "Unattended cron prompt"}],
+                        home=profile,
+                    )
+                )
 
                 # 2. Explicit per-job model pin overrides origin chat's Antigravity selection
                 pinned_job = {**job, "model": "gpt-6.2-sol"}

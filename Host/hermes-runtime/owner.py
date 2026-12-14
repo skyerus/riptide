@@ -10,7 +10,7 @@ import sqlite3
 import stat
 
 from .antigravity_session import ACP_GEMINI_DIR, SESSION_CONFIG_ID, config_response
-from .profile_mcp import acp_profile_mcp_servers, active_profile_home, profile_has_signet
+from .profile_mcp import CURRENT_CRON_MANDATE_ID, acp_profile_mcp_servers, active_profile_home, profile_has_signet
 from .transport import ACPFailure, discover_models
 
 CONFIG_ID = "execution_runtime"
@@ -399,6 +399,7 @@ def _read_profile_state_meta(profile_home, key):
 def cron_execution_scope(job, agent=None, *, profile_home=None):
     """Inherit the origin chat's selected execution runtime and Antigravity model settings during cron runs."""
     selection = None
+    cron_job_id = str(job.get("id") or "").strip() if isinstance(job, dict) else ""
     if isinstance(job, dict) and not (job.get("model") or job.get("provider")):
         origin = job.get("origin") if isinstance(job.get("origin"), dict) else {}
         origin_chat_id = str(origin.get("chat_id") or "").strip()
@@ -415,7 +416,11 @@ def cron_execution_scope(job, agent=None, *, profile_home=None):
                 if config is not None:
                     cron_session_id = str(getattr(agent, "session_id", "") or "").strip() or str(home)
                     servers = list(config.get("mcp_servers") or [])
-                    profile_servers = acp_profile_mcp_servers(home, session_id=cron_session_id)
+                    profile_servers = acp_profile_mcp_servers(
+                        home,
+                        session_id=cron_session_id,
+                        mandate_id=cron_job_id or None,
+                    )
                     if profile_servers:
                         profile_names = {s["name"] for s in profile_servers}
                         servers = [
@@ -444,11 +449,14 @@ def cron_execution_scope(job, agent=None, *, profile_home=None):
                             "session_store": None,
                             "hermes_session_id": None,
                             "signet_session_id": cron_session_id,
+                            "signet_mandate_id": cron_job_id or None,
                             "profile_home": str(home),
                         },
                     )
     token = CURRENT.set(selection)
+    mandate_token = CURRENT_CRON_MANDATE_ID.set(cron_job_id or None)
     try:
         yield
     finally:
+        CURRENT_CRON_MANDATE_ID.reset(mandate_token)
         CURRENT.reset(token)
