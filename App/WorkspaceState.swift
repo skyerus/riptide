@@ -196,7 +196,6 @@ final class WorkspaceState {
     @ObservationIgnored private var warmTask: Task<Void, Never>?
     @ObservationIgnored private var wakeupTask: Task<Void, Never>?
     @ObservationIgnored private var connectGraceTask: Task<Void, Never>?
-    private var connectedHosts: Set<SSHHostKey> = []
     private var initialConnectGraceElapsed = false
     private(set) var sceneIsActive = true
     private(set) var observedApprovals = Set<WorkspaceAttention.ID>()
@@ -386,45 +385,23 @@ final class WorkspaceState {
     var connectionStatus: HeaderConnectionStatus {
         let acpProfiles = remotes.profiles
             .filter { $0.kind != .retiredCodex && $0.kind.chatProtocol == .acpV1 }
-        let entries: [(profile: RemoteProfile, model: AgentChatModel)] = acpProfiles.compactMap { profile in
+        let entries: [WorkspaceConnectionSummaryInput] = acpProfiles.compactMap { profile in
             guard let model = remoteModels[profile.id.uuidString] else { return nil }
-            return (profile, model)
+            return WorkspaceConnectionSummaryInput(hostKey: profile.sshHostKey, phase: model.connectionPhase)
         }
-        guard !entries.isEmpty else { return .connected }
-        let phases = entries.map(\.model.connectionPhase)
-        if phases.contains(where: {
-            if case .reconnecting = $0 { return true }
-            return false
-        }) {
+        switch WorkspaceConnectionStatus.aggregate(
+            entries: entries,
+            initialConnectGraceElapsed: initialConnectGraceElapsed
+        ) {
+        case .connected:
+            return .connected
+        case .connecting:
+            return .connecting
+        case .reconnecting:
             return .reconnecting
+        case .offline(let reason):
+            return .offline(reason)
         }
-        if phases.contains(.connecting) {
-            // Avoid flashing "Connecting…" during a fast WSS cold-open handshake (~150–300 ms).
-            if !initialConnectGraceElapsed {
-                return .connected
-            }
-            // Once the shared WSS mux is live and at least one agent on that host is connected,
-            // don't hold the global header pill hostage while background siblings finish resuming.
-            let anyBlockingConnect = entries.contains { entry in
-                guard entry.model.connectionPhase == .connecting else { return false }
-                guard let hostKey = entry.profile.sshHostKey, connectedHosts.contains(hostKey) else {
-                    return true
-                }
-                let hostHasConnectedAgent = entries.contains {
-                    $0.profile.sshHostKey == hostKey && $0.model.connectionPhase.isConnected
-                }
-                return !hostHasConnectedAgent
-            }
-            if anyBlockingConnect {
-                return .connecting
-            }
-        }
-        for phase in phases {
-            if case .offline(let reason) = phase {
-                return .offline(reason)
-            }
-        }
-        return .connected
     }
 
     func connectionStatus(for workspaceID: String) -> HeaderConnectionStatus {
@@ -642,7 +619,6 @@ final class WorkspaceState {
                     let muxReady = await primary.profile.prepareSSHHost(credential: primary.bearer)
                     guard !Task.isCancelled else { return }
                     if muxReady {
-                        self.connectedHosts.insert(hostKey)
                         // Persist newly discovered WSS mux URLs onto legacy profiles so future launches
                         // and the NotificationService extension use pure WSS with zero SSH.
                         if let discoveredWS = await SSHHostPool.shared.wsMuxURL(for: hostKey) {
@@ -657,7 +633,6 @@ final class WorkspaceState {
                         )
                         return
                     }
-                    self.connectedHosts.remove(hostKey)
                     if primary.model.needsWarmConnect {
                         await primary.model.warmUp()
                     }
@@ -781,16 +756,10 @@ final class WorkspaceState {
                         guard !Task.isCancelled else { return }
                         switch outcome {
                         case .alive:
-                            self.connectedHosts.insert(hostKey)
                             await self.runConcurrently(models) { model in
                                 await model.confirmHostAlive(refreshCatalog: wakeup == .reconnect)
                             }
                         case .replaced, .failed:
-                            if outcome == .replaced {
-                                self.connectedHosts.insert(hostKey)
-                            } else {
-                                self.connectedHosts.remove(hostKey)
-                            }
                             for model in models {
                                 model.prepareForHostReconnect()
                             }

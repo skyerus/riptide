@@ -442,6 +442,8 @@ async def serve_mux(
                     command = parsed.command[1:] if parsed.command[:1] == ["--"] else parsed.command
                     kwargs = ssh_acp.resolve_channel_kwargs(parsed, command)
                     kwargs["owner_key"] = hashlib.sha256(pub_key.encode("utf-8")).hexdigest()[:32]
+                    if entry.python_executable and os.path.isabs(entry.python_executable):
+                        kwargs["python_executable"] = entry.python_executable
                     if daemon_socket is not None and not parsed.no_daemon:
                         kwargs["daemon_socket"] = daemon_socket
                 except (SystemExit, ValueError, OSError):

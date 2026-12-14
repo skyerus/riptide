@@ -62,6 +62,7 @@ jobs:
             test_hermes_owned_codex_call \
             test_hermes_pairing \
             test_hermes_ssh_talk \
+            test_retire_hermes_profile \
             test_riptide_acp_daemon \
             test_riptide_terminal \
             test_riptide_ui_mcp \

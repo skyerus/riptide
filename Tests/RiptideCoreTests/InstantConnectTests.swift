@@ -499,6 +499,70 @@ struct InstantConnectTests {
         #expect(!strandedModel.needsWarmConnect)
     }
 
+    @Test func workspaceConnectionStatusDoesNotBlockHeaderOnSingleDegradedSharedHostSibling() throws {
+        let hostA = SSHHostKey(wsMuxURL: try #require(URL(string: "wss://vps-a.example.test/mux")))
+        let hostB = SSHHostKey(wsMuxURL: try #require(URL(string: "wss://vps-b.example.test/mux")))
+
+        // Foreground resume: while ALL agents on hostA are reconnecting, global header shows `.reconnecting`.
+        #expect(
+            WorkspaceConnectionStatus.aggregate(
+                entries: [
+                    .init(hostKey: hostA, phase: .reconnecting(attempt: 1)),
+                    .init(hostKey: hostA, phase: .reconnecting(attempt: 1)),
+                ],
+                initialConnectGraceElapsed: true
+            ) == .reconnecting
+        )
+
+        // As soon as the primary agent on hostA reconnects, slow/stuck background siblings on the same
+        // shared mux host do not hold the global header pill on `.reconnecting` or `.offline`.
+        #expect(
+            WorkspaceConnectionStatus.aggregate(
+                entries: [
+                    .init(hostKey: hostA, phase: .connected),
+                    .init(hostKey: hostA, phase: .reconnecting(attempt: 2)),
+                    .init(hostKey: hostA, phase: .offline("The agent did not respond in time.")),
+                    .init(hostKey: hostA, phase: .connecting),
+                ],
+                initialConnectGraceElapsed: true
+            ) == .connected
+        )
+
+        // A genuinely disconnected second host or standalone agent still surfaces on the global header.
+        #expect(
+            WorkspaceConnectionStatus.aggregate(
+                entries: [
+                    .init(hostKey: hostA, phase: .connected),
+                    .init(hostKey: hostB, phase: .reconnecting(attempt: 1)),
+                ],
+                initialConnectGraceElapsed: true
+            ) == .reconnecting
+        )
+        #expect(
+            WorkspaceConnectionStatus.aggregate(
+                entries: [
+                    .init(hostKey: hostA, phase: .connected),
+                    .init(hostKey: nil, phase: .offline("Offline")),
+                ],
+                initialConnectGraceElapsed: true
+            ) == .offline("Offline")
+        )
+
+        // Cold-open grace still suppresses `.connecting` briefly before any agent connects.
+        #expect(
+            WorkspaceConnectionStatus.aggregate(
+                entries: [.init(hostKey: hostA, phase: .connecting)],
+                initialConnectGraceElapsed: false
+            ) == .connected
+        )
+        #expect(
+            WorkspaceConnectionStatus.aggregate(
+                entries: [.init(hostKey: hostA, phase: .connecting)],
+                initialConnectGraceElapsed: true
+            ) == .connecting
+        )
+    }
+
     private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
