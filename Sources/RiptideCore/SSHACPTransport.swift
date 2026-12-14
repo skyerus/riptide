@@ -17,7 +17,7 @@ public struct SSHDeviceIdentity: Sendable {
         privateCredential = privateKey.rawRepresentation.base64EncodedString()
     }
 
-    init?(privateCredential: String) {
+    public init?(privateCredential: String) {
         guard let bytes = Data(base64Encoded: privateCredential),
               let privateKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: bytes) else { return nil }
         signingKey = privateKey

@@ -222,7 +222,14 @@ final class WorkspaceState {
         savedAttention = (try? JSONDecoder().decode([WorkspaceAttention].self,
                                                    from: defaults.data(forKey: "workspace.attention") ?? Data())) ?? []
         readRelayReplies = defaults.stringArray(forKey: "workspace.relay-read") ?? []
-        favorites = defaults.stringArray(forKey: "workspace.favorites") ?? []
+        let storedFavorites = defaults.stringArray(forKey: "workspace.favorites") ?? []
+        if storedFavorites.isEmpty && !remotes.restoredPinnedIDs.isEmpty {
+            let restoredFavorites = remotes.restoredPinnedIDs.map(\.uuidString)
+            favorites = restoredFavorites
+            defaults.set(restoredFavorites, forKey: "workspace.favorites")
+        } else {
+            favorites = storedFavorites
+        }
         pinnedThreads = (try? JSONDecoder().decode([WorkspaceChatID].self,
                                                    from: defaults.data(forKey: "workspace.pinned-threads") ?? Data())) ?? []
         let storedSettled = (try? JSONDecoder().decode([WorkspaceChatID].self,
@@ -1919,6 +1926,7 @@ final class WorkspaceState {
         if favorites.contains(workspaceID) { favorites.removeAll { $0 == workspaceID } }
         else if profile(workspaceID) != nil { favorites.insert(workspaceID, at: 0) }
         defaults.set(favorites, forKey: "workspace.favorites")
+        remotes.syncPinnedIDs(Set(favorites.compactMap(UUID.init(uuidString:))))
     }
 
     func setCodexAttention(_ reason: AttentionReason?, chat: WorkspaceChatID, connected: Bool) {

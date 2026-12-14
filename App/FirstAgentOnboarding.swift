@@ -4,10 +4,11 @@ import SwiftUI
 struct FirstAgentOnboarding: View {
     let remotes: RemoteStore
     @State private var selection: RemoteKind?
+    @State private var recovering = false
 
     var body: some View {
         ScrollView {
-            MoonpoolScene(layout: .preview, visible: selection == nil)
+            MoonpoolScene(layout: .preview, visible: selection == nil && !recovering)
                 .frame(height: 274)
             VStack(alignment: .leading, spacing: 28) {
                 VStack(alignment: .leading, spacing: 12) {
@@ -20,6 +21,10 @@ struct FirstAgentOnboarding: View {
                         .font(.subheadline)
                         .lineSpacing(3)
                         .foregroundStyle(ChatTheme.muted)
+                }
+
+                if remotes.recoverableKeyCount > 0 {
+                    recoverCard
                 }
 
                 VStack(spacing: 0) {
@@ -64,6 +69,46 @@ struct FirstAgentOnboarding: View {
         .sheet(item: $selection) { kind in
             PairRemoteScreen(store: remotes, initialKind: kind)
         }
+        .sheet(isPresented: $recovering) {
+            RecoverConnectionsSheet(store: remotes)
+        }
+    }
+
+    private var recoverCard: some View {
+        let count = remotes.recoverableKeyCount
+        return Button {
+            recovering = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "key.horizontal.fill")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+                    .frame(width: 24, height: 24)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Recover saved connections")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(ChatTheme.ink)
+                    Text("\(count) device \(count == 1 ? "key" : "keys") in Keychain")
+                        .font(.footnote)
+                        .foregroundStyle(ChatTheme.muted)
+                }
+                Spacer(minLength: 8)
+                RiptideIcon(glyph: .chevronRight, size: 14, weight: 1.5)
+                    .foregroundStyle(ChatTheme.muted.opacity(0.75))
+            }
+            .frame(minHeight: 52)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 16)
+            .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(ChatTheme.sidebarAccent.opacity(0.35), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("onboarding-recover-connections")
     }
 
     private func connectorRow(_ kind: RemoteKind) -> some View {
