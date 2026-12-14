@@ -173,7 +173,7 @@ struct HermesScreen: View {
             await browser.run(
                 transport,
                 viewport: viewport,
-                preferTouch: !desktopRequested
+                desktopLayout: desktopRequested
             )
         }
     }
@@ -189,20 +189,33 @@ struct HermesScreen: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                 } else {
+                    let currentFrameSize = browser.fallbackImage?.size ?? browser.frameSize
                     RemoteBrowserSurfaceView(
                         videoTrack: browser.videoTrack,
                         fallbackImage: browser.fallbackImage,
                         isInteractive: browser.isInteractive,
-                        frameSize: browser.fallbackImage?.size ?? browser.frameSize,
+                        frameSize: currentFrameSize,
                         onTap: { point in
-                            showTapPulse(at: point, in: proxy.size)
+                            showTapPulse(at: point, in: proxy.size, frameSize: currentFrameSize)
                             browser.tap(x: point.x, y: point.y)
                         },
                         onLongPress: { point in
                             browser.longPress(x: point.x, y: point.y)
                         },
+                        onPointerDown: { point in
+                            browser.pointerDown(x: point.x, y: point.y)
+                        },
+                        onPointerMove: { point in
+                            browser.pointerMove(x: point.x, y: point.y)
+                        },
+                        onPointerUp: { point in
+                            browser.pointerUp(x: point.x, y: point.y)
+                        },
                         onScroll: { point, delta in
                             browser.scroll(x: point.x, y: point.y, dx: delta.x, dy: delta.y)
+                        },
+                        onZoom: { direction in
+                            browser.zoom(direction)
                         },
                         onPullToRefresh: {
                             browser.reload()
@@ -457,6 +470,16 @@ struct HermesScreen: View {
                 }
 
                 Button {
+                    browser.pressKey("Tab")
+                } label: {
+                    Image(systemName: "arrow.right.to.line")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 32)
+                }
+                .accessibilityLabel("Next field")
+
+                Button {
                     browser.pressKey("BackSpace")
                 } label: {
                     Image(systemName: "delete.left")
@@ -470,7 +493,7 @@ struct HermesScreen: View {
                     if keyboardText.isEmpty {
                         browser.pressKey("Return")
                     } else {
-                        submitKeyboardInput(pressEnter: true)
+                        submitKeyboardInput(pressEnter: false)
                     }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
@@ -801,6 +824,7 @@ struct HermesScreen: View {
         touchAutoFillFocused = false
         showTouchAutoFill = false
         touchAutoFillText = ""
+        isPasswordEntry = false
         withAnimation(.snappy(duration: 0.18)) {
             showKeyboardBar = false
         }
@@ -821,8 +845,9 @@ struct HermesScreen: View {
         }
     }
 
-    private func showTapPulse(at normalized: CGPoint, in size: CGSize) {
-        let point = CGPoint(x: normalized.x * size.width, y: normalized.y * size.height)
+    private func showTapPulse(at normalized: CGPoint, in size: CGSize, frameSize: CGSize) {
+        let rect = RemoteBrowserViewport.contentRect(for: frameSize, in: CGRect(origin: .zero, size: size))
+        let point = CGPoint(x: rect.minX + normalized.x * rect.width, y: rect.minY + normalized.y * rect.height)
         withAnimation(.easeOut(duration: 0.12)) {
             tapIndicator = point
         }
@@ -896,8 +921,8 @@ final class RemoteBrowserConnection {
 
     var transportBadgeLabel: String {
         if usesTouch { return "Shared Chrome" }
-        if usesWebRTC { return "VPS Chrome · WebRTC" }
-        return "VPS Chrome · Tunnel"
+        if usesWebRTC { return "Native Chrome · WebRTC" }
+        return "Native Chrome · Stream"
     }
 
     @ObservationIgnored private var sender: AsyncStream<RemoteBrowserCommand>.Continuation?
@@ -935,7 +960,7 @@ final class RemoteBrowserConnection {
     func run(
         _ transport: any JSONMessageTransport,
         viewport: RemoteBrowserViewport,
-        preferTouch: Bool,
+        desktopLayout: Bool = false,
         handoffURL: String? = nil,
         handoffCookies: [RemoteBrowserCookie] = []
     ) async {
@@ -948,10 +973,8 @@ final class RemoteBrowserConnection {
         send(RemoteBrowserCommand(
             command: "open",
             mode: "native",
-            viewport: viewport,
-            // The card describes an existing tab. Never replay a one-time URL.
-            touchVersion: preferTouch ? 1 : nil,
-            frameEncoding: preferTouch ? "delta_webp" : nil
+            layout: desktopLayout ? "desktop" : "mobile",
+            viewport: viewport
         ))
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.readStream(transport, frameSink: frameSink) }
@@ -1249,6 +1272,18 @@ final class RemoteBrowserConnection {
         sendInput(RemoteBrowserCommand(command: "long_press", x: Double(x), y: Double(y)))
     }
 
+    func pointerDown(x: CGFloat, y: CGFloat) {
+        sendInput(RemoteBrowserCommand(command: "pointer_down", x: Double(x), y: Double(y)))
+    }
+
+    func pointerMove(x: CGFloat, y: CGFloat) {
+        sendInput(RemoteBrowserCommand(command: "pointer_move", x: Double(x), y: Double(y)))
+    }
+
+    func pointerUp(x: CGFloat, y: CGFloat) {
+        sendInput(RemoteBrowserCommand(command: "pointer_up", x: Double(x), y: Double(y)))
+    }
+
     func scroll(x: CGFloat, y: CGFloat, dx: CGFloat, dy: CGFloat) {
         sendInput(RemoteBrowserCommand(command: "scroll", x: Double(x), y: Double(y), dx: Double(dx), dy: Double(dy)))
     }
@@ -1464,7 +1499,11 @@ private struct RemoteBrowserSurfaceView: UIViewRepresentable {
     let frameSize: CGSize
     let onTap: (CGPoint) -> Void
     let onLongPress: (CGPoint) -> Void
+    let onPointerDown: (CGPoint) -> Void
+    let onPointerMove: (CGPoint) -> Void
+    let onPointerUp: (CGPoint) -> Void
     let onScroll: (CGPoint, CGPoint) -> Void
+    let onZoom: (String) -> Void
     let onPullToRefresh: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1477,14 +1516,16 @@ private struct RemoteBrowserSurfaceView: UIViewRepresentable {
 
         let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleTap(_:)))
         let longPress = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.45
+        longPress.minimumPressDuration = 0.28
+        longPress.allowableMovement = 14
         let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePan(_:)))
         pan.maximumNumberOfTouches = 1
-        tap.require(toFail: pan)
+        let pinch = UIPinchGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePinch(_:)))
 
         view.addGestureRecognizer(tap)
         view.addGestureRecognizer(longPress)
         view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(pinch)
         return view
     }
 
@@ -1506,6 +1547,12 @@ private struct RemoteBrowserSurfaceView: UIViewRepresentable {
         private var pendingScrollDX: CGFloat = 0
         private var pendingScrollDY: CGFloat = 0
         private var lastScrollSentAt: CFTimeInterval = 0
+        private var longPressStartLocation: CGPoint?
+        private var longPressStartPoint: CGPoint?
+        private var lastPointerPoint: CGPoint?
+        private var isDraggingPointer = false
+        private var lastPointerMoveAt: CFTimeInterval = 0
+        private var pinchAccumulator: CGFloat = 1.0
         private var cachedRectBounds: CGRect = .zero
         private var cachedRectFrameSize: CGSize = .zero
         private var cachedContentRect: CGRect = .zero
@@ -1532,9 +1579,78 @@ private struct RemoteBrowserSurfaceView: UIViewRepresentable {
         }
 
         @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-            guard parent.isInteractive, recognizer.state == .began, let view = recognizer.view else { return }
+            guard parent.isInteractive, let view = recognizer.view else { return }
             let loc = recognizer.location(in: view)
-            if let point = normalized(loc, in: view) { parent.onLongPress(point) }
+            switch recognizer.state {
+            case .began:
+                guard let point = normalized(loc, in: view) else { return }
+                longPressStartLocation = loc
+                longPressStartPoint = point
+                lastPointerPoint = point
+                isDraggingPointer = false
+                lastPointerMoveAt = 0
+            case .changed:
+                guard let startLoc = longPressStartLocation, let startPoint = longPressStartPoint else { return }
+                let point = normalized(loc, in: view) ?? lastPointerPoint ?? startPoint
+                if !isDraggingPointer {
+                    if hypot(loc.x - startLoc.x, loc.y - startLoc.y) >= 8 {
+                        isDraggingPointer = true
+                        parent.onPointerDown(startPoint)
+                        parent.onPointerMove(point)
+                        lastPointerPoint = point
+                        lastPointerMoveAt = CACurrentMediaTime()
+                    }
+                    return
+                }
+                let now = CACurrentMediaTime()
+                if now - lastPointerMoveAt >= 1.0 / 60.0 - 0.001 {
+                    lastPointerMoveAt = now
+                    lastPointerPoint = point
+                    parent.onPointerMove(point)
+                }
+            case .ended:
+                if isDraggingPointer {
+                    let point = normalized(loc, in: view) ?? lastPointerPoint ?? longPressStartPoint
+                    if let point { parent.onPointerUp(point) }
+                } else if let startPoint = longPressStartPoint {
+                    parent.onLongPress(startPoint)
+                }
+                resetLongPressState()
+            case .cancelled, .failed:
+                if isDraggingPointer, let point = lastPointerPoint ?? longPressStartPoint {
+                    parent.onPointerUp(point)
+                }
+                resetLongPressState()
+            default:
+                break
+            }
+        }
+
+        private func resetLongPressState() {
+            longPressStartLocation = nil
+            longPressStartPoint = nil
+            lastPointerPoint = nil
+            isDraggingPointer = false
+        }
+
+        @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard parent.isInteractive else { return }
+            switch recognizer.state {
+            case .began:
+                pinchAccumulator = 1.0
+            case .changed:
+                pinchAccumulator *= recognizer.scale
+                recognizer.scale = 1.0
+                if pinchAccumulator >= 1.22 {
+                    pinchAccumulator = 1.0
+                    parent.onZoom("in")
+                } else if pinchAccumulator <= 0.82 {
+                    pinchAccumulator = 1.0
+                    parent.onZoom("out")
+                }
+            default:
+                pinchAccumulator = 1.0
+            }
         }
 
         @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
