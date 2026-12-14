@@ -9,6 +9,7 @@ from unittest.mock import patch
 from hermes_browser_webrtc import (
     MobileWebRTCSession,
     StealthChromeController,
+    X11InputController,
     _write_yuv420p_frame,
     mobile_framebuffer_size,
     sanitize_navigation_url,
@@ -111,6 +112,49 @@ class BrowserWebRTCHelperTests(unittest.TestCase):
         self.assertEqual(len(state["tabs"]), 2)
         self.assertEqual(state["focused_input"]["kind"], "password")
         self.assertEqual(state["focused_input"]["label"], "Enter your password")
+
+    def test_stealth_controller_reads_readonly_devtools_http_tabs_and_navigates_active_tab(self):
+        controller = StealthChromeController({"DISPLAY": ":20", "XAUTHORITY": "/tmp/xauth"}, None)
+        pages = [
+            {"id": "AABBCCDD1122", "title": "Astrid & Miyu", "url": "https://account.astridandmiyu.com/login"},
+            {"id": "EEFF00112233", "title": "Sign in with Shop", "url": "https://shop.app/accounts/login"},
+        ]
+        with patch.object(controller, "_fetch_devtools_tabs", return_value=pages):
+            state = controller.query_page_state()
+        self.assertEqual(state["url"], "https://account.astridandmiyu.com/login")
+        self.assertEqual(state["title"], "Astrid & Miyu")
+        self.assertEqual(len(state["tabs"]), 2)
+        self.assertTrue(state["tabs"][0]["active"])
+        self.assertFalse(state["tabs"][1]["active"])
+
+        with patch.object(controller, "_devtools_get", return_value=b"Target activated") as get:
+            self.assertTrue(controller.switch_tab(tab_id="EEFF00112233", index=1))
+            get.assert_called_once_with("/json/activate/EEFF00112233")
+
+        with patch.object(controller, "_devtools_get", return_value=b"Target is closing") as get:
+            self.assertTrue(controller.close_tab(tab_id="EEFF00112233", index=1))
+            get.assert_called_once_with("/json/close/EEFF00112233")
+
+        with patch.object(controller.x11, "press_key") as press_key, \
+             patch.object(controller.x11, "type_text") as type_text:
+            ok, url = controller.navigate("shop.app/accounts/login")
+        self.assertTrue(ok)
+        self.assertEqual(url, "https://shop.app/accounts/login")
+        press_key.assert_any_call("l", modifiers=("Control_L",))
+        type_text.assert_called_once_with("https://shop.app/accounts/login")
+        press_key.assert_any_call("Return")
+
+    def test_x11_scroll_accumulates_fractional_deltas_smoothly(self):
+        x11 = X11InputController({"DISPLAY": ":20", "XAUTHORITY": "/tmp/xauth"})
+        dispatched = []
+        with patch.object(x11, "_pixel_coords", return_value=(200, 400)), \
+             patch.object(x11, "_with_display", side_effect=lambda fn: dispatched.append(fn) or True):
+            # Two small 15px pans sum to 30px (>= 28px step) -> emits on the second event with 2px remainder.
+            self.assertTrue(x11.scroll(0.5, 0.5, 0.0, 15.0))
+            self.assertEqual(len(dispatched), 0)
+            self.assertTrue(x11.scroll(0.5, 0.5, 0.0, 15.0))
+            self.assertEqual(len(dispatched), 1)
+            self.assertAlmostEqual(x11._scroll_rem_y, 2.0, places=3)
 
     def test_mobile_webrtc_decode_yuv_rejects_malformed_aspect_and_locks_size(self):
         session = MobileWebRTCSession(786, 1480)
