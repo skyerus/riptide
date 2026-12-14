@@ -197,15 +197,441 @@ def fit_live_activity_payload(event_kind, state_payload, now, alert=None):
     return payload
 
 
+_CARD_LANGUAGES = frozenset({
+    "shopping",
+    "products",
+    "purchase-approval",
+    "signet-connect",
+    "signet-cron-mandate",
+    "action-card",
+    "job-card",
+    "demo",
+})
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_TABLE_SEPARATOR_RE = re.compile(r"^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
+_BACKSLASH_ESCAPE_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!~|>])")
+_URL_PART = r"(?:<[^>\r\n]+>|[^()\s]+(?:\([^()\s]*\)[^()\s]*)*)(?:\s+(?:\"[^\"\r\n]*\"|'[^'\r\n]*'))?"
+_INLINE_IMAGE_RE = re.compile(rf"!\[([^\]]*)\]\(\s*{_URL_PART}\s*\)")
+_REF_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\[[^\]]*\]")
+_INLINE_LINK_RE = re.compile(rf"\[([^\]]+)\]\(\s*{_URL_PART}\s*\)")
+_REF_LINK_RE = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
+_AUTOLINK_RE = re.compile(
+    r"<((?:https?://|mailto:)[^\s>]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>",
+    re.IGNORECASE,
+)
+_HTML_BREAK_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_HTML_INLINE_TAG_RE = re.compile(
+    r"</?(?:a|b|code|del|em|i|ins|kbd|mark|p|s|small|span|strong|sub|sup|u)(?:\s+[^>]*)?/?>",
+    re.IGNORECASE,
+)
+_TRIPLE_ASTERISK_RE = re.compile(r"(?<!\*)\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*(?!\*)")
+_TRIPLE_UNDERSCORE_RE = re.compile(r"(?<!\w)___(?!\s)(.+?)(?<!\s)___(?!\w)")
+_BOLD_ASTERISK_RE = re.compile(r"(?<!\*)\*\*(?!\s)(.+?)(?<!\s)\*\*(?!\*)")
+_BOLD_UNDERSCORE_RE = re.compile(r"(?<!\w)__(?!\s)(.+?)(?<!\s)__(?!\w)")
+_STRIKETHROUGH_RE = re.compile(r"~~(?!\s)(.+?)(?<!\s)~~")
+_ITALIC_ASTERISK_RE = re.compile(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)")
+_ITALIC_UNDERSCORE_RE = re.compile(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)")
+_WS_RUN_RE = re.compile(r"[ \t\u00A0]+")
+_CRON_QUOTED_RE = re.compile(
+    r'^\[(?:cronjob|cron job|scheduled job|scheduled task)\s+"((?:\\.|[^"\\])+)"[^\]]*\]',
+    re.IGNORECASE,
+)
+_CRON_OPENCLAW_RE = re.compile(r"^\[cron:([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})(?:\s+([^\]]+))?\]", re.IGNORECASE)
+_CRON_RIPTIDE_RE = re.compile(r"^\[riptide (?:cron|job):\s+([^\]]+)\]$", re.IGNORECASE)
+_CRON_HEADING_RE = re.compile(r"^#{1,2}\s+cron\s+job:\s*.*$", re.IGNORECASE)
+_CRON_BOLD_META_RE = re.compile(r"^\*\*[^*]+:\*\*\s*.+$")
+
+
+def _truncate_preview(text, max_length=180):
+    if len(text) <= max_length:
+        return text
+    return text[: max_length - 1].rstrip() + "…"
+
+
+def _normalize_whitespace(text):
+    return _WS_RUN_RE.sub(" ", text).strip()
+
+
+def _is_thematic_or_setext_rule(line):
+    stripped = line.replace(" ", "").replace("\t", "")
+    return len(stripped) >= 3 and stripped[0] in "-*_=" and all(ch == stripped[0] for ch in stripped)
+
+
+def _strip_trailing_atx_hashes(text):
+    result = text.strip(" \t")
+    if not result.endswith("#"):
+        return result
+    without_hashes = result.rstrip("#")
+    if not without_hashes:
+        return ""
+    if without_hashes[-1] in (" ", "\t"):
+        return without_hashes.strip(" \t")
+    return result
+
+
+def _parse_fence_opener(line):
+    content = line[:-1] if line.endswith("\r") else line
+    cursor = 0
+    while cursor < len(content) and content[cursor] == " " and cursor < 3:
+        cursor += 1
+    if cursor >= len(content) or content[cursor] not in ("`", "~"):
+        return None
+    fence_char = content[cursor]
+    end = cursor
+    while end < len(content) and content[end] == fence_char:
+        end += 1
+    length = end - cursor
+    if length < 3:
+        return None
+    info = content[end:]
+    if fence_char == "`" and "`" in info:
+        return None
+    parts = info.strip().split()
+    language = parts[0].lower() if parts else ""
+    return fence_char, length, language
+
+
+def _is_fence_closer(line, fence_char, min_length):
+    content = line[:-1] if line.endswith("\r") else line
+    cursor = 0
+    while cursor < len(content) and content[cursor] == " " and cursor < 3:
+        cursor += 1
+    end = cursor
+    while end < len(content) and content[end] == fence_char:
+        end += 1
+    if end - cursor < min_length:
+        return False
+    return content[end:].strip(" \t") == ""
+
+
+def _extract_inline_code_spans(text, protect):
+    if "`" not in text:
+        return text
+    output = []
+    cursor = 0
+    length = len(text)
+    while cursor < length:
+        open_start = text.find("`", cursor)
+        if open_start == -1:
+            output.append(text[cursor:])
+            break
+        output.append(text[cursor:open_start])
+        open_end = open_start
+        while open_end < length and text[open_end] == "`":
+            open_end += 1
+        ticks = open_end - open_start
+        search = open_end
+        closing = None
+        while search < length:
+            cand_start = text.find("`", search)
+            if cand_start == -1:
+                break
+            cand_end = cand_start
+            while cand_end < length and text[cand_end] == "`":
+                cand_end += 1
+            if cand_end - cand_start == ticks:
+                closing = (cand_start, cand_end)
+                break
+            search = cand_end
+        if closing is not None:
+            content = text[open_end:closing[0]]
+            if len(content) >= 2 and content[0] == " " and content[-1] == " " and content.strip(" "):
+                content = content[1:-1]
+            output.append(protect(content))
+            cursor = closing[1]
+        else:
+            output.append(text[open_start:open_end])
+            cursor = open_end
+    return "".join(output)
+
+
+def _render_inline_markdown(text):
+    result = text.strip()
+    if not result:
+        return ""
+    sentinel = "\uE000"
+    while sentinel in result:
+        sentinel += "\uE001"
+    protected = []
+
+    def protect(value):
+        token = f"{sentinel}{len(protected)}{sentinel}"
+        protected.append(value)
+        return token
+
+    result = _extract_inline_code_spans(result, protect)
+    result = _BACKSLASH_ESCAPE_RE.sub(lambda m: protect(m.group(1)), result)
+    result = _INLINE_IMAGE_RE.sub(lambda m: m.group(1), result)
+    result = _REF_IMAGE_RE.sub(lambda m: m.group(1), result)
+    result = _INLINE_LINK_RE.sub(lambda m: m.group(1), result)
+    result = _REF_LINK_RE.sub(lambda m: m.group(1), result)
+    result = _AUTOLINK_RE.sub(
+        lambda m: m.group(1)[7:] if m.group(1).lower().startswith("mailto:") else m.group(1),
+        result,
+    )
+    result = _HTML_BREAK_RE.sub(" ", result)
+    result = _HTML_INLINE_TAG_RE.sub("", result)
+
+    for _ in range(3):
+        before = result
+        result = _TRIPLE_ASTERISK_RE.sub(r"\1", result)
+        result = _TRIPLE_UNDERSCORE_RE.sub(r"\1", result)
+        result = _BOLD_ASTERISK_RE.sub(r"\1", result)
+        result = _BOLD_UNDERSCORE_RE.sub(r"\1", result)
+        result = _STRIKETHROUGH_RE.sub(r"\1", result)
+        result = _ITALIC_ASTERISK_RE.sub(r"\1", result)
+        result = _ITALIC_UNDERSCORE_RE.sub(r"\1", result)
+        if result == before:
+            break
+
+    result = result.replace("**", "").replace("~~", "").replace("`", "")
+    if "&" in result:
+        for entity, replacement in (
+            ("&nbsp;", " "),
+            ("&quot;", '"'),
+            ("&#39;", "'"),
+            ("&apos;", "'"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&amp;", "&"),
+        ):
+            result = result.replace(entity, replacement)
+    for idx in range(len(protected) - 1, -1, -1):
+        result = result.replace(f"{sentinel}{idx}{sentinel}", protected[idx])
+    return _normalize_whitespace(result)
+
+
+def _render_block_line(raw_line):
+    line = (raw_line[:-1] if raw_line.endswith("\r") else raw_line).strip()
+    if not line or _is_thematic_or_setext_rule(line) or _TABLE_SEPARATOR_RE.match(line):
+        return None
+    checkbox_prefix = ""
+    while line:
+        if line.startswith(">"):
+            line = line[1:].lstrip(" \t")
+            if _is_thematic_or_setext_rule(line) or _TABLE_SEPARATOR_RE.match(line):
+                return None
+            continue
+        if line.startswith("#"):
+            hashes = len(line) - len(line.lstrip("#"))
+            if hashes <= 6:
+                rest = line[hashes:]
+                if not rest:
+                    return None
+                if rest[0] in (" ", "\t"):
+                    line = _strip_trailing_atx_hashes(rest.lstrip(" \t"))
+                    continue
+        if len(line) >= 2 and line[0] in ("-", "*", "+") and line[1] in (" ", "\t"):
+            rest = line[1:].lstrip(" \t")
+            if len(rest) >= 3 and rest[0] == "[" and rest[1] in (" ", "x", "X") and rest[2] == "]" and (
+                len(rest) == 3 or rest[3] in (" ", "\t")
+            ):
+                if rest[1] in ("x", "X") and not checkbox_prefix:
+                    checkbox_prefix = "✓ "
+                line = rest[3:].lstrip(" \t")
+                continue
+            line = rest
+            continue
+        break
+    if not line or _is_thematic_or_setext_rule(line) or _TABLE_SEPARATOR_RE.match(line):
+        return None
+    if "|" in line and (line.startswith("|") or line.endswith("|") or line.count("|") >= 2):
+        inner = line[1:] if line.startswith("|") else line
+        inner = inner[:-1] if inner.endswith("|") else inner
+        cells = [cell.strip() for cell in inner.split("|")]
+        if len(cells) >= 2:
+            rendered_cells = [c for c in (_render_inline_markdown(cell) for cell in cells) if c]
+            if not rendered_cells:
+                return None
+            rendered = " · ".join(rendered_cells)
+        else:
+            rendered = _render_inline_markdown(line)
+    else:
+        rendered = _render_inline_markdown(line)
+    combined = _normalize_whitespace(checkbox_prefix + rendered)
+    return combined or None
+
+
+def _card_block_fallback(language, body):
+    if language not in _CARD_LANGUAGES:
+        return None
+    try:
+        parsed = json.loads(body.strip())
+    except (ValueError, TypeError):
+        return None
+    if language in ("shopping", "products"):
+        if isinstance(parsed, dict):
+            title = parsed.get("title")
+            items = parsed.get("items")
+            if isinstance(title, str) and title.strip():
+                return _render_inline_markdown(title)
+            if isinstance(items, list) and items and isinstance(items[0], dict):
+                first = items[0].get("title")
+                if isinstance(first, str) and first.strip():
+                    return _render_inline_markdown(first)
+                return "Product options"
+            return None
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            first = parsed[0].get("title")
+            return _render_inline_markdown(first) if isinstance(first, str) and first.strip() else "Product options"
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if language == "purchase-approval":
+        mandate_id = parsed.get("mandate_id") or parsed.get("mandateId")
+        return "Purchase approval requested" if isinstance(mandate_id, str) and mandate_id.strip() else None
+    if language == "signet-connect":
+        integration = parsed.get("integration") or parsed.get("integration_id") or parsed.get("integrationId") or parsed.get("provider")
+        if not isinstance(integration, str) or not integration.strip():
+            return None
+        label = parsed.get("label")
+        name = label.strip() if isinstance(label, str) and label.strip() else integration.strip()
+        return _render_inline_markdown(f"Connect {name}")
+    if language == "signet-cron-mandate":
+        job_id = parsed.get("job_id") or parsed.get("jobId")
+        if not isinstance(job_id, str) or not job_id.strip():
+            return None
+        name = parsed.get("name") or parsed.get("title") or job_id
+        return _render_inline_markdown(str(name))
+    if language == "action-card":
+        title = parsed.get("title")
+        return _render_inline_markdown(title) if isinstance(title, str) and title.strip() else None
+    if language == "job-card":
+        name = parsed.get("name")
+        return _render_inline_markdown(name) if isinstance(name, str) and name.strip() else None
+    if language == "demo":
+        title = parsed.get("title")
+        return _render_inline_markdown(title) if isinstance(title, str) and title.strip() else None
+    return None
+
+
+def _strip_cron_output_header(raw_body):
+    normalized = raw_body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if normalized.startswith("---\n"):
+        end = normalized.find("\n---\n", 4)
+        if end != -1:
+            normalized = normalized[end + 5 :].strip()
+        elif normalized.endswith("\n---"):
+            return ""
+    lines = normalized.split("\n")
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx < len(lines) and _CRON_HEADING_RE.match(lines[idx].strip()):
+        idx += 1
+        while idx < len(lines):
+            cur = lines[idx].strip()
+            if not cur or _CRON_BOLD_META_RE.match(cur):
+                idx += 1
+                continue
+            if _is_thematic_or_setext_rule(cur):
+                idx += 1
+            break
+        return "\n".join(lines[idx:]).strip()
+    return normalized
+
+
+def _parse_cron_invocation_preview(raw_text):
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized.startswith("["):
+        return None
+    first_line, sep, rest = normalized.partition("\n")
+    job_name = None
+    m = _CRON_QUOTED_RE.match(first_line)
+    if m:
+        job_name = re.sub(r"\\(.)", r"\1", m.group(1)).strip()
+        tail = first_line[m.end() :].strip()
+        raw_body = (tail + ("\n" + rest if rest else "")).strip() if tail else rest.strip()
+    else:
+        m = _CRON_OPENCLAW_RE.match(first_line)
+        if m:
+            job_id = m.group(1)
+            raw_name = (m.group(2) or "").strip()
+            if len(raw_name) >= 2 and raw_name[0] == '"' and raw_name[-1] == '"':
+                raw_name = raw_name[1:-1].strip()
+            job_name = raw_name or f"Job {job_id[:8]}"
+            tail = first_line[m.end() :].strip()
+            raw_body = (tail + ("\n" + rest if rest else "")).strip() if tail else rest.strip()
+        else:
+            m = _CRON_RIPTIDE_RE.match(first_line)
+            if m:
+                inner = m.group(1)
+                name_match = re.search(r'name="((?:\\.|[^"\\])+)"', inner)
+                id_match = re.search(r"\bid=([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\b", inner)
+                if name_match:
+                    job_name = re.sub(r"\\(.)", r"\1", name_match.group(1)).strip()
+                elif id_match:
+                    job_name = f"Job {id_match.group(1)[:8]}"
+                raw_body = rest.strip()
+            else:
+                return None
+    if not job_name:
+        return None
+    job_name = _normalize_whitespace(job_name)[:160]
+    cleaned_body = _strip_cron_output_header(raw_body) if raw_body else ""
+    line = _plain_text_line(cleaned_body) if cleaned_body else None
+    if line:
+        return _truncate_preview(f"{job_name}: {line}")
+    return _truncate_preview(f"Scheduled run · {job_name}")
+
+
+def _plain_text_line(raw_text):
+    if not raw_text:
+        return None
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_comments = _HTML_COMMENT_RE.sub("", normalized) if "<!--" in normalized else normalized
+    lines = cleaned_comments.split("\n")
+    fallback_card = None
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        opener = _parse_fence_opener(line)
+        if opener is not None:
+            fence_char, fence_len, language = opener
+            closing_idx = None
+            body_lines = []
+            scan = idx + 1
+            while scan < len(lines):
+                if _is_fence_closer(lines[scan], fence_char, fence_len):
+                    closing_idx = scan
+                    break
+                body_lines.append(lines[scan])
+                scan += 1
+            if closing_idx is not None:
+                card_summary = _card_block_fallback(language, "\n".join(body_lines))
+                if card_summary is not None:
+                    if fallback_card is None and card_summary:
+                        fallback_card = card_summary
+                    idx = closing_idx + 1
+                    continue
+                for code_line in body_lines:
+                    cleaned_code = _normalize_whitespace(code_line[:-1] if code_line.endswith("\r") else code_line)
+                    if cleaned_code:
+                        return _truncate_preview(cleaned_code)
+                idx = closing_idx + 1
+                continue
+            if language in _CARD_LANGUAGES:
+                break
+            idx += 1
+            continue
+        rendered = _render_block_line(line)
+        if rendered:
+            return _truncate_preview(rendered)
+        idx += 1
+    if fallback_card:
+        return _truncate_preview(fallback_card)
+    return None
+
+
 def reply_preview(text):
     if not isinstance(text, str):
         return None
-    for line in text.splitlines():
-        content = line.strip()
-        if content:
-            preview = content if len(content) <= 180 else content[:179].rstrip() + "…"
-            return preview.encode("utf-8", errors="replace").decode("utf-8")
-    return None
+    preview = _parse_cron_invocation_preview(text)
+    if preview is None:
+        preview = _plain_text_line(text)
+    if not preview:
+        return None
+    return preview.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def read_secret(path):

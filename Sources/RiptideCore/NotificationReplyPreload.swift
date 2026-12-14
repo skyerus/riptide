@@ -84,12 +84,14 @@ public struct NotificationReplyStore: Sendable {
         return reply.text
     }
 
-    public func download(_ locator: NotificationReplyLocator) async throws {
-        guard let route = route(for: locator.workspace) else { return }
+    @discardableResult
+    public func download(_ locator: NotificationReplyLocator) async throws -> String? {
+        guard let route = route(for: locator.workspace) else { return nil }
         let text = try await route.profile.notificationReply(locator, credential: route.credential)
         try Task.checkCancellation()
-        guard self.route(for: locator.workspace)?.credential == route.credential else { return }
+        guard self.route(for: locator.workspace)?.credential == route.credential else { return nil }
         try save(text, for: locator)
+        return text
     }
 
     func save(_ text: String, for locator: NotificationReplyLocator) throws {

@@ -261,6 +261,7 @@ class AttentionRelayTests(unittest.TestCase):
                 ("reply", None, "Reply ready"),
                 ("reply", " \r\n\t ", "Reply ready"),
                 ("reply", "\n  Your update is ready.  \r\nThe rest of the reply.", "Your update is ready."),
+                ("reply", "### 1. Cron Signet permissions — **No mandates needed for my crons**\nDetails", "1. Cron Signet permissions — No mandates needed for my crons"),
                 ("reply", "🙂" * 200 + "\nNext line.", "🙂" * 179 + "…"),
             ):
                 with self.subTest(reason=reason, expected=expected):
@@ -319,3 +320,72 @@ class AttentionRelayTests(unittest.TestCase):
         self.assertLessEqual(len(encoded), 4096)
         self.assertEqual(fitted["aps"]["event"], "update")
         self.assertEqual(fitted["aps"]["content-state"]["name"], "AgentActivity")
+
+    def test_reply_preview_renders_markdown_cards_and_cron_headers_to_plain_text(self):
+        from attention_relay import reply_preview
+
+        cases = [
+            (
+                "### 1. Cron Signet permissions — **No mandates needed for my crons**\n\nMore details.",
+                "1. Cron Signet permissions — No mandates needed for my crons",
+            ),
+            (
+                "### Heading with closing hashes ###",
+                "Heading with closing hashes",
+            ),
+            (
+                "Updated *Host* and _RiptideCore_ with ***all checks*** and ~~old code~~",
+                "Updated Host and RiptideCore with all checks and old code",
+            ),
+            (
+                "Keep `signet_cron_mandate`, `**literal**`, snake_case_name, Array<String>, and 2 * 3 = 6 intact",
+                "Keep signet_cron_mandate, **literal**, snake_case_name, Array<String>, and 2 * 3 = 6 intact",
+            ),
+            (
+                'See [**Swift Docs**](https://en.wikipedia.org/wiki/Swift_(programming_language) "Swift") and ![Badge](https://example.com/a.png)',
+                "See Swift Docs and Badge",
+            ),
+            (
+                "[![Build](https://img.example/b.svg)](https://example.com) <https://riptide.app> <mailto:ops@riptide.app>",
+                "Build https://riptide.app ops@riptide.app",
+            ),
+            (
+                r"1\. Escaped \*stars\* &amp; <strong>HTML</strong><br/>tags",
+                "1. Escaped *stars* & HTML tags",
+            ),
+            (
+                "<!-- hidden\ncomment -->\n---\n![](https://example.com/hero.png)\n> - [x] **Deploy finished**\nSecond line",
+                "✓ Deploy finished",
+            ),
+            (
+                "| Check | Result |\n| --- | :---: |\n| Build | Pass |",
+                "Check · Result",
+            ),
+            (
+                "| --- | --- |\n| Build | **Pass** |",
+                "Build · Pass",
+            ),
+            (
+                '```shopping\n{"title": "Desk Lamps", "items": []}\n```\n\nHere are the **top picks** for your desk.',
+                "Here are the top picks for your desk.",
+            ),
+            (
+                '```shopping\n{"title": "Desk Lamps", "items": []}\n```',
+                "Desk Lamps",
+            ),
+            (
+                "```bash\n# keep bash comment intact\ngit status\n```",
+                "# keep bash comment intact",
+            ),
+            (
+                '[cronjob "Morning Brief" output]\n# Cron Job: Morning Brief\n**Job ID:** job-123\n---\n### **3 items** ready for review\nMore details.',
+                "Morning Brief: 3 items ready for review",
+            ),
+            (
+                "### 1. Cron Signet permissions — **No mandates needed for my…",
+                "1. Cron Signet permissions — No mandates needed for my…",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(reply_preview(raw), expected)

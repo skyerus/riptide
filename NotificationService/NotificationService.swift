@@ -8,20 +8,33 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
 
     override func didReceive(_ request: UNNotificationRequest,
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
-        let content = request.content
-        let data = content.userInfo
+        let renderedContent: UNNotificationContent
+        if let mutable = request.content.mutableCopy() as? UNMutableNotificationContent {
+            let formattedBody = NotificationPreviewText.renderedNotificationBody(mutable.body)
+            if !formattedBody.isEmpty {
+                mutable.body = formattedBody
+            }
+            renderedContent = mutable
+        } else {
+            renderedContent = request.content
+        }
+        let data = request.content.userInfo
         guard let workspace = data["workspace"] as? String, let chat = data["chat"] as? String,
               let event = data["replyEventID"] as? String,
               let locator = NotificationReplyLocator(workspace: workspace, chat: chat, eventID: event),
               let store = NotificationReplyStore.shared else {
-            contentHandler(content)
+            contentHandler(renderedContent)
             return
         }
-        let delivery = Delivery(content, handler: contentHandler)
+        let delivery = Delivery(renderedContent, handler: contentHandler)
         current.withLock { $0 = delivery }
         let download = Task {
-            try? await store.download(locator)
-            delivery.finish()
+            if let fullReply = try? await store.download(locator),
+               let preview = NotificationPreviewText.preview(for: fullReply) {
+                delivery.finish(updatingBody: preview)
+            } else {
+                delivery.finish()
+            }
         }
         Task {
             try? await Task.sleep(for: .seconds(6))
@@ -36,21 +49,28 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
 }
 
 private final class Delivery: @unchecked Sendable {
-    private let content: UNNotificationContent
+    private let fallbackContent: UNNotificationContent
     private let lock = NSLock()
     private var handler: ((UNNotificationContent) -> Void)?
 
     init(_ content: UNNotificationContent, handler: @escaping (UNNotificationContent) -> Void) {
-        self.content = content
+        self.fallbackContent = content
         self.handler = handler
     }
 
-    func finish() {
+    func finish(updatingBody updatedBody: String? = nil) {
         let complete = lock.withLock {
             let complete = handler
             handler = nil
             return complete
         }
-        complete?(content)
+        guard let complete else { return }
+        if let updatedBody, !updatedBody.isEmpty,
+           let mutable = fallbackContent.mutableCopy() as? UNMutableNotificationContent {
+            mutable.body = updatedBody
+            complete(mutable)
+        } else {
+            complete(fallbackContent)
+        }
     }
 }
