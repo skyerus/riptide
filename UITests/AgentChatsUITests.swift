@@ -881,6 +881,60 @@ final class AgentChatsUITests: XCTestCase {
     }
 
     @MainActor
+    func testAssistantResponsesShowOneTapCopyButton() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_MOONPOOL_MINUTE"] = "0"
+        app.launch()
+        openMainChat(app, agent: "hermes")
+
+        let welcome = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "This is your main chat.")).firstMatch
+        XCTAssertTrue(welcome.waitForExistence(timeout: 6))
+
+        send("Give me a quick status update", in: app)
+        let reply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "You can come back to this conversation")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["stop-reply"].waitForNonExistence(timeout: 5))
+
+        let copyButtons = app.buttons.matching(identifier: "copy-assistant-message")
+        XCTAssertGreaterThanOrEqual(copyButtons.count, 2, "Every completed assistant response should show a copy button.")
+
+        let firstCopy = copyButtons.element(boundBy: 0)
+        let secondCopy = copyButtons.element(boundBy: 1)
+        XCTAssertTrue(firstCopy.waitForExistence(timeout: 3))
+        XCTAssertTrue(secondCopy.waitForExistence(timeout: 3))
+        capture(app, as: "assistant-response-copy-buttons-dark")
+        XCTAssertGreaterThan(firstCopy.frame.minY, welcome.frame.minY, "First copy button should sit below the start of the first response.")
+        XCTAssertLessThan(firstCopy.frame.maxY, secondCopy.frame.minY, "Second copy button should sit below the second response.")
+        XCTAssertEqual(firstCopy.label, "Copy message")
+
+        firstCopy.tap()
+        let copiedState = NSPredicate(format: "label == %@", "Copied message")
+        expectation(for: copiedState, evaluatedWith: firstCopy)
+        waitForExpectations(timeout: 3)
+        capture(app, as: "assistant-response-copy-confirmed-dark")
+
+        // Paste into the composer inside the app process to verify exact clipboard contents.
+        let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).press(forDuration: 0.6)
+        let pasteItem = app.menuItems["Paste"]
+        let pasteButton = app.buttons["Paste"]
+        if pasteItem.waitForExistence(timeout: 3) {
+            pasteItem.tap()
+        } else if pasteButton.waitForExistence(timeout: 3) {
+            pasteButton.tap()
+        }
+        let pasted = (composer.value as? String) ?? ""
+        XCTAssertEqual(
+            pasted,
+            "**This is your main chat.** Come back here to pick up where you left off.\n\nAsk me for a quick project rundown, or start another chat to keep a topic separate."
+        )
+    }
+
+    @MainActor
     private func title(_ app: XCUIApplication) -> XCUIElement {
         app.chatHeading
     }

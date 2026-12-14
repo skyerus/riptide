@@ -186,34 +186,102 @@ struct TranscriptAssistantMessage: View {
     var citationSource: AssistantCitationSource? = nil
     var onCite: ((AssistantCitation) -> Void)? = nil
     var highlightedCitation: AssistantCitation? = nil
+    var allowsCopy = true
+    var onLinkedReply: (() -> Void)? = nil
+    var linkedReplyIdentifier: String? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !text.isEmpty {
-                ChatMarkdown(
-                    source: text,
-                    streaming: streaming,
-                    openLink: openLink,
-                    requestBuy: requestBuy,
-                    purchaseApprovalModel: purchaseApprovalModel,
-                    onPurchaseApproved: onPurchaseApproved,
-                    onSignetConnected: onSignetConnected,
-                    actionCardResolutions: actionCardResolutions,
-                    onActionCardSubmit: onActionCardSubmit,
-                    onOpenBrowser: onOpenBrowser,
-                    onOpenJobs: onOpenJobs,
-                    demoMediaLoader: demoMediaLoader,
-                    citationSource: citationSource,
-                    onCite: onCite,
-                    highlightedCitation: highlightedCitation
-                )
+        let copyableText = (streaming || !allowsCopy) ? "" : AssistantMessageCopyText.copyableText(from: text)
+        let showsActions = !streaming && (!copyableText.isEmpty || onLinkedReply != nil)
+        VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 10) {
+                if !text.isEmpty {
+                    ChatMarkdown(
+                        source: text,
+                        streaming: streaming,
+                        openLink: openLink,
+                        requestBuy: requestBuy,
+                        purchaseApprovalModel: purchaseApprovalModel,
+                        onPurchaseApproved: onPurchaseApproved,
+                        onSignetConnected: onSignetConnected,
+                        actionCardResolutions: actionCardResolutions,
+                        onActionCardSubmit: onActionCardSubmit,
+                        onOpenBrowser: onOpenBrowser,
+                        onOpenJobs: onOpenJobs,
+                        demoMediaLoader: demoMediaLoader,
+                        citationSource: citationSource,
+                        onCite: onCite,
+                        highlightedCitation: highlightedCitation
+                    )
+                }
+                ForEach(photos.indices, id: \.self) { index in
+                    AssistantPhoto(photo: photos[index], client: photoClient, imageLoader: imageLoader)
+                        .id(photos[index].source)
+                }
             }
-            ForEach(photos.indices, id: \.self) { index in
-                AssistantPhoto(photo: photos[index], client: photoClient, imageLoader: imageLoader)
-                    .id(photos[index].source)
+            if showsActions {
+                HStack(spacing: 4) {
+                    if !copyableText.isEmpty {
+                        AssistantMessageCopyButton(text: copyableText)
+                    }
+                    if let onLinkedReply {
+                        Button(action: onLinkedReply) {
+                            Image(systemName: "bubble.left.and.text.bubble.right")
+                                .font(.caption)
+                                .foregroundStyle(ChatTheme.muted)
+                                .frame(minWidth: 32, minHeight: 28, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Ask in linked chat")
+                        .accessibilityIdentifier(linkedReplyIdentifier ?? "codex-ask-in-linked-chat")
+                    }
+                }
             }
         }
         .transcriptTimestamp(timestamp)
+    }
+}
+
+struct AssistantMessageCopyButton: View {
+    let text: String
+    var accessibilityIdentifier = "copy-assistant-message"
+    @State private var copied = false
+    @State private var copyTrigger = 0
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = text
+            copied = true
+            copyTrigger += 1
+            resetTask?.cancel()
+            resetTask = Task {
+                try? await Task.sleep(for: .seconds(1.8))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    copied = false
+                }
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.caption)
+                .foregroundStyle(copied ? ChatTheme.accent : ChatTheme.muted)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(minWidth: 32, minHeight: 28, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sensoryFeedback(.success, trigger: copyTrigger)
+        .accessibilityLabel(copied ? "Copied message" : "Copy message")
+        .accessibilityIdentifier(accessibilityIdentifier)
+        .onChange(of: text) { _, _ in
+            resetTask?.cancel()
+            copied = false
+        }
+        .onDisappear {
+            resetTask?.cancel()
+        }
     }
 }
 
