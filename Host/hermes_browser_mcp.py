@@ -711,6 +711,7 @@ class SignetBrowserClient:
         self.token_file = Path(token_file) if token_file else None
         self.scope_key = str(scope_key)
         self._last_screenshot = None  # (screenshot_b64, screenshot_mime)
+        self.last_verify_reason = ""
 
     def has_cached_screenshot(self):
         return self._last_screenshot is not None
@@ -827,6 +828,7 @@ class SignetBrowserClient:
             return ""
 
     def verify_lease(self, tool_name, tool_args, capture_sha256):
+        self.last_verify_reason = ""
         try:
             resp = self._post(
                 "/v1/browser/verify-lease",
@@ -837,7 +839,11 @@ class SignetBrowserClient:
                 },
                 timeout=10,
             )
-            return bool(resp and resp.get("valid") is True)
+            if resp and resp.get("valid") is True:
+                return True
+            if isinstance(resp, dict) and isinstance(resp.get("reason"), str):
+                self.last_verify_reason = resp["reason"].strip()
+            return False
         except Exception as exc:
             print(f"signet browser verify-lease failed: {exc}", file=sys.stderr)
             return False
@@ -1339,6 +1345,9 @@ class Chrome:
             return {"error": "Observe the paired window again (cua_observe or computer_use capture) before acting."}
         if self.signet_reviewed_input and not self.codex_reviewed_input:
             if self.signet_client is None or not self.signet_client.verify_lease(name, args, was_sha256):
+                detail = getattr(self.signet_client, "last_verify_reason", "") if self.signet_client is not None else ""
+                if isinstance(detail, str) and detail.strip():
+                    return {"error": f"{name} was not approved by Agent Signet: {detail.strip()}"}
                 return {"error": f"{name} was not approved by Agent Signet for this observation and action."}
 
         _, window_id, pid = target
@@ -1435,6 +1444,9 @@ class Chrome:
             return {"error": "Capture the Chrome window again before sending input."}
         if not capture and self.signet_reviewed_input and not self.codex_reviewed_input:
             if self.signet_client is None or not self.signet_client.verify_lease(name, args, was_sha256):
+                detail = getattr(self.signet_client, "last_verify_reason", "") if self.signet_client is not None else ""
+                if isinstance(detail, str) and detail.strip():
+                    return {"error": f"Chrome input was not approved by Agent Signet: {detail.strip()}"}
                 return {"error": "Chrome input was not approved by Agent Signet for this capture and action."}
         _, window_id, pid = target
 

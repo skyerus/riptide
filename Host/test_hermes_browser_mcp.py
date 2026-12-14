@@ -932,3 +932,31 @@ class ChromeComputerUseTests(unittest.TestCase):
             self.assertEqual(res["code"], "human_has_control")
             lease.release.assert_called_once_with("riptide-viewer-old", profile_key=str(home), epoch=7)
             chrome.window.assert_not_called()
+
+    def test_signet_verify_lease_surfaces_judge_rejection_reason(self):
+        client = SignetBrowserClient("http://127.0.0.1:8787", None, "/profile")
+        client._post = Mock(
+            return_value={
+                "valid": False,
+                "decision": "ask",
+                "stage": "browser_judge:agy-cli",
+                "reason": "Agent Signet browser judge returned 'ask' (browser_judge:agy-cli): Pay Now requires Face ID approval.",
+            }
+        )
+        self.assertFalse(client.verify_lease("cua_browser", {"action": "click", "ref": "b1"}, "sha-1"))
+        self.assertIn("Pay Now requires Face ID approval.", client.last_verify_reason)
+
+        cua = Mock()
+        cua.call_tool.return_value = {"target_id": "t1", "tab_id": "tab1", "url": "https://example.com/checkout"}
+        client.observe_capture = Mock(return_value="sha-1")
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=client, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20"}
+
+        chrome.call("cua_observe", {"target": "browser", "target_id": "t1", "tab_id": "tab1"}, None)
+        denied = chrome.call("cua_browser", {"action": "click", "target_id": "t1", "tab_id": "tab1", "ref": "b1"}, None)
+        self.assertIn("not approved by Agent Signet", denied["error"])
+        self.assertIn("Pay Now requires Face ID approval.", denied["error"])
