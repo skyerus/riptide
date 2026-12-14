@@ -1071,19 +1071,10 @@ public struct CronInvocation: Equatable, Hashable, Sendable {
     }
 
     public var previewText: String {
-        if let output {
-            for line in output.split(whereSeparator: \.isNewline) {
-                let cleaned = Self.stripInlineMarkdown(String(line))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !cleaned.isEmpty else { continue }
-                let combined = "\(jobName): \(cleaned)"
-                if combined.unicodeScalars.count <= 180 { return combined }
-                return String(combined.unicodeScalars.prefix(179)).trimmingCharacters(in: .whitespaces) + "…"
-            }
+        if let output, let cleaned = NotificationPreviewText.plainTextLine(from: output) {
+            return NotificationPreviewText.truncate("\(jobName): \(cleaned)")
         }
-        let fallback = "Scheduled run · \(jobName)"
-        if fallback.unicodeScalars.count <= 180 { return fallback }
-        return String(fallback.unicodeScalars.prefix(179)).trimmingCharacters(in: .whitespaces) + "…"
+        return NotificationPreviewText.truncate("Scheduled run · \(jobName)")
     }
 
     public func matchedJob(in jobs: [AgentJob]) -> AgentJob? {
@@ -1264,17 +1255,5 @@ public struct CronInvocation: Equatable, Hashable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return nil }
         return String(collapsed.prefix(maxLength))
-    }
-
-    private static func stripInlineMarkdown(_ line: String) -> String {
-        var result = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        while result.hasPrefix("#") {
-            let trimmed = result.drop(while: { $0 == "#" })
-            guard trimmed.first == " " else { break }
-            result = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-        }
-        result = result.replacingOccurrences(of: #"\[([^\]]+)\]\(([^)\s]+)\)"#, with: "$1", options: .regularExpression)
-        result = result.replacingOccurrences(of: #"(\*\*|__|~~|`)"#, with: "", options: .regularExpression)
-        return result
     }
 }

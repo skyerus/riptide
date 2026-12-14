@@ -21,7 +21,7 @@ struct WorkspaceChatNotification: Sendable {
         replyLocator = (content.userInfo["replyEventID"] as? String).flatMap {
             NotificationReplyLocator(workspace: workspace, chat: session, eventID: $0)
         }
-        let body = content.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = NotificationPreviewText.renderedNotificationBody(content.body)
         // Existing push senders put the reply excerpt in the alert body and use fixed text for other alerts.
         replyPreview = (1...180).contains(body.unicodeScalars.count) &&
             !AttentionReason.allCases.contains { $0.title == body } ? body : nil

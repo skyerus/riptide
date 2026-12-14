@@ -2,6 +2,9 @@ import RiptideCore
 import SwiftUI
 #if DEBUG
 import UIKit
+#if targetEnvironment(simulator)
+import UserNotifications
+#endif
 #endif
 
 @main
@@ -14,7 +17,9 @@ struct RiptideApp: App {
     #if DEBUG
     @State private var seededBusyInbox = false
     #if targetEnvironment(simulator)
+    @Environment(\.scenePhase) private var scenePhase
     @State private var callFixture: MoonpoolCallFixture?
+    @State private var scheduledNotificationFixture = false
     #endif
     #endif
 
@@ -112,6 +117,31 @@ struct RiptideApp: App {
                 OnDeviceSpeechTranscriber.prewarm()
                 await seedBusyInbox()
             }
+            #if DEBUG && targetEnvironment(simulator)
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .background, !scheduledNotificationFixture,
+                      let rawMarkdown = ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_NOTIFICATION_MARKDOWN"],
+                      !rawMarkdown.isEmpty else { return }
+                scheduledNotificationFixture = true
+                let entry = WorkspaceAttention(
+                    chat: WorkspaceChatID(workspace: "hermes", chat: "demo-hermes-main"),
+                    title: "Hermes",
+                    reason: .reply,
+                    replyText: rawMarkdown
+                )
+                let content = UNMutableNotificationContent()
+                content.title = "Riptide"
+                content.body = entry.notificationBody
+                content.sound = .default
+                content.userInfo = ["workspace": entry.chat.workspace, "chat": entry.chat.chat]
+                let request = UNNotificationRequest(
+                    identifier: "riptide-fixture-notification-preview",
+                    content: content,
+                    trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1.5, repeats: false)
+                )
+                UNUserNotificationCenter.current().add(request)
+            }
+            #endif
         }
     }
 
