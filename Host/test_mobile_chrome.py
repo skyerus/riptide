@@ -670,3 +670,317 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
             {"url": ""},
             {"url": ""},
         ])
+
+    async def test_auto_attached_popup_configures_mobile_emulation_before_resuming_and_switches_target(self):
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
+        chrome.session = "sess-main"
+        chrome.target = "tab-main"
+        chrome.viewport = (393, 740)
+        chrome.tabs = {"tab-main": {"targetId": "tab-main", "type": "page", "url": "https://account.example/login", "title": "Login"}}
+        chrome._sessions = {"tab-main": {"session": "sess-main", "viewport": (393, 740), "world": 1, "observer": True, "main_frame": "f1"}}
+        calls = []
+
+        async def fake_call(method, params=None, *, session=None):
+            calls.append((method, session, params or {}))
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "popup-frame"}}}
+            if method == "Page.createIsolatedWorld":
+                return {"executionContextId": 9}
+            if method == "Page.captureScreenshot":
+                return {"data": base64.b64encode(b"WEBP").decode("ascii")}
+            return {}
+
+        chrome.call = fake_call
+
+        # Hold chrome.lock (simulating an in-flight touchEnd triggering window.open)
+        # to prove mobile emulation + Runtime.runIfWaitingForDebugger run BEFORE waiting for self.lock!
+        resumed_while_locked = asyncio.Event()
+        orig_call = chrome.call
+
+        async def tracking_call(method, params=None, *, session=None):
+            res = await orig_call(method, params, session=session)
+            if method == "Runtime.runIfWaitingForDebugger" and session == "sess-popup":
+                resumed_while_locked.set()
+            return res
+
+        chrome.call = tracking_call
+        popup_info = {
+            "targetId": "tab-popup", "type": "page", "url": "https://shop.app/auth",
+            "title": "Shop", "openerId": "tab-main",
+        }
+        async with chrome.lock:
+            task = asyncio.create_task(chrome._handle_auto_attached("tab-popup", "sess-popup", popup_info))
+            await asyncio.wait_for(resumed_while_locked.wait(), timeout=2.0)
+        await task
+
+        self.assertEqual(chrome.target, "tab-popup")
+        self.assertEqual(chrome.session, "sess-popup")
+        self.assertEqual(chrome._popup_openers.get("tab-popup"), "tab-main")
+        popup_methods = [m for m, s, _ in calls if s == "sess-popup"]
+        resume_idx = popup_methods.index("Runtime.runIfWaitingForDebugger")
+        for required in (
+            "Emulation.setTouchEmulationEnabled",
+            "Emulation.setUserAgentOverride",
+            "Emulation.setDeviceMetricsOverride",
+            "Page.addScriptToEvaluateOnNewDocument",
+        ):
+            self.assertIn(required, popup_methods[:resume_idx])
+        self.assertIn(("Target.activateTarget", None, {"targetId": "tab-popup"}), calls)
+
+        # Non-opener waiting targets (e.g. unrelated new_tab) are immediately resumed and detached.
+        calls.clear()
+        await chrome._handle_auto_attached("tab-other", "sess-other", {
+            "targetId": "tab-other", "type": "page", "url": "about:blank", "title": "",
+        })
+        self.assertEqual(chrome.target, "tab-popup")
+        self.assertIn(("Runtime.runIfWaitingForDebugger", "sess-other", {}), calls)
+        self.assertIn(("Target.detachFromTarget", None, {"sessionId": "sess-other"}), calls)
+
+    async def test_popup_fallback_follows_target_created_and_returns_to_opener_on_close(self):
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
+        chrome.session = "sess-main"
+        chrome.target = "tab-main"
+        chrome.viewport = (393, 740)
+        chrome._discovering_targets = True
+        chrome._observer_installed = True
+        chrome._auto_attach_enabled = False
+        chrome.tabs = {"tab-main": {"targetId": "tab-main", "type": "page", "url": "https://account.example/login", "title": "Login"}}
+        chrome._sessions = {"tab-main": {"session": "sess-main", "viewport": (393, 740), "world": 1, "observer": True, "main_frame": "f1"}}
+
+        # Simulate Target.targetCreated for a window.open popup when auto-attach is unavailable.
+        messages = [
+            json.dumps({
+                "method": "Target.targetCreated",
+                "params": {"targetInfo": {
+                    "targetId": "tab-popup", "type": "page", "url": "https://shop.app/pay",
+                    "title": "Shop", "openerId": "tab-main",
+                }},
+            }),
+        ]
+
+        class FakeSocket:
+            def __init__(self, msgs):
+                self._it = iter(msgs)
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        chrome.socket = FakeSocket(messages)
+        await chrome._read()
+        self.assertEqual(chrome._pending_popup, "tab-popup")
+
+        selected = []
+
+        async def fake_call(method, params=None, *, session=None):
+            if method == "Target.getTargets":
+                return {"targetInfos": list(chrome.tabs.values())}
+            if method == "Target.attachToTarget":
+                return {"sessionId": f"sess-{params['targetId']}"}
+            if method == "Page.getNavigationHistory":
+                return {"currentIndex": 0, "entries": [{"id": 1}]}
+            return {}
+
+        async def fake_select(target, session, **_kw):
+            selected.append((target, session))
+            chrome.target = target
+            chrome.session = session
+            chrome._observer_installed = True
+            chrome._history_dirty = False
+
+        chrome.call = fake_call
+        chrome._select = fake_select
+
+        state = await chrome.page_state()
+        self.assertEqual(chrome.target, "tab-popup")
+        self.assertEqual(state["url"], "https://shop.app/pay")
+        self.assertEqual(selected[-1], ("tab-popup", "sess-tab-popup"))
+
+        # Now close the popup -> Target.targetDestroyed remembers the opener and returns to it.
+        chrome.socket = FakeSocket([
+            json.dumps({"method": "Target.targetDestroyed", "params": {"targetId": "tab-popup"}}),
+        ])
+        await chrome._read()
+        self.assertEqual(chrome._preferred_target, "tab-main")
+        state2 = await chrome.page_state()
+        self.assertEqual(chrome.target, "tab-main")
+        self.assertEqual(state2["url"], "https://account.example/login")
+
+    async def test_follow_active_disambiguates_multiple_visible_windows_without_focus(self):
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
+        chrome.viewport = (393, 740)
+        chrome.tabs = {
+            "tab-main": {"targetId": "tab-main", "type": "page", "url": "https://account.example/login", "title": "Login"},
+            "tab-popup": {"targetId": "tab-popup", "type": "page", "url": "https://shop.app/auth", "title": "Shop", "openerId": "tab-main"},
+        }
+        activated = []
+        selected = []
+
+        async def fake_call(method, params=None, *, session=None):
+            if method == "Target.attachToTarget":
+                return {"sessionId": f"sess-{params['targetId']}"}
+            if method == "Runtime.evaluate":
+                # Both windows visible (!document.hidden), neither has JS focus.
+                return {"result": {"value": 1}}
+            if method == "Target.activateTarget":
+                activated.append(params["targetId"])
+            return {}
+
+        async def fake_select(target, session, **_kw):
+            selected.append((target, session))
+            chrome.target = target
+            chrome.session = session
+
+        chrome.call = fake_call
+        chrome._select = fake_select
+
+        # With two visible windows and no focus, prefer the live popup window instead of crashing.
+        await chrome._follow_active()
+        self.assertEqual(selected[-1][0], "tab-popup")
+        self.assertEqual(activated[-1], "tab-popup")
+
+        # When _preferred_target is set (e.g. returning to opener), prefer it cleanly.
+        chrome._preferred_target = "tab-main"
+        await chrome._follow_active()
+        self.assertEqual(selected[-1][0], "tab-main")
+        self.assertEqual(activated[-1], "tab-main")
+
+    async def test_touch_start_failure_resets_touching_state_for_next_tap(self):
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
+        chrome.session = "sess-1"
+        chrome.target = "tab-1"
+        chrome.viewport = (393, 740)
+        chrome._observer_installed = True
+        layout_calls = 0
+        fail_next = True
+
+        async def fake_page(method, params=None):
+            nonlocal layout_calls, fail_next
+            if method == "Page.getLayoutMetrics":
+                layout_calls += 1
+                return {"cssVisualViewport": {"clientWidth": 393.0, "clientHeight": 740.0, "scale": 1.0}}
+            if method == "Input.dispatchTouchEvent" and fail_next:
+                fail_next = False
+                raise TimeoutError("simulated stall")
+            return {}
+
+        chrome.page = fake_page
+        with self.assertRaises(TimeoutError):
+            await chrome.handle({
+                "command": "touch", "tab_id": "tab-1", "phase": "touchStart",
+                "points": [{"id": 0, "x": 0.5, "y": 0.5}], "elapsed": 0.0,
+            })
+        self.assertFalse(chrome.touching)
+        self.assertIsNone(chrome._touch_size)
+
+        # Subsequent tap must cleanly re-query layout metrics and succeed.
+        await chrome.handle({
+            "command": "touch", "tab_id": "tab-1", "phase": "touchStart",
+            "points": [{"id": 0, "x": 0.5, "y": 0.5}], "elapsed": 0.0,
+        })
+        await chrome.handle({
+            "command": "touch", "tab_id": "tab-1", "phase": "touchEnd",
+            "points": [], "elapsed": 0.04,
+        })
+        self.assertEqual(layout_calls, 2)
+        self.assertFalse(chrome.touching)
+
+    @unittest.skipUnless(os.environ.get("RIPTIDE_TEST_CHROME"), "Set RIPTIDE_TEST_CHROME to a Chrome for Testing executable")
+    async def test_real_chrome_auto_follows_popup_in_mobile_touch_mode_and_returns_to_opener(self):
+        import http.server
+        import socketserver
+        import threading
+
+        pages = {
+            "/": (
+                '<meta name=viewport content="width=device-width,initial-scale=1">'
+                '<title>Main Opener</title>'
+                '<body style="margin:0"><button id=go style="width:240px;height:60px" '
+                'onclick="window.open(\'/popup\',\'auth\',\'width=420,height=600\')">Open</button>'
+            ),
+            "/popup": (
+                '<meta name=viewport content="width=device-width,initial-scale=1">'
+                '<title>Auth Popup</title>'
+                '<body style="margin:0"><script>'
+                'window.__caps={mtp:navigator.maxTouchPoints,touch:("ontouchstart" in window),mobile:/Mobile/.test(navigator.userAgent)};'
+                '</script><button id=close style="width:200px;height:60px" onclick="window.close()">Done</button>'
+            ),
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = pages.get(self.path, "404").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        proc = await asyncio.create_subprocess_exec(
+            os.environ["RIPTIDE_TEST_CHROME"], "--headless", "--no-first-run", "--no-default-browser-check",
+            f"--user-data-dir={self.profile}", "--remote-debugging-port=0", f"http://127.0.0.1:{port}/",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        chrome = MobileChrome(lambda *a, **k: None, delta=True)
+        obs_task = None
+        try:
+            async with asyncio.timeout(12):
+                while not self.port.is_file():
+                    await asyncio.sleep(0.05)
+            await chrome.open(self.profile, proc.pid, {"width": 393, "height": 740})
+            chrome.streaming = True
+            chrome.flush_frame()
+            obs_task = asyncio.create_task(chrome.observe())
+            opener_tid = chrome.target
+
+            # Tap the button that calls window.open(...)
+            await chrome.handle({"command": "touch", "tab_id": opener_tid, "phase": "touchStart",
+                                 "points": [{"id": 0, "x": 0.25, "y": 0.04}], "elapsed": 0.0})
+            await asyncio.sleep(0.04)
+            await chrome.handle({"command": "touch", "tab_id": opener_tid, "phase": "touchEnd",
+                                 "points": [], "elapsed": 0.04})
+
+            async with asyncio.timeout(6):
+                while chrome.target == opener_tid:
+                    await asyncio.sleep(0.05)
+            popup_tid = chrome.target
+            self.assertNotEqual(popup_tid, opener_tid)
+            await asyncio.sleep(0.25)
+
+            caps = (await chrome.page("Runtime.evaluate", {
+                "expression": "window.__caps", "returnByValue": True,
+            }))["result"]["value"]
+            self.assertEqual(caps, {"mtp": 5, "touch": True, "mobile": True})
+
+            # Close the popup -> MobileChrome automatically returns to the opener tab.
+            await chrome.handle({"command": "touch", "tab_id": popup_tid, "phase": "touchStart",
+                                 "points": [{"id": 0, "x": 0.25, "y": 0.04}], "elapsed": 0.0})
+            await asyncio.sleep(0.04)
+            await chrome.handle({"command": "touch", "tab_id": popup_tid, "phase": "touchEnd",
+                                 "points": [], "elapsed": 0.04})
+
+            async with asyncio.timeout(6):
+                while chrome.target != opener_tid:
+                    await asyncio.sleep(0.05)
+            self.assertEqual(chrome.target, opener_tid)
+            self.assertFalse(obs_task.done())
+        finally:
+            if obs_task:
+                obs_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await obs_task
+            await chrome.close()
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            await proc.wait()
+            srv.shutdown()
+            srv.server_close()
+            await asyncio.sleep(0.15)

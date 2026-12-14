@@ -277,8 +277,10 @@ class X11InputController:
 
         def run(display):
             self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
-            self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
-            self._xtst.XTestFakeButtonEvent(display, button, 0, 12)
+            # Let Xfwm4/Chrome register pointer enter/hover on floating popup
+            # windows before pressing and releasing the mouse button.
+            self._xtst.XTestFakeButtonEvent(display, button, 1, 10)
+            self._xtst.XTestFakeButtonEvent(display, button, 0, 20)
 
         return self._with_display(run)
 
