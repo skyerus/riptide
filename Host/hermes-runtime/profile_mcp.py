@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
+import time
 import urllib.request
 from typing import Any
 
@@ -29,6 +33,10 @@ def profile_slug(home: Path) -> str:
 
 def default_signet_credential_name(home: Path) -> str:
     return f"signet-{_SAFE_CRED_RE.sub('-', profile_slug(home))}"
+
+
+def default_signet_host_key_credential_name(home: Path) -> str:
+    return f"signet-host-key-{_SAFE_CRED_RE.sub('-', profile_slug(home))}"
 
 
 def load_profile_config(home: Path) -> dict[str, Any]:
@@ -85,6 +93,36 @@ def profile_signet_credential_name(home: Path) -> str | None:
     return None
 
 
+def profile_signet_host_key_credential_name(home: Path, env: dict[str, str] | None = None) -> str | None:
+    if isinstance(env, dict):
+        explicit = str(env.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+        if explicit:
+            return explicit
+    cfg = load_profile_config(home)
+    servers = cfg.get("mcp_servers")
+    if isinstance(servers, dict):
+        for name, spec in servers.items():
+            if not isinstance(spec, dict) or spec.get("enabled") is False:
+                continue
+            spec_env = spec.get("env")
+            if isinstance(spec_env, dict) and _is_signet_server(
+                str(name), {str(k): str(v) for k, v in spec_env.items()}
+            ):
+                cred = str(spec_env.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
+                if cred:
+                    return cred
+    candidate = default_signet_host_key_credential_name(home)
+    cred_dir = (
+        (env.get("CREDENTIALS_DIRECTORY") if isinstance(env, dict) else "")
+        or os.environ.get("CREDENTIALS_DIRECTORY", "")
+    ).strip()
+    if cred_dir and (Path(cred_dir) / candidate).is_file():
+        return candidate
+    if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
+        return candidate
+    return None
+
+
 def profile_has_signet(home: Path) -> bool:
     return (home / "signet.token").is_file() or profile_signet_credential_name(home) is not None
 
@@ -98,6 +136,9 @@ def profile_signet_env(home: Path) -> dict[str, str]:
         tok = home / "signet.token"
         if tok.is_file():
             env["SIGNET_TOKEN_FILE"] = str(tok)
+    host_cred = profile_signet_host_key_credential_name(home)
+    if host_cred:
+        env["SIGNET_HOST_KEY_CREDENTIAL"] = host_cred
     cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
     if cred_dir:
         env["CREDENTIALS_DIRECTORY"] = cred_dir
@@ -148,6 +189,10 @@ def enabled_profile_stdio_mcp_servers(home: Path, *, session_id: str | None = No
         if is_signet:
             if cred_dir and "CREDENTIALS_DIRECTORY" not in env:
                 env["CREDENTIALS_DIRECTORY"] = cred_dir
+            if "SIGNET_HOST_KEY_FILE" not in env and "SIGNET_HOST_KEY_CREDENTIAL" not in env:
+                host_cred = profile_signet_host_key_credential_name(home, env)
+                if host_cred:
+                    env["SIGNET_HOST_KEY_CREDENTIAL"] = host_cred
             if session_id and "SIGNET_CONVERSATION_ID" not in env:
                 env["SIGNET_CONVERSATION_ID"] = str(session_id)
         timeout = spec.get("timeout")
@@ -312,6 +357,56 @@ def _resolve_signet_token(env: dict[str, str], home: Path) -> str:
     return ""
 
 
+def _resolve_signet_host_key(env: dict[str, str], home: Path) -> bytes | None:
+    key_file = (env.get("SIGNET_HOST_KEY_FILE") or os.environ.get("SIGNET_HOST_KEY_FILE") or "").strip()
+    path: Path | None = None
+    if key_file:
+        candidate = Path(key_file).expanduser()
+        if candidate.is_file():
+            path = candidate
+    if path is None:
+        cred_name = (
+            env.get("SIGNET_HOST_KEY_CREDENTIAL")
+            or profile_signet_host_key_credential_name(home, env)
+            or ""
+        ).strip()
+        cred_dir = (env.get("CREDENTIALS_DIRECTORY") or os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+        if cred_name and cred_dir and "/" not in cred_name and "\\" not in cred_name and ".." not in cred_name:
+            candidate = Path(cred_dir) / cred_name
+            if candidate.is_file():
+                path = candidate
+    if path is None:
+        return None
+    try:
+        raw = path.read_text("ascii").strip()
+        key = bytes.fromhex(raw)
+    except (OSError, ValueError):
+        return None
+    return key if len(key) == 32 else None
+
+
+def _sign_host_request(key: bytes, path: str, body: bytes) -> dict[str, str]:
+    """Compute X-Signet-Host HMAC proof matching agent_signet.host_auth.host_headers."""
+    stamp = int(time.time())
+    nonce = secrets.token_hex(16)
+    prefix = f"signet-host-v1\nPOST\n{path}\n{stamp}\n{nonce}\n".encode("ascii")
+    mac = hmac.new(key, prefix, hashlib.sha256)
+    mac.update(body)
+    return {"X-Signet-Host": f"v1:{stamp}:{nonce}:{mac.hexdigest()}"}
+
+
+def _load_signet_trusted_rules() -> list[str]:
+    try:
+        src_dir = "/opt/agent-signet/src"
+        if Path(src_dir).is_dir() and src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from agent_signet.trusted_rules import load_trusted_user_rules  # type: ignore[import-not-found]
+
+        return list(load_trusted_user_rules(harness="hermes") or ())
+    except Exception:
+        return []
+
+
 def hydrate_signet_turn_context(
     agent: Any,
     messages: list[dict[str, Any]] | None,
@@ -321,7 +416,7 @@ def hydrate_signet_turn_context(
     session_id: str | None = None,
     timeout: float = 2.0,
 ) -> bool:
-    """Register verified user/cron messages for the current turn so nested Code Mode writes are alignment-judged."""
+    """Register host-signed user/cron messages for the current turn so nested Code Mode writes are alignment-judged."""
     profile_home = home or active_profile_home()
     if profile_home is None:
         return False
@@ -339,34 +434,97 @@ def hydrate_signet_turn_context(
         return False
 
     user_messages: list[str] = []
+    preceding_assistant_proposal = ""
     for msg in messages or ():
-        if isinstance(msg, dict) and msg.get("role") == "user":
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user":
             txt = _extract_text(msg.get("content"))
             if txt:
                 user_messages.append(txt)
+        elif role == "assistant":
+            txt = _extract_text(msg.get("content"))
+            if txt:
+                preceding_assistant_proposal = txt[:1600]
     latest = _extract_text(user_message)
     if latest and (not user_messages or user_messages[-1] != latest):
         user_messages.append(latest)
     if not user_messages:
         return False
 
-    payload = {
+    recent_prompts = user_messages[-12:]
+    host_key = _resolve_signet_host_key(env, profile_home)
+
+    # 1. Append verified prompts to the Hub's append-only Conversation Ledger when a host key is present.
+    if host_key is not None:
+        intent_path = "/v1/intent/append"
+        intent_body = json.dumps(
+            {
+                "session_id": conv_id,
+                "prompts": recent_prompts,
+                "source": "user_explicit",
+                "harness": "riptide",
+            }
+        ).encode("utf-8")
+        intent_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            **_sign_host_request(host_key, intent_path, intent_body),
+        }
+        try:
+            intent_req = urllib.request.Request(
+                f"{hub_url}{intent_path}",
+                data=intent_body,
+                headers=intent_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(intent_req, timeout=timeout):
+                pass
+        except Exception:
+            logger.debug("Agent Signet /v1/intent/append skipped", exc_info=True)
+
+    # 2. Register host-signed Code Mode turn context so nested signet_execute writes resolve conversation_id.
+    eval_path = "/v1/evaluate"
+    payload: dict[str, Any] = {
         "tool_name": "mcp__agent-signet__signet_execute",
         "tool_args": {"code": ""},
         "execution_id": f"turn:{conv_id}",
         "conversation_id": conv_id,
-        "user_messages": user_messages[-12:],
+        "user_messages": recent_prompts,
         "ttl_seconds": 600,
     }
+    if preceding_assistant_proposal:
+        payload["preceding_assistant_proposal"] = preceding_assistant_proposal
+    if host_key is not None:
+        trusted_rules = _load_signet_trusted_rules()
+        if trusted_rules:
+            payload["trusted_user_rules"] = trusted_rules
+
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    if host_key is not None:
+        headers.update(_sign_host_request(host_key, eval_path, body))
+
     req = urllib.request.Request(
-        f"{hub_url}/v1/evaluate",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        f"{hub_url}{eval_path}",
+        data=body,
+        headers=headers,
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status == 200
+            raw = resp.read()
+            if resp.status != 200:
+                return False
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            if isinstance(data, dict) and data.get("decision") == "deny":
+                logger.warning("Agent Signet turn-context hydration denied: %s", data.get("reason"))
+                return False
+            return True
     except Exception:
-        logger.debug("Agent Signet turn-context hydration skipped", exc_info=True)
+        logger.warning("Agent Signet turn-context hydration failed", exc_info=True)
         return False

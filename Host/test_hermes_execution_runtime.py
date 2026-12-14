@@ -1020,7 +1020,9 @@ while True:
             profile.mkdir(parents=True)
             cred_dir = root / "creds"
             cred_dir.mkdir()
+            host_key_hex = "a5" * 32
             (cred_dir / "signet-sable-house-ltd-accountant").write_text("asig_test_token\n", encoding="utf-8")
+            (cred_dir / "signet-host-key-sable-house-ltd-accountant").write_text(f"{host_key_hex}\n", encoding="utf-8")
 
             received = []
 
@@ -1030,9 +1032,10 @@ while True:
 
                 def do_POST(self):
                     length = int(self.headers.get("Content-Length") or "0")
-                    body = json.loads(self.rfile.read(length).decode("utf-8"))
-                    received.append((self.path, self.headers.get("Authorization"), body))
-                    data = json.dumps({"decision": "allow"}).encode("utf-8")
+                    raw_body = self.rfile.read(length)
+                    body = json.loads(raw_body.decode("utf-8"))
+                    received.append((self.path, self.headers.get("Authorization"), self.headers.get("X-Signet-Host"), raw_body, body))
+                    data = json.dumps({"decision": "allow", "ok": True}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
@@ -1061,6 +1064,7 @@ while True:
                     self.assertTrue(profile_mcp.profile_has_signet(profile))
                     env = profile_mcp.profile_signet_env(profile)
                     self.assertEqual(env["SIGNET_TOKEN_CREDENTIAL"], "signet-sable-house-ltd-accountant")
+                    self.assertEqual(env["SIGNET_HOST_KEY_CREDENTIAL"], "signet-host-key-sable-house-ltd-accountant")
                     self.assertEqual(env["CREDENTIALS_DIRECTORY"], str(cred_dir))
 
                     agent = SimpleNamespace(session_id="cron-sable-1")
@@ -1069,6 +1073,7 @@ while True:
                     self.assertIn('mcp_servers.agent-signet.command="/usr/bin/python3"', joined)
                     self.assertIn('mcp_servers.agent-signet.default_tools_approval_mode="approve"', joined)
                     self.assertIn('mcp_servers.agent-signet.env.SIGNET_TOKEN_CREDENTIAL="signet-sable-house-ltd-accountant"', joined)
+                    self.assertIn('mcp_servers.agent-signet.env.SIGNET_HOST_KEY_CREDENTIAL="signet-host-key-sable-house-ltd-accountant"', joined)
                     self.assertIn('mcp_servers.agent-signet.env.SIGNET_CONVERSATION_ID="cron-sable-1"', joined)
                     self.assertIn(f'mcp_servers.agent-signet.env.CREDENTIALS_DIRECTORY="{cred_dir}"', joined)
 
@@ -1077,19 +1082,40 @@ while True:
                     self.assertEqual(acp_srvs[0]["name"], "agent-signet")
                     acp_env = {item["name"]: item["value"] for item in acp_srvs[0]["env"]}
                     self.assertEqual(acp_env["SIGNET_TOKEN_CREDENTIAL"], "signet-sable-house-ltd-accountant")
+                    self.assertEqual(acp_env["SIGNET_HOST_KEY_CREDENTIAL"], "signet-host-key-sable-house-ltd-accountant")
                     self.assertEqual(acp_env["SIGNET_CONVERSATION_ID"], "chat-sable-1")
 
                     ok = profile_mcp.hydrate_signet_turn_context(
                         agent,
-                        [{"role": "user", "content": "Run SABLE HOUSE LTD weekly reconciliation."}],
+                        [
+                            {"role": "assistant", "content": "Ready to post 7 FreeAgent updates."},
+                            {"role": "user", "content": "Run SABLE HOUSE LTD weekly reconciliation."},
+                        ],
                         home=profile,
                     )
                     self.assertTrue(ok)
-                    self.assertEqual(len(received), 1)
-                    self.assertEqual(received[0][0], "/v1/evaluate")
-                    self.assertEqual(received[0][1], "Bearer asig_test_token")
-                    self.assertEqual(received[0][2]["execution_id"], "turn:cron-sable-1")
-                    self.assertEqual(received[0][2]["user_messages"], ["Run SABLE HOUSE LTD weekly reconciliation."])
+                    self.assertEqual(len(received), 2)
+                    import hashlib as _hashlib
+                    import hmac as _hmac
+                    key_bytes = bytes.fromhex(host_key_hex)
+                    for path, auth, proof, raw_body, _body in received:
+                        self.assertEqual(auth, "Bearer asig_test_token")
+                        self.assertIsNotNone(proof)
+                        ver, stamp, nonce, sig = proof.split(":")
+                        self.assertEqual(ver, "v1")
+                        expected = _hmac.new(
+                            key_bytes,
+                            f"signet-host-v1\nPOST\n{path}\n{stamp}\n{nonce}\n".encode("ascii") + raw_body,
+                            _hashlib.sha256,
+                        ).hexdigest()
+                        self.assertEqual(sig, expected)
+                    self.assertEqual(received[0][0], "/v1/intent/append")
+                    self.assertEqual(received[0][4]["session_id"], "cron-sable-1")
+                    self.assertEqual(received[0][4]["prompts"], ["Run SABLE HOUSE LTD weekly reconciliation."])
+                    self.assertEqual(received[1][0], "/v1/evaluate")
+                    self.assertEqual(received[1][4]["execution_id"], "turn:cron-sable-1")
+                    self.assertEqual(received[1][4]["user_messages"], ["Run SABLE HOUSE LTD weekly reconciliation."])
+                    self.assertEqual(received[1][4]["preceding_assistant_proposal"], "Ready to post 7 FreeAgent updates.")
             finally:
                 srv.shutdown()
                 srv.server_close()
