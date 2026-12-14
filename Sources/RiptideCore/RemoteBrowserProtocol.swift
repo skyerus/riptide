@@ -190,6 +190,7 @@ public struct RemoteBrowserCookie: Codable, Sendable, Equatable {
 public struct RemoteBrowserCommand: Encodable, Sendable {
     public let command: String
     public var mode: String?
+    public var layout: String?
     public var viewport: RemoteBrowserViewport?
     public var url: String?
     public var sdp: String?
@@ -222,7 +223,7 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
     public var cookies: [RemoteBrowserCookie]?
 
     private enum CodingKeys: String, CodingKey {
-        case command, mode, viewport, url, sdp, x, y, dx, dy
+        case command, mode, layout, viewport, url, sdp, x, y, dx, dy
         case fromX = "from_x"
         case fromY = "from_y"
         case toX = "to_x"
@@ -241,6 +242,7 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
     public init(
         command: String,
         mode: String? = nil,
+        layout: String? = nil,
         viewport: RemoteBrowserViewport? = nil,
         url: String? = nil,
         sdp: String? = nil,
@@ -270,6 +272,7 @@ public struct RemoteBrowserCommand: Encodable, Sendable {
     ) {
         self.command = command
         self.mode = mode
+        self.layout = layout
         self.viewport = viewport
         self.url = url
         self.sdp = sdp

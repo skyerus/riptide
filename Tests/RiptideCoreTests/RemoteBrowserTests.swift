@@ -77,6 +77,17 @@ struct RemoteBrowserTests {
         #expect(event.page?.isSecure == true)
         #expect(event.page?.tabs.count == 1)
         #expect(event.page?.focusedInput?.isPassword == true)
+
+        let openDesktop = RemoteBrowserCommand(
+            command: "open",
+            mode: "native",
+            layout: "desktop",
+            viewport: RemoteBrowserViewport(width: 393, height: 740, scale: 3)
+        )
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(openDesktop)) as? [String: Any]
+        #expect(encoded?["command"] as? String == "open")
+        #expect(encoded?["mode"] as? String == "native")
+        #expect(encoded?["layout"] as? String == "desktop")
     }
 
     @Test func touchesUseTheDisplayedPageAfterRotationOrKeyboardResize() {

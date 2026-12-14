@@ -343,3 +343,100 @@ class DisplayTests(unittest.IsolatedAsyncioTestCase):
             opened_calls = [c for c in report.call_args_list if c.args and c.args[0] == "opened"]
             self.assertEqual(len(opened_calls), 1)
             self.assertEqual(opened_calls[0].kwargs["mode"], "touch_v1")
+
+    async def test_native_open_defaults_to_unmodified_x11_mobile_and_supports_desktop_layout(self):
+        for case_name, kwargs, expect_desktop in (
+            ("explicit_mobile", {"layout": "mobile", "viewport": {"width": 393, "height": 740}}, False),
+            ("legacy_touch_is_native_mobile", {"touch": True, "viewport": {"width": 393, "height": 740}}, False),
+            ("explicit_desktop", {"layout": "desktop", "viewport": {"width": 393, "height": 740}}, True),
+            ("legacy_desktop_request", {"touch": False, "viewport": {"width": 393, "height": 740}}, True),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp) / "bot-desktop"
+                state.mkdir()
+                (state / "Xauthority").touch()
+                viewer_id = f"viewer-{case_name}"
+                owner_hash = sha256(viewer_id.encode()).hexdigest()[:12]
+                display = Display(None, None, tmp)
+
+                async def fake_call(method, **params):
+                    if method == "display.status":
+                        return {"running": True, "lease": {"holder": "human", "viewer_hash": owner_hash}}
+                    if method == "display.observe":
+                        return {
+                            "viewer_id": viewer_id,
+                            "placement": "gateway",
+                            "display": ":99",
+                            "socket": str(state / "rfb.sock"),
+                            "lease": {"holder": "agent"},
+                        }
+                    if method == "display.lease.acquire":
+                        return {"lease": {"holder": "human", "viewer_hash": owner_hash}}
+                    return {}
+
+                display.call = AsyncMock(side_effect=fake_call)
+                display.prepare_browser = AsyncMock(return_value=512)
+                display.open_mobile = AsyncMock(side_effect=AssertionError("open_mobile must not be called"))
+
+                fake_controller = Mock()
+                fake_controller.x11 = Mock()
+                fake_controller.query_page_state = Mock(return_value={
+                    "url": "https://shop.app/accounts/login",
+                    "title": "Sign in",
+                    "can_go_back": True,
+                    "can_go_forward": True,
+                    "tabs": [],
+                })
+
+                with patch("hermes_screen.root_geometry", side_effect=[(1440, 900), (1440, 900) if expect_desktop else (512, 964)]), \
+                     patch("hermes_screen.xrandr_resize", return_value=True) as mock_xrandr, \
+                     patch.object(BrowserWindow, "active_browser", return_value=(0x42, 'WM_CLASS = "google-chrome"')), \
+                     patch.object(BrowserWindow, "enter_mobile_fullscreen", return_value=True) as mock_fs, \
+                     patch.object(BrowserWindow, "maximize", return_value=None) as mock_max, \
+                     patch("hermes_screen.StealthChromeController", return_value=fake_controller), \
+                     patch("hermes_screen.report") as mock_report:
+                    await display.open(native_mode=True, **kwargs)
+                    if display._poll_task is not None:
+                        display._poll_task.cancel()
+                        try:
+                            await display._poll_task
+                        except asyncio.CancelledError:
+                            pass
+
+                display.open_mobile.assert_not_awaited()
+                opened = [c for c in mock_report.call_args_list if c.args and c.args[0] == "opened"]
+                self.assertEqual(len(opened), 1)
+                self.assertEqual(opened[0].kwargs["mode"], "native")
+                if expect_desktop:
+                    mock_xrandr.assert_not_called()
+                    mock_fs.assert_not_called()
+                    mock_max.assert_called_once()
+                    fake_controller.x11.browser_zoom_in.assert_not_called()
+                    self.assertEqual(opened[0].kwargs["viewport"], {"width": 1440, "height": 900})
+                else:
+                    mock_xrandr.assert_called_once()
+                    mock_fs.assert_called_once()
+                    mock_max.assert_not_called()
+                    fake_controller.x11.browser_zoom_in.assert_called_once()
+                    self.assertEqual(opened[0].kwargs["viewport"], {"width": 512, "height": 964})
+
+    async def test_pointer_drag_and_tab_close_commands_route_to_native_controller(self):
+        display = Display(None, None, "/fixture")
+        display._owns_lease = True
+        display._released = False
+        display.controller = Mock()
+        display.controller.x11 = Mock()
+        display.controller.query_page_state = Mock(return_value={"url": "https://example.com", "title": "Example", "tabs": []})
+
+        with patch("hermes_screen.report"):
+            await display._handle_browser_input({"command": "pointer_down", "x": 0.2, "y": 0.3})
+            await display._handle_browser_input({"command": "pointer_move", "x": 0.5, "y": 0.3})
+            await display._handle_browser_input({"command": "pointer_up", "x": 0.8, "y": 0.3})
+            await display._handle_browser_input({"command": "press_key", "key": "BackSpace", "count": 3})
+            await display._handle_browser_input({"command": "close_tab", "tab_id": "ABCDEF123456", "index": 1})
+
+        display.controller.x11.pointer_down.assert_called_once_with(0.2, 0.3)
+        display.controller.x11.pointer_move.assert_called_once_with(0.5, 0.3)
+        display.controller.x11.pointer_up.assert_called_once_with(0.8, 0.3)
+        display.controller.x11.press_key.assert_called_once_with("BackSpace", (), 3)
+        display.controller.close_tab.assert_called_once_with("ABCDEF123456", 1)

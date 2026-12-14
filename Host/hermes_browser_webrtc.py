@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import time
 from urllib.parse import urlparse
+import urllib.request
 
 
 DEFAULT_FPS = 30
@@ -41,11 +42,17 @@ KEYSYMS = {
     "Page_Down": 0xFF56,
     "End": 0xFF57,
     "Control_L": 0xFFE3,
+    "Control": 0xFFE3,
     "Shift_L": 0xFFE1,
+    "Shift": 0xFFE1,
     "Alt_L": 0xFFE9,
+    "Alt": 0xFFE9,
     "Super_L": 0xFFEB,
+    "Meta": 0xFFEB,
+    "F11": 0xFFC8,
     "space": 0x0020,
     "plus": 0x002B,
+    "equal": 0x003D,
     "minus": 0x002D,
 }
 
@@ -220,6 +227,10 @@ class X11InputController:
         self._x11 = None
         self._xtst = None
         self._loaded = False
+        self._scroll_rem_x = 0.0
+        self._scroll_rem_y = 0.0
+        self._last_scroll_at = 0.0
+        self._pointer_down = False
 
     def _load(self):
         if self._loaded:
@@ -287,13 +298,52 @@ class X11InputController:
     def long_press(self, nx, ny):
         return self.tap(nx, ny, button=3)
 
+    def pointer_down(self, nx, ny, button=1):
+        x, y = self._pixel_coords(nx, ny)
+        self._pointer_down = True
+
+        def run(display):
+            self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
+            self._xtst.XTestFakeButtonEvent(display, button, 1, 10)
+
+        return self._with_display(run)
+
+    def pointer_move(self, nx, ny):
+        x, y = self._pixel_coords(nx, ny)
+
+        def run(display):
+            self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
+
+        return self._with_display(run)
+
+    def pointer_up(self, nx, ny, button=1):
+        x, y = self._pixel_coords(nx, ny)
+        self._pointer_down = False
+
+        def run(display):
+            self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
+            self._xtst.XTestFakeButtonEvent(display, button, 0, 8)
+
+        return self._with_display(run)
+
     def scroll(self, nx, ny, delta_x=0.0, delta_y=0.0):
         x, y = self._pixel_coords(nx, ny)
-        # Convert normalized/point scroll deltas into crisp X11 wheel ticks.
-        v_steps = max(-12, min(12, int(round(float(delta_y) / 36.0))))
-        if v_steps == 0 and abs(float(delta_y)) >= 8.0:
-            v_steps = 1 if float(delta_y) > 0 else -1
-        h_steps = max(-8, min(8, int(round(float(delta_x) / 48.0))))
+        now = time.monotonic()
+        if now - self._last_scroll_at > 0.25:
+            self._scroll_rem_x = 0.0
+            self._scroll_rem_y = 0.0
+        self._last_scroll_at = now
+        # Accumulate sub-tick deltas across gesture frames for smooth, continuous X11 scrolling.
+        total_y = self._scroll_rem_y + float(delta_y)
+        total_x = self._scroll_rem_x + float(delta_x)
+        step_px_y = 28.0
+        step_px_x = 40.0
+        v_steps = int(total_y / step_px_y)
+        h_steps = int(total_x / step_px_x)
+        self._scroll_rem_y = total_y - v_steps * step_px_y
+        self._scroll_rem_x = total_x - h_steps * step_px_x
+        v_steps = max(-12, min(12, v_steps))
+        h_steps = max(-8, min(8, h_steps))
         if v_steps == 0 and h_steps == 0:
             return True
 
@@ -328,7 +378,7 @@ class X11InputController:
 
         return self._with_display(run)
 
-    def press_key(self, key, modifiers=()):
+    def press_key(self, key, modifiers=(), count=1):
         keysym = KEYSYMS.get(key)
         if keysym is None and isinstance(key, str) and len(key) == 1:
             code = ord(key)
@@ -336,6 +386,7 @@ class X11InputController:
         if keysym is None:
             return False
 
+        repeat = max(1, min(20, int(count or 1)))
         mod_syms = [KEYSYMS[m] for m in modifiers if m in KEYSYMS]
 
         def run(display):
@@ -346,8 +397,9 @@ class X11InputController:
             for mc in mod_codes:
                 if mc:
                     self._xtst.XTestFakeKeyEvent(display, mc, 1, 0)
-            self._xtst.XTestFakeKeyEvent(display, key_code, 1, 0)
-            self._xtst.XTestFakeKeyEvent(display, key_code, 0, 0)
+            for _ in range(repeat):
+                self._xtst.XTestFakeKeyEvent(display, key_code, 1, 0)
+                self._xtst.XTestFakeKeyEvent(display, key_code, 0, 0)
             for mc in reversed(mod_codes):
                 if mc:
                     self._xtst.XTestFakeKeyEvent(display, mc, 0, 0)
@@ -461,7 +513,9 @@ class X11InputController:
 
 
 class StealthChromeController:
-    """Controls Chrome tabs, URL, and page metadata via cua-driver (when available) + X11 fallback."""
+    """Controls native Chrome tabs, URL, and page metadata via read-only DevTools HTTP + X11."""
+
+    _TARGET_ID_RE = re.compile(r"^[0-9A-Fa-f]{8,64}$")
 
     def __init__(self, env, browser_window, home=None):
         self.env = dict(env) if env else None
@@ -469,23 +523,61 @@ class StealthChromeController:
         self.home = Path(home) if home else None
         self.x11 = X11InputController(env)
         self._cua = None
-        self._cua_checked = False
+        self._cua_checked = True
         self._last_url = ""
         self._last_title = ""
         self._tabs = []
 
-    def _ensure_cua(self):
-        if self._cua_checked:
-            return self._cua
-        self._cua_checked = True
+    def _devtools_port(self):
+        if self.browser is None:
+            return None
+        port_file = self.browser.state / "browser-profile" / "DevToolsActivePort"
         try:
-            from hermes_browser_mcp import CuaDriverClient, find_cua_driver
+            first_line = port_file.read_text("utf-8").splitlines()[0].strip()
+            if re.fullmatch(r"[0-9]{1,5}", first_line):
+                port = int(first_line)
+                if 0 < port <= 65535:
+                    return port
+        except (OSError, IndexError, ValueError):
+            pass
+        return None
 
-            binary = find_cua_driver(home=self.home)
-            if binary is not None:
-                self._cua = CuaDriverClient(binary, timeout=8.0)
+    def _devtools_get(self, path, *, timeout=0.5):
+        port = self._devtools_port()
+        if port is None:
+            return None
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as resp:
+                return resp.read()
         except Exception:
-            self._cua = None
+            return None
+
+    def _fetch_devtools_tabs(self):
+        """Read open page tabs from Chrome's local HTTP /json/list without attaching CDP."""
+        raw = self._devtools_get("/json/list")
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            return []
+        if not isinstance(items, list):
+            return []
+        pages = []
+        for item in items:
+            if not isinstance(item, dict) or item.get("type") != "page":
+                continue
+            tid = str(item.get("id") or "")
+            if not tid:
+                continue
+            pages.append({
+                "id": tid,
+                "title": str(item.get("title") or item.get("url") or "Tab")[:120],
+                "url": str(item.get("url") or "")[:MAX_URL_LENGTH],
+            })
+        return pages
+
+    def _ensure_cua(self):
         return self._cua
 
     def _cua_env(self):
@@ -519,13 +611,19 @@ class StealthChromeController:
         return None
 
     def query_page_state(self):
-        """Read current URL, title, open tabs, and focused input metadata."""
+        """Read current URL, title, and open tabs without attaching CDP or injecting JS."""
         url = self._last_url
         title = self._last_title
         tabs = list(self._tabs)
         focused_input = None
         can_go_back = True
-        can_go_forward = False
+        can_go_forward = True
+
+        window_title = ""
+        if self.browser is not None:
+            active = self.browser.active_browser()
+            if active is not None:
+                window_title = self.x11.active_window_title(active[0])
 
         cua = self._ensure_cua()
         if cua is not None and self.env:
@@ -575,11 +673,33 @@ class StealthChromeController:
                             }
             except Exception:
                 pass
+        else:
+            pages = self._fetch_devtools_tabs()
+            if pages:
+                active_idx = 0
+                if window_title:
+                    for idx, item in enumerate(pages):
+                        if item["title"] and item["title"] == window_title:
+                            active_idx = idx
+                            break
+                tabs = [
+                    {
+                        "id": item["id"],
+                        "index": idx,
+                        "title": item["title"],
+                        "url": item["url"],
+                        "active": idx == active_idx,
+                    }
+                    for idx, item in enumerate(pages[:20])
+                ]
+                active_page = tabs[active_idx]
+                url = active_page["url"]
+                title = active_page["title"] or window_title
+            elif window_title:
+                title = window_title
 
-        if not title and self.browser is not None:
-            active = self.browser.active_browser()
-            if active is not None:
-                title = self.x11.active_window_title(active[0])
+        if not title and window_title:
+            title = window_title
 
         self._last_url = url
         self._last_title = title
@@ -615,31 +735,18 @@ class StealthChromeController:
                 return True, url
             except Exception:
                 pass
-        # Fallback: open URL in the existing Chrome window via launcher executable or Ctrl+L.
-        chrome_bin = shutil.which("google-chrome-stable") or shutil.which("google-chrome") or shutil.which("chromium")
-        profile_dir = (self.browser.state / "browser-profile") if self.browser is not None else None
-        if chrome_bin and self.env and profile_dir and profile_dir.is_dir():
-            try:
-                subprocess.Popen(
-                    [chrome_bin, f"--user-data-dir={profile_dir}", url],
-                    env=self.env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                return True, url
-            except OSError:
-                pass
-        # Final fallback: Ctrl+L, paste URL, Enter.
+        # Navigate the active tab natively via Chrome's omnibox shortcut (Ctrl+L -> paste -> Enter).
         self.x11.press_key("l", modifiers=("Control_L",))
-        time.sleep(0.05)
+        time.sleep(0.06)
         self.x11.type_text(url)
-        time.sleep(0.03)
+        time.sleep(0.04)
         self.x11.press_key("Return")
         return True, url
 
     def switch_tab(self, tab_id=None, index=None):
+        if isinstance(tab_id, str) and self._TARGET_ID_RE.fullmatch(tab_id):
+            if self._devtools_get(f"/json/activate/{tab_id}") is not None:
+                return True
         if isinstance(index, int):
             return self.x11.browser_switch_tab(index)
         if tab_id:
@@ -647,6 +754,12 @@ class StealthChromeController:
                 if item.get("id") == tab_id:
                     return self.x11.browser_switch_tab(int(item.get("index", 0)))
         return False
+
+    def close_tab(self, tab_id=None, index=None):
+        if isinstance(tab_id, str) and self._TARGET_ID_RE.fullmatch(tab_id):
+            if self._devtools_get(f"/json/close/{tab_id}") is not None:
+                return True
+        return self.x11.browser_close_tab()
 
     def close(self):
         if self._cua is not None:
@@ -681,6 +794,60 @@ def _write_yuv420p_frame(frame, raw, width, height):
     _update_plane(frame.planes[2], view[y_len + uv_len : y_len + 2 * uv_len], uv_w, uv_h)
 
 
+def _configure_h264_encoder(max_fps=60):
+    """Raise H.264 bitrate + Level 4.1 for crisp text and VideoToolbox compatibility."""
+    import av
+    from aiortc.codecs import h264 as _h264
+
+    _h264.MIN_BITRATE = max(getattr(_h264, "MIN_BITRATE", 500_000), 2_500_000)
+    _h264.DEFAULT_BITRATE = max(getattr(_h264, "DEFAULT_BITRATE", 1_000_000), 4_500_000)
+    _h264.MAX_BITRATE = max(getattr(_h264, "MAX_BITRATE", 3_000_000), 8_000_000)
+    _h264.MAX_FRAME_RATE = max(getattr(_h264, "MAX_FRAME_RATE", 30), int(max_fps))
+    if not getattr(_h264.H264Encoder, "_riptide_level41_patched", False):
+        orig_encode_frame = _h264.H264Encoder._encode_frame
+
+        def _encode_frame_level41(enc_self, frame, force_keyframe):
+            if enc_self.codec is not None and (
+                frame.width != enc_self.codec.width
+                or frame.height != enc_self.codec.height
+                or abs(enc_self.target_bitrate - enc_self.codec.bit_rate) / max(1, enc_self.codec.bit_rate) > 0.1
+            ):
+                enc_self.codec = None
+            if enc_self.codec is None:
+                enc_self.codec = av.CodecContext.create("libx264", "w")
+                enc_self.codec.width = frame.width
+                enc_self.codec.height = frame.height
+                enc_self.codec.bit_rate = enc_self.target_bitrate
+                enc_self.codec.pix_fmt = "yuv420p"
+                enc_self.codec.framerate = Fraction(_h264.MAX_FRAME_RATE, 1)
+                enc_self.codec.time_base = Fraction(1, _h264.MAX_FRAME_RATE)
+                enc_self.codec.options = {
+                    "level": "41",
+                    "preset": "veryfast",
+                    "tune": "zerolatency",
+                }
+                enc_self.codec.profile = "Baseline"
+            return orig_encode_frame(enc_self, frame, force_keyframe)
+
+        _h264.H264Encoder._encode_frame = _encode_frame_level41
+        _h264.H264Encoder._riptide_level41_patched = True
+
+
+def _prefer_h264_codec(peer):
+    """Prefer H.264 on video transceivers for Apple VideoToolbox hardware decoding."""
+    with suppress(Exception):
+        from aiortc.rtcrtpsender import RTCRtpSender
+
+        caps = RTCRtpSender.getCapabilities("video")
+        if caps and caps.codecs:
+            h264_codecs = [c for c in caps.codecs if c.mimeType.lower() == "video/h264"]
+            other_codecs = [c for c in caps.codecs if c.mimeType.lower() != "video/h264"]
+            if h264_codecs:
+                for transceiver in peer.getTransceivers():
+                    if transceiver.kind == "video":
+                        transceiver.setCodecPreferences(h264_codecs + other_codecs)
+
+
 class X11WebRTCSession:
     """Streams the VPS X11 viewport to iOS over WebRTC (aiortc) + receives input on RTCDataChannel."""
 
@@ -700,6 +867,8 @@ class X11WebRTCSession:
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
         from aiortc.mediastreams import MediaStreamError
         from av import VideoFrame
+
+        _configure_h264_encoder(max_fps=max(30, self.fps))
 
         width, height, fps = self.width, self.height, self.fps
         frame_bytes = width * height * 3 // 2
@@ -723,33 +892,44 @@ class X11WebRTCSession:
             start_new_session=True,
         )
         self._ffmpeg = proc
-        latest = {"frame": None}
+        latest = {"frame": None, "seq": 0}
+        first_frame = asyncio.Event()
+        changed = asyncio.Event()
         eof = asyncio.Event()
 
         async def pump_x11():
             try:
                 while not self._closed:
                     raw = await proc.stdout.readexactly(frame_bytes)
-                    latest["frame"] = raw
+                    if latest["frame"] != raw:
+                        latest["frame"] = raw
+                        latest["seq"] += 1
+                        changed.set()
+                    if not first_frame.is_set():
+                        first_frame.set()
             except (asyncio.IncompleteReadError, OSError, ValueError):
                 pass
             finally:
                 eof.set()
+                first_frame.set()
+                changed.set()
 
         pump_task = asyncio.create_task(pump_x11())
         self._tasks.add(pump_task)
         pump_task.add_done_callback(self._tasks.discard)
 
         session = self
+        min_interval = 1.0 / fps
+        idle_interval = 0.20
 
         class X11Track(VideoStreamTrack):
             kind = "video"
 
             def __init__(self):
                 super().__init__()
-                self._pts = 0
-                self._step = int(90000 / fps)
                 self._start = None
+                self._last_emit = 0.0
+                self._last_seq = -1
                 self._blank = bytes([16] * (width * height) + [128] * (width * height // 2))
 
             async def recv(self):
@@ -757,17 +937,33 @@ class X11WebRTCSession:
                     raise MediaStreamError
                 loop = asyncio.get_running_loop()
                 if self._start is None:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(first_frame.wait(), timeout=1.0)
+                    if session._closed or eof.is_set():
+                        raise MediaStreamError
                     self._start = loop.time()
                 else:
-                    self._pts += self._step
-                    target = self._start + (self._pts / 90000.0)
-                    delay = target - loop.time()
-                    if delay > 0:
-                        await asyncio.sleep(delay)
+                    elapsed = loop.time() - self._last_emit
+                    if latest["seq"] != self._last_seq:
+                        if elapsed < min_interval:
+                            await asyncio.sleep(min_interval - elapsed)
+                    else:
+                        wait_for = max(0.01, idle_interval - elapsed)
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(changed.wait(), timeout=wait_for)
+                        elapsed2 = loop.time() - self._last_emit
+                        if elapsed2 < min_interval:
+                            await asyncio.sleep(min_interval - elapsed2)
+                if session._closed or eof.is_set():
+                    raise MediaStreamError
+                changed.clear()
+                self._last_seq = latest["seq"]
                 raw = latest["frame"] or self._blank
                 frame = VideoFrame(width=width, height=height, format="yuv420p")
                 _write_yuv420p_frame(frame, raw, width, height)
-                frame.pts = self._pts
+                now_emit = loop.time()
+                self._last_emit = now_emit
+                frame.pts = max(0, int((now_emit - self._start) * 90000))
                 frame.time_base = Fraction(1, 90000)
                 return frame
 
@@ -798,6 +994,7 @@ class X11WebRTCSession:
 
         await peer.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type="offer"))
         peer.addTrack(X11Track())
+        _prefer_h264_codec(peer)
         answer = await peer.createAnswer()
         await peer.setLocalDescription(answer)
         return peer.localDescription.sdp
@@ -878,46 +1075,11 @@ class MobileWebRTCSession:
         return None
 
     async def start(self, offer_sdp):
-        import av
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
-        from aiortc.codecs import h264 as _h264
         from aiortc.mediastreams import MediaStreamError
         from av import VideoFrame
 
-        # Raise H.264 bitrate + Level 4.1 so 2x portrait frames (e.g. 786x1480 @ 60fps,
-        # >3600 macroblocks) stay spec-compliant for Apple VideoToolbox and crisp in motion.
-        _h264.MIN_BITRATE = max(getattr(_h264, "MIN_BITRATE", 500_000), 2_500_000)
-        _h264.DEFAULT_BITRATE = max(getattr(_h264, "DEFAULT_BITRATE", 1_000_000), 4_500_000)
-        _h264.MAX_BITRATE = max(getattr(_h264, "MAX_BITRATE", 3_000_000), 8_000_000)
-        _h264.MAX_FRAME_RATE = max(getattr(_h264, "MAX_FRAME_RATE", 30), 60)
-        if not getattr(_h264.H264Encoder, "_riptide_level41_patched", False):
-            orig_encode_frame = _h264.H264Encoder._encode_frame
-
-            def _encode_frame_level41(enc_self, frame, force_keyframe):
-                if enc_self.codec is not None and (
-                    frame.width != enc_self.codec.width
-                    or frame.height != enc_self.codec.height
-                    or abs(enc_self.target_bitrate - enc_self.codec.bit_rate) / max(1, enc_self.codec.bit_rate) > 0.1
-                ):
-                    enc_self.codec = None
-                if enc_self.codec is None:
-                    enc_self.codec = av.CodecContext.create("libx264", "w")
-                    enc_self.codec.width = frame.width
-                    enc_self.codec.height = frame.height
-                    enc_self.codec.bit_rate = enc_self.target_bitrate
-                    enc_self.codec.pix_fmt = "yuv420p"
-                    enc_self.codec.framerate = Fraction(_h264.MAX_FRAME_RATE, 1)
-                    enc_self.codec.time_base = Fraction(1, _h264.MAX_FRAME_RATE)
-                    enc_self.codec.options = {
-                        "level": "41",
-                        "preset": "veryfast",
-                        "tune": "zerolatency",
-                    }
-                    enc_self.codec.profile = "Baseline"
-                return orig_encode_frame(enc_self, frame, force_keyframe)
-
-            _h264.H264Encoder._encode_frame = _encode_frame_level41
-            _h264.H264Encoder._riptide_level41_patched = True
+        _configure_h264_encoder(max_fps=60)
 
         session = self
         min_interval = 1.0 / self.fps
@@ -1004,18 +1166,7 @@ class MobileWebRTCSession:
 
         await peer.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type="offer"))
         peer.addTrack(CDPTrack())
-        # Prefer H.264 for iOS hardware VideoToolbox decoding + sharp mobile UI text.
-        with suppress(Exception):
-            from aiortc.rtcrtpsender import RTCRtpSender
-
-            caps = RTCRtpSender.getCapabilities("video")
-            if caps and caps.codecs:
-                h264_codecs = [c for c in caps.codecs if c.mimeType.lower() == "video/h264"]
-                other_codecs = [c for c in caps.codecs if c.mimeType.lower() != "video/h264"]
-                if h264_codecs:
-                    for transceiver in peer.getTransceivers():
-                        if transceiver.kind == "video":
-                            transceiver.setCodecPreferences(h264_codecs + other_codecs)
+        _prefer_h264_codec(peer)
         answer = await peer.createAnswer()
         await peer.setLocalDescription(answer)
         return peer.localDescription.sdp
@@ -1061,7 +1212,7 @@ class X11MJPEGStream:
             "-video_size", f"{self.width}x{self.height}",
             "-i", f"{display}+0,0",
             "-c:v", "mjpeg",
-            "-q:v", "7",
+            "-q:v", "4",
             "-f", "image2pipe",
             "-",
             env=self.env,
