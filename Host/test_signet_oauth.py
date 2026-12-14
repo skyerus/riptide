@@ -324,6 +324,221 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         self.assertEqual(formatted["oauthClientKey"], "vault:gmail-joinrack")
         self.assertEqual(formatted["clientIdPreview"], "8515126104…rcontent.com")
 
+    def test_cron_mandates_and_owner_key_rpcs_with_428_challenge(self) -> None:
+        import asyncio
+        import tempfile
+
+        received: list[tuple[str, str, dict | None]] = []
+
+        class CronFakeHub(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                received.append(("GET", self.path, None))
+                if self.path == "/admin/api/mobile/overview":
+                    resp = {
+                        "ok": True,
+                        "health": {"status": "ok"},
+                        "catalog": [],
+                        "providers": [],
+                        "accounts": [],
+                        "upstreams": [],
+                        "agents": [],
+                        "judge": {"judge": {}, "available_providers": []},
+                        "escalations": [],
+                        "audit": [],
+                        "cron_mandates": [
+                            {
+                                "id": "cm_1",
+                                "agent_id": "vps-main",
+                                "job_id": "job_1",
+                                "name": "Daily Brief",
+                                "instruction": "Summarize inbox.",
+                                "allowed_tools": ["google-gmail/personal:create_draft"],
+                                "max_writes_per_run": 10,
+                                "enabled": True,
+                                "sealed": True,
+                                "seal_valid": True,
+                                "seal_status": "valid",
+                                "seal_key_id": "ok_1",
+                                "expired": False,
+                            }
+                        ],
+                        "owner_keys": {
+                            "owner_policy_lock_active": True,
+                            "passkey_credential_ids": ["cred_1"],
+                            "keys": [
+                                {
+                                    "id": "ok_1",
+                                    "label": "Riptide iPhone Face ID",
+                                    "pubkey_hex": "04" + "ab" * 64,
+                                    "key_type": "ios_secure_enclave",
+                                    "active": True,
+                                }
+                            ],
+                        },
+                    }
+                    self._reply(200, resp)
+                    return
+                if self.path == "/admin/api/owner-keys/enroll-request/okr_1":
+                    self._reply(200, {"ok": True, "request_id": "okr_1", "status": "approved", "enrolled": True})
+                    return
+                self._reply(404, {"ok": False})
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                received.append(("POST", self.path, payload))
+                if self.path == "/admin/api/agents/vps-main/cron-mandates":
+                    if not payload.get("owner_signature_hex"):
+                        self._reply(428, {
+                            "decision": "owner_touchid_required",
+                            "reason": "Seal cron mandate with Face ID",
+                            "passkey_credential_ids": ["cred_1"],
+                            "challenge": {
+                                "challenge_id": "ch_1",
+                                "action": "upsert_cron_mandate",
+                                "target_id": "vps-main:job_1",
+                                "nonce": "nonce_1",
+                                "reason": "Seal cron mandate",
+                                "expires_at": 1999999999,
+                                "payload_to_sign": "signet:v1:ch_1",
+                            },
+                        })
+                        return
+                    self._reply(200, {
+                        "ok": True,
+                        "mandate": {
+                            "id": "cm_1",
+                            "agent_id": "vps-main",
+                            "job_id": payload["job_id"],
+                            "name": payload["name"],
+                            "instruction": payload["instruction"],
+                            "allowed_tools": payload["allowed_tools"],
+                            "max_writes_per_run": payload["max_writes_per_run"],
+                            "enabled": True,
+                            "sealed": True,
+                            "seal_valid": True,
+                            "seal_status": "valid",
+                            "seal_key_id": "ok_1",
+                            "expired": False,
+                        },
+                    })
+                    return
+                if self.path == "/admin/api/cron-mandates/cm_1/delete":
+                    self._reply(200, {"ok": True, "deleted": True})
+                    return
+                if self.path == "/admin/api/owner-keys/enroll-request":
+                    self._reply(200, {
+                        "ok": True,
+                        "enrolled": False,
+                        "request_id": "okr_1",
+                        "approve_url": f"{payload.get('public_base_url', '')}/ssh-approve/owner-key/okr_1?t=tok",
+                        "expires_in_seconds": 300,
+                    })
+                    return
+                self._reply(404, {"ok": False})
+
+            def _reply(self, code: int, data: dict) -> None:
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        hub = HTTPServer(("127.0.0.1", 0), CronFakeHub)
+        port = hub.server_address[1]
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        try:
+            cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
+
+            async def run_all() -> None:
+                ov = await signet_oauth.handle_signet_rpc(signet_oauth.SIGNET_OVERVIEW, {}, cfg)
+                self.assertTrue(ov["ok"])
+                self.assertEqual(len(ov["cronMandates"]), 1)
+                self.assertEqual(ov["cronMandates"][0]["sealStatus"], "valid")
+                self.assertTrue(ov["ownerKeys"]["ownerPolicyLockActive"])
+                self.assertEqual(ov["ownerKeys"]["keys"][0]["id"], "ok_1")
+
+                # First call returns 428 challenge
+                res428 = await signet_oauth.handle_signet_rpc(
+                    signet_oauth.SIGNET_CRON_MANDATE_UPSERT,
+                    {
+                        "agentId": "vps-main",
+                        "jobId": "job_1",
+                        "name": "Daily Brief",
+                        "instruction": "Summarize inbox.",
+                        "allowedTools": ["google-gmail/personal:create_draft"],
+                        "maxWritesPerRun": 10,
+                    },
+                    cfg,
+                )
+                self.assertFalse(res428["ok"])
+                self.assertTrue(res428["ownerAuthRequired"])
+                self.assertEqual(res428["challenge"]["challengeId"], "ch_1")
+
+                # Signed retry succeeds
+                sealed = await signet_oauth.handle_signet_rpc(
+                    signet_oauth.SIGNET_CRON_MANDATE_UPSERT,
+                    {
+                        "agentId": "vps-main",
+                        "jobId": "job_1",
+                        "name": "Daily Brief",
+                        "instruction": "Summarize inbox.",
+                        "allowedTools": ["google-gmail/personal:create_draft"],
+                        "maxWritesPerRun": 10,
+                        "ownerChallengeId": "ch_1",
+                        "ownerSignatureHex": "3045022100",
+                    },
+                    cfg,
+                )
+                self.assertTrue(sealed["ok"])
+                self.assertTrue(sealed["mandate"]["sealValid"])
+
+                deleted = await signet_oauth.handle_signet_rpc(
+                    signet_oauth.SIGNET_CRON_MANDATE_DELETE,
+                    {"mandateId": "cm_1", "ownerChallengeId": "ch_2", "ownerSignatureHex": "3045"},
+                    cfg,
+                )
+                self.assertTrue(deleted["ok"])
+                self.assertTrue(deleted["deleted"])
+
+                enroll = await signet_oauth.handle_signet_rpc(
+                    signet_oauth.SIGNET_OWNER_KEY_ENROLL,
+                    {"pubkeyHex": "04" + "cd" * 64, "label": "iPhone", "publicBaseUrl": "https://connect.example.com"},
+                    cfg,
+                )
+                self.assertTrue(enroll["ok"])
+                self.assertEqual(enroll["requestId"], "okr_1")
+                self.assertEqual(enroll["approveUrl"], "https://connect.example.com/ssh-approve/owner-key/okr_1?t=tok")
+
+                st = await signet_oauth.handle_signet_rpc(
+                    signet_oauth.SIGNET_OWNER_KEY_STATUS,
+                    {"requestId": "okr_1"},
+                    cfg,
+                )
+                self.assertTrue(st["ok"])
+                self.assertTrue(st["enrolled"])
+
+            asyncio.run(run_all())
+
+            # Verify public URL discovery from Caddyfile without hardcoded personal domains.
+            with tempfile.TemporaryDirectory() as tmp:
+                caddy = Path(tmp) / "Caddyfile"
+                caddy.write_text("# BEGIN SIGNET SSH APPROVE\nconnect.example.org {\n}\n", encoding="utf-8")
+                self.assertEqual(
+                    signet_oauth._resolve_public_signet_url(
+                        daemon_config_path=Path(tmp) / "missing.json",
+                        caddyfile_path=caddy,
+                    ),
+                    "https://connect.example.org",
+                )
+        finally:
+            hub.shutdown()
+            hub.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,7 +40,7 @@ class SyncProfileUICardsGuidanceTests(unittest.TestCase):
         block = self.mod.MANAGED_BLOCK
         self.assertLessEqual(len(block.splitlines()), len(LEGACY_JOB_CARDS_BLOCK.splitlines()))
         self.assertLess(len(block), len(LEGACY_JOB_CARDS_BLOCK))
-        for tool_name in ("present_job_card", "present_shopping_cards", "present_ui_card", "present_demo"):
+        for tool_name in ("present_job_card", "present_cron_mandate", "present_shopping_cards", "present_ui_card", "present_demo"):
             self.assertIn(tool_name, block)
 
     def test_fresh_file_and_idempotency(self):

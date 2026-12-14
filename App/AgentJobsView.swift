@@ -599,6 +599,8 @@ private struct JobDetailContent: View {
     @State private var runFeedback = false
     @State private var errorMessage: String?
     @State private var confirmingDelete = false
+    @State private var signetOverview: SignetOverview?
+    @State private var showingMandateEditor = false
 
     private var currentJob: AgentJob {
         model.jobs.first(where: { $0.id == job.id }) ?? job
@@ -738,6 +740,8 @@ private struct JobDetailContent: View {
 
                 actionsBar
 
+                signetMandateCard
+
                 if let errorMessage {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -868,6 +872,32 @@ private struct JobDetailContent: View {
         .navigationTitle(agentName)
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("job-detail-screen")
+        .task(id: currentJob.id) {
+            await loadSignetMandate()
+        }
+        .sheet(isPresented: $showingMandateEditor) {
+            let resolvedAgent = signetOverview?.resolveAgentID(
+                workspaceAgentName: agentName,
+                workspaceAgentID: model.target.id
+            )
+            let existing = signetOverview?.cronMandate(forJobID: currentJob.id, agentID: resolvedAgent)
+            SignetCronMandateEditorSheet(
+                model: model,
+                agents: signetOverview?.agents ?? [],
+                overview: signetOverview,
+                fixedAgentID: resolvedAgent,
+                existingMandate: existing,
+                initialJobID: currentJob.id,
+                initialName: currentJob.name,
+                initialInstruction: trimmedPrompt ?? "",
+                onSaved: { _ in
+                    Task { await loadSignetMandate() }
+                },
+                onDeleted: { _ in
+                    Task { await loadSignetMandate() }
+                }
+            )
+        }
         .confirmationDialog("Delete \"\(currentJob.name)\"?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("Delete Job", role: .destructive) { runAction(.delete) }
         } message: {
@@ -877,6 +907,86 @@ private struct JobDetailContent: View {
 
     private var statusColor: Color {
         currentJob.hasLastRunFailure ? ChatTheme.warning : (currentJob.isPaused ? ChatTheme.muted : ChatTheme.sidebarAccent)
+    }
+
+    private var activeSignetMandate: SignetCronMandateRecord? {
+        guard let signetOverview else { return nil }
+        let resolvedAgent = signetOverview.resolveAgentID(
+            workspaceAgentName: agentName,
+            workspaceAgentID: model.target.id
+        )
+        return signetOverview.cronMandate(forJobID: currentJob.id, agentID: resolvedAgent)
+    }
+
+    @ViewBuilder
+    private var signetMandateCard: some View {
+        if signetOverview != nil {
+            let mandate = activeSignetMandate
+            let isSealed = mandate?.isActiveAndValid == true
+            detailSection("Signet Mandate") {
+                detailCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: isSealed ? "checkmark.shield.fill" : "lock.shield")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(isSealed ? ChatTheme.sidebarAccent : ChatTheme.attention)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(isSealed ? "Sealed with Face ID" : "No cron mandate")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ChatTheme.ink)
+                                if let mandate, isSealed {
+                                    Text("\(mandate.allowedTools.count) write tools · max \(mandate.maxWritesPerRun)/run")
+                                        .font(.caption)
+                                        .foregroundStyle(ChatTheme.muted)
+                                } else {
+                                    Text("External writes stay blocked until sealed.")
+                                        .font(.caption)
+                                        .foregroundStyle(ChatTheme.muted)
+                                }
+                            }
+
+                            Spacer(minLength: 8)
+
+                            Button(isSealed ? "Manage" : "Seal") {
+                                showingMandateEditor = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isSealed ? ChatTheme.sidebarAccent : ChatTheme.background)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSealed ? ChatTheme.sidebarAccent.opacity(0.14) : ChatTheme.sidebarAccent,
+                                in: Capsule()
+                            )
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("job-detail-signet-mandate-button")
+                        }
+
+                        if !isSealed {
+                            Button {
+                                onEditInChat("Check if my scheduled job \"\(currentJob.name)\" (job ID `\(currentJob.id)`) needs Agent Signet permissions, and propose a Cron Mandate card for me to seal.")
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption2.weight(.semibold))
+                                    Text("Ask \(agentName) to draft mandate")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .foregroundStyle(ChatTheme.sidebarAccent)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("job-detail-ask-agent-mandate")
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+        }
+    }
+
+    private func loadSignetMandate() async {
+        signetOverview = try? await model.readSignetOverview()
     }
 
     private func detailSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

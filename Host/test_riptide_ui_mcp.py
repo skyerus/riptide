@@ -21,12 +21,14 @@ from riptide_demo_media import (
 import riptide_ui_mcp
 from riptide_ui_mcp import (
     DEFAULT_ACTIONS,
+    PRESENT_CRON_MANDATE,
     PRESENT_DEMO,
     PRESENT_JOB_CARD,
     PRESENT_SHOPPING_CARDS,
     PRESENT_UI_CARD,
     SERVER,
     build_card_payload,
+    build_cron_mandate_payload,
     build_demo_payload,
     build_shopping_cards_payload,
     connector,
@@ -229,7 +231,7 @@ class RiptideUIMCPTests(unittest.TestCase):
         tools = self.call(mcp, 2, "tools/list")["tools"]
         self.assertEqual(
             [tool["name"] for tool in tools],
-            [PRESENT_UI_CARD, PRESENT_DEMO, PRESENT_JOB_CARD, PRESENT_SHOPPING_CARDS],
+            [PRESENT_UI_CARD, PRESENT_DEMO, PRESENT_JOB_CARD, PRESENT_SHOPPING_CARDS, PRESENT_CRON_MANDATE],
         )
         schema = tools[0]["inputSchema"]
         self.assertEqual(schema["required"], ["title"])
@@ -255,6 +257,38 @@ class RiptideUIMCPTests(unittest.TestCase):
         err_reply = self.receive(mcp)
         self.assertEqual(err_reply["id"], 4)
         self.assertTrue(err_reply["result"]["isError"])
+
+        # Valid present_cron_mandate call
+        self.send(mcp, id=5, method="tools/call", params={
+            "name": PRESENT_CRON_MANDATE,
+            "arguments": {
+                "agent_id": "vps-sable-accountant",
+                "job_id": "848fa4709662",
+                "name": "Weekly FreeAgent Reconciliation",
+                "allowed_tools": [
+                    "freeagent/sable:create_bank_transaction_explanation",
+                    "freeagent/sable:update_bank_transaction_explanation",
+                ],
+                "instruction": "Match bank transactions against Gmail/Supabase receipts and update FreeAgent explanations.",
+                "max_writes_per_run": 25,
+                "schedule": "Mondays at 08:00",
+            },
+        })
+        cm_reply = self.receive(mcp)
+        self.assertEqual(cm_reply["id"], 5)
+        self.assertFalse(cm_reply["result"]["isError"])
+        cm_payload = json.loads(cm_reply["result"]["content"][0]["text"])
+        self.assertTrue(cm_payload["mandate_block"].startswith("```signet-cron-mandate\n"))
+        self.assertEqual(cm_payload["mandate"]["job_id"], "848fa4709662")
+
+        # Catch-all wildcard rejected
+        with self.assertRaises(ValueError):
+            build_cron_mandate_payload({
+                "job_id": "bad",
+                "name": "Bad",
+                "allowed_tools": ["*"],
+                "instruction": "Do anything",
+            })
         self.assertIn("error", json.loads(err_reply["result"]["content"][0]["text"]))
 
         # Unknown tool returns isError=True

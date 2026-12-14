@@ -23,6 +23,10 @@ SIGNET_AGENT_CREATE = "_riptide/signet/agent/create"
 SIGNET_JUDGE_UPDATE = "_riptide/signet/judge/update"
 SIGNET_JUDGE_TEST = "_riptide/signet/judge/test"
 SIGNET_ESCALATION_RESOLVE = "_riptide/signet/escalation/resolve"
+SIGNET_CRON_MANDATE_UPSERT = "_riptide/signet/cron-mandate/upsert"
+SIGNET_CRON_MANDATE_DELETE = "_riptide/signet/cron-mandate/delete"
+SIGNET_OWNER_KEY_ENROLL = "_riptide/signet/owner-key/enroll"
+SIGNET_OWNER_KEY_STATUS = "_riptide/signet/owner-key/status"
 SIGNET_REDIRECT_URI = "riptide://signet/oauth/callback"
 SIGNET_OAUTH_CALLBACK_PATH = "/signet/oauth/callback"
 DEFAULT_DAEMON_CONFIG_PATH = Path("/etc/riptide/acp-daemon.json")
@@ -54,11 +58,19 @@ SIGNET_RPC_PARAMS: dict[str, set[str]] = {
     SIGNET_OAUTH_CLIENT_SAVE: {"integrationId", "clientId", "clientSecret"},
     SIGNET_CONNECT: {"integrationId", "instanceId", "label", "authType", "token", "url", "transport", "grantAgentId"},
     SIGNET_DISCONNECT: {"upstreamId", "deleteAccount"},
-    SIGNET_AGENT_GRANTS: {"agentId", "grants"},
+    SIGNET_AGENT_GRANTS: {"agentId", "grants", "ownerChallengeId", "ownerSignatureHex"},
     SIGNET_AGENT_CREATE: {"id", "name", "description", "grants", "escalationMode"},
     SIGNET_JUDGE_UPDATE: {"provider", "model", "baseUrl", "timeoutSeconds"},
     SIGNET_JUDGE_TEST: set(),
     SIGNET_ESCALATION_RESOLVE: {"escalationId", "approve", "note"},
+    SIGNET_CRON_MANDATE_UPSERT: {
+        "agentId", "jobId", "name", "instruction", "allowedTools",
+        "maxWritesPerRun", "expiresAt", "enabled",
+        "ownerChallengeId", "ownerSignatureHex",
+    },
+    SIGNET_CRON_MANDATE_DELETE: {"mandateId", "ownerChallengeId", "ownerSignatureHex"},
+    SIGNET_OWNER_KEY_ENROLL: {"pubkeyHex", "label", "keyType", "publicBaseUrl"},
+    SIGNET_OWNER_KEY_STATUS: {"requestId"},
 }
 
 SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -192,6 +204,102 @@ def _format_audit(raw: dict) -> dict:
     }
 
 
+def _format_cron_mandate(raw: dict) -> dict:
+    exp = raw.get("expires_at")
+    return {
+        "id": str(raw.get("id") or ""),
+        "agentId": str(raw.get("agent_id") or ""),
+        "jobId": str(raw.get("job_id") or ""),
+        "name": str(raw.get("name") or raw.get("job_id") or ""),
+        "instruction": str(raw.get("instruction") or ""),
+        "allowedTools": [str(t) for t in (raw.get("allowed_tools") or []) if isinstance(t, str) and t.strip()],
+        "maxWritesPerRun": int(raw.get("max_writes_per_run") or 25),
+        "expiresAt": int(exp) if isinstance(exp, (int, float)) and exp > 0 else None,
+        "enabled": bool(raw.get("enabled", True)),
+        "sealed": bool(raw.get("sealed", False)),
+        "sealValid": bool(raw.get("seal_valid", False)),
+        "sealStatus": str(raw.get("seal_status") or "invalid"),
+        "sealKeyId": str(raw.get("seal_key_id") or ""),
+        "expired": bool(raw.get("expired", False)),
+    }
+
+
+def _format_owner_keys(raw: dict) -> dict:
+    keys = []
+    for k in (raw.get("keys") or []):
+        if not isinstance(k, dict) or not k.get("id"):
+            continue
+        keys.append({
+            "id": str(k.get("id") or ""),
+            "label": str(k.get("label") or ""),
+            "pubkeyHex": str(k.get("pubkey_hex") or ""),
+            "credentialId": str(k.get("credential_id") or ""),
+            "keyType": str(k.get("key_type") or ""),
+            "active": bool(k.get("active", True)),
+        })
+    return {
+        "ownerPolicyLockActive": bool(raw.get("owner_policy_lock_active", False)),
+        "passkeyCredentialIds": [str(c) for c in (raw.get("passkey_credential_ids") or []) if isinstance(c, str) and c],
+        "keys": keys,
+    }
+
+
+def _format_owner_challenge_428(body: dict) -> dict:
+    ch = body.get("challenge") if isinstance(body.get("challenge"), dict) else {}
+    return {
+        "ok": False,
+        "ownerAuthRequired": True,
+        "reason": str(body.get("reason") or "Owner Face ID / Touch ID verification is required."),
+        "passkeyCredentialIds": [str(c) for c in (body.get("passkey_credential_ids") or []) if isinstance(c, str) and c],
+        "challenge": {
+            "challengeId": str(ch.get("challenge_id") or ""),
+            "action": str(ch.get("action") or ""),
+            "targetId": str(ch.get("target_id") or ""),
+            "nonce": str(ch.get("nonce") or ""),
+            "reason": str(ch.get("reason") or ""),
+            "expiresAt": int(ch.get("expires_at") or 0),
+            "payloadToSign": str(ch.get("payload_to_sign") or ""),
+        },
+    }
+
+
+def _resolve_public_signet_url(
+    explicit: str | None = None,
+    *,
+    daemon_config_path: Path = DEFAULT_DAEMON_CONFIG_PATH,
+    caddyfile_path: Path = Path("/etc/caddy/Caddyfile"),
+) -> str:
+    cand = str(explicit or "").strip().rstrip("/")
+    if cand.startswith("https://"):
+        return cand
+    for env_key in ("SIGNET_PUBLIC_URL", "VPS_SSH_CERT_URL"):
+        val = os.environ.get(env_key, "").strip().rstrip("/")
+        if val.startswith("https://"):
+            return val
+    try:
+        if daemon_config_path.is_file():
+            raw = json.loads(daemon_config_path.read_text(encoding="utf-8"))
+            cfg_url = str(raw.get("signetPublicUrl") or "").strip().rstrip("/") if isinstance(raw, dict) else ""
+            if cfg_url.startswith("https://"):
+                return cfg_url
+    except (OSError, ValueError):
+        pass
+    try:
+        if caddyfile_path.is_file():
+            text = caddyfile_path.read_text(encoding="utf-8")
+            m = re.search(
+                r"#\s*BEGIN\s+SIGNET\s+SSH\s+APPROVE\s*\n\s*([a-zA-Z0-9.-]+)\s*\{",
+                text,
+            )
+            if m:
+                host = m.group(1).strip()
+                if "." in host and not host.startswith(("127.", "localhost")):
+                    return f"https://{host}"
+    except OSError:
+        pass
+    return ""
+
+
 def read_signet_status_sync(config: PurchaseBridgeConfig) -> dict:
     token = config.resolve_admin_token()
     if not token:
@@ -256,6 +364,8 @@ def read_signet_overview_sync(config: PurchaseBridgeConfig) -> dict:
         "accounts": [_format_account(a) for a in (body.get("accounts") or []) if isinstance(a, dict)],
         "upstreams": [_format_instance(u) for u in (body.get("upstreams") or []) if isinstance(u, dict)],
         "agents": [_format_agent(a) for a in (body.get("agents") or []) if isinstance(a, dict)],
+        "cronMandates": [_format_cron_mandate(m) for m in (body.get("cron_mandates") or []) if isinstance(m, dict)],
+        "ownerKeys": _format_owner_keys(body.get("owner_keys") if isinstance(body.get("owner_keys"), dict) else {}),
         "judge": {
             "provider": str(jcfg.get("provider") or ""),
             "model": str(jcfg.get("model") or ""),
@@ -368,7 +478,14 @@ def disconnect_signet_sync(config: PurchaseBridgeConfig, *, upstream_id: str, de
     }
 
 
-def update_signet_agent_grants_sync(config: PurchaseBridgeConfig, *, agent_id: str, grants: list) -> dict:
+def update_signet_agent_grants_sync(
+    config: PurchaseBridgeConfig,
+    *,
+    agent_id: str,
+    grants: list,
+    owner_challenge_id: str = "",
+    owner_signature_hex: str = "",
+) -> dict:
     aid = str(agent_id or "").strip()
     if not SAFE_ID_RE.fullmatch(aid):
         return {"ok": False, "error": "Invalid agentId."}
@@ -382,10 +499,144 @@ def update_signet_agent_grants_sync(config: PurchaseBridgeConfig, *, agent_id: s
     if not admin_tok:
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
     encoded = urllib.parse.quote(aid, safe="")
-    status, body = _http_json(f"{config.base_url}/admin/api/agents/{encoded}/grants", admin_tok, {"grants": clean_grants})
+    payload: dict = {"grants": clean_grants}
+    if owner_challenge_id and owner_signature_hex:
+        payload["owner_challenge_id"] = str(owner_challenge_id).strip()
+        payload["owner_signature_hex"] = str(owner_signature_hex).strip()
+    status, body = _http_json(f"{config.base_url}/admin/api/agents/{encoded}/grants", admin_tok, payload)
+    if status == 428 and body.get("decision") == "owner_touchid_required":
+        return _format_owner_challenge_428(body)
     if status != 200 or not isinstance(body.get("agent"), dict):
         return {"ok": False, "error": str(body.get("error") or f"Could not update grants (HTTP {status}).")}
     return {"ok": True, "agent": _format_agent(body["agent"])}
+
+
+def upsert_signet_cron_mandate_sync(
+    config: PurchaseBridgeConfig,
+    *,
+    agent_id: str,
+    job_id: str,
+    name: str = "",
+    instruction: str,
+    allowed_tools: list,
+    max_writes_per_run: int = 25,
+    expires_at: int | None = None,
+    enabled: bool = True,
+    owner_challenge_id: str = "",
+    owner_signature_hex: str = "",
+) -> dict:
+    aid = str(agent_id or "").strip()
+    if not SAFE_ID_RE.fullmatch(aid):
+        return {"ok": False, "error": "Invalid agentId."}
+    jid = str(job_id or "").strip()
+    if not jid:
+        return {"ok": False, "error": "jobId is required."}
+    instr = str(instruction or "").strip()
+    if not instr:
+        return {"ok": False, "error": "instruction is required."}
+    if not isinstance(allowed_tools, list) or not allowed_tools:
+        return {"ok": False, "error": "allowedTools must be a non-empty list."}
+    admin_tok = config.resolve_admin_token()
+    if not admin_tok:
+        return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
+    payload: dict = {
+        "job_id": jid,
+        "name": str(name or jid).strip(),
+        "instruction": instr,
+        "allowed_tools": [str(t).strip() for t in allowed_tools if str(t or "").strip()],
+        "max_writes_per_run": int(max_writes_per_run or 25),
+        "enabled": bool(enabled),
+    }
+    if expires_at is not None and int(expires_at) > 0:
+        payload["expires_at"] = int(expires_at)
+    if owner_challenge_id and owner_signature_hex:
+        payload["owner_challenge_id"] = str(owner_challenge_id).strip()
+        payload["owner_signature_hex"] = str(owner_signature_hex).strip()
+    encoded = urllib.parse.quote(aid, safe="")
+    status, body = _http_json(f"{config.base_url}/admin/api/agents/{encoded}/cron-mandates", admin_tok, payload)
+    if status == 428 and body.get("decision") == "owner_touchid_required":
+        return _format_owner_challenge_428(body)
+    if status != 200 or not isinstance(body.get("mandate"), dict):
+        return {"ok": False, "error": str(body.get("error") or f"Could not seal cron mandate (HTTP {status}).")}
+    return {"ok": True, "mandate": _format_cron_mandate(body["mandate"])}
+
+
+def delete_signet_cron_mandate_sync(
+    config: PurchaseBridgeConfig,
+    *,
+    mandate_id: str,
+    owner_challenge_id: str = "",
+    owner_signature_hex: str = "",
+) -> dict:
+    mid = str(mandate_id or "").strip()
+    if not mid:
+        return {"ok": False, "error": "mandateId is required."}
+    admin_tok = config.resolve_admin_token()
+    if not admin_tok:
+        return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
+    payload: dict = {}
+    if owner_challenge_id and owner_signature_hex:
+        payload["owner_challenge_id"] = str(owner_challenge_id).strip()
+        payload["owner_signature_hex"] = str(owner_signature_hex).strip()
+    encoded = urllib.parse.quote(mid, safe="")
+    status, body = _http_json(f"{config.base_url}/admin/api/cron-mandates/{encoded}/delete", admin_tok, payload)
+    if status == 428 and body.get("decision") == "owner_touchid_required":
+        return _format_owner_challenge_428(body)
+    if status != 200 or not body.get("deleted"):
+        return {"ok": False, "error": str(body.get("error") or f"Could not revoke cron mandate (HTTP {status}).")}
+    return {"ok": True, "deleted": True}
+
+
+def enroll_signet_owner_key_sync(
+    config: PurchaseBridgeConfig,
+    *,
+    pubkey_hex: str,
+    label: str = "Riptide iPhone Face ID",
+    key_type: str = "ios_secure_enclave",
+    public_base_url: str = "",
+) -> dict:
+    pk = str(pubkey_hex or "").strip().lower()
+    if len(pk) != 130 or not pk.startswith("04"):
+        return {"ok": False, "error": "Invalid P-256 public key hex."}
+    admin_tok = config.resolve_admin_token()
+    if not admin_tok:
+        return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
+    payload = {
+        "pubkey_hex": pk,
+        "label": str(label or "Riptide iPhone Face ID").strip()[:80],
+        "key_type": str(key_type or "ios_secure_enclave").strip()[:40],
+        "public_base_url": _resolve_public_signet_url(public_base_url),
+    }
+    status, body = _http_json(f"{config.base_url}/admin/api/owner-keys/enroll-request", admin_tok, payload)
+    if status != 200 or not body.get("ok"):
+        return {"ok": False, "error": str(body.get("error") or f"Owner key enrollment failed (HTTP {status}).")}
+    return {
+        "ok": True,
+        "enrolled": bool(body.get("enrolled", False)),
+        "alreadyEnrolled": bool(body.get("already_enrolled", False)),
+        "requestId": str(body.get("request_id") or ""),
+        "approveUrl": str(body.get("approve_url") or ""),
+        "expiresInSeconds": int(body.get("expires_in_seconds") or 300),
+    }
+
+
+def read_signet_owner_key_status_sync(config: PurchaseBridgeConfig, *, request_id: str) -> dict:
+    rid = str(request_id or "").strip()
+    if not rid:
+        return {"ok": False, "error": "requestId is required."}
+    admin_tok = config.resolve_admin_token()
+    if not admin_tok:
+        return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
+    encoded = urllib.parse.quote(rid, safe="")
+    status, body = _http_json(f"{config.base_url}/admin/api/owner-keys/enroll-request/{encoded}", admin_tok, None)
+    if status != 200 or not body.get("ok"):
+        return {"ok": False, "error": str(body.get("error") or f"Status check failed (HTTP {status}).")}
+    return {
+        "ok": True,
+        "requestId": str(body.get("request_id") or rid),
+        "status": str(body.get("status") or ""),
+        "enrolled": bool(body.get("enrolled", False)),
+    }
 
 
 def create_signet_agent_sync(
@@ -666,6 +917,46 @@ async def handle_signet_rpc(method: str, params: dict, config: PurchaseBridgeCon
             config,
             agent_id=p.get("agentId", ""),
             grants=p.get("grants") if isinstance(p.get("grants"), list) else [],
+            owner_challenge_id=p.get("ownerChallengeId", ""),
+            owner_signature_hex=p.get("ownerSignatureHex", ""),
+        )
+    if method == SIGNET_CRON_MANDATE_UPSERT:
+        return await asyncio.to_thread(
+            upsert_signet_cron_mandate_sync,
+            config,
+            agent_id=p.get("agentId", ""),
+            job_id=p.get("jobId", ""),
+            name=p.get("name", ""),
+            instruction=p.get("instruction", ""),
+            allowed_tools=p.get("allowedTools") if isinstance(p.get("allowedTools"), list) else [],
+            max_writes_per_run=p.get("maxWritesPerRun", 25),
+            expires_at=p.get("expiresAt"),
+            enabled=bool(p.get("enabled", True)),
+            owner_challenge_id=p.get("ownerChallengeId", ""),
+            owner_signature_hex=p.get("ownerSignatureHex", ""),
+        )
+    if method == SIGNET_CRON_MANDATE_DELETE:
+        return await asyncio.to_thread(
+            delete_signet_cron_mandate_sync,
+            config,
+            mandate_id=p.get("mandateId", ""),
+            owner_challenge_id=p.get("ownerChallengeId", ""),
+            owner_signature_hex=p.get("ownerSignatureHex", ""),
+        )
+    if method == SIGNET_OWNER_KEY_ENROLL:
+        return await asyncio.to_thread(
+            enroll_signet_owner_key_sync,
+            config,
+            pubkey_hex=p.get("pubkeyHex", ""),
+            label=p.get("label", "Riptide iPhone Face ID"),
+            key_type=p.get("keyType", "ios_secure_enclave"),
+            public_base_url=p.get("publicBaseUrl", ""),
+        )
+    if method == SIGNET_OWNER_KEY_STATUS:
+        return await asyncio.to_thread(
+            read_signet_owner_key_status_sync,
+            config,
+            request_id=p.get("requestId", ""),
         )
     if method == SIGNET_AGENT_CREATE:
         return await asyncio.to_thread(

@@ -919,9 +919,46 @@ public struct SignetOverview: Equatable, Sendable {
     public let accounts: [SignetConnectedAccount]
     public let upstreams: [SignetConnectedInstance]
     public let agents: [SignetAgentRecord]
+    public let cronMandates: [SignetCronMandateRecord]
+    public let ownerKeys: SignetOwnerKeysState
     public let judge: SignetJudgeConfig
     public let escalations: [SignetEscalationRecord]
     public let audit: [SignetAuditRecord]
+
+    public func cronMandates(forAgentID agentID: String) -> [SignetCronMandateRecord] {
+        cronMandates.filter { $0.agentID == agentID }
+    }
+
+    public func cronMandate(forJobID jobID: String, agentID: String? = nil) -> SignetCronMandateRecord? {
+        cronMandates.first { mandate in
+            mandate.jobID == jobID && (agentID == nil || agentID!.isEmpty || mandate.agentID == agentID)
+        }
+    }
+
+    /// Resolve the best matching Signet agent ID for a Riptide agent slug/name when omitted by an agent card.
+    public func resolveAgentID(preferred: String? = nil, workspaceAgentName: String? = nil, workspaceAgentID: String? = nil) -> String? {
+        if let preferred, !preferred.isEmpty {
+            if let exact = agents.first(where: { $0.id == preferred }) { return exact.id }
+            return preferred
+        }
+        let needles = [workspaceAgentID, workspaceAgentName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        for needle in needles {
+            if let exact = agents.first(where: { $0.id.lowercased() == needle || $0.name.lowercased() == needle }) {
+                return exact.id
+            }
+            let norm = needle.replacingOccurrences(of: " ", with: "-")
+            if let partial = agents.first(where: {
+                let idLow = $0.id.lowercased()
+                let nameLow = $0.name.lowercased()
+                return idLow.contains(norm) || norm.contains(idLow) || nameLow.contains(needle) || needle.contains(nameLow)
+            }) {
+                return partial.id
+            }
+        }
+        return agents.first(where: { !$0.revoked })?.id ?? agents.first?.id
+    }
 
     public func catalogItem(id: String) -> SignetCatalogItem? {
         catalog.first { $0.id.caseInsensitiveCompare(id) == .orderedSame }
@@ -967,6 +1004,9 @@ public struct SignetOverview: Equatable, Sendable {
         self.accounts = (wire["accounts"]?.array ?? []).compactMap(SignetConnectedAccount.init(wire:))
         self.upstreams = (wire["upstreams"]?.array ?? []).compactMap(SignetConnectedInstance.init(wire:))
         self.agents = (wire["agents"]?.array ?? []).compactMap(SignetAgentRecord.init(wire:))
+        self.cronMandates = (wire["cronMandates"]?.array ?? wire["cron_mandates"]?.array ?? [])
+            .compactMap(SignetCronMandateRecord.init(wire:))
+        self.ownerKeys = (wire["ownerKeys"] ?? wire["owner_keys"]).map(SignetOwnerKeysState.init(wire:)) ?? .empty
         self.judge = wire["judge"].map(SignetJudgeConfig.init(wire:)) ?? SignetJudgeConfig(provider: "", model: "")
         self.escalations = (wire["escalations"]?.array ?? []).compactMap(SignetEscalationRecord.init(wire:))
         self.audit = (wire["audit"]?.array ?? []).compactMap(SignetAuditRecord.init(wire:))
