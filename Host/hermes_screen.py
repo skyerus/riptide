@@ -512,7 +512,7 @@ class Display:
             }[method])
         return reply["result"]
 
-    async def open(self, *, native_mode=False, viewport=None, initial_url=None, touch=False, delta=False):
+    async def open(self, *, native_mode=False, viewport=None, initial_url=None, touch=False, delta=False, layout=None):
         self.native_mode = bool(native_mode)
         status = await self.call("display.status")
         if not status.get("running"):
@@ -528,7 +528,14 @@ class Display:
             report("opened", in_use=view["lease"]["holder"] == "human", browser_visible=await self.browser_visible())
             return
 
-        # Native mobile browser mode: auto-acquire control lease, fit mobile portrait display, fullscreen Chrome.
+        # Native browser mode: run real unmodified Chrome over X11 + WebRTC (no CDP emulation or UA spoofing).
+        # Determine mobile (narrow portrait) vs desktop (wide) layout, preserving compatibility with older clients
+        # that omitted `layout` and sent `touch_version=1` for phone layout vs `touch_version=None` for desktop.
+        if layout in ("mobile", "desktop"):
+            desktop_layout = layout == "desktop"
+        else:
+            desktop_layout = (not touch) and isinstance(viewport, dict)
+
         lease_result = await self.call("display.lease.acquire", viewer_id=self.viewer)
         owns_lease = self.owns(lease_result)
         if owns_lease:
@@ -542,26 +549,33 @@ class Display:
             if await self.frame_browser(self.browser.active_browser) is None:
                 report("status", message="Opening Chrome…")
             min_width = await self.prepare_browser()
-            if touch and await self.open_mobile(viewport, delta=delta):
-                return
             self._original_size = await asyncio.to_thread(root_geometry, self.browser.env)
             browser_visible = True
-            target_w, target_h = mobile_framebuffer_size(
-                (viewport or {}).get("width", 393),
-                (viewport or {}).get("height", 740),
-                minimum_width=min_width or 512,
-            )
-            if await asyncio.to_thread(xrandr_resize, self.browser.env, target_w, target_h):
-                await asyncio.sleep(0.12)
-            self._viewport_size = await asyncio.to_thread(root_geometry, self.browser.env)
-            await self.frame_browser(self.browser.enter_mobile_fullscreen)
-            await asyncio.sleep(0.1)
-            self.controller = StealthChromeController(self.browser.env, self.browser, home=self.home)
-            # Nudge page zoom slightly when framebuffer width exceeds mobile CSS breakpoint (~480px)
-            # so responsive websites render their mobile layout without CDP flags.
-            if self._viewport_size[0] >= 500:
-                await asyncio.to_thread(self.controller.x11.browser_zoom_in)
-                self._zoomed = True
+            if desktop_layout:
+                if self._original_size[0] < 1024:
+                    if await asyncio.to_thread(xrandr_resize, self.browser.env, 1280, 800):
+                        await asyncio.sleep(0.12)
+                self._viewport_size = await asyncio.to_thread(root_geometry, self.browser.env)
+                await self.frame_browser(self.browser.maximize)
+                await asyncio.sleep(0.1)
+                self.controller = StealthChromeController(self.browser.env, self.browser, home=self.home)
+            else:
+                target_w, target_h = mobile_framebuffer_size(
+                    (viewport or {}).get("width", 393),
+                    (viewport or {}).get("height", 740),
+                    minimum_width=min_width or 512,
+                )
+                if await asyncio.to_thread(xrandr_resize, self.browser.env, target_w, target_h):
+                    await asyncio.sleep(0.12)
+                self._viewport_size = await asyncio.to_thread(root_geometry, self.browser.env)
+                await self.frame_browser(self.browser.enter_mobile_fullscreen)
+                await asyncio.sleep(0.1)
+                self.controller = StealthChromeController(self.browser.env, self.browser, home=self.home)
+                # Nudge page zoom slightly when framebuffer width exceeds mobile CSS breakpoint (~480px)
+                # so responsive websites render their mobile layout without CDP flags or UA overrides.
+                if self._viewport_size[0] >= 500:
+                    await asyncio.to_thread(self.controller.x11.browser_zoom_in)
+                    self._zoomed = True
             if isinstance(initial_url, str) and initial_url.strip():
                 await asyncio.to_thread(self.controller.navigate, initial_url.strip())
         elif self.browser.env is not None:
@@ -657,6 +671,13 @@ class Display:
             refresh_state = True
         elif name == "long_press":
             await asyncio.to_thread(x11.long_press, command.get("x", 0.5), command.get("y", 0.5))
+        elif name == "pointer_down":
+            await asyncio.to_thread(x11.pointer_down, command.get("x", 0.5), command.get("y", 0.5))
+        elif name == "pointer_move":
+            await asyncio.to_thread(x11.pointer_move, command.get("x", 0.5), command.get("y", 0.5))
+        elif name == "pointer_up":
+            await asyncio.to_thread(x11.pointer_up, command.get("x", 0.5), command.get("y", 0.5))
+            refresh_state = True
         elif name == "scroll":
             await asyncio.to_thread(
                 x11.scroll,
@@ -673,6 +694,7 @@ class Display:
                 command.get("to_x", 0.5),
                 command.get("to_y", 0.5),
             )
+            refresh_state = True
         elif name == "type_text":
             await asyncio.to_thread(
                 x11.type_text,
@@ -681,7 +703,7 @@ class Display:
             )
         elif name == "press_key":
             mods = tuple(command.get("modifiers") or ())
-            await asyncio.to_thread(x11.press_key, command.get("key", ""), mods)
+            await asyncio.to_thread(x11.press_key, command.get("key", ""), mods, command.get("count", 1))
             if command.get("key") in ("Return", "Enter"):
                 refresh_state = True
         elif name == "navigate":
@@ -705,7 +727,7 @@ class Display:
                 await asyncio.to_thread(self.controller.navigate, command["url"])
             refresh_state = True
         elif name == "close_tab":
-            await asyncio.to_thread(x11.browser_close_tab)
+            await asyncio.to_thread(self.controller.close_tab, command.get("tab_id"), command.get("index"))
             refresh_state = True
         elif name == "switch_tab":
             await asyncio.to_thread(self.controller.switch_tab, command.get("tab_id"), command.get("index"))
@@ -847,7 +869,8 @@ class Display:
             elif name == "start_fallback_stream":
                 await self._start_fallback_stream()
             elif name in (
-                "tap", "long_press", "scroll", "drag", "type_text", "press_key",
+                "tap", "long_press", "pointer_down", "pointer_move", "pointer_up",
+                "scroll", "drag", "type_text", "press_key",
                 "navigate", "back", "forward", "reload", "new_tab", "close_tab", "switch_tab", "zoom",
             ):
                 await self._handle_browser_input(command)
@@ -900,6 +923,8 @@ class Display:
         if self._original_size is not None and self.browser is not None and self.browser.env is not None:
             orig_w, orig_h = self._original_size
             self._original_size = None
+            if orig_w < 900:
+                orig_w, orig_h = 1440, 900
             if owned_before_release is not False:
                 await asyncio.to_thread(xrandr_resize, self.browser.env, orig_w, orig_h)
         if self.controller is not None:
@@ -982,6 +1007,7 @@ async def serve(hermes, home):
                     native_mode=native_mode,
                     touch=opening.get("touch_version") == 1,
                     delta=opening.get("frame_encoding") == "delta_webp",
+                    layout=opening.get("layout") if opening.get("layout") in ("mobile", "desktop") else None,
                     viewport=opening.get("viewport") if isinstance(opening.get("viewport"), dict) else None,
                     initial_url=opening.get("url") if isinstance(opening.get("url"), str) else None,
                 ))
