@@ -196,4 +196,5 @@ public struct OpenedSession: Sendable {
     public var localSender: String? = nil
     var historySnapshot: ChatHistorySnapshot? = nil
     var reusedCachedHistoryUnchanged = false
+    var reusedCachedHistoryDeltaBase: ChatHistoryCheckpoint? = nil
 }
