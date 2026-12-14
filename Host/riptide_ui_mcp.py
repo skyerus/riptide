@@ -41,6 +41,7 @@ PRESENT_UI_CARD = "present_ui_card"
 PRESENT_DEMO = "present_demo"
 PRESENT_JOB_CARD = "present_job_card"
 PRESENT_SHOPPING_CARDS = "present_shopping_cards"
+PRESENT_CRON_MANDATE = "present_cron_mandate"
 
 KINDS = ("approval", "review", "choice", "input", "info", "browser")
 DEMO_ITEM_KINDS = ("html", "video", "svg")
@@ -131,6 +132,21 @@ ALLOWED_SHOPPING_ITEM_KEYS = frozenset({
     "variant",
     "rating",
 })
+ALLOWED_CRON_MANDATE_ARG_KEYS = frozenset({
+    "agent_id",
+    "job_id",
+    "name",
+    "instruction",
+    "allowed_tools",
+    "max_writes_per_run",
+    "schedule",
+    "reason",
+})
+MAX_CRON_MANDATE_TOOLS = 20
+MAX_CRON_MANDATE_TOOL_LEN = 160
+MAX_CRON_MANDATE_INSTRUCTION_LEN = 4000
+MAX_CRON_MANDATE_SCHEDULE_LEN = 120
+MAX_CRON_MANDATE_REASON_LEN = 280
 
 CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -608,6 +624,74 @@ TOOLS = [
                             },
                         },
                     },
+                },
+            },
+        },
+    },
+    {
+        "name": PRESENT_CRON_MANDATE,
+        "description": (
+            "Build a native Face ID-backed Agent Signet Cron Mandate card block for the current chat so the user can "
+            "review and cryptographically seal permissions for an unattended scheduled job with one tap. "
+            "Use this whenever creating a scheduled job that performs external writes, or when the user asks you to "
+            "check whether your crons need Signet permissions (inspect existing mandates first via "
+            "`signet.cron_mandates()` in `signet_execute`). Include the returned `mandate_block` verbatim in your reply."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["job_id", "name", "allowed_tools", "instruction"],
+            "additionalProperties": False,
+            "properties": {
+                "agent_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional Agent Signet agent ID (e.g. 'vps-sable-accountant'). Inferred from the active chat if omitted.",
+                },
+                "job_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Scheduled cron job ID (exact `id` from cron jobs list).",
+                },
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_TITLE_LEN,
+                    "description": "Human-readable name of the scheduled job.",
+                },
+                "allowed_tools": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_CRON_MANDATE_TOOLS,
+                    "description": (
+                        "Concrete write tool references required by the job "
+                        "(e.g. 'freeagent/sable:update_bank_transaction_explanation'). Catch-all wildcards are rejected."
+                    ),
+                    "items": {"type": "string", "minLength": 1, "maxLength": MAX_CRON_MANDATE_TOOL_LEN},
+                },
+                "instruction": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_CRON_MANDATE_INSTRUCTION_LEN,
+                    "description": "Exact standing scope instruction that the Alignment Judge will enforce on unattended runs.",
+                },
+                "max_writes_per_run": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 25,
+                    "description": "Maximum allowed write calls per scheduled run (default 25).",
+                },
+                "schedule": {
+                    "type": "string",
+                    "maxLength": MAX_CRON_MANDATE_SCHEDULE_LEN,
+                    "description": "Optional human-readable schedule summary (e.g. 'Mondays at 08:00').",
+                },
+                "reason": {
+                    "type": "string",
+                    "maxLength": MAX_CRON_MANDATE_REASON_LEN,
+                    "description": "Optional 1-line summary of why this cron needs these write permissions.",
                 },
             },
         },
@@ -1682,6 +1766,79 @@ def build_shopping_cards_payload(arguments, *, fetcher=None):
     return result
 
 
+def build_cron_mandate_payload(arguments):
+    if not isinstance(arguments, dict):
+        raise ValueError("Arguments must be a JSON object.")
+    unknown = sorted(set(arguments) - ALLOWED_CRON_MANDATE_ARG_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown argument(s): {', '.join(unknown)}")
+
+    job_id = str(arguments.get("job_id") or "").strip()
+    if not job_id or not JOB_ID_RE.fullmatch(job_id):
+        raise ValueError("job_id must be 1..128 alphanumeric, '.', '_', ':', or '-' characters.")
+    name = str(arguments.get("name") or "").strip()
+    if not name or len(name) > MAX_TITLE_LEN:
+        raise ValueError(f"name is required (max {MAX_TITLE_LEN} chars).")
+    instruction = str(arguments.get("instruction") or "").strip()
+    if not instruction or len(instruction) > MAX_CRON_MANDATE_INSTRUCTION_LEN:
+        raise ValueError(f"instruction is required (max {MAX_CRON_MANDATE_INSTRUCTION_LEN} chars).")
+
+    raw_tools = arguments.get("allowed_tools")
+    if not isinstance(raw_tools, list) or not raw_tools or len(raw_tools) > MAX_CRON_MANDATE_TOOLS:
+        raise ValueError(f"allowed_tools must be a list of 1..{MAX_CRON_MANDATE_TOOLS} concrete tool references.")
+    allowed_tools = []
+    seen = set()
+    for item in raw_tools:
+        if not isinstance(item, str):
+            raise ValueError("allowed_tools items must be strings.")
+        pat = item.strip()
+        if not pat or len(pat) > MAX_CRON_MANDATE_TOOL_LEN:
+            raise ValueError(f"Each allowed tool must be 1..{MAX_CRON_MANDATE_TOOL_LEN} chars.")
+        low = pat.lower()
+        stripped = low[4:] if low.startswith("mcp:") else low
+        if stripped in ("*", "*:*", "*/*", "*/*:*") or stripped.startswith("*/") or stripped.startswith("*:"):
+            raise ValueError(f"Catch-all wildcard pattern rejected in allowed_tools: {pat!r}")
+        if pat not in seen:
+            seen.add(pat)
+            allowed_tools.append(pat)
+
+    raw_max = arguments.get("max_writes_per_run", 25)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1 or raw_max > 500:
+        raise ValueError("max_writes_per_run must be an integer between 1 and 500.")
+
+    mandate = {
+        "job_id": job_id,
+        "name": name,
+        "allowed_tools": allowed_tools,
+        "instruction": instruction,
+        "max_writes_per_run": raw_max,
+    }
+    agent_id = str(arguments.get("agent_id") or "").strip()
+    if agent_id:
+        if len(agent_id) > 64:
+            raise ValueError("agent_id must be at most 64 chars.")
+        mandate["agent_id"] = agent_id
+    schedule = str(arguments.get("schedule") or "").strip()
+    if schedule:
+        if len(schedule) > MAX_CRON_MANDATE_SCHEDULE_LEN:
+            raise ValueError(f"schedule must be at most {MAX_CRON_MANDATE_SCHEDULE_LEN} chars.")
+        mandate["schedule"] = schedule
+    reason = str(arguments.get("reason") or "").strip()
+    if reason:
+        if len(reason) > MAX_CRON_MANDATE_REASON_LEN:
+            raise ValueError(f"reason must be at most {MAX_CRON_MANDATE_REASON_LEN} chars.")
+        mandate["reason"] = reason
+
+    serialized = json.dumps(mandate, ensure_ascii=False, indent=2).replace("```", r"\u0060\u0060\u0060")
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "mandate": mandate,
+        "mandate_block": f"```signet-cron-mandate\n{serialized}\n```",
+        "instruction": "Include mandate_block verbatim in your reply so Riptide renders the native Face ID Cron Mandate card.",
+    }
+
+
 def connector(python_executable=None, host_dir=None, *, workspace=None, media_dir=None):
     base = Path(host_dir).resolve() if host_dir is not None else Path(__file__).resolve().parent
     py = str(python_executable or sys.executable)
@@ -1709,6 +1866,8 @@ def make_call_tool(*, workspace=None, media_dir=None):
                 return build_job_card_payload(arguments)
             if name == PRESENT_SHOPPING_CARDS:
                 return build_shopping_cards_payload(arguments)
+            if name == PRESENT_CRON_MANDATE:
+                return build_cron_mandate_payload(arguments)
             return {"error": f"Unknown tool: {name}"}
         except ValueError as error:
             return {"error": str(error)}

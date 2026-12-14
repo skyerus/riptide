@@ -605,24 +605,35 @@ struct SignetCustomMCPSheet: View {
 struct SignetAgentDetailScreen: View {
     let initialAgent: SignetAgentRecord
     let upstreams: [SignetConnectedInstance]
+    let initialOverview: SignetOverview?
     let model: AgentChatModel
     let onUpdated: (SignetAgentRecord) -> Void
 
     @State private var agent: SignetAgentRecord
+    @State private var overview: SignetOverview?
+    @State private var editingMandate: SignetCronMandateRecord?
+    @State private var showingNewMandate = false
     @State private var saving = false
     @State private var errorMessage: String?
 
     init(
         agent: SignetAgentRecord,
         upstreams: [SignetConnectedInstance],
+        overview: SignetOverview? = nil,
         model: AgentChatModel,
         onUpdated: @escaping (SignetAgentRecord) -> Void
     ) {
         self.initialAgent = agent
         self.upstreams = upstreams
+        self.initialOverview = overview
         self.model = model
         self.onUpdated = onUpdated
         _agent = State(initialValue: agent)
+        _overview = State(initialValue: overview)
+    }
+
+    private var agentMandates: [SignetCronMandateRecord] {
+        overview?.cronMandates(forAgentID: agent.id) ?? []
     }
 
     var body: some View {
@@ -689,12 +700,87 @@ struct SignetAgentDetailScreen: View {
                     .textCase(nil)
                     .foregroundStyle(ChatTheme.muted)
             }
+
+            Section {
+                ForEach(agentMandates) { mandate in
+                    Button {
+                        editingMandate = mandate
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: mandate.isActiveAndValid ? "checkmark.shield.fill" : "exclamationmark.shield")
+                                .foregroundStyle(mandate.isActiveAndValid ? ChatTheme.sidebarAccent : ChatTheme.attention)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mandate.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ChatTheme.ink)
+                                Text("\(mandate.allowedTools.count) tools · max \(mandate.maxWritesPerRun)/run")
+                                    .font(.caption)
+                                    .foregroundStyle(ChatTheme.muted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ChatTheme.muted)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(ChatTheme.surface)
+                }
+
+                Button {
+                    showingNewMandate = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: SignetOwnerSigning.authSymbol)
+                            .foregroundStyle(ChatTheme.sidebarAccent)
+                        Text("Seal Cron Mandate")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ChatTheme.sidebarAccent)
+                    }
+                }
+                .listRowBackground(ChatTheme.surface)
+                .accessibilityIdentifier("signet-agent-add-cron-mandate")
+            } header: {
+                Text("Standing Cron Mandates")
+                    .textCase(nil)
+                    .foregroundStyle(ChatTheme.muted)
+            }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(ChatTheme.background)
         .navigationTitle(agent.name)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showingNewMandate) {
+            SignetCronMandateEditorSheet(
+                model: model,
+                agents: overview?.agents ?? [agent],
+                overview: overview,
+                fixedAgentID: agent.id,
+                onSaved: { _ in
+                    Task { overview = try? await model.readSignetOverview() }
+                    onUpdated(agent)
+                }
+            )
+        }
+        .sheet(item: $editingMandate) { mandate in
+            SignetCronMandateEditorSheet(
+                model: model,
+                agents: overview?.agents ?? [agent],
+                overview: overview,
+                fixedAgentID: agent.id,
+                existingMandate: mandate,
+                onSaved: { _ in
+                    Task { overview = try? await model.readSignetOverview() }
+                    onUpdated(agent)
+                },
+                onDeleted: { _ in
+                    Task { overview = try? await model.readSignetOverview() }
+                    onUpdated(agent)
+                }
+            )
+        }
     }
 
     private func setWildcard(_ enabled: Bool) async {
@@ -722,9 +808,22 @@ struct SignetAgentDetailScreen: View {
         errorMessage = nil
         defer { saving = false }
         do {
-            let updated = try await model.updateSignetAgentGrants(agentID: agent.id, grants: grants)
+            let updated = try await SignetOwnerSigning.executeWithOwnerAuth(
+                model: model,
+                overview: overview,
+                reason: "Update MCP grants for \(agent.name)"
+            ) { challengeID, sigHex in
+                try await model.updateSignetAgentGrants(
+                    agentID: agent.id,
+                    grants: grants,
+                    ownerChallengeID: challengeID,
+                    ownerSignatureHex: sigHex
+                )
+            }
             agent = updated
             onUpdated(updated)
+        } catch SignetOwnerSigning.SigningError.cancelled {
+            // Cancelled cleanly.
         } catch {
             errorMessage = error.localizedDescription
         }

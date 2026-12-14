@@ -867,18 +867,118 @@ public actor ACPClient {
 
     public func updateSignetAgentGrants(
         agentID: String,
-        grants: [SignetAgentGrant]
+        grants: [SignetAgentGrant],
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
     ) async throws -> SignetAgentRecord {
-        let result = try await callSignetRPC("_riptide/signet/agent/grants", params: [
+        var params: [String: JSON] = [
             "agentId": .string(agentID),
             "grants": .array(grants.map(\.wireJSON)),
-        ])
+        ]
+        if let ownerChallengeID, !ownerChallengeID.isEmpty,
+           let ownerSignatureHex, !ownerSignatureHex.isEmpty {
+            params["ownerChallengeId"] = .string(ownerChallengeID)
+            params["ownerSignatureHex"] = .string(ownerSignatureHex)
+        }
+        let result = try await callSignetRPC("_riptide/signet/agent/grants", params: .object(params))
+        if let authRequired = SignetOwnerAuthRequiredError(wire: result) {
+            throw authRequired
+        }
         guard result["ok"] == .boolean(true),
               let agentJSON = result["agent"],
               let agent = SignetAgentRecord(wire: agentJSON) else {
             throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not update agent grants.")
         }
         return agent
+    }
+
+    public func upsertSignetCronMandate(
+        agentID: String,
+        jobID: String,
+        name: String,
+        instruction: String,
+        allowedTools: [String],
+        maxWritesPerRun: Int = 25,
+        expiresAt: Int? = nil,
+        enabled: Bool = true,
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
+    ) async throws -> SignetCronMandateRecord {
+        var params: [String: JSON] = [
+            "agentId": .string(agentID),
+            "jobId": .string(jobID),
+            "name": .string(name),
+            "instruction": .string(instruction),
+            "allowedTools": .array(allowedTools.map { .string($0) }),
+            "maxWritesPerRun": .integer(maxWritesPerRun),
+            "enabled": .boolean(enabled),
+        ]
+        if let expiresAt, expiresAt > 0 {
+            params["expiresAt"] = .integer(expiresAt)
+        }
+        if let ownerChallengeID, !ownerChallengeID.isEmpty,
+           let ownerSignatureHex, !ownerSignatureHex.isEmpty {
+            params["ownerChallengeId"] = .string(ownerChallengeID)
+            params["ownerSignatureHex"] = .string(ownerSignatureHex)
+        }
+        let result = try await callSignetRPC("_riptide/signet/cron-mandate/upsert", params: .object(params))
+        if let authRequired = SignetOwnerAuthRequiredError(wire: result) {
+            throw authRequired
+        }
+        guard result["ok"] == .boolean(true),
+              let mandateJSON = result["mandate"],
+              let mandate = SignetCronMandateRecord(wire: mandateJSON) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not seal cron mandate.")
+        }
+        return mandate
+    }
+
+    public func deleteSignetCronMandate(
+        mandateID: String,
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
+    ) async throws {
+        var params: [String: JSON] = [
+            "mandateId": .string(mandateID),
+        ]
+        if let ownerChallengeID, !ownerChallengeID.isEmpty,
+           let ownerSignatureHex, !ownerSignatureHex.isEmpty {
+            params["ownerChallengeId"] = .string(ownerChallengeID)
+            params["ownerSignatureHex"] = .string(ownerSignatureHex)
+        }
+        let result = try await callSignetRPC("_riptide/signet/cron-mandate/delete", params: .object(params))
+        if let authRequired = SignetOwnerAuthRequiredError(wire: result) {
+            throw authRequired
+        }
+        guard result["ok"] == .boolean(true) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not revoke cron mandate.")
+        }
+    }
+
+    public func enrollSignetOwnerKey(
+        pubkeyHex: String,
+        label: String = "Riptide iPhone Face ID",
+        keyType: String = "ios_secure_enclave"
+    ) async throws -> SignetOwnerEnrollResult {
+        let result = try await callSignetRPC("_riptide/signet/owner-key/enroll", params: [
+            "pubkeyHex": .string(pubkeyHex),
+            "label": .string(label),
+            "keyType": .string(keyType),
+        ])
+        guard let enrolled = SignetOwnerEnrollResult(wire: result) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not start owner key enrollment.")
+        }
+        return enrolled
+    }
+
+    public func readSignetOwnerKeyStatus(requestID: String) async throws -> SignetOwnerEnrollStatus {
+        let result = try await callSignetRPC("_riptide/signet/owner-key/status", params: [
+            "requestId": .string(requestID),
+        ])
+        guard let status = SignetOwnerEnrollStatus(wire: result) else {
+            throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not check enrollment status.")
+        }
+        return status
     }
 
     public func createSignetAgent(

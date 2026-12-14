@@ -43,6 +43,7 @@ public actor FixtureTransport: ACPTransport {
     private let nativeDemoShowcase: Bool
     private let browserDemo: Bool
     private let signetOAuthDemo: Bool
+    private let cronMandateDemo: Bool
     private let jobsDemo: Bool
     private let chatImageDemo: Bool
     private let localSender: String?
@@ -60,9 +61,22 @@ public actor FixtureTransport: ACPTransport {
         ("google-gmail", "studio", "gmail-studio", "Studio Gmail (studio)", "oauth2", "", "vault:gmail-studio", "8515126104…rcontent.com"),
     ]
     private var signetAgents: [(id: String, name: String, grants: [(integration: String, instance: String)])] = [
-        ("hermes", "Hermes", [("google-workspace", "sable-house")]),
+        ("hermes", "Hermes", [("google-workspace", "sable-house"), ("github", "personal"), ("google-gmail", "studio")]),
         ("sable-socials", "Sable Socials", [("google-workspace", "sable-house")]),
     ]
+    private var signetCronMandates: [(id: String, agentID: String, jobID: String, name: String, instruction: String, allowedTools: [String], maxWritesPerRun: Int, enabled: Bool)] = [
+        (
+            "cmnd_fixture01",
+            "sable-socials",
+            "job_weekly_digest",
+            "Weekly Slack & Drive Sync",
+            "Append verified weekly metrics to the shared Google Workspace tracker and draft a Slack summary in #ops. Never delete files or send external emails.",
+            ["google-workspace/sable-house:sheets_append_rows", "slack/workspace:post_message"],
+            15,
+            true
+        ),
+    ]
+    private var signetOwnerKeys: [(id: String, label: String, pubkeyHex: String, keyType: String)] = []
     private var signetJudgeProvider = "agy-cli"
     private var signetJudgeModel = "gemini-4-hydrogen-low"
     private static let observedAdmissionID = "fixture-observed-reply"
@@ -102,7 +116,7 @@ public actor FixtureTransport: ACPTransport {
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
                 multiUserDemo: Bool = false, actionCardDemo: Bool = false, nativeDemoShowcase: Bool = false,
-                browserDemo: Bool = false, signetOAuthDemo: Bool = false, jobsDemo: Bool = false,
+                browserDemo: Bool = false, signetOAuthDemo: Bool = false, cronMandateDemo: Bool = false, jobsDemo: Bool = false,
                 chatImageDemo: Bool = false,
                 localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
@@ -128,6 +142,7 @@ public actor FixtureTransport: ACPTransport {
         self.nativeDemoShowcase = nativeDemoShowcase
         self.browserDemo = browserDemo
         self.signetOAuthDemo = signetOAuthDemo
+        self.cronMandateDemo = cronMandateDemo
         self.jobsDemo = jobsDemo
         self.chatImageDemo = chatImageDemo
         self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
@@ -155,6 +170,8 @@ public actor FixtureTransport: ACPTransport {
                 ]
             } else if jobsDemo {
                 initialUpdates = Self.jobsDemoWelcomeUpdates
+            } else if cronMandateDemo {
+                initialUpdates = Self.cronMandateWelcomeUpdates
             } else if signetOAuthDemo {
                 initialUpdates = Self.signetOAuthWelcomeUpdates
             } else if browserDemo {
@@ -339,6 +356,76 @@ public actor FixtureTransport: ACPTransport {
                 emit(.reply(id, result: [
                     "ok": .boolean(true),
                     "agent": fixtureSignetAgentJSON(signetAgents[idx]),
+                ]))
+            case "_riptide/signet/cron-mandate/upsert":
+                let aid = params["agentId"]?.string ?? "hermes"
+                let jid = params["jobId"]?.string ?? ""
+                let name = params["name"]?.string ?? jid
+                let instr = params["instruction"]?.string ?? ""
+                let tools = (params["allowedTools"]?.array ?? []).compactMap(\.string).filter { !$0.isEmpty }
+                let cap = params["maxWritesPerRun"]?.integer ?? 25
+                let enabled = params["enabled"] != .boolean(false)
+                guard !jid.isEmpty, !instr.isEmpty, !tools.isEmpty else {
+                    emit(.reply(id, result: ["ok": .boolean(false), "error": .string("Job ID, instruction, and allowed tools are required.")]))
+                    return
+                }
+                let challengeID = params["ownerChallengeId"]?.string ?? ""
+                let sigHex = params["ownerSignatureHex"]?.string ?? ""
+                if !signetOwnerKeys.isEmpty && (challengeID.isEmpty || sigHex.isEmpty) {
+                    emit(.reply(id, result: [
+                        "ok": .boolean(false),
+                        "ownerAuthRequired": .boolean(true),
+                        "reason": .string("Seal standing cron mandate '\(name)' for '\(aid)'"),
+                        "passkeyCredentialIds": .array([]),
+                        "challenge": [
+                            "challengeId": .string("oadm_fixture_\(jid)"),
+                            "action": .string("upsert_cron_mandate"),
+                            "targetId": .string("\(aid):\(jid)"),
+                            "nonce": .string("fixturenonce12345678"),
+                            "reason": .string("Seal standing cron mandate '\(name)'"),
+                            "expiresAt": .integer(Int(Date.now.timeIntervalSince1970) + 90),
+                            "payloadToSign": .string("signet-cron-mandate-v1\nagent=\(aid)\njob_id=\(jid)\nnonce=fixturenonce12345678"),
+                        ],
+                    ]))
+                    return
+                }
+                let mandateID: String
+                if let existingIdx = signetCronMandates.firstIndex(where: { $0.agentID == aid && $0.jobID == jid }) {
+                    mandateID = signetCronMandates[existingIdx].id
+                    signetCronMandates[existingIdx] = (mandateID, aid, jid, name, instr, tools, cap, enabled)
+                } else {
+                    mandateID = "cmnd_\(UUID().uuidString.prefix(8).lowercased())"
+                    signetCronMandates.append((mandateID, aid, jid, name, instr, tools, cap, enabled))
+                }
+                let saved = signetCronMandates.first { $0.id == mandateID }!
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "mandate": fixtureSignetCronMandateJSON(saved),
+                ]))
+            case "_riptide/signet/cron-mandate/delete":
+                let mid = params["mandateId"]?.string ?? ""
+                signetCronMandates.removeAll { $0.id == mid }
+                emit(.reply(id, result: ["ok": .boolean(true), "deleted": .boolean(true)]))
+            case "_riptide/signet/owner-key/enroll":
+                let pk = (params["pubkeyHex"]?.string ?? "").lowercased()
+                let label = params["label"]?.string ?? "Riptide iPhone Face ID"
+                let keyType = params["keyType"]?.string ?? "ios_secure_enclave"
+                if !pk.isEmpty && !signetOwnerKeys.contains(where: { $0.pubkeyHex == pk }) {
+                    signetOwnerKeys.append(("own_ios_\(UUID().uuidString.prefix(6).lowercased())", label, pk, keyType))
+                }
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "enrolled": .boolean(true),
+                    "alreadyEnrolled": .boolean(false),
+                    "requestId": .string(""),
+                    "approveUrl": .string(""),
+                ]))
+            case "_riptide/signet/owner-key/status":
+                emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "requestId": .string(params["requestId"]?.string ?? ""),
+                    "status": .string("approved"),
+                    "enrolled": .boolean(true),
                 ]))
             case "_riptide/signet/agent/create":
                 let aid = (params["id"]?.string ?? "").lowercased()
@@ -802,6 +889,31 @@ public actor FixtureTransport: ACPTransport {
             """)
     ]
 
+    private static let cronMandateWelcomeUpdates: [JSON] = [
+        chunk("user_message_chunk", id: "cron-mandate-user-1",
+              text: "Check if I need to give your crons Signet permissions."),
+        chunk("agent_message_chunk", id: "cron-mandate-assistant-1", text: """
+            I checked my scheduled jobs against `signet.cron_mandates()`. **Morning GitHub & Gmail briefing** doesn’t have a sealed mandate yet, so any write actions during unattended runs will be blocked. Review and seal it below:
+
+            ```signet-cron-mandate
+            {
+              "agent_id": "hermes",
+              "job_id": "job_morning_brief",
+              "name": "Morning GitHub & Gmail briefing",
+              "schedule": "Weekdays at 08:30",
+              "max_writes_per_run": 15,
+              "allowed_tools": [
+                "google-gmail/studio:create_draft",
+                "github/personal:add_issue_comment",
+                "slack/workspace:post_message"
+              ],
+              "instruction": "Draft concise morning triage replies in Gmail, post PR review reminders on GitHub, and send the daily digest to #briefings. Never send emails directly, merge PRs, or delete records.",
+              "reason": "Needed so unattended weekday runs can post the digest and save triage drafts under Alignment Judge oversight."
+            }
+            ```
+            """)
+    ]
+
     private static let signetOAuthWelcomeUpdates: [JSON] = [
         chunk("user_message_chunk", id: "signet-oauth-user-1",
               text: "Check the failed deploy webhook on GitHub and re-enable it."),
@@ -848,6 +960,24 @@ public actor FixtureTransport: ACPTransport {
 
     private static func fixtureSignetScopeArray(_ id: String) -> [JSON] {
         SignetScopeCatalog.parseScopes(fixtureSignetDefaultScopes(id)).map { .string($0) }
+    }
+
+    private func fixtureSignetCronMandateJSON(_ m: (id: String, agentID: String, jobID: String, name: String, instruction: String, allowedTools: [String], maxWritesPerRun: Int, enabled: Bool)) -> JSON {
+        [
+            "id": .string(m.id),
+            "agentId": .string(m.agentID),
+            "jobId": .string(m.jobID),
+            "name": .string(m.name),
+            "instruction": .string(m.instruction),
+            "allowedTools": .array(m.allowedTools.map { .string($0) }),
+            "maxWritesPerRun": .integer(m.maxWritesPerRun),
+            "enabled": .boolean(m.enabled),
+            "sealed": .boolean(true),
+            "sealValid": .boolean(true),
+            "sealStatus": .string(m.enabled ? "valid" : "disabled"),
+            "sealKeyId": .string("own_ios_fixture"),
+            "expired": .boolean(false),
+        ]
     }
 
     private func fixtureSignetAgentJSON(_ agent: (id: String, name: String, grants: [(integration: String, instance: String)])) -> JSON {
@@ -1055,6 +1185,21 @@ public actor FixtureTransport: ACPTransport {
             "accounts": status["accounts"] ?? .array([]),
             "upstreams": .array(upstreamsJSON),
             "agents": .array(signetAgents.map(fixtureSignetAgentJSON)),
+            "cronMandates": .array(signetCronMandates.map(fixtureSignetCronMandateJSON)),
+            "ownerKeys": [
+                "ownerPolicyLockActive": .boolean(!signetOwnerKeys.isEmpty),
+                "passkeyCredentialIds": .array([]),
+                "keys": .array(signetOwnerKeys.map { k in
+                    [
+                        "id": .string(k.id),
+                        "label": .string(k.label),
+                        "pubkeyHex": .string(k.pubkeyHex),
+                        "credentialId": .string(""),
+                        "keyType": .string(k.keyType),
+                        "active": .boolean(true),
+                    ]
+                }),
+            ],
             "judge": [
                 "provider": .string(signetJudgeProvider),
                 "model": .string(signetJudgeModel),

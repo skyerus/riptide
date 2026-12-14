@@ -166,7 +166,7 @@ def verify(argv, verify_talk=False):
         tools = json.loads(result.stdout).get("result", {}).get("tools", [])
         names = {tool.get("name") for tool in tools}
         require(
-            {"present_ui_card", "present_demo", "present_job_card", "present_shopping_cards"} <= names,
+            {"present_ui_card", "present_demo", "present_job_card", "present_shopping_cards", "present_cron_mandate"} <= names,
             "The staged Riptide UI tools are missing.",
         )
     if "--hermes-groups" in argv:

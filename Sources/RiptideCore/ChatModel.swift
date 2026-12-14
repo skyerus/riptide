@@ -2382,10 +2382,75 @@ public final class AgentChatModel {
 
     public func updateSignetAgentGrants(
         agentID: String,
-        grants: [SignetAgentGrant]
+        grants: [SignetAgentGrant],
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
     ) async throws -> SignetAgentRecord {
         guard let client else { throw SignetOAuthError.unavailable }
-        return try await client.updateSignetAgentGrants(agentID: agentID, grants: grants)
+        return try await client.updateSignetAgentGrants(
+            agentID: agentID,
+            grants: grants,
+            ownerChallengeID: ownerChallengeID,
+            ownerSignatureHex: ownerSignatureHex
+        )
+    }
+
+    public func upsertSignetCronMandate(
+        agentID: String,
+        jobID: String,
+        name: String,
+        instruction: String,
+        allowedTools: [String],
+        maxWritesPerRun: Int = 25,
+        expiresAt: Int? = nil,
+        enabled: Bool = true,
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
+    ) async throws -> SignetCronMandateRecord {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.upsertSignetCronMandate(
+            agentID: agentID,
+            jobID: jobID,
+            name: name,
+            instruction: instruction,
+            allowedTools: allowedTools,
+            maxWritesPerRun: maxWritesPerRun,
+            expiresAt: expiresAt,
+            enabled: enabled,
+            ownerChallengeID: ownerChallengeID,
+            ownerSignatureHex: ownerSignatureHex
+        )
+    }
+
+    public func deleteSignetCronMandate(
+        mandateID: String,
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
+    ) async throws {
+        guard let client else { throw SignetOAuthError.unavailable }
+        try await client.deleteSignetCronMandate(
+            mandateID: mandateID,
+            ownerChallengeID: ownerChallengeID,
+            ownerSignatureHex: ownerSignatureHex
+        )
+    }
+
+    public func enrollSignetOwnerKey(
+        pubkeyHex: String,
+        label: String = "Riptide iPhone Face ID",
+        keyType: String = "ios_secure_enclave"
+    ) async throws -> SignetOwnerEnrollResult {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.enrollSignetOwnerKey(
+            pubkeyHex: pubkeyHex,
+            label: label,
+            keyType: keyType
+        )
+    }
+
+    public func readSignetOwnerKeyStatus(requestID: String) async throws -> SignetOwnerEnrollStatus {
+        guard let client else { throw SignetOAuthError.unavailable }
+        return try await client.readSignetOwnerKeyStatus(requestID: requestID)
     }
 
     public func createSignetAgent(

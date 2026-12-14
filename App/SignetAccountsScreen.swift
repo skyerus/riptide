@@ -8,8 +8,15 @@ struct SignetAccountsScreen: View {
     enum Tab: String, CaseIterable, Identifiable {
         case connections = "Connections"
         case agents = "Agents"
+        case crons = "Crons"
         case judge = "Judge"
         var id: String { rawValue }
+    }
+
+    private struct CronEditorTarget: Identifiable {
+        let existing: SignetCronMandateRecord?
+        let fixedAgentID: String?
+        var id: String { existing?.id ?? "new:\(fixedAgentID ?? "any")" }
     }
 
     private struct SetupSheetTarget: Identifiable {
@@ -35,6 +42,9 @@ struct SignetAccountsScreen: View {
     @State private var setupTarget: SetupSheetTarget?
     @State private var showingCustomMCP = false
     @State private var showingNewAgent = false
+    @State private var cronEditorTarget: CronEditorTarget?
+    @State private var enrollingFaceID = false
+    @State private var pendingRevokeMandate: SignetCronMandateRecord?
     @State private var pendingDisconnect: SignetConnectedInstance?
     @State private var expandedConnectedIDs: Set<String> = []
     @State private var expandedCatalogIDs: Set<String> = []
@@ -126,6 +136,8 @@ struct SignetAccountsScreen: View {
                     connectionsContent(overview)
                 case .agents:
                     agentsContent(overview)
+                case .crons:
+                    cronsContent(overview)
                 case .judge:
                     judgeContent(overview)
                 }
@@ -161,6 +173,13 @@ struct SignetAccountsScreen: View {
                         Image(systemName: "plus")
                     }
                     .accessibilityIdentifier("signet-add-agent")
+                } else if selectedTab == .crons {
+                    Button {
+                        cronEditorTarget = CronEditorTarget(existing: nil, fixedAgentID: nil)
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityIdentifier("signet-add-cron-mandate")
                 } else {
                     Button {
                         showingCustomMCP = true
@@ -207,6 +226,41 @@ struct SignetAccountsScreen: View {
                     Task { await loadOverview() }
                 }
             }
+        }
+        .sheet(item: $cronEditorTarget) { target in
+            if let model = activeModel {
+                SignetCronMandateEditorSheet(
+                    model: model,
+                    agents: overview?.agents ?? [],
+                    overview: overview,
+                    fixedAgentID: target.fixedAgentID,
+                    existingMandate: target.existing,
+                    onSaved: { saved in
+                        bannerMessage = "Sealed cron mandate for \(saved.name)."
+                        Task { await loadOverview() }
+                    },
+                    onDeleted: { _ in
+                        bannerMessage = "Revoked cron mandate."
+                        Task { await loadOverview() }
+                    }
+                )
+            }
+        }
+        .confirmationDialog(
+            "Revoke \"\(pendingRevokeMandate?.name ?? "mandate")\"?",
+            isPresented: Binding(
+                get: { pendingRevokeMandate != nil },
+                set: { if !$0 { pendingRevokeMandate = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingRevokeMandate
+        ) { mandate in
+            Button("Revoke with Face ID", role: .destructive) {
+                pendingRevokeMandate = nil
+                Task { await revokeCronMandate(mandate) }
+            }
+        } message: { _ in
+            Text("Unattended writes for this scheduled job will be blocked immediately.")
         }
         .alert(
             "Disconnect \(pendingDisconnect?.upstreamID ?? "")?",
@@ -705,6 +759,7 @@ struct SignetAccountsScreen: View {
                             SignetAgentDetailScreen(
                                 agent: agent,
                                 upstreams: overview.upstreams,
+                                overview: overview,
                                 model: model
                             ) { _ in
                                 Task { await loadOverview() }
@@ -741,6 +796,189 @@ struct SignetAccountsScreen: View {
                 .font(.caption)
                 .foregroundStyle(ChatTheme.muted)
         }
+    }
+
+    // MARK: - Crons Tab
+
+    @ViewBuilder
+    private func cronsContent(_ overview: SignetOverview) -> some View {
+        let devicePub = (try? SignetOwnerSigning.publicKeyHex()) ?? ""
+        let isEnrolled = !devicePub.isEmpty && overview.ownerKeys.isDevicePubkeyEnrolled(devicePub)
+
+        Section {
+            HStack(spacing: 12) {
+                Image(systemName: isEnrolled ? "checkmark.shield.fill" : SignetOwnerSigning.authSymbol)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isEnrolled ? ChatTheme.sidebarAccent : ChatTheme.attention)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill((isEnrolled ? ChatTheme.sidebarAccent : ChatTheme.attention).opacity(0.12))
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isEnrolled ? "iPhone Face ID active" : "Authorize iPhone Face ID")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChatTheme.ink)
+                    Text(
+                        isEnrolled
+                            ? "Seals cron mandates and agent grants natively on this device."
+                            : "Link this device once to seal cron mandates with native Face ID."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(ChatTheme.muted)
+                }
+
+                Spacer(minLength: 8)
+
+                if !isEnrolled {
+                    Button {
+                        Task { await enrollFaceIDKey() }
+                    } label: {
+                        if enrollingFaceID {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Link")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ChatTheme.background)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(ChatTheme.sidebarAccent, in: Capsule())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(enrollingFaceID)
+                    .accessibilityIdentifier("signet-enroll-faceid-button")
+                }
+            }
+            .padding(.vertical, 3)
+            .listRowBackground(ChatTheme.surface)
+        } header: {
+            Text("Device Signing")
+                .textCase(nil)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(ChatTheme.muted)
+        }
+
+        if overview.cronMandates.isEmpty {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("No sealed cron mandates")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChatTheme.ink)
+                    Text("Ask any agent to audit its scheduled jobs, or seal a mandate directly here so unattended runs can make approved writes.")
+                        .font(.caption)
+                        .foregroundStyle(ChatTheme.muted)
+                    Button {
+                        cronEditorTarget = CronEditorTarget(existing: nil, fixedAgentID: nil)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: SignetOwnerSigning.authSymbol)
+                                .font(.caption.weight(.semibold))
+                            Text("Seal Cron Mandate")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(ChatTheme.background)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(ChatTheme.sidebarAccent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("signet-empty-add-cron-mandate")
+                }
+                .padding(.vertical, 6)
+                .listRowBackground(ChatTheme.surface)
+            } header: {
+                Text("Standing Cron Mandates")
+                    .textCase(nil)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ChatTheme.muted)
+            }
+        } else {
+            let grouped = Dictionary(grouping: overview.cronMandates, by: \.agentID)
+            let orderedAgentIDs = grouped.keys.sorted()
+            ForEach(orderedAgentIDs, id: \.self) { agentID in
+                let mandates = grouped[agentID] ?? []
+                let agentName = overview.agents.first(where: { $0.id == agentID })?.name ?? agentID
+                Section {
+                    ForEach(mandates) { mandate in
+                        cronMandateRow(mandate)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button("Revoke", role: .destructive) {
+                                    pendingRevokeMandate = mandate
+                                }
+                            }
+                    }
+                } header: {
+                    Text(agentName)
+                        .textCase(nil)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ChatTheme.muted)
+                }
+            }
+        }
+    }
+
+    private func cronMandateRow(_ mandate: SignetCronMandateRecord) -> some View {
+        let isValid = mandate.isActiveAndValid
+        let badgeColor: Color = isValid ? ChatTheme.sidebarAccent : (mandate.sealStatus == "invalid" ? ChatTheme.warning : ChatTheme.attention)
+        let badgeLabel: String = isValid ? "Sealed" : mandate.sealStatus.capitalized
+        return Button {
+            cronEditorTarget = CronEditorTarget(existing: mandate, fixedAgentID: mandate.agentID)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: isValid ? "checkmark.shield.fill" : "exclamationmark.shield")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(badgeColor)
+                    Text(mandate.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChatTheme.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(badgeLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(badgeColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(badgeColor.opacity(0.13), in: Capsule())
+                }
+
+                SignetMandateFlowLayout(spacing: 5) {
+                    ForEach(mandate.allowedTools, id: \.self) { tool in
+                        let desc = SignetToolLabeler.describe(tool)
+                        Text(desc.displayTitle)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(ChatTheme.ink)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(ChatTheme.background.opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(ChatTheme.border, lineWidth: 0.6)
+                            )
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text("Max \(mandate.maxWritesPerRun)/run")
+                        .monospacedDigit()
+                    Text("·")
+                    Text(mandate.jobID)
+                        .font(.caption2.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .font(.caption2)
+                .foregroundStyle(ChatTheme.muted)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(ChatTheme.surface)
+        .accessibilityIdentifier("signet-cron-row-\(mandate.jobID)")
     }
 
     // MARK: - Judge & Audit Tab
@@ -964,6 +1202,46 @@ struct SignetAccountsScreen: View {
             try await model.resolveSignetEscalation(escalationID: esc.id, approve: approve)
             bannerMessage = approve ? "Approved \(esc.toolURI)." : "Denied \(esc.toolURI)."
             await loadOverview()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func enrollFaceIDKey() async {
+        guard let model = activeModel, !enrollingFaceID else { return }
+        enrollingFaceID = true
+        errorMessage = nil
+        defer { enrollingFaceID = false }
+        do {
+            _ = try await SignetOwnerSigning.enrollDeviceIfNeeded(model: model, overview: overview)
+            bannerMessage = "Authorized this iPhone for Face ID signing."
+            await loadOverview()
+        } catch SignetOwnerSigning.SigningError.cancelled {
+            // Cancelled cleanly.
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func revokeCronMandate(_ mandate: SignetCronMandateRecord) async {
+        guard let model = activeModel else { return }
+        errorMessage = nil
+        do {
+            try await SignetOwnerSigning.executeWithOwnerAuth(
+                model: model,
+                overview: overview,
+                reason: "Revoke cron mandate '\(mandate.name)'"
+            ) { challengeID, sigHex in
+                try await model.deleteSignetCronMandate(
+                    mandateID: mandate.id,
+                    ownerChallengeID: challengeID,
+                    ownerSignatureHex: sigHex
+                )
+            }
+            bannerMessage = "Revoked cron mandate for \(mandate.name)."
+            await loadOverview()
+        } catch SignetOwnerSigning.SigningError.cancelled {
+            // Cancelled cleanly.
         } catch {
             errorMessage = error.localizedDescription
         }

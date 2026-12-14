@@ -158,6 +158,8 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_BROWSER_DEMO"] == "1"
             let signetOAuthDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SIGNET_OAUTH_DEMO"] == "1"
+            let cronMandateDemo = target.id == "hermes"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_CRON_MANDATE_DEMO"] == "1"
             let jobsDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_JOBS_DEMO"] == "1"
             let chatImageDemo = target.id == "hermes"
@@ -183,6 +185,7 @@ struct RiptideApp: App {
                                                 nativeDemoShowcase: nativeDemoShowcase,
                                                 browserDemo: browserDemo,
                                                 signetOAuthDemo: signetOAuthDemo,
+                                                cronMandateDemo: cronMandateDemo,
                                                 jobsDemo: jobsDemo,
                                                 chatImageDemo: chatImageDemo,
                                                 localSender: fixtureLocalSender,

@@ -131,6 +131,8 @@ public enum AssistantMessageCopyText {
             return PurchaseApprovalBlock(jsonSource: body) != nil
         case "signet-connect":
             return SignetConnectBlock(jsonSource: body) != nil
+        case "signet-cron-mandate":
+            return SignetCronMandateBlock(jsonSource: body) != nil
         case "action-card":
             return ActionCard(jsonSource: body) != nil
         case "job-card":

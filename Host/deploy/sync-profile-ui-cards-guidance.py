@@ -15,6 +15,7 @@ MANAGED_BLOCK = f"""{START_MARKER}
 ## Riptide UI cards (`riptide_ui`)
 Use native cards instead of plain text; include the returned block verbatim (keep surrounding text brief; see tool schemas and the `shopping` skill for Face ID checkout):
 - Scheduled/cron job changes -> `present_job_card` (pass real `job_id`, plus `changes` on edits)
+- Cron Signet mandates -> `present_cron_mandate` (check `signet.cron_mandates()` first)
 - Product recommendations/comparisons -> `present_shopping_cards` (use cards, not bullet lists)
 - Approvals, choices, browser handoff, or HTML/SVG/video demos -> `present_ui_card` / `present_demo`
 {END_MARKER}"""

@@ -317,6 +317,14 @@ private struct MarkdownBlocks: View {
                     onConnected: onSignetConnected
                 )
                 .id(connectBlock.id)
+            } else if language == "signet-cron-mandate", isClosed(code),
+                      let mandateBlock = SignetCronMandateBlock(jsonSource: code.code),
+                      let purchaseApprovalModel {
+                SignetCronMandateCard(
+                    block: mandateBlock,
+                    model: purchaseApprovalModel
+                )
+                .id(mandateBlock.id)
             } else if language == "action-card", isClosed(code),
                       let actionCard = ActionCard(jsonSource: code.code) {
                 ChatActionCardView(

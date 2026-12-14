@@ -29,11 +29,16 @@ SIGNET_AGENT_CREATE = "_riptide/signet/agent/create"
 SIGNET_JUDGE_UPDATE = "_riptide/signet/judge/update"
 SIGNET_JUDGE_TEST = "_riptide/signet/judge/test"
 SIGNET_ESCALATION_RESOLVE = "_riptide/signet/escalation/resolve"
+SIGNET_CRON_MANDATE_UPSERT = "_riptide/signet/cron-mandate/upsert"
+SIGNET_CRON_MANDATE_DELETE = "_riptide/signet/cron-mandate/delete"
+SIGNET_OWNER_KEY_ENROLL = "_riptide/signet/owner-key/enroll"
+SIGNET_OWNER_KEY_STATUS = "_riptide/signet/owner-key/status"
 SIGNET_METHODS = frozenset({
     SIGNET_OAUTH_STATUS, SIGNET_OAUTH_START, SIGNET_OAUTH_COMPLETE,
     SIGNET_OVERVIEW, SIGNET_OAUTH_CLIENT_SAVE, SIGNET_CONNECT, SIGNET_DISCONNECT,
     SIGNET_AGENT_GRANTS, SIGNET_AGENT_CREATE, SIGNET_JUDGE_UPDATE, SIGNET_JUDGE_TEST,
-    SIGNET_ESCALATION_RESOLVE,
+    SIGNET_ESCALATION_RESOLVE, SIGNET_CRON_MANDATE_UPSERT, SIGNET_CRON_MANDATE_DELETE,
+    SIGNET_OWNER_KEY_ENROLL, SIGNET_OWNER_KEY_STATUS,
 })
 
 MAX_FRAME = 2 * 1024 * 1024
@@ -74,11 +79,19 @@ REQUESTS = {
     SIGNET_OAUTH_CLIENT_SAVE: {"integrationId", "clientId", "clientSecret"},
     SIGNET_CONNECT: {"integrationId", "instanceId", "label", "authType", "token", "url", "transport", "grantAgentId"},
     SIGNET_DISCONNECT: {"upstreamId", "deleteAccount"},
-    SIGNET_AGENT_GRANTS: {"agentId", "grants"},
+    SIGNET_AGENT_GRANTS: {"agentId", "grants", "ownerChallengeId", "ownerSignatureHex"},
     SIGNET_AGENT_CREATE: {"id", "name", "description", "grants", "escalationMode"},
     SIGNET_JUDGE_UPDATE: {"provider", "model", "baseUrl", "timeoutSeconds"},
     SIGNET_JUDGE_TEST: set(),
     SIGNET_ESCALATION_RESOLVE: {"escalationId", "approve", "note"},
+    SIGNET_CRON_MANDATE_UPSERT: {
+        "agentId", "jobId", "name", "instruction", "allowedTools",
+        "maxWritesPerRun", "expiresAt", "enabled",
+        "ownerChallengeId", "ownerSignatureHex",
+    },
+    SIGNET_CRON_MANDATE_DELETE: {"mandateId", "ownerChallengeId", "ownerSignatureHex"},
+    SIGNET_OWNER_KEY_ENROLL: {"pubkeyHex", "label", "keyType", "publicBaseUrl"},
+    SIGNET_OWNER_KEY_STATUS: {"requestId"},
 }
 BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
 CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
