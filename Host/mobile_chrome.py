@@ -596,6 +596,7 @@ class MobileChrome:
         self.socket = self.reader = None
         self.sequence = 0
         self.pending = {}
+        self._pending_sessions = {}
         self.session = self.target = self.world = None
         self.tabs = {}
         self.context = None
@@ -638,6 +639,19 @@ class MobileChrome:
         self._chrome_major = "131"
         self._encode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="riptide-chrome-enc")
         self._encode_task = None
+        self._known_sessions = set()
+        self._popup_openers = {}
+        self._pending_popup = None
+        self._preferred_target = None
+        self._auto_attach_enabled = False
+        self._initializing_auto_attach = False
+        self._bg_tasks = set()
+
+    def _spawn_bg(self, coro):
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     def _mobile_user_agent_params(self):
         major = self._chrome_major or "131"
@@ -696,16 +710,36 @@ class MobileChrome:
         # An action card can be stale or contain a one-time redirect. Attaching
         # must never reload a form, navigate the active tab or replay its URL.
         await self._follow_active()
+        await self._enable_popup_auto_attach()
         return await self.page_state()
+
+    async def _enable_popup_auto_attach(self):
+        # Intercept newly opened window.open() popups (Shop Pay, OAuth, 3DS) before
+        # their first script or iframe runs so they load in mobile touch mode instead
+        # of desktop mouse-only mode and immediately replace the opener spinner.
+        self._initializing_auto_attach = True
+        try:
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.call("Target.setAutoAttach", {
+                    "autoAttach": True,
+                    "waitForDebuggerOnStart": True,
+                    "flatten": True,
+                    "filter": [{"type": "page", "exclude": False}, {"type": "other", "exclude": True}],
+                })
+                self._auto_attach_enabled = True
+        finally:
+            self._initializing_auto_attach = False
 
     async def close(self):
         self.streaming = False
-        for task in (self.refinement, self._pace_task, self._nav_refresh_task, self._encode_task, self.reader):
+        bg = list(self._bg_tasks)
+        for task in (self.refinement, self._pace_task, self._nav_refresh_task, self._encode_task, self.reader, *bg):
             if task:
                 task.cancel()
-        tasks = [t for t in (self.refinement, self._pace_task, self._nav_refresh_task, self._encode_task, self.reader) if t]
+        tasks = [t for t in (self.refinement, self._pace_task, self._nav_refresh_task, self._encode_task, self.reader, *bg) if t]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg_tasks.clear()
         self._encode_pool.shutdown(wait=False, cancel_futures=True)
         if self.socket:
             # Chrome drops session-scoped emulation when the debugger disconnects.
@@ -723,12 +757,24 @@ class MobileChrome:
             raise ChromeError("Chrome disconnected")
         number = self.sequence + 1
         future = self.pending[number] = asyncio.get_running_loop().create_future()
+        if session:
+            self._pending_sessions[number] = session
         try:
             await self._send(method, params or {}, session)
             async with asyncio.timeout(2):
                 return await future
         finally:
             self.pending.pop(number, None)
+            self._pending_sessions.pop(number, None)
+
+    def _abort_session_pending(self, session_id):
+        if not session_id:
+            return
+        for num, sid in list(self._pending_sessions.items()):
+            if sid == session_id:
+                fut = self.pending.get(num)
+                if fut and not fut.done():
+                    fut.set_exception(ChromeError("Target closed"))
 
     def _accept_target(self, info):
         return (
@@ -759,6 +805,13 @@ class MobileChrome:
                         if self._accept_target(info):
                             prev = self.tabs.get(tid)
                             self.tabs[tid] = info
+                            opener = info.get("openerId")
+                            if opener and tid != opener:
+                                self._popup_openers[tid] = opener
+                            if (method == "Target.targetCreated" and prev is None
+                                    and not self._auto_attach_enabled
+                                    and opener and opener == self.target and tid != self.target):
+                                self._pending_popup = tid
                             if (prev is None or prev.get("url") != info.get("url")
                                     or prev.get("title") != info.get("title")):
                                 if tid == self.target and info.get("title"):
@@ -766,13 +819,41 @@ class MobileChrome:
                                 self.changed.set()
                         else:
                             self.tabs.pop(tid, None)
+                            self._popup_openers.pop(tid, None)
+                    continue
+                if method == "Target.attachedToTarget":
+                    sid = params.get("sessionId")
+                    info = params.get("targetInfo") or {}
+                    tid = info.get("targetId")
+                    waiting = bool(params.get("waitingForDebugger"))
+                    if sid:
+                        if waiting:
+                            self._spawn_bg(self._handle_auto_attached(tid, sid, info))
+                        elif self._initializing_auto_attach and sid not in self._known_sessions:
+                            self._spawn_bg(self._detach_quietly(sid))
+                    continue
+                if method == "Target.detachedFromTarget":
+                    sid = params.get("sessionId")
+                    if sid:
+                        self._known_sessions.discard(sid)
+                        self._abort_session_pending(sid)
                     continue
                 if method == "Target.targetDestroyed":
                     tid = params.get("targetId")
                     if tid:
+                        opener = self._resolve_live_opener(tid)
                         self.tabs.pop(tid, None)
-                        self._sessions.pop(tid, None)
+                        stale = self._sessions.pop(tid, None)
+                        if stale:
+                            self._known_sessions.discard(stale.get("session"))
+                            self._abort_session_pending(stale.get("session"))
                         self._encoders.pop(tid, None)
+                        if self._pending_popup == tid:
+                            self._pending_popup = None
+                        if tid == self.target:
+                            self._abort_session_pending(self.session)
+                            if opener:
+                                self._preferred_target = opener
                         self.changed.set()
                     continue
                 if not self.session or message.get("sessionId") != self.session:
@@ -1051,19 +1132,96 @@ class MobileChrome:
                 self._remember_frame()
                 self.emit("viewport_frame", frame_id=self.frame_id, tab_id=target, **payload)
 
+    def _resolve_live_opener(self, tid):
+        seen = {tid}
+        cur = self._popup_openers.pop(tid, None)
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in self.tabs:
+                return cur
+            cur = self._popup_openers.pop(cur, None)
+        return None
+
+    async def _detach_quietly(self, session_id):
+        if not session_id:
+            return
+        self._known_sessions.discard(session_id)
+        with contextlib.suppress(ChromeError, TimeoutError, websockets.exceptions.WebSocketException, OSError):
+            await self.call("Target.detachFromTarget", {"sessionId": session_id})
+
+    async def _handle_auto_attached(self, tid, sid, info):
+        resumed = False
+        adopted = False
+        try:
+            opener = info.get("openerId")
+            if (tid and self._accept_target(info) and opener
+                    and opener == self.target and tid != self.target):
+                self.tabs[tid] = info
+                self._popup_openers[tid] = opener
+                # Configure mobile emulation and resume BEFORE acquiring self.lock:
+                # window.open() inside an in-flight touchEnd/click holds self.lock
+                # while Chrome blocks that dispatch until Runtime.runIfWaitingForDebugger.
+                eff_vp = self._effective_viewport()
+                w, h = eff_vp
+                self._known_sessions.add(sid)
+                await asyncio.gather(
+                    self.call("Page.enable", {}, session=sid),
+                    self.call("Runtime.enable", {}, session=sid),
+                    self.call("Runtime.addBinding", {"name": "__riptideFocus", "executionContextName": "RiptideKeyboard"}, session=sid),
+                    self.call("Page.addScriptToEvaluateOnNewDocument", {
+                        "source": FOCUS_OBSERVER, "worldName": "RiptideKeyboard",
+                    }, session=sid),
+                    self.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}, session=sid),
+                    self.call("Emulation.setUserAgentOverride", self._mobile_user_agent_params(), session=sid),
+                    self.call("Emulation.setDeviceMetricsOverride", {
+                        "width": w, "height": h, "mobile": True, "deviceScaleFactor": 2,
+                        "screenWidth": w, "screenHeight": h,
+                    }, session=sid),
+                )
+                await self.call("Runtime.runIfWaitingForDebugger", {}, session=sid)
+                resumed = True
+                async with self.lock:
+                    if self.target == opener and tid in self.tabs:
+                        adopted = True
+                        self._pending_popup = None
+                        with contextlib.suppress(ChromeError, TimeoutError):
+                            await self.call("Target.activateTarget", {"targetId": tid})
+                        await self._select(tid, sid, preconfigured_viewport=eff_vp)
+        except (ChromeError, TimeoutError, KeyError, websockets.exceptions.WebSocketException, OSError):
+            if adopted and self.session != sid:
+                self._known_sessions.discard(sid)
+                adopted = False
+        finally:
+            if not resumed:
+                with contextlib.suppress(ChromeError, TimeoutError, websockets.exceptions.WebSocketException, OSError):
+                    await self.call("Runtime.runIfWaitingForDebugger", {}, session=sid)
+            if not adopted:
+                await self._detach_quietly(sid)
+
     async def _targets(self):
         result = await self.call("Target.getTargets")
         self.tabs = {t["targetId"]: t for t in result["targetInfos"] if self._accept_target(t)}
+        for tid, info in self.tabs.items():
+            opener = info.get("openerId")
+            if opener and opener != tid:
+                self._popup_openers[tid] = opener
 
     async def _attach(self, target):
-        return (await self.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        session = (await self.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        self._known_sessions.add(session)
+        return session
 
     async def _follow_active(self):
         # Chrome's target list isn't tab order. Probe tabs concurrently to find
         # the focused or solely visible tab in ~2 RTTs even with dozens of tabs.
+        if not self.tabs:
+            raise ChromeError("No unambiguous active Chrome tab")
         if len(self.tabs) == 1:
             only = next(iter(self.tabs))
+            self._preferred_target = None
             warm = self._sessions.get(only)
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.call("Target.activateTarget", {"targetId": only})
             await self._select(only, warm["session"] if warm else await self._attach(only))
             return
 
@@ -1083,8 +1241,13 @@ class MobileChrome:
             except ChromeError:
                 return target, session, attached_new, None
 
-        # Fast path: check the first tab first (often the active tab) before fanning out.
+        # Fast path: check preferred target (e.g. opener after popup closes) or first tab.
         targets = list(self.tabs)
+        preferred = self._preferred_target if self._preferred_target in self.tabs else None
+        self._preferred_target = None
+        if preferred and targets[0] != preferred:
+            targets.remove(preferred)
+            targets.insert(0, preferred)
         first = await probe(targets[0])
         if first[3] == 2:
             await self._select(first[0], first[1])
@@ -1099,23 +1262,47 @@ class MobileChrome:
             elif item[3] == 1:
                 visible.append(item)
         if chosen is None:
-            if len(visible) != 1:
+            if len(visible) == 1:
+                chosen = visible[0]
+            elif len(visible) > 1:
+                # Multiple Chrome windows are visible (e.g. main window + popup) while
+                # neither page document has JS focus. Prefer the closing popup's opener,
+                # otherwise the most recently created live popup, else current/latest visible.
+                by_id = {item[0]: item for item in visible}
+                if preferred and preferred in by_id:
+                    chosen = by_id[preferred]
+                else:
+                    popups = [
+                        item for item in visible
+                        if (self.tabs.get(item[0]) or {}).get("openerId") in self.tabs
+                    ]
+                    if popups:
+                        chosen = popups[-1]
+                    elif self.target in by_id:
+                        chosen = by_id[self.target]
+                    else:
+                        chosen = visible[-1]
+            elif preferred and any(item[0] == preferred and item[1] for item in results):
+                chosen = next(item for item in results if item[0] == preferred)
+            else:
                 # Detach any temporary sessions we opened.
                 await asyncio.gather(*(
-                    self.call("Target.detachFromTarget", {"sessionId": s})
+                    self._detach_quietly(s)
                     for _, s, new, _ in results if new and s
                 ), return_exceptions=True)
                 raise ChromeError("No unambiguous active Chrome tab")
-            chosen = visible[0]
 
         chosen_target, chosen_session = chosen[0], chosen[1]
         # Detach all non-chosen freshly attached sessions in parallel.
         detaches = [
-            self.call("Target.detachFromTarget", {"sessionId": s})
+            self._detach_quietly(s)
             for t, s, new, _ in results if new and s and t != chosen_target
         ]
         if detaches:
             await asyncio.gather(*detaches, return_exceptions=True)
+        if chosen[3] != 2:
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.call("Target.activateTarget", {"targetId": chosen_target})
         await self._select(chosen_target, chosen_session)
 
     async def _install_observer(self):
@@ -1196,7 +1383,7 @@ class MobileChrome:
             with contextlib.suppress(ChromeError, TimeoutError):
                 await self.page("Page.startScreencast", self._screencast_params())
 
-    async def _select(self, target, session):
+    async def _select(self, target, session, *, preconfigured_viewport=None):
         self._touch_size = None
         old_session = self.session
         old_target = self.target
@@ -1211,8 +1398,10 @@ class MobileChrome:
             self._pace_task.cancel()
             await asyncio.gather(self._pace_task, return_exceptions=True)
             self._pace_task = None
-        if old_session and old_target != target:
-            # Keep the previous tab warm while the user holds the lease; just stop its screencast.
+        if old_session:
+            # Keep the previous tab warm while the user holds the lease; always stop
+            # any active screencast (including when re-selecting the same tab) so
+            # Page.startScreencast never rejects with "Screencast is already active".
             with contextlib.suppress(ChromeError, TimeoutError):
                 await self.call("Page.stopScreencast", {}, session=old_session)
 
@@ -1224,8 +1413,8 @@ class MobileChrome:
             evicted = next(iter(self._sessions))
             stale = self._sessions.pop(evicted)
             self._encoders.pop(evicted, None)
-            with contextlib.suppress(ChromeError, TimeoutError):
-                await self.call("Target.detachFromTarget", {"sessionId": stale["session"]})
+            await self._detach_quietly(stale["session"])
+        self._known_sessions.add(session)
         self.session = session
         self.target = target
         self.world = warm.get("world") if is_warm else None
@@ -1243,26 +1432,37 @@ class MobileChrome:
         eff_vp = self._effective_viewport()
         if not is_warm:
             self._sessions[target] = {"session": session, "viewport": eff_vp, "world": None, "observer": False, "main_frame": None}
-            # Pipeline all one-time session setup commands concurrently (1 RTT instead of 6).
-            w, h = eff_vp
-            await asyncio.gather(
-                self.page("Page.enable"),
-                self.page("Runtime.enable"),
-                self.page("Runtime.addBinding", {"name": "__riptideFocus", "executionContextName": "RiptideKeyboard"}),
-                self.page("Page.addScriptToEvaluateOnNewDocument", {
-                    "source": FOCUS_OBSERVER, "worldName": "RiptideKeyboard",
-                }),
-                self.page("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}),
-                self.page("Emulation.setUserAgentOverride", self._mobile_user_agent_params()),
-                self.page("Emulation.setDeviceMetricsOverride", {
-                    "width": w, "height": h, "mobile": True, "deviceScaleFactor": 2,
-                    "screenWidth": w, "screenHeight": h,
-                }),
-            )
-            await self._install_observer()
-            # Seed newly selected tab with a crisp still before subscribing to screencast.
-            await self._still()
-            await self.page("Page.startScreencast", self._screencast_params())
+            if preconfigured_viewport is not None:
+                if preconfigured_viewport != eff_vp:
+                    await self._resize()
+                with contextlib.suppress(ChromeError, TimeoutError):
+                    await self._install_observer()
+                with contextlib.suppress(ChromeError, TimeoutError):
+                    await self._still()
+                with contextlib.suppress(ChromeError, TimeoutError):
+                    await self.page("Page.startScreencast", self._screencast_params())
+                self._schedule_navigation_refresh()
+            else:
+                # Pipeline all one-time session setup commands concurrently (1 RTT instead of 6).
+                w, h = eff_vp
+                await asyncio.gather(
+                    self.page("Page.enable"),
+                    self.page("Runtime.enable"),
+                    self.page("Runtime.addBinding", {"name": "__riptideFocus", "executionContextName": "RiptideKeyboard"}),
+                    self.page("Page.addScriptToEvaluateOnNewDocument", {
+                        "source": FOCUS_OBSERVER, "worldName": "RiptideKeyboard",
+                    }),
+                    self.page("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}),
+                    self.page("Emulation.setUserAgentOverride", self._mobile_user_agent_params()),
+                    self.page("Emulation.setDeviceMetricsOverride", {
+                        "width": w, "height": h, "mobile": True, "deviceScaleFactor": 2,
+                        "screenWidth": w, "screenHeight": h,
+                    }),
+                )
+                await self._install_observer()
+                # Seed newly selected tab with a crisp still before subscribing to screencast.
+                await self._still()
+                await self.page("Page.startScreencast", self._screencast_params())
         else:
             needs_resize = warm.get("viewport") != eff_vp
             ops = [self.page("Page.startScreencast", self._screencast_params())]
@@ -1344,7 +1544,15 @@ class MobileChrome:
     async def page_state(self):
         if not self._discovering_targets or self.target not in self.tabs:
             await self._targets()
-        if self.target not in self.tabs or self._doc_hidden:
+        if self._pending_popup and self._pending_popup in self.tabs and self._pending_popup != self.target:
+            popup_tid = self._pending_popup
+            self._pending_popup = None
+            with contextlib.suppress(ChromeError, TimeoutError):
+                await self.call("Target.activateTarget", {"targetId": popup_tid})
+            warm = self._sessions.get(popup_tid)
+            session = warm["session"] if warm else await self._attach(popup_tid)
+            await self._select(popup_tid, session)
+        elif self.target not in self.tabs or self._doc_hidden:
             await self._follow_active()
         elif not self._observer_installed:
             visible = (await self.page("Runtime.evaluate", {
@@ -1436,7 +1644,8 @@ class MobileChrome:
         elapsed = command.get("elapsed", 0)
         if type(elapsed) not in (int, float) or not 0 <= elapsed <= 3600:
             return
-        if not self.touching:
+        was_touching = self.touching
+        if not was_touching:
             self.touch_start = time.time()
             self._touch_size = await self._touch_viewport()
         tw, th = self._touch_size or self._effective_viewport()
@@ -1453,12 +1662,30 @@ class MobileChrome:
         ]
         self.touching = bool(mapped)
         payload = {"type": phase, "touchPoints": mapped, "timestamp": self.touch_start + elapsed}
-        if phase == "touchMove":
-            # Chrome acknowledges moves after compositor work. Keep delivering
-            # samples in order without waiting an extra frame for every move.
-            await self._send("Input.dispatchTouchEvent", payload, self.session)
-        else:
-            await self.page("Input.dispatchTouchEvent", payload)
+        try:
+            if phase == "touchMove":
+                # Chrome acknowledges moves after compositor work. Keep delivering
+                # samples in order without waiting an extra frame for every move.
+                await self._send("Input.dispatchTouchEvent", payload, self.session)
+            else:
+                await self.page("Input.dispatchTouchEvent", payload)
+        except ChromeError:
+            if phase == "touchEnd" and self.target not in self.tabs:
+                # Tapping a button that calls window.close() destroys the popup
+                # before Chrome replies to touchEnd; the gesture completed cleanly.
+                self.touching = False
+                self._touch_size = None
+                self.changed.set()
+                return
+            if not was_touching:
+                self.touching = False
+                self._touch_size = None
+            raise
+        except BaseException:
+            if not was_touching:
+                self.touching = False
+                self._touch_size = None
+            raise
         if not self.touching:
             self._touch_size = None
             # Isolated-world focusin/title listeners push state automatically when installed.
@@ -1587,10 +1814,11 @@ class MobileChrome:
                         warm = self._sessions.pop(target, None)
                         self._encoders.pop(target, None)
                         if warm and target != self.target:
-                            with contextlib.suppress(ChromeError):
-                                await self.call("Target.detachFromTarget", {"sessionId": warm["session"]})
+                            await self._detach_quietly(warm["session"])
                         await self.call("Target.closeTarget", {"targetId": target})
                 elif target != self.target:
+                    self._pending_popup = None
+                    self._preferred_target = None
                     await self.call("Target.activateTarget", {"targetId": target})
                     warm = self._sessions.get(target)
                     session = warm["session"] if warm else await self._attach(target)
