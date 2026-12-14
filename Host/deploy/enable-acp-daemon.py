@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 DEPLOY = Path(__file__).resolve().parent
 UNIT_TEMPLATE = DEPLOY / "riptide-acp-daemon.service"
 DEFAULT_AUTHORIZED_KEYS = Path("/root/.ssh/authorized_keys")
+DEFAULT_PAIRING_MANIFEST = Path("/root/.hermes/riptide-pairing-manifest.json")
 DEFAULT_CONFIG = Path("/etc/riptide/acp-daemon.json")
 DEFAULT_ENV = Path("/etc/riptide/acp-daemon.env")
 DEFAULT_UNIT_TARGET = Path("/etc/systemd/system/riptide-acp-daemon.service")
@@ -66,7 +67,37 @@ def extract_profiles_from_authorized_keys(text):
     return profiles
 
 
-def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
+def _load_manifest_primary_sessions(manifest_paths):
+    """Map normalized workspace paths to pinned `mainSessionID` values from pairing manifests."""
+    sessions = {}
+    seen_paths = set()
+    for raw_path in manifest_paths:
+        if not raw_path:
+            continue
+        path = Path(raw_path)
+        key = str(path)
+        if key in seen_paths or not path.is_file():
+            continue
+        seen_paths.add(key)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        targets = data.get("targets") if isinstance(data, dict) else None
+        if not isinstance(targets, dict):
+            continue
+        for target in targets.values():
+            if not isinstance(target, dict):
+                continue
+            workspace = target.get("workspace")
+            sid = target.get("mainSessionID") or target.get("mainSessionId")
+            if isinstance(workspace, str) and os.path.isabs(workspace) and isinstance(sid, str) and sid:
+                sessions[workspace] = sid
+                sessions[os.path.realpath(workspace)] = sid
+    return sessions
+
+
+def extract_profile_configs_from_authorized_keys(text, *, host_dir=None, pairing_manifest=None):
     """Extract allowlisted profiles plus deterministic prewarm metadata from `authorized_keys`."""
     base_dir = Path(host_dir).resolve() if host_dir is not None else DEPLOY.parent
     if str(base_dir) not in sys.path:
@@ -76,6 +107,9 @@ def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
     parser = ssh_acp.build_parser()
     profiles = []
     by_key = {}
+    manifest_paths = []
+    if pairing_manifest is not None:
+        manifest_paths.append(pairing_manifest)
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -109,6 +143,8 @@ def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
         entry = {"workspace": workspace, "command": list(agent_command)}
         try:
             parsed = parser.parse_args(list(cli_tail))
+            if parsed.pairing_config is not None:
+                manifest_paths.append(parsed.pairing_config)
             py_exe = argv[0] if script_idx > 0 and os.path.isabs(argv[0]) else sys.executable
             browser_mcp = None
             if parsed.hermes_browser_mcp and parsed.hermes_screen:
@@ -147,6 +183,12 @@ def extract_profile_configs_from_authorized_keys(text, *, host_dir=None):
             # prewarm matches the active device instead of flipping Editor MCP tools back and forth.
             if len(new_mcps) >= len(existing_mcps):
                 profiles[existing_idx] = entry
+    primary_sessions = _load_manifest_primary_sessions(manifest_paths)
+    for entry in profiles:
+        ws = entry["workspace"]
+        sid = primary_sessions.get(ws) or primary_sessions.get(os.path.realpath(ws))
+        if sid:
+            entry["primarySessionId"] = sid
     return profiles
 
 
@@ -275,6 +317,7 @@ def main():
     parser.add_argument("--release-dir", type=Path, required=True,
                         help="Versioned Riptide release directory containing Host/riptide_acp_daemon.py")
     parser.add_argument("--authorized-keys", type=Path, default=DEFAULT_AUTHORIZED_KEYS)
+    parser.add_argument("--pairing-manifest", type=Path, default=DEFAULT_PAIRING_MANIFEST)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV)
     parser.add_argument("--unit-target", type=Path, default=DEFAULT_UNIT_TARGET)
@@ -298,6 +341,7 @@ def main():
     profiles = extract_profile_configs_from_authorized_keys(
         args.authorized_keys.read_text(encoding="utf-8"),
         host_dir=release_dir / "Host",
+        pairing_manifest=args.pairing_manifest,
     )
     if not profiles:
         parser.exit(1, f"No ssh_acp.py profiles found in {args.authorized_keys}\n")

@@ -792,6 +792,154 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             riptide_acp_daemon.PREWARM_RETRY_DELAYS = orig_delays
             await daemon.stop()
 
+    async def test_prewarms_primary_session_id_even_when_side_chat_is_newer(self):
+        multi_agent = self.root / "multi_session_agent.py"
+        multi_agent.write_text(
+            "import json, os, sys\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == 'session/list':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessions':[\n"
+            "            {'sessionId':'cron-latest','cwd':os.getcwd()},\n"
+            "            {'sessionId':'main-pinned','cwd':os.getcwd()},\n"
+            "        ]}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        sid = pkt['params']['sessionId']\n"
+            "        digest = ('a' if sid == 'main-pinned' else 'c') * 64\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'checkpoint':{'rows':3,'digest':digest},'reuseHistory':False,'configOptions':[]}}), flush=True)\n"
+        )
+        cmd = [sys.executable, str(multi_agent)]
+        key = (str(self.root), tuple(cmd))
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.01,
+            profile_meta={key: {"mcp_servers": [], "primary_session_id": "main-pinned"}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                worker = daemon.pool.get(key)
+                if worker is not None and len(worker.resume_cache) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            worker = daemon.pool.get(key)
+            self.assertIsNotNone(worker)
+            cached_sids = {k[0] for k in worker.resume_cache}
+            self.assertIn("main-pinned", cached_sids)
+            self.assertIn("cron-latest", cached_sids)
+
+            # Client resuming the pinned main session hits the prewarmed cache immediately.
+            hit = worker.lookup_cached_resume({
+                "id": 42,
+                "method": "_riptide/session/resume",
+                "params": {
+                    "sessionId": "main-pinned",
+                    "cwd": str(self.root),
+                    "mcpServers": [],
+                    "checkpoint": {"rows": 3, "digest": "a" * 64},
+                },
+            })
+            self.assertIsNotNone(hit)
+        finally:
+            await daemon.stop()
+
+    async def test_prewarm_exhausted_stops_infinite_retry_spin_loop(self):
+        import riptide_acp_daemon
+        broken_agent = self.root / "broken_resume_agent.py"
+        counter = self.root / "resume_attempts.txt"
+        broken_agent.write_text(
+            "import json, os, sys\n"
+            f"counter = {str(counter)!r}\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == 'session/list':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessions':[{'sessionId':'broken','cwd':os.getcwd()}]}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1\n"
+            "        open(counter, 'w').write(str(n))\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'error':{'code':-32603,'message':'Internal error'}}), flush=True)\n"
+        )
+        cmd = [sys.executable, str(broken_agent)]
+        key = (str(self.root), tuple(cmd))
+        orig_delays = riptide_acp_daemon.PREWARM_RETRY_DELAYS
+        riptide_acp_daemon.PREWARM_RETRY_DELAYS = (0.02, 0.02)
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=0.01,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            for _ in range(100):
+                worker = daemon.pool.get(key)
+                if worker is not None and worker.prewarm_exhausted:
+                    break
+                await asyncio.sleep(0.02)
+            worker = daemon.pool.get(key)
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.prewarm_exhausted)
+            attempts_at_exhaustion = int(counter.read_text(encoding="utf-8"))
+            # Re-scheduling on the same unchanged worker must be a no-op.
+            daemon._schedule_prewarm_retry(key, worker)
+            await asyncio.sleep(0.08)
+            self.assertEqual(int(counter.read_text(encoding="utf-8")), attempts_at_exhaustion)
+        finally:
+            riptide_acp_daemon.PREWARM_RETRY_DELAYS = orig_delays
+            await daemon.stop()
+
+    def test_extract_profile_configs_populates_primary_session_from_manifest(self):
+        import importlib.util
+        deploy_path = Path(__file__).resolve().parent / "deploy" / "enable-acp-daemon.py"
+        spec = importlib.util.spec_from_file_location("enable_acp_daemon_mod", deploy_path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        ws = self.root / "ws-accountant"
+        ws.mkdir()
+        manifest = self.root / "manifest.json"
+        manifest.write_text(
+            json.dumps({"targets": {"accountant": {"name": "Accountant", "workspace": str(ws), "mainSessionID": "sess-main-1"}}}),
+            encoding="utf-8",
+        )
+        auth_text = (
+            f'restrict,command="/usr/bin/python3 -B /opt/Host/ssh_acp.py --workspace {ws} '
+            f'--pairing-config {manifest} -- /usr/bin/hermes -p accountant acp" ssh-ed25519 AAAAtest\n'
+        )
+        profiles = mod.extract_profile_configs_from_authorized_keys(auth_text, host_dir=Path(__file__).resolve().parent)
+        self.assertEqual(len(profiles), 1)
+        self.assertEqual(profiles[0].get("primarySessionId"), "sess-main-1")
+
+    def test_build_connectors_matches_between_prewarm_and_live_without_pillow(self):
+        import agent_profile
+        import ssh_acp
+        from unittest import mock
+
+        ws = str(self.root / "ws")
+        state = self.root / "profile.json"
+        with mock.patch.object(agent_profile, "photo_supported", return_value=False):
+            live = ssh_acp.build_connectors(profile_state=state, workspace=ws)
+            prewarm = ssh_acp.build_connectors(
+                profile_state=state,
+                workspace=ws,
+                python_executable=sys.executable,
+                host_dir=Path(ssh_acp.__file__).resolve().parent,
+            )
+        self.assertEqual(live, prewarm)
+        self.assertNotIn("--workspace", prewarm[0]["args"])
+
 
 if __name__ == "__main__":
     unittest.main()

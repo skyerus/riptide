@@ -45,6 +45,71 @@ public enum ConnectionPhase: Equatable, Sendable {
     }
 }
 
+public struct WorkspaceConnectionSummaryInput: Equatable, Sendable {
+    public let hostKey: SSHHostKey?
+    public let phase: ConnectionPhase
+
+    public init(hostKey: SSHHostKey?, phase: ConnectionPhase) {
+        self.hostKey = hostKey
+        self.phase = phase
+    }
+}
+
+public enum WorkspaceConnectionStatus: Equatable, Sendable {
+    case connected
+    case connecting
+    case reconnecting
+    case offline(String?)
+
+    /// Aggregates per-agent phases into the global header pill status.
+    ///
+    /// Once at least one agent on a shared mux host (`SSHHostKey`) is `.connected`, degraded
+    /// background siblings on that same host (`.connecting`, `.reconnecting`, or `.offline`)
+    /// do not hold the global header pill hostage—their individual status dots and chat headers
+    /// still report their own phase.
+    public static func aggregate(
+        entries: [WorkspaceConnectionSummaryInput],
+        initialConnectGraceElapsed: Bool
+    ) -> Self {
+        guard !entries.isEmpty else { return .connected }
+
+        let liveSharedHosts = Set(
+            entries.compactMap { entry -> SSHHostKey? in
+                guard entry.phase.isConnected else { return nil }
+                return entry.hostKey
+            }
+        )
+
+        func isBlocking(_ entry: WorkspaceConnectionSummaryInput) -> Bool {
+            guard let hostKey = entry.hostKey else { return true }
+            return !liveSharedHosts.contains(hostKey)
+        }
+
+        if entries.contains(where: { entry in
+            guard case .reconnecting = entry.phase else { return false }
+            return isBlocking(entry)
+        }) {
+            return .reconnecting
+        }
+
+        if entries.contains(where: { $0.phase == .connecting && isBlocking($0) }) {
+            // Avoid flashing "Connecting…" during a fast WSS cold-open handshake (~150–300 ms).
+            if !initialConnectGraceElapsed {
+                return .connected
+            }
+            return .connecting
+        }
+
+        for entry in entries {
+            if case .offline(let reason) = entry.phase, isBlocking(entry) {
+                return .offline(reason)
+            }
+        }
+
+        return .connected
+    }
+}
+
 public enum AppWakeupKind: Equatable, Sendable {
     /// Backgrounded briefly (< 10s): perform a fast liveness probe on the existing socket.
     case probe

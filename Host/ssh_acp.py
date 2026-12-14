@@ -584,11 +584,13 @@ def build_connectors(browser_mcp=None, pairing_config=None, profile_state=None, 
         from agent_profile import connector as profile_connector
         conn = profile_connector(profile_state, workspace)
         if python_executable is not None or host_dir is not None:
+            args = [str(base / "agent_profile.py"), "--state", str(profile_state)]
+            if "--workspace" in conn.get("args", []) and workspace is not None:
+                args.extend(["--workspace", str(workspace)])
             conn = {
                 **conn,
                 "command": py,
-                "args": [str(base / "agent_profile.py"), "--state", str(profile_state),
-                         "--workspace", str(workspace)],
+                "args": args,
             }
         connectors.append(conn)
     if ui_cards:
@@ -609,7 +611,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
                         antigravity_audio_probe=None, usage_config=None, jobs_config=None, purchase_config=None,
                         daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None,
-                        ui_cards=False, owner_key=None, on_ready=None):
+                        ui_cards=False, owner_key=None, python_executable=None, on_ready=None):
     sender = validate_sender(sender)
     if purchase_config is None:
         try:
@@ -644,6 +646,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
         profile_state=profile_state,
         workspace=workspace,
         ui_cards=ui_cards,
+        python_executable=python_executable,
     )
     pending = set()
     openings = {}
