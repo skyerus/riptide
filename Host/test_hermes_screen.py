@@ -34,6 +34,7 @@ class BrowserWindowTests(unittest.TestCase):
             self.browser.open_or_activate()
 
         self.assertEqual(run.call_args.args[0], ["gio", "launch", str(launcher)])
+        self.assertIs(run.call_args.kwargs.get("start_new_session"), True)
         self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], ":99")
         self.assertEqual(run.call_args.kwargs["env"]["XAUTHORITY"], str(self.state / "Xauthority"))
         self.assertEqual(run.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/fixture/dbus")

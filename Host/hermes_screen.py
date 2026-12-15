@@ -213,8 +213,11 @@ class BrowserWindow:
         env.pop("WAYLAND_DISPLAY", None)
         env.update(GDK_BACKEND="x11", XDG_SESSION_TYPE="x11")
         self.ensure_at_spi(env)
+        # Detach gio launch into its own session/process group so Chrome survives
+        # per-turn MCP worker process-group cleanup (os.killpg).
         subprocess.run(["gio", "launch", str(launcher)], env=env, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3,
+                       start_new_session=True)
 
     def launcher(self):
         panel = self.state / "xdg" / "xfce4" / "panel"
