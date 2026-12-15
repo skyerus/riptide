@@ -420,16 +420,36 @@ class ChromeComputerUseTests(unittest.TestCase):
         self.assertIn("not approved by Agent Signet", denied["error"])
         self.assertEqual(cua.call_tool.call_count, 1)
 
-        # Re-observe and approve
+        # Re-observe and approve; single navigate auto-refreshes semantic_v2 observation by default
         signet.verify_lease.return_value = True
+        signet.observe_capture.side_effect = ["sha-tab-2", "sha-tab-3"]
         cua.call_tool.side_effect = [
             {"target_id": "t1", "tab_id": "tab1", "url": "https://example.com"},
             {"ok": True, "url": "https://example.org"},
+            {"target_id": "t1", "tab_id": "tab1", "url": "https://example.org", "action_refs": [{"ref": "p2:0"}]},
+            {"ok": True, "clicked": "p2:0"},
         ]
         chrome.call("cua_observe", {"target": "browser", "target_id": "t1", "tab_id": "tab1"}, None)
         nav = chrome.call("cua_browser", {"action": "navigate", "target_id": "t1", "tab_id": "tab1", "url": "https://example.org"}, None)
         self.assertTrue(nav["ok"])
-        self.assertEqual(cua.call_tool.call_args.args[0], "browser_navigate")
+        self.assertEqual(nav["observation"]["url"], "https://example.org")
+        self.assertEqual(chrome.captured_sha256, "sha-tab-3")
+        self.assertEqual(cua.call_tool.call_args_list[-2].args[0], "browser_navigate")
+        self.assertEqual(cua.call_tool.call_args_list[-1].args, ("get_browser_state", {"target_id": "t1", "tab_id": "tab1", "snapshot_format": "semantic_v2"}))
+
+        # Chain immediately to the next cua_browser action WITHOUT calling cua_observe again!
+        click = chrome.call(
+            "cua_browser",
+            {"action": "click", "target_id": "t1", "tab_id": "tab1", "ref": "p2:0", "observe_after": False},
+            None,
+        )
+        self.assertTrue(click["ok"])
+        self.assertNotIn("observation", click)
+        signet.verify_lease.assert_called_with(
+            "cua_browser",
+            {"action": "click", "target_id": "t1", "tab_id": "tab1", "ref": "p2:0", "observe_after": False},
+            "sha-tab-3",
+        )
 
     def test_cua_driver_missing_returns_clear_error(self):
         res = self.chrome.call("cua_observe", {"target": "window"}, None)
@@ -960,3 +980,142 @@ class ChromeComputerUseTests(unittest.TestCase):
         denied = chrome.call("cua_browser", {"action": "click", "target_id": "t1", "tab_id": "tab1", "ref": "b1"}, None)
         self.assertIn("not approved by Agent Signet", denied["error"])
         self.assertIn("Pay Now requires Face ID approval.", denied["error"])
+
+    def test_cua_desktop_batch_and_single_observe_after_and_fast_path_env(self):
+        cua = Mock()
+        cua.call_tool.side_effect = [
+            {"window_id": 33, "pid": 123, "snapshot_id": "s00000001", "tree_markdown": '- [1] AXTextField "Search"\n- [2] AXButton "Go"'},
+            {"ok": True, "completed": 3, "observe": {"window_id": 33, "snapshot_id": "s00000002", "tree_markdown": '- [3] AXButton "Next"'}},
+            {"ok": True, "clicked": "s00000002:3"},
+            {"window_id": 33, "pid": 123, "snapshot_id": "s00000003", "tree_markdown": '+ [4] AXStaticText "Done"'},
+        ]
+        signet = Mock()
+        signet.observe_capture.side_effect = ["sha-d1", "sha-d2", "sha-d3"]
+        signet.verify_lease.return_value = True
+        chrome = Chrome(
+            "/profile", self.lease, Mock(), None, self.native,
+            codex_reviewed_input=False, signet_reviewed_input=True, signet_client=signet, cua_driver=cua,
+        )
+        chrome.window = Mock(return_value=(":20", 33, 123))
+        chrome._last_desktop_env = {"DISPLAY": ":20"}
+
+        # Invalid desktop batches are rejected fail-closed before touching driver
+        for bad in (
+            {"action": "batch", "steps": []},
+            {"action": "batch", "steps": [{"action": "click", "x": 10, "y": 20}]},
+            {"action": "batch", "steps": [{"action": "press_key", "key": "Return"}]},
+            {"action": "batch", "steps": [{"action": "hotkey", "keys": ["cmd", "v"]}]},
+        ):
+            self.assertIn("error", chrome.call("cua_desktop", bad, None))
+        cua.call_tool.assert_not_called()
+
+        # Observe window -> run grounded cua_desktop batch -> chain directly to single cua_desktop with observe_after=True
+        chrome.call("cua_observe", {"target": "window", "include_screenshot": False}, None)
+        batch_args = {
+            "action": "batch",
+            "observe_after": True,
+            "steps": [
+                {"action": "set_value", "element_token": "s00000001:1", "value": "filter"},
+                {"action": "press_key", "key": "Tab"},
+                {"action": "click", "element_token": "s00000001:2"},
+            ],
+        }
+        res = chrome.call("cua_desktop", batch_args, None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(chrome.captured_sha256, "sha-d2")
+        rs_call = cua.call_tool.call_args_list[1]
+        self.assertEqual(rs_call.args[0], "run_steps")
+        self.assertEqual(rs_call.args[1]["steps"][0]["args"].get("post_action_wait"), "none")
+        self.assertEqual(rs_call.args[1]["observe"], {"include_screenshot": False})
+
+        # Chain immediately to single click with observe_after=True (uses since='latest' diff read)
+        res2 = chrome.call("cua_desktop", {"action": "click", "element_token": "s00000002:3", "observe_after": True}, None)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["observation"]["snapshot_id"], "s00000003")
+        self.assertEqual(chrome.captured_sha256, "sha-d3")
+        self.assertEqual(
+            cua.call_tool.call_args_list[3].args,
+            ("get_window_state", {"pid": 123, "window_id": 33, "include_screenshot": False, "since": "latest"}),
+        )
+
+        # request_purchase_approval rejects cua_desktop action='batch'
+        pa_err = chrome.call(
+            "request_purchase_approval",
+            {
+                "merchant": "Shop",
+                "items": [{"title": "Ring", "quantity": 1}],
+                "total_minor": 1000,
+                "currency": "GBP",
+                "total_display": "£10.00",
+                "checkout_action": {"tool": "cua_desktop", "args": {"action": "batch", "steps": [{"action": "click", "element_token": "s00000003:4"}]}},
+            },
+            None,
+        )
+        self.assertIn("Invalid cua_desktop checkout_action", pa_err["error"])
+
+    def test_cua_driver_client_sets_fast_path_env_by_default(self):
+        import stat
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fake-cua-fast-path"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'protocolVersion': '2024-11-05'}}), flush=True)\n"
+                "    elif msg.get('method') == 'tools/call':\n"
+                "        out = {'fast_path': os.environ.get('CUA_DRIVER_FAST_PATH', '')}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'type': 'text', 'text': json.dumps(out)}]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            client = CuaDriverClient(fake_bin, timeout=5.0)
+            try:
+                res = client.call_tool("get_config", {}, env={"DISPLAY": ":20"})
+                self.assertEqual(res["fast_path"], "on")
+            finally:
+                client.close()
+
+    def test_signet_browser_client_keepalive_reuses_http_connection(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        seen_ports = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                seen_ports.append(self.client_address[1])
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                body = json.dumps({"ok": True, "capture_sha256": "sha-ka", "valid": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with patch.dict(os.environ, {"SIGNET_TOKEN": "tok-test"}):
+                client = SignetBrowserClient(f"http://127.0.0.1:{port}", None, "/profile")
+                try:
+                    self.assertEqual(client.observe_capture({"window_id": 1}), "sha-ka")
+                    self.assertTrue(client.verify_lease("cua_browser", {"action": "click"}, "sha-ka"))
+                    self.assertEqual(len(seen_ports), 2)
+                    self.assertEqual(seen_ports[0], seen_ports[1])
+                finally:
+                    client.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
