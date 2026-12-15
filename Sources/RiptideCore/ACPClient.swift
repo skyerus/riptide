@@ -151,6 +151,7 @@ public actor ACPClient {
     private var pending: [JSON: CheckedContinuation<JSON, any Error>] = [:]
     private var replaying: [String: [ACPEvent]] = [:]
     private var resumingHistory: [String: [JSON]] = [:]
+    private var resumingTurnWorking: [String: Bool] = [:]
     private var permissions: [UUID: (wireID: JSON, request: PermissionRequest)] = [:]
     private var activePrompts = Set<String>()
     private var voiceReplies: [String: String] = [:]
@@ -354,8 +355,15 @@ public actor ACPClient {
             "sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": .array([])
         ])
         loadedSessions.insert(sessionID)
-        return openedSession(id: sessionID, response: response, capabilities: capabilities,
-                             events: replaying[sessionID] ?? [])
+        let replayEvents = replaying[sessionID] ?? []
+        var opened = openedSession(id: sessionID, response: response, capabilities: capabilities,
+                                   events: replayEvents)
+        for event in replayEvents {
+            if case .turnActivity(_, let working, _, _) = event {
+                opened.observedTurnWorking = working
+            }
+        }
+        return opened
     }
 
     func recentHistory(sessionID: String, cwd: String) async throws -> [ACPEvent] {
@@ -363,6 +371,11 @@ public actor ACPClient {
         guard capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1) else { return [] }
         let response = try await call("_riptide/session/recent", ["sessionId": .string(sessionID), "cwd": .string(cwd)])
         return Self.historyEvents(response["updates"]?.array ?? [], sessionID: sessionID)
+    }
+
+    func supportsFastResume() async -> Bool {
+        guard initialization != nil, let capabilities = try? await initialize() else { return false }
+        return capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1)
     }
 
     func fastResumeHistory(
@@ -408,7 +421,11 @@ public actor ACPClient {
         }
         guard !disconnected else { throw ACPError.disconnected }
         resumingHistory[sessionID] = []
-        defer { resumingHistory.removeValue(forKey: sessionID) }
+        resumingTurnWorking.removeValue(forKey: sessionID)
+        defer {
+            resumingHistory.removeValue(forKey: sessionID)
+            resumingTurnWorking.removeValue(forKey: sessionID)
+        }
         var params: [String: JSON] = ["sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": .array([])]
         params["checkpoint"] = cache?.checkpoint.wire
         let resumeTask = Task<JSON, any Error> {
@@ -451,7 +468,11 @@ public actor ACPClient {
     private func resume(sessionID: String, cwd: String, cache: ChatHistorySnapshot?, capabilities: JSON,
                         skipEventDecodingWhenUnchanged: Bool = false) async throws -> OpenedSession {
         resumingHistory[sessionID] = []
-        defer { resumingHistory.removeValue(forKey: sessionID) }
+        resumingTurnWorking.removeValue(forKey: sessionID)
+        defer {
+            resumingHistory.removeValue(forKey: sessionID)
+            resumingTurnWorking.removeValue(forKey: sessionID)
+        }
         var params: [String: JSON] = ["sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": .array([])]
         params["checkpoint"] = cache?.checkpoint.wire
         let response = try await call("_riptide/session/resume", .object(params))
@@ -499,6 +520,7 @@ public actor ACPClient {
         if deltaOnHydratedBase {
             opened.reusedCachedHistoryDeltaBase = cache?.checkpoint
         }
+        opened.observedTurnWorking = resumingTurnWorking[sessionID]
         return opened
     }
 
@@ -1418,6 +1440,9 @@ public actor ACPClient {
                     newVoiceSessionKeys?[sessionID] = key
                 }
                 guard let event = Self.event(update, sessionID: sessionID, replaying: replaying[sessionID] != nil) else { return }
+                if resumingHistory[sessionID] != nil, case .turnActivity(_, let working, _, _) = event {
+                    resumingTurnWorking[sessionID] = working
+                }
                 if case .message(_, _, .assistant, let text, _) = event, let soFar = voiceReplies[sessionID] {
                     voiceReplies[sessionID] = String((soFar + text).suffix(4_800))
                 }

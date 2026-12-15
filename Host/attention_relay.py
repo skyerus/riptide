@@ -24,6 +24,9 @@ CHAT_ID = r"[A-Za-z0-9._:-]{1,240}"
 UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 CALL_MUTE_SECONDS = 120
 HOLD_SECONDS = 600
+APNS_ALERT_EXPIRATION_SECONDS = 24 * 60 * 60
+MAX_DELIVERY_RETRIES = 6
+MAX_FLUSH_ATTEMPTS = 8
 PRESENCE_SECONDS = 45
 FOCUS_GRACE_SECONDS = 12
 INBOX_SECONDS = 3600
@@ -582,6 +585,7 @@ def _plain_text_line(raw_text):
     cleaned_comments = _HTML_COMMENT_RE.sub("", normalized) if "<!--" in normalized else normalized
     lines = cleaned_comments.split("\n")
     fallback_card = None
+    saw_image = False
     idx = 0
     while idx < len(lines):
         line = lines[idx]
@@ -614,12 +618,16 @@ def _plain_text_line(raw_text):
                 break
             idx += 1
             continue
+        if not saw_image and (_INLINE_IMAGE_RE.search(line) or _REF_IMAGE_RE.search(line)):
+            saw_image = True
         rendered = _render_block_line(line)
         if rendered:
             return _truncate_preview(rendered)
         idx += 1
     if fallback_card:
         return _truncate_preview(fallback_card)
+    if saw_image:
+        return "Sent an image"
     return None
 
 
@@ -916,11 +924,11 @@ class AttentionState:
             outcome = self.send(device, event)
             if outcome == "invalid":
                 self.remove(device_id)
-            elif outcome == "retry" and retries < 3:
+            elif outcome == "retry" and retries < MAX_DELIVERY_RETRIES:
                 self.pending[key] = (event, created, now + (3 << retries), retries + 1)
             else:
                 self.pending.pop(key, None)
-            if attempted >= 2:
+            if attempted >= MAX_FLUSH_ATTEMPTS:
                 break
 
     def push_live_activity(self, workspace, rows):
@@ -961,8 +969,25 @@ class APNs:
         self.team, self.key_id, self.topic = team, key_id, topic
         self.authorization = None
         self.created = 0
-        self.client = httpx.Client(http2=True, follow_redirects=False, trust_env=False, timeout=4)
+        self._lock = threading.Lock()
+        self._httpx = httpx
+        self.client = self._new_client()
+        self._managed_client = self.client
         self.network_error = httpx.RequestError
+
+    def _new_client(self):
+        return self._httpx.Client(http2=True, follow_redirects=False, trust_env=False, timeout=4)
+
+    def _reset_managed_client(self):
+        if self.client is not self._managed_client:
+            return
+        old = self.client
+        self.client = self._new_client()
+        self._managed_client = self.client
+        try:
+            old.close()
+        except Exception:
+            pass
 
     def bearer(self):
         from cryptography.hazmat.primitives import hashes
@@ -986,13 +1011,6 @@ class APNs:
     def send(self, device, event):
         host = "api.sandbox.push.apple.com" if device["environment"] == "development" else "api.push.apple.com"
         key = hashlib.sha256("\n".join(event.delivery_target).encode()).hexdigest()
-        headers = {
-            "authorization": self.bearer(),
-            "apns-topic": self.topic,
-            "apns-push-type": "alert",
-            "apns-expiration": str(int(time.time()) + 300),
-            "apns-collapse-id": key,
-        }
         payload = {
             "aps": {"alert": {"title": "Riptide", "body": event.preview or REASONS[event.reason]}, "sound": "default"},
             "workspace": event.workspace,
@@ -1001,20 +1019,33 @@ class APNs:
         if device.get("replyPreload") and event.reply_row is not None:
             payload["aps"]["mutable-content"] = 1
             payload["replyEventID"] = event.event_id
-        try:
-            response = self.client.post(f"https://{host}/3/device/{device['token']}", headers=headers, json=payload)
-        except self.network_error:
-            logging.getLogger(__name__).warning("APNs connection failed; delivery will be retried")
-            return "retry"
-        logging.getLogger(__name__).info("APNs delivery response: HTTP %d", response.status_code)
+        with self._lock:
+            headers = {
+                "authorization": self.bearer(),
+                "apns-topic": self.topic,
+                "apns-push-type": "alert",
+                "apns-priority": "10",
+                "apns-expiration": str(int(time.time()) + APNS_ALERT_EXPIRATION_SECONDS),
+                "apns-collapse-id": key,
+            }
+            try:
+                response = self.client.post(f"https://{host}/3/device/{device['token']}", headers=headers, json=payload)
+            except self.network_error:
+                self._reset_managed_client()
+                logging.getLogger(__name__).warning("APNs connection failed; delivery will be retried")
+                return "retry"
         if response.status_code == 200:
+            logging.getLogger(__name__).info("APNs delivery response: HTTP 200")
             return "sent"
-        if response.status_code in (429, 500, 503):
-            return "retry"
         try:
             reason = response.json().get("reason")
         except ValueError:
             reason = None
+        logging.getLogger(__name__).warning(
+            "APNs delivery response: HTTP %d (%s)", response.status_code, reason or "unknown"
+        )
+        if response.status_code in (429, 500, 503):
+            return "retry"
         if response.status_code == 410 or reason in ("BadDeviceToken", "DeviceTokenNotForTopic"):
             return "invalid"
         return "refused"
@@ -1025,28 +1056,33 @@ class APNs:
             return "invalid"
         host = "api.sandbox.push.apple.com" if device["environment"] == "development" else "api.push.apple.com"
         now = int(time.time())
-        headers = {
-            "authorization": self.bearer(),
-            "apns-topic": f"{self.topic}.push-type.liveactivity",
-            "apns-push-type": "liveactivity",
-            "apns-priority": "10" if (event_kind == "end" or alert) else "5",
-            "apns-expiration": str(now + 300),
-        }
         payload = fit_live_activity_payload(event_kind, state_payload, now, alert=alert)
-        try:
-            response = self.client.post(f"https://{host}/3/device/{token}", headers=headers, json=payload)
-        except self.network_error:
-            logging.getLogger(__name__).warning("APNs Live Activity connection failed")
-            return "retry"
-        logging.getLogger(__name__).info("APNs Live Activity response: HTTP %d", response.status_code)
+        with self._lock:
+            headers = {
+                "authorization": self.bearer(),
+                "apns-topic": f"{self.topic}.push-type.liveactivity",
+                "apns-push-type": "liveactivity",
+                "apns-priority": "10" if (event_kind == "end" or alert) else "5",
+                "apns-expiration": str(now + 300),
+            }
+            try:
+                response = self.client.post(f"https://{host}/3/device/{token}", headers=headers, json=payload)
+            except self.network_error:
+                self._reset_managed_client()
+                logging.getLogger(__name__).warning("APNs Live Activity connection failed")
+                return "retry"
         if response.status_code == 200:
+            logging.getLogger(__name__).info("APNs Live Activity response: HTTP 200")
             return "sent"
-        if response.status_code in (429, 500, 503):
-            return "retry"
         try:
             reason = response.json().get("reason")
         except ValueError:
             reason = None
+        logging.getLogger(__name__).warning(
+            "APNs Live Activity response: HTTP %d (%s)", response.status_code, reason or "unknown"
+        )
+        if response.status_code in (429, 500, 503):
+            return "retry"
         if response.status_code == 410 or reason in ("BadDeviceToken", "DeviceTokenNotForTopic"):
             return "invalid"
         return "refused"

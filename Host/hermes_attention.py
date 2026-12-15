@@ -46,7 +46,10 @@ async def exchange(socket, request, *, reply=False):
             return json.loads(await reader.readline())
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
 
 def configure_reply_key(path, socket, scope, device, key):
@@ -128,6 +131,16 @@ async def serve_ssh(socket, scope=None, *, device=None):
         await serve_channel(reader.readline, write_stdout, socket, scope, device=device)
     finally:
         transport.close()
+
+
+def _same_workspace(cwd, expected):
+    if not isinstance(cwd, str) or not isinstance(expected, str):
+        return False
+    left = cwd.rstrip("/") or "/"
+    right = expected.rstrip("/") or "/"
+    if left == right:
+        return True
+    return (os.path.realpath(left).rstrip("/") or "/") == (os.path.realpath(right).rstrip("/") or "/")
 
 
 def _is_cron_completion_note(row):
@@ -229,7 +242,7 @@ class HermesAttention:
                     logical = await asyncio.to_thread(self.logical_id, chat)
                     session = logical
                     info = await gateway.rpc("session.info", session_id=session)
-                    if info.get("cwd") != self.workspace_path:
+                    if not _same_workspace(info.get("cwd"), self.workspace_path):
                         return
                     snapshot = await gateway.rpc("session.resume", session_id=session, omit_messages=True)
                     session = snapshot.get("session_id") or session
@@ -332,6 +345,7 @@ class HermesAttention:
         return any(device["policy"]["replies"] for device in self.state.devices.values())
 
     async def poll_replies(self):
+        completed_live = []
         async with self.state_lock:
             if not self.reply_alerts_enabled():
                 self.reply_feed.checkpoint.unlink(missing_ok=True)
@@ -347,10 +361,15 @@ class HermesAttention:
                     return
                 self.publish_to_devices(chat, event_id, "reply", "active", preview, row)
                 ids.add(event_id)
+                live_row = self.live_rows.get(chat)
+                if live_row and live_row.get("phase") not in ("completed", "failed"):
+                    completed_live.append((chat, live_row.get("threadTitle") or "Main Chat"))
             # Keep the old checkpoint while this batch is awaiting delivery or retry.
             # A restarted relay can then re-read the durable completions.
             if not any(item[0].reason == "reply" and item[0].event_id in ids for item in self.state.pending.values()):
                 await asyncio.to_thread(self.reply_feed.save, checkpoint)
+        for chat, thread_title in completed_live:
+            await self.record_live_phase(chat, "completed", thread_title=thread_title)
 
     async def read_reply(self, request):
         device, chat, event_id = (request.get(key) for key in ("device", "chat", "eventID"))
@@ -369,7 +388,7 @@ class HermesAttention:
         async with self.connect() as gateway:
             session = await asyncio.to_thread(self.logical_id, chat)
             info = await gateway.rpc("session.info", session_id=session)
-            if info.get("cwd") != self.workspace_path:
+            if not _same_workspace(info.get("cwd"), self.workspace_path):
                 return False
             text = await self.stored_reply(gateway, session, row)
         async with self.state_lock:
@@ -505,7 +524,10 @@ class HermesAttentionRouter:
             pass
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
     async def scan_replies(self, keys, socket):
         scopes = await asyncio.to_thread(paired_scopes, keys, socket)

@@ -733,6 +733,182 @@ struct ChatTests {
         #expect(await transport.resumeCount == 2)
     }
 
+    @Test func settledPromptClearsWorkingEvenWithoutTurnWorkingFalse() async throws {
+        let sessionID = target.mainSessionID
+        let transport = StaleWorkingReconciliationTransport(sessionID: sessionID)
+        let model = AgentChatModel(target: target, client: ACPClient(transport: transport))
+
+        await model.open(sessionID)
+        #expect(model.selected.loaded)
+        #expect(!model.selected.working)
+
+        await transport.configurePromptMode(.settleWithoutTurnWorkingFalse(reply: "Finished cleanly."))
+        #expect(model.submit("Run check"))
+        try await waitUntil {
+            !model.selected.working
+                && model.selected.transcript.entries.last?.content == .message(.assistant, "Finished cleanly.")
+        }
+        #expect(model.selected.error == nil)
+        #expect(!model.workingChats.contains(sessionID))
+    }
+
+    @Test func confirmHostAliveReconcilesStaleObservedWorkingChat() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChatHistoryCache(workspace: target.id, root: directory)
+        let sessionID = target.mainSessionID
+        let initialCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 1, digit: "a")))
+        let finalCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 2, digit: "b")))
+        cache.write(ChatHistorySnapshot(checkpoint: initialCheckpoint, updates: [
+            FastHistoryTransport.update("user_message_chunk", text: "Existing question")
+        ]), chat: sessionID)
+
+        let transport = StaleWorkingReconciliationTransport(
+            sessionID: sessionID,
+            initialCheckpoint: initialCheckpoint,
+            finalCheckpoint: finalCheckpoint,
+            initiallyWorking: true
+        )
+        let model = AgentChatModel(target: target, historyCache: cache) {
+            ACPClient(transport: transport)
+        }
+
+        await model.open(sessionID)
+        try await waitUntil { model.selected.loaded && model.selected.working }
+
+        // Host finishes the turn while `turnWorking: false` is never delivered over the live socket.
+        await transport.markHostFinished(userPrompt: nil, assistantReply: "Background reply finished.")
+
+        // App returns to foreground and socket probes `.alive` -> confirmHostAlive reconciles working chat.
+        await model.confirmHostAlive(refreshCatalog: false)
+        #expect(!model.selected.working)
+        #expect(model.selected.transcript.entries.last?.content == .message(.assistant, "Background reply finished."))
+        #expect(cache.read(sessionID)?.checkpoint == finalCheckpoint)
+    }
+
+    @Test func reconcileLoadedSessionClearsOrphanedPromptAndAllowsNextSendWithoutError() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChatHistoryCache(workspace: target.id, root: directory)
+        let sessionID = target.mainSessionID
+        let initialCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 1, digit: "a")))
+        let finalCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 3, digit: "b")))
+        cache.write(ChatHistorySnapshot(checkpoint: initialCheckpoint, updates: [
+            FastHistoryTransport.update("user_message_chunk", text: "Earlier prompt")
+        ]), chat: sessionID)
+
+        let transport = StaleWorkingReconciliationTransport(
+            sessionID: sessionID,
+            initialCheckpoint: initialCheckpoint,
+            finalCheckpoint: finalCheckpoint,
+            initiallyWorking: false
+        )
+        let model = AgentChatModel(target: target, historyCache: cache) {
+            ACPClient(transport: transport)
+        }
+
+        await model.open(sessionID)
+        #expect(model.selected.loaded)
+
+        // Simulate a prompt whose final reply, `turnWorking: false`, and JSON-RPC response were dropped on the wire.
+        await transport.configurePromptMode(.dropResponse)
+        #expect(model.submit("Ship the fix"))
+        try await waitUntil {
+            guard model.selected.working else { return false }
+            return await transport.promptCount == 1
+        }
+
+        await transport.markHostFinished(userPrompt: "Ship the fix", assistantReply: "All checks passed.")
+
+        // Tapping the completion notification reconciles the already-loaded chat without a reconnect.
+        await model.reconcileLoadedSession(sessionID, expectCompletedReply: true, force: true)
+        #expect(!model.selected.working)
+        #expect(model.selected.error == nil)
+        #expect(model.selected.transcript.entries.last?.content == .message(.assistant, "All checks passed."))
+        #expect(cache.read(sessionID)?.checkpoint == finalCheckpoint)
+
+        // Ensure orphaned activePrompts entry was released so the next message sends cleanly.
+        await transport.configurePromptMode(.settleNormally(reply: "Second turn done."))
+        try await waitUntil { model.submit("Follow up") }
+        try await waitUntil {
+            !model.selected.working
+                && model.selected.transcript.entries.last?.content == .message(.assistant, "Second turn done.")
+        }
+        #expect(model.selected.error == nil)
+    }
+
+    @Test func reenteringStuckWorkingChatViaOpenReconcilesAndUnsticks() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChatHistoryCache(workspace: target.id, root: directory)
+        let sessionID = target.mainSessionID
+        let initialCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 1, digit: "a")))
+        let finalCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 2, digit: "b")))
+        cache.write(ChatHistorySnapshot(checkpoint: initialCheckpoint, updates: [
+            FastHistoryTransport.update("user_message_chunk", text: "Existing question")
+        ]), chat: sessionID)
+
+        let transport = StaleWorkingReconciliationTransport(
+            sessionID: sessionID,
+            initialCheckpoint: initialCheckpoint,
+            finalCheckpoint: finalCheckpoint,
+            initiallyWorking: true
+        )
+        let model = AgentChatModel(target: target, historyCache: cache) {
+            ACPClient(transport: transport)
+        }
+
+        await model.open(sessionID)
+        try await waitUntil { model.selected.loaded && model.selected.working }
+        await transport.markHostFinished(userPrompt: nil, assistantReply: "Ready on re-entry.")
+
+        // Leaving and re-entering the loaded chat reconciles instead of no-oping.
+        await model.open(sessionID)
+        #expect(!model.selected.working)
+        #expect(model.selected.transcript.entries.last?.content == .message(.assistant, "Ready on re-entry."))
+    }
+
+    @Test func confirmHostAlivePreservesGenuinelyRunningTurn() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChatHistoryCache(workspace: target.id, root: directory)
+        let sessionID = target.mainSessionID
+        let initialCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 1, digit: "a")))
+        let finalCheckpoint = try #require(ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 3, digit: "b")))
+        cache.write(ChatHistorySnapshot(checkpoint: initialCheckpoint, updates: [
+            FastHistoryTransport.update("user_message_chunk", text: "Earlier prompt")
+        ]), chat: sessionID)
+
+        let transport = StaleWorkingReconciliationTransport(
+            sessionID: sessionID,
+            initialCheckpoint: initialCheckpoint,
+            finalCheckpoint: finalCheckpoint,
+            initiallyWorking: false
+        )
+        let model = AgentChatModel(target: target, historyCache: cache) {
+            ACPClient(transport: transport)
+        }
+
+        await model.open(sessionID)
+        await transport.configurePromptMode(.holdUntilReleased)
+        #expect(model.submit("Long running task"))
+        try await waitUntil {
+            guard model.selected.working else { return false }
+            return await transport.promptCount == 1
+        }
+
+        // Returning while the host confirms `turnWorking: true` must preserve the live prompt.
+        await model.confirmHostAlive(refreshCatalog: false)
+        #expect(model.selected.working)
+        #expect(model.selected.error == nil)
+
+        try await transport.releaseHeldPrompt(reply: "Completed after wakeup.")
+        try await waitUntil {
+            !model.selected.working
+                && model.selected.transcript.entries.last?.content == .message(.assistant, "Completed after wakeup.")
+        }
+    }
+
     private func makeModel(file: URL? = nil) throws -> AgentChatModel {
         let transport = try FixtureTransport(target: target, file: file, pace: .milliseconds(12))
         return AgentChatModel(target: target, client: ACPClient(transport: transport))
@@ -1081,6 +1257,192 @@ private actor ObservedFastResumeTransport: ACPTransport {
                 "_meta": ["app.riptide.turnWorking": .boolean(false)]
             ]
         ]))
+    }
+
+    private func emit(_ packet: JSON) throws {
+        output.yield(try JSONEncoder().encode(packet))
+    }
+}
+
+private actor StaleWorkingReconciliationTransport: ACPTransport {
+    enum PromptMode: Sendable {
+        case settleNormally(reply: String)
+        case settleWithoutTurnWorkingFalse(reply: String)
+        case dropResponse
+        case holdUntilReleased
+    }
+
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private let sessionID: String
+    private let initialCheckpoint: ChatHistoryCheckpoint
+    private let finalCheckpoint: ChatHistoryCheckpoint
+    private var hostWorking: Bool
+    private var finishedUpdates: [JSON] = []
+    private var promptMode: PromptMode = .settleNormally(reply: "Done")
+    private var heldPromptID: JSON?
+    private(set) var promptCount = 0
+
+    init(
+        sessionID: String,
+        initialCheckpoint: ChatHistoryCheckpoint? = nil,
+        finalCheckpoint: ChatHistoryCheckpoint? = nil,
+        initiallyWorking: Bool = false
+    ) {
+        self.sessionID = sessionID
+        self.initialCheckpoint = initialCheckpoint
+            ?? ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 1, digit: "a"))!
+        self.finalCheckpoint = finalCheckpoint
+            ?? ChatHistoryCheckpoint(wire: FastHistoryTransport.checkpoint(rows: 2, digit: "b"))!
+        self.hostWorking = initiallyWorking
+        (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    func configurePromptMode(_ mode: PromptMode) {
+        promptMode = mode
+    }
+
+    func markHostFinished(userPrompt: String?, assistantReply: String) {
+        hostWorking = false
+        var updates: [JSON] = []
+        if let userPrompt {
+            updates.append(FastHistoryTransport.update("user_message_chunk", text: userPrompt))
+        }
+        updates.append([
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "row-final",
+            "content": ["type": "text", "text": .string(assistantReply)]
+        ])
+        finishedUpdates = updates
+    }
+
+    func releaseHeldPrompt(reply: String) throws {
+        guard let id = heldPromptID else { return }
+        heldPromptID = nil
+        hostWorking = false
+        try emit(.notification("session/update", params: [
+            "sessionId": .string(sessionID),
+            "update": [
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "held-reply",
+                "content": ["type": "text", "text": .string(reply)]
+            ]
+        ]))
+        try emit(.notification("session/update", params: [
+            "sessionId": .string(sessionID),
+            "update": [
+                "sessionUpdate": "session_info_update",
+                "_meta": ["app.riptide.turnWorking": .boolean(false)]
+            ]
+        ]))
+        try emit(.reply(id, result: ["stopReason": "end_turn"]))
+    }
+
+    func send(_ data: Data) throws {
+        let request = try JSONDecoder().decode(JSON.self, from: data)
+        let id = try #require(request["id"])
+        switch request["method"]?.string {
+        case "initialize":
+            try emit(.reply(id, result: [
+                "protocolVersion": .integer(1),
+                "agentCapabilities": [
+                    "loadSession": .boolean(true),
+                    "_meta": ["app.riptide.fastResume": .integer(1)]
+                ]
+            ]))
+        case "session/load":
+            if hostWorking {
+                try emit(.notification("session/update", params: [
+                    "sessionId": .string(sessionID),
+                    "update": [
+                        "sessionUpdate": "session_info_update",
+                        "_meta": ["app.riptide.turnWorking": .boolean(true)]
+                    ]
+                ]))
+            }
+            try emit(.reply(id, result: [:]))
+        case "_riptide/session/resume":
+            if hostWorking {
+                try emit(.notification("session/update", params: [
+                    "sessionId": .string(sessionID),
+                    "update": [
+                        "sessionUpdate": "session_info_update",
+                        "_meta": ["app.riptide.turnWorking": .boolean(true)]
+                    ]
+                ]))
+                try emit(.reply(id, result: [
+                    "checkpoint": initialCheckpoint.wire,
+                    "reuseHistory": .boolean(true)
+                ]))
+            } else if !finishedUpdates.isEmpty {
+                for update in finishedUpdates {
+                    try emit(.notification("_riptide/session/history", params: [
+                        "sessionId": .string(sessionID),
+                        "update": update
+                    ]))
+                }
+                try emit(.reply(id, result: [
+                    "checkpoint": finalCheckpoint.wire,
+                    "reuseHistory": .boolean(true)
+                ]))
+            } else {
+                try emit(.reply(id, result: [
+                    "checkpoint": initialCheckpoint.wire,
+                    "reuseHistory": .boolean(true)
+                ]))
+            }
+        case "_riptide/session/recent":
+            try emit(.reply(id, result: ["updates": .array([])]))
+        case "session/prompt":
+            promptCount += 1
+            hostWorking = true
+            try emit(.notification("session/update", params: [
+                "sessionId": .string(sessionID),
+                "update": [
+                    "sessionUpdate": "session_info_update",
+                    "_meta": ["app.riptide.turnWorking": .boolean(true)]
+                ]
+            ]))
+            switch promptMode {
+            case .settleNormally(let reply):
+                hostWorking = false
+                try emit(.notification("session/update", params: [
+                    "sessionId": .string(sessionID),
+                    "update": [
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": .string("reply-\(promptCount)"),
+                        "content": ["type": "text", "text": .string(reply)]
+                    ]
+                ]))
+                try emit(.notification("session/update", params: [
+                    "sessionId": .string(sessionID),
+                    "update": [
+                        "sessionUpdate": "session_info_update",
+                        "_meta": ["app.riptide.turnWorking": .boolean(false)]
+                    ]
+                ]))
+                try emit(.reply(id, result: ["stopReason": "end_turn"]))
+            case .settleWithoutTurnWorkingFalse(let reply):
+                hostWorking = false
+                try emit(.notification("session/update", params: [
+                    "sessionId": .string(sessionID),
+                    "update": [
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": .string("reply-\(promptCount)"),
+                        "content": ["type": "text", "text": .string(reply)]
+                    ]
+                ]))
+                // Deliberately omit `turnWorking: false`!
+                try emit(.reply(id, result: ["stopReason": "end_turn"]))
+            case .dropResponse:
+                // Deliberately withhold both `turnWorking: false` and the JSON-RPC reply.
+                break
+            case .holdUntilReleased:
+                heldPromptID = id
+            }
+        default:
+            break
+        }
     }
 
     private func emit(_ packet: JSON) throws {

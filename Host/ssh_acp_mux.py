@@ -31,6 +31,7 @@ MAX_DISCOVER_KEYS = 32
 MAX_MUX_FRAME = ssh_acp.MAX_FRAME + 8192
 DEFAULT_WS_AUTH_TIMEOUT_SECONDS = 10.0
 DEFAULT_WS_MAX_AUTH_FAILURES = 3
+DEFAULT_WS_OUTBOUND_QUEUE_MAXSIZE = 2048
 
 SUBPROCESS_SERVICE_COMMANDS: dict[str, str] = {
     "terminal": "riptide-terminal",
@@ -1041,26 +1042,40 @@ async def serve_mux_websocket(
     ws_mux_url: str | None = None,
     require_auth_timeout: float = DEFAULT_WS_AUTH_TIMEOUT_SECONDS,
     max_auth_failures: int = DEFAULT_WS_MAX_AUTH_FAILURES,
+    outbound_queue_maxsize: int = DEFAULT_WS_OUTBOUND_QUEUE_MAXSIZE,
 ):
     """Bridge one WebSocket connection into `serve_mux` using Ed25519 per-channel auth."""
     in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
-    out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=512)
+    out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=max(1, int(outbound_queue_maxsize)))
     reader = _WebSocketLineReader(in_queue)
     abort_reason: list[str] = []
 
+    def wake_reader_eof():
+        while True:
+            try:
+                in_queue.put_nowait(b"")
+                return
+            except asyncio.QueueFull:
+                with suppress(asyncio.QueueEmpty):
+                    in_queue.get_nowait()
+
+    def on_abort(reason: str):
+        if not abort_reason or abort_reason[-1] != reason:
+            abort_reason.append(reason)
+        wake_reader_eof()
+
     def enqueue_outbound(payload: bytes):
+        if abort_reason:
+            return
         frame = payload.rstrip(b"\r\n")
         if not frame:
             return
         try:
             out_queue.put_nowait(frame)
         except asyncio.QueueFull:
-            abort_reason.append("outbound_overflow")
-
-    def on_abort(reason: str):
-        abort_reason.append(reason)
-        with suppress(asyncio.QueueFull):
-            in_queue.put_nowait(b"")
+            # Never silently drop frames while keeping the socket alive for pings;
+            # abort immediately so the client reconnects and reconciles cleanly.
+            on_abort("outbound_overflow")
 
     async def pump_inbound():
         try:
@@ -1072,8 +1087,7 @@ async def serve_mux_websocket(
         except Exception:
             pass
         finally:
-            with suppress(asyncio.QueueFull):
-                in_queue.put_nowait(b"")
+            wake_reader_eof()
 
     async def pump_outbound():
         try:
@@ -1083,8 +1097,7 @@ async def serve_mux_websocket(
                     break
                 await websocket.send(item.decode("utf-8"))
         except Exception:
-            with suppress(asyncio.QueueFull):
-                in_queue.put_nowait(b"")
+            wake_reader_eof()
 
     inbound_task = asyncio.create_task(pump_inbound())
     outbound_task = asyncio.create_task(pump_outbound())
@@ -1104,14 +1117,19 @@ async def serve_mux_websocket(
         inbound_task.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await inbound_task
-        with suppress(asyncio.QueueFull):
-            out_queue.put_nowait(None)
-        try:
-            await asyncio.wait_for(outbound_task, timeout=1.0)
-        except (TimeoutError, asyncio.CancelledError, Exception):
+        if abort_reason:
             outbound_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await outbound_task
+        else:
+            with suppress(asyncio.QueueFull):
+                out_queue.put_nowait(None)
+            try:
+                await asyncio.wait_for(outbound_task, timeout=1.0)
+            except (TimeoutError, asyncio.CancelledError, Exception):
+                outbound_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await outbound_task
         code = 1008 if abort_reason else 1000
         with suppress(Exception):
             await websocket.close(code=code)
