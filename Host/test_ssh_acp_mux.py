@@ -790,6 +790,125 @@ for line in sys.stdin:
                         p.unlink(missing_ok=True)
                     sock_path.parent.rmdir()
 
+    async def test_websocket_outbound_overflow_aborts_socket_instead_of_dropping_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            priv, pub = _make_keypair()
+            keys_path = root / "authorized_keys"
+            burst_script = root / "burst_agent.py"
+            burst_script.write_text(
+                "import json, sys\n"
+                "for raw in sys.stdin:\n"
+                "    pkt = json.loads(raw)\n"
+                "    if pkt.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':pkt['id'],'result':{'protocolVersion':1,'agentCapabilities':{}}}), flush=True)\n"
+                "    elif pkt.get('method') == 'session/prompt':\n"
+                "        for i in range(20):\n"
+                "            print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s1','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'c{i}'}}}}), flush=True)\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':pkt['id'],'result':{'stopReason':'end_turn'}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            wrapper = Path(__file__).resolve().with_name("ssh_acp.py")
+            cmd = shlex.join([
+                sys.executable, str(wrapper),
+                "--workspace", str(ws_dir),
+                "--", sys.executable, str(burst_script),
+            ]).replace('"', r'\"')
+            keys_path.write_text(f'restrict,command="{cmd}" {pub} riptide-overflow\n', encoding="utf-8")
+            os.chmod(keys_path, 0o600)
+
+            class SlowFakeWebSocket:
+                def __init__(self):
+                    self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+                    self.sent: list[dict] = []
+                    self.block_sends = asyncio.Event()
+                    self.block_sends.set()  # initially unblocked
+                    self.close_codes: list[int] = []
+                    self.closed = asyncio.Event()
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    item = await self.inbound.get()
+                    if item is None:
+                        raise StopAsyncIteration
+                    return item
+
+                async def send(self, payload: str):
+                    await self.block_sends.wait()
+                    self.sent.append(json.loads(payload))
+
+                async def close(self, code: int = 1000):
+                    self.close_codes.append(code)
+                    self.closed.set()
+                    await self.inbound.put(None)
+
+            fake_ws = SlowFakeWebSocket()
+            server_task = asyncio.create_task(
+                ssh_acp_mux.serve_mux_websocket(
+                    fake_ws,
+                    keys_path,
+                    outbound_queue_maxsize=4,
+                    require_auth_timeout=5.0,
+                )
+            )
+            try:
+                # Wait for hello
+                for _ in range(50):
+                    if fake_ws.sent:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(fake_ws.sent)
+                challenge = fake_ws.sent[0]["challenge"]
+
+                # Open channel & initialize
+                await fake_ws.inbound.put(json.dumps({
+                    "mux": "open",
+                    "ch": "c1",
+                    "workspace": str(ws_dir),
+                    "publicKey": pub,
+                    "signature": _sign(priv, challenge, "c1", str(ws_dir)),
+                }))
+                for _ in range(100):
+                    if any(m.get("mux") == "opened" for m in fake_ws.sent):
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(any(m.get("mux") == "opened" for m in fake_ws.sent))
+
+                await fake_ws.inbound.put(json.dumps({
+                    "mux": "data",
+                    "ch": "c1",
+                    "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}},
+                }))
+                for _ in range(100):
+                    if any(m.get("mux") == "data" and m.get("msg", {}).get("id") == 1 for m in fake_ws.sent):
+                        break
+                    await asyncio.sleep(0.02)
+
+                # Simulate iOS suspending socket reads, then trigger a 20-frame burst (> maxsize=4).
+                fake_ws.block_sends.clear()
+                await fake_ws.inbound.put(json.dumps({
+                    "mux": "data",
+                    "ch": "c1",
+                    "msg": {"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "go"}]}},
+                }))
+
+                # Server MUST abort and close with 1008 promptly rather than silently dropping frames.
+                await asyncio.wait_for(fake_ws.closed.wait(), timeout=3.0)
+                await asyncio.wait_for(server_task, timeout=3.0)
+                self.assertEqual(fake_ws.close_codes, [1008])
+            finally:
+                fake_ws.block_sends.set()
+                if not server_task.done():
+                    server_task.cancel()
+                    try:
+                        await server_task
+                    except asyncio.CancelledError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

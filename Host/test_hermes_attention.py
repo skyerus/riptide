@@ -545,3 +545,72 @@ class HermesAttentionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(await HermesAttention.stored_reply(gw, "bot", 1748))
         self.assertIsNone(await HermesAttention.stored_reply(gw, "bot", 1751))
+
+    async def test_reply_feed_handles_trailing_slash_image_only_delayed_result_and_live_activity_completion(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        home = root / "profile"
+        home.mkdir()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        state_dir = root / "state"
+        state_dir.mkdir()
+        db = sqlite3.connect(home / "state.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, source TEXT, model_config TEXT);
+            CREATE TABLE session_admissions (seq INTEGER PRIMARY KEY AUTOINCREMENT, admission_id TEXT UNIQUE,
+                target_session_id TEXT, status TEXT, outcome TEXT, payload_json TEXT);
+            CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT,
+                display_kind TEXT, display_metadata TEXT);
+        """)
+        db.execute("INSERT INTO sessions VALUES (?, ?, 'local', NULL)", ("bot", str(workspace) + "/"))
+        db.commit()
+
+        feed = HermesReplyFeed(home, str(workspace), state_dir, lambda s: "main" if s == "bot" else s)
+        cp, replies = feed.read()
+        self.assertEqual(replies, [])
+        feed.save(cp)
+
+        # 1. Image-only completed reply with trailing-slash cwd
+        db.execute("INSERT INTO session_admissions VALUES (NULL, 'adm-img', 'bot', 'terminal', 'completed', '{}')")
+        db.execute("INSERT INTO state_meta VALUES (?, ?)", (
+            RESULT_PREFIX + "adm-img",
+            json.dumps({"result": {"final_response": "![](https://example.com/a.png)"}}),
+        ))
+        # 2. Terminal admission whose state_meta row arrives one scan later
+        db.execute("INSERT INTO session_admissions VALUES (NULL, 'adm-late', 'bot', 'terminal', 'completed', '{}')")
+        db.commit()
+
+        cp2, replies2 = feed.read()
+        self.assertEqual(replies2, [("main", "adm-img", "Sent an image", None)])
+        # adm-late was deferred in waiting rather than permanently skipped
+        self.assertEqual(len(cp2["waiting"]), 1)
+        feed.save(cp2)
+
+        db.execute("INSERT INTO state_meta VALUES (?, ?)", (
+            RESULT_PREFIX + "adm-late",
+            json.dumps({"result": {"final_response": "Delayed result arrived."}}),
+        ))
+        db.commit()
+
+        sent = []
+        live_sent = []
+        state = AttentionState(
+            send=lambda device, event: sent.append((event.chat, event.event_id, event.preview)) or "sent",
+            send_live_activity=lambda device, kind, agg: live_sent.append((kind, agg["activeCount"])) or "sent",
+        )
+        device = "00000000-0000-0000-0000-000000000005"
+        state.register({
+            "id": device, "workspace": device, "environment": "production", "token": "a" * 64,
+            "policy": {"delivery": "always", "approvals": True, "replies": True, "liveActivities": True},
+            "liveActivityToken": "b" * 64,
+        })
+        relay = HermesAttention(state, None, lambda s: "main" if s == "bot" else s, str(workspace), feed)
+        # Simulate an orphaned "running" Live Activity row after watch() disconnected.
+        relay.live_rows["main"] = {"chat": "main", "projectTitle": "Hermes", "threadTitle": "Main Chat", "phase": "running", "updatedAt": 1.0}
+        await relay.poll_replies()
+        await relay.flush()
+        self.assertEqual(sent, [("main", "adm-late", "Delayed result arrived.")])
+        self.assertEqual(relay.live_rows["main"]["phase"], "completed")
+        self.assertEqual(live_sent, [("end", 0)])

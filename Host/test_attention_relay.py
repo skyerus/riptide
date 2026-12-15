@@ -237,6 +237,8 @@ class AttentionRelayTests(unittest.TestCase):
             self.assertEqual(request.url.host, "api.sandbox.push.apple.com")
             self.assertEqual(request.headers["apns-topic"], "app.riptide.client")
             self.assertEqual(request.headers["apns-push-type"], "alert")
+            self.assertEqual(request.headers["apns-priority"], "10")
+            self.assertGreaterEqual(int(request.headers["apns-expiration"]), int(__import__("time").time()) + 80000)
             self.assertEqual(len(request.headers["apns-collapse-id"]), 64)
             headers, claims, encoded = request.headers["authorization"].removeprefix("Bearer ").split(".")
             raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
@@ -385,7 +387,28 @@ class AttentionRelayTests(unittest.TestCase):
                 "### 1. Cron Signet permissions — **No mandates needed for my…",
                 "1. Cron Signet permissions — No mandates needed for my…",
             ),
+            (
+                "![](https://example.com/photo.png)",
+                "Sent an image",
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
                 self.assertEqual(reply_preview(raw), expected)
+
+    def test_transient_apns_failures_retry_across_extended_window(self):
+        attempts = []
+
+        def flaky_send(_device, event):
+            attempts.append(event.event_id)
+            return "retry" if len(attempts) <= 5 else "sent"
+
+        self.state.send = flaky_send
+        self.state.devices[DEVICE]["policy"]["delivery"] = "always"
+        self.state.devices[DEVICE]["policy"]["replies"] = True
+        self.state.publish(self.event("reply", eventID="flaky-1", preview="Done"))
+        for _ in range(6):
+            self.state.flush()
+            self.now += 100
+        self.assertEqual(len(attempts), 6)
+        self.assertEqual(self.state.pending, {})

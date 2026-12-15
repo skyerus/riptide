@@ -1363,6 +1363,24 @@ final class WorkspaceState {
                                 date: notification.date, reply: replyText)
             }
         }
+        if model.isLoaded(notification.chat.chat),
+           model.isWorking(notification.chat.chat)
+            || (replyText.map { !model.containsReplyPreview($0, in: notification.chat.chat) } == true) {
+            let chatID = notification.chat.chat
+            Task { [weak model] in
+                await model?.reconcileLoadedSession(chatID, expectCompletedReply: true, force: true)
+            }
+        }
+    }
+
+    func reconcileOpenedNotification(_ notification: WorkspaceChatNotification) {
+        guard let model = agentChatModel(for: notification.chat.workspace),
+              model.isLoaded(notification.chat.chat) else { return }
+        let chatID = notification.chat.chat
+        let expectCompletedReply = notification.replyPreview != nil || notification.replyLocator != nil
+        Task { [weak model] in
+            await model?.reconcileLoadedSession(chatID, expectCompletedReply: expectCompletedReply, force: true)
+        }
     }
 
     func codexCatalogRevision(for workspaceID: String) -> Int { codexCatalogRevisions[workspaceID, default: 0] }

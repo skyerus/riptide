@@ -32,6 +32,7 @@ struct WorkspaceChatNotification: Sendable {
 final class RiptideNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     static var opened: ((WorkspaceChatNotification?) -> Void)?
     static var received: ((WorkspaceChatNotification) -> Void)?
+    static var shouldPresentInForeground: ((WorkspaceChatNotification) -> Bool)?
     static var receivedToken: ((String) -> Void)?
     static var failedRegistration: (() -> Void)?
     static var pendingOpen: (WorkspaceChatNotification?, Bool)?
@@ -52,10 +53,14 @@ final class RiptideNotificationDelegate: NSObject, UIApplicationDelegate, UNUser
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
         -> UNNotificationPresentationOptions {
-        if let route = WorkspaceChatNotification(notification), route.replyPreview != nil || route.replyLocator != nil {
-            await MainActor.run { Self.received?(route) }
+        guard let route = WorkspaceChatNotification(notification) else { return [] }
+        return await MainActor.run {
+            if route.replyPreview != nil || route.replyLocator != nil {
+                Self.received?(route)
+            }
+            guard Self.shouldPresentInForeground?(route) == true else { return [] }
+            return [.banner, .list, .sound]
         }
-        return []
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
@@ -97,6 +102,7 @@ final class WorkspaceAlerts {
     @ObservationIgnored private var callMute: CallMute?
     @ObservationIgnored private var callMuteCleanup: Task<Void, Never>?
     weak var remotes: RemoteStore?
+    var visibleChat: (() -> WorkspaceChatID?)?
     var openWorkspace: ((WorkspaceChatNotification?) -> Void)?
     var preloadReply: ((WorkspaceChatNotification) -> Void)?
 
@@ -127,6 +133,12 @@ final class WorkspaceAlerts {
     func activate() {
         RiptideNotificationDelegate.opened = { [weak self] in self?.openWorkspace?($0) }
         RiptideNotificationDelegate.received = { [weak self] in self?.preloadReply?($0) }
+        RiptideNotificationDelegate.shouldPresentInForeground = { [weak self] route in
+            guard let self, self.policy.delivery != .off else { return false }
+            if self.visibleChat?() == route.chat { return false }
+            if self.callMute?.chat == route.chat { return false }
+            return true
+        }
         if let pending = RiptideNotificationDelegate.pendingOpen {
             RiptideNotificationDelegate.pendingOpen = nil
             openWorkspace?(pending.0)
@@ -151,6 +163,9 @@ final class WorkspaceAlerts {
             Task {
                 guard await self.permissionsAllowed(), self.policy.delivery != .off else { return }
                 UIApplication.shared.registerForRemoteNotifications()
+                if self.token != nil {
+                    await self.syncPush()
+                }
             }
         }
     }
@@ -342,7 +357,7 @@ final class WorkspaceAlerts {
     }
 
     private static let pushReceiptsKey = "alerts.hermes-push-receipts"
-    private static let pushReceiptRefreshInterval: TimeInterval = 24 * 60 * 60
+    private static let pushReceiptRefreshInterval: TimeInterval = 6 * 60 * 60
 
     private func loadPushReceipts() -> [String: PushRegistrationReceipt] {
         guard let data = defaults.data(forKey: Self.pushReceiptsKey),
