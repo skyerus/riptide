@@ -92,6 +92,9 @@ if [[ -z "$cua_bin" ]]; then
 fi
 echo "cua-driver available at $cua_bin"
 
+# Persist low-latency cua-driver cursor defaults (removes the 600ms steady glide floor and idle float redraws).
+"$cua_bin" call set_config '{"cursor.motion.timing":"native","cursor.float":"off"}' >/dev/null 2>&1 || true
+
 previous=$("$hermes" config get "$setting")
 if [[ "$previous" == "$chrome" ]] && dock_uses_stable; then
     exit 0

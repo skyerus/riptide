@@ -3,12 +3,14 @@
 import argparse
 import base64
 from contextlib import contextmanager, nullcontext, redirect_stdout
+import http.client
 from importlib import import_module
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 from threading import Event, Lock, Thread
@@ -41,7 +43,7 @@ CUA_OBSERVE_TARGETS = {
     "apps": "list_apps",
 }
 CUA_OBSERVE_FIELDS = {
-    "target", "pid", "window_id", "target_id", "tab_id", "query",
+    "target", "pid", "window_id", "target_id", "tab_id", "query", "since",
     "include_screenshot", "include_snapshot", "max_elements", "format",
     "snapshot_format", "scope_ref", "continuation", "max_image_dimension",
     "screenshot_clip", "screenshot_format", "screenshot_quality", "session",
@@ -74,21 +76,64 @@ CUA_BATCH_STEP_ACTIONS = {
     "pointer": "browser_pointer",
     "wait": None,
 }
-CUA_BATCH_POINTER_ACTIONS = {"scroll", "hover"}
+CUA_BATCH_POINTER_ACTIONS = {"scroll", "hover", "move"}
 CUA_BATCH_STEP_FIELDS = {
     "action", "ref", "text", "replace", "mode", "label", "value",
     "button", "pointer_action", "direction", "amount", "ms",
 }
+CUA_BROWSER_AUTO_OBSERVE_ACTIONS = {"navigate", "click", "type", "select", "dialog"}
 CUA_DESKTOP_ACTIONS = {
     "click", "double_click", "right_click", "type_text", "set_value",
     "press_key", "hotkey", "scroll", "drag", "invoke_menu", "launch_app", "bring_to_front",
+    "batch",
 }
 CUA_DESKTOP_FIELDS = {
     "action", "pid", "window_id", "target", "element_token", "x", "y",
     "from_x", "from_y", "to_x", "to_y", "text", "value", "key", "keys",
     "modifier", "button", "direction", "amount", "delivery_mode", "menu_path",
-    "app", "app_name", "session",
+    "app", "app_name", "session", "post_action_wait",
+    "steps", "delay_ms", "observe_after",
 }
+CUA_DESKTOP_BATCH_STEP_ACTIONS = {
+    "click", "double_click", "set_value", "type_text",
+    "scroll", "move_cursor", "press_key", "hotkey", "wait",
+}
+CUA_DESKTOP_BATCH_STEP_FIELDS = {
+    "action", "element_token", "text", "value", "key", "keys",
+    "button", "direction", "amount", "delivery_mode", "post_action_wait", "ms",
+}
+CUA_DESKTOP_SAFE_NAV_KEYS = {
+    "up", "down", "left", "right", "pageup", "pagedown", "page_up", "page_down",
+    "home", "end", "escape", "tab", "f5", "shift+tab",
+    "ctrl+l", "cmd+l", "ctrl+t", "cmd+t", "ctrl+f", "cmd+f",
+    "ctrl+a", "cmd+a", "ctrl+r", "cmd+r",
+}
+_CUA_KEY_ALIASES = {
+    "control": "ctrl", "ctrl": "ctrl", "command": "cmd", "cmd": "cmd",
+    "meta": "cmd", "super": "cmd", "win": "cmd", "esc": "escape",
+    "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+    "prior": "pageup", "next": "pagedown",
+}
+
+
+def _normalize_desktop_key_combo(step):
+    raw = step.get("keys")
+    if raw is None:
+        raw = step.get("key")
+    if isinstance(raw, list):
+        parts = [str(p).strip().lower() for p in raw if str(p).strip()]
+    elif isinstance(raw, str):
+        parts = [p.strip().lower() for p in raw.strip().split("+") if p.strip()]
+    else:
+        return ""
+    if not parts or len(parts) > 2:
+        return ""
+    norm = [_CUA_KEY_ALIASES.get(p, p) for p in parts]
+    if len(norm) == 2:
+        if norm[0] not in {"ctrl", "cmd", "shift", "alt", "option"} or norm[1] in {"ctrl", "cmd", "shift", "alt", "option"}:
+            return ""
+        return f"{norm[0]}+{norm[1]}"
+    return norm[0]
 HANDOFF_ACTIVITY_INTERVAL = 2
 HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
 HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
@@ -139,6 +184,7 @@ def _cua_desktop_env(window):
             pass
     env.pop("WAYLAND_DISPLAY", None)
     env.update(GDK_BACKEND="x11", XDG_SESSION_TYPE="x11")
+    env.setdefault("CUA_DRIVER_FAST_PATH", os.environ.get("CUA_DRIVER_FAST_PATH", "on"))
     BrowserWindow.ensure_at_spi(env)
     return env
 
@@ -187,12 +233,14 @@ class CuaDriverClient:
         if self._proc is not None and self._proc.poll() is None and self._env_key == env_key:
             return
         self.close()
+        spawn_env = dict(env)
+        spawn_env.setdefault("CUA_DRIVER_FAST_PATH", os.environ.get("CUA_DRIVER_FAST_PATH", "on"))
         proc = subprocess.Popen(
             [self.binary, "mcp", "--grant", "existing-profile"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=env,
+            env=spawn_env,
         )
         if proc.stderr is not None:
             Thread(target=self._drain_stderr, args=(proc.stderr,), name="cua-driver-stderr", daemon=True).start()
@@ -390,7 +438,7 @@ def tool_definitions(schema, *, cua_available=False):
          "target='browser' for semantic DOM refs via CDP (supports snapshot_format='semantic_v2', scope_ref, query, continuation), "
          "target='page' for read-only page text or a single CSS DOM query (page_action='get_text'|'query_dom'), "
          "target='extract' to batch up to 12 read-only CSS DOM queries + page text (+ optional semantic_v2 browser state) in ONE call, "
-         "target='window' for accessibility tree + element_token + screenshot, "
+         "target='window' for accessibility tree + element_token + screenshot (pass since='latest' and include_screenshot=false for fast diff reads), "
          "or target='desktop', 'windows', 'apps'. "
          "Pushes fresh trusted observations to Agent Signet before cua_browser / cua_desktop actions.",
          "inputSchema": {"type": "object", "properties": {
@@ -400,6 +448,7 @@ def tool_definitions(schema, *, cua_available=False):
              "target_id": {"type": "string"},
              "tab_id": {"type": "string"},
              "query": {"type": "string"},
+             "since": {"type": "string"},
              "include_screenshot": {"type": "boolean", "default": True},
              "include_snapshot": {"type": "boolean"},
              "max_elements": {"type": "integer"},
@@ -438,9 +487,10 @@ def tool_definitions(schema, *, cua_available=False):
          "description": mcp_first
          + "Typed Chromium CDP browser actions via cua-driver (prepare, navigate, click, type, select, pointer, dialog, batch). "
          "Always prefer semantic refs from cua_observe(target='browser') over pixel coordinates. "
+         "Single actions (navigate, click, type, select, dialog) and batch return a fresh semantic_v2 observation automatically "
+         "when observe_after=true (default) and refresh Agent Signet's capture so you can chain the next action without a separate cua_observe turn. "
          "Use action='batch' with 1-12 declarative steps (click/type/select by semantic ref, scroll/hover pointer, or wait) "
-         "to execute low-risk multi-step sequences (e.g. filling form fields or selecting options) in ONE Signet-reviewed turn "
-         "with an optional post-batch semantic_v2 observation (observe_after=true). "
+         "to execute low-risk multi-step sequences (e.g. filling form fields or selecting options) in ONE Signet-reviewed turn. "
          "For credentials, 2FA, CAPTCHA, or manual steps, leave Chrome on that page and pass the browser to the user in your reply "
          "(using present_ui_card with kind='browser' when available) rather than waiting.",
          "inputSchema": {"type": "object", "properties": {
@@ -503,8 +553,9 @@ def tool_definitions(schema, *, cua_available=False):
         {"name": "cua_desktop",
          "description": mcp_first
          + "Native desktop window actions via cua-driver (click, double_click, right_click, type_text, "
-         "set_value, press_key, hotkey, scroll, drag, invoke_menu, launch_app, bring_to_front). "
-         "Prefer element_token from cua_observe(target='window') over pixel coordinates.",
+         "set_value, press_key, hotkey, scroll, drag, invoke_menu, launch_app, bring_to_front, batch). "
+         "Prefer element_token from cua_observe(target='window') over pixel coordinates. "
+         "Use action='batch' with 1-12 element_token-grounded steps and observe_after=true to execute multi-step native UI flows in ONE Signet-reviewed turn.",
          "inputSchema": {"type": "object", "properties": {
              "action": {"type": "string", "enum": sorted(CUA_DESKTOP_ACTIONS)},
              "pid": {"type": "integer"},
@@ -530,6 +581,33 @@ def tool_definitions(schema, *, cua_available=False):
              "app": {"type": "string"},
              "app_name": {"type": "string"},
              "session": {"type": "string"},
+             "post_action_wait": {"type": "string", "enum": ["default", "none"]},
+             "steps": {
+                 "type": "array",
+                 "minItems": 1,
+                 "maxItems": CUA_BATCH_MAX_STEPS,
+                 "items": {
+                     "type": "object",
+                     "properties": {
+                         "action": {"type": "string", "enum": sorted(CUA_DESKTOP_BATCH_STEP_ACTIONS)},
+                         "element_token": {"type": "string"},
+                         "text": {"type": "string"},
+                         "value": {"type": "string"},
+                         "key": {"type": "string"},
+                         "keys": {"type": "array", "items": {"type": "string"}},
+                         "button": {"type": "string"},
+                         "direction": {"type": "string"},
+                         "amount": {"type": "number"},
+                         "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
+                         "post_action_wait": {"type": "string", "enum": ["default", "none"]},
+                         "ms": {"type": "number", "minimum": 0, "maximum": 3000},
+                     },
+                     "required": ["action"],
+                     "additionalProperties": False,
+                 },
+             },
+             "delay_ms": {"type": "integer", "minimum": 0, "maximum": 1000},
+             "observe_after": {"type": "boolean"},
          }, "required": ["action"], "additionalProperties": False}},
         {"name": "request_purchase_approval",
          "description": (
@@ -712,6 +790,83 @@ class SignetBrowserClient:
         self.scope_key = str(scope_key)
         self._last_screenshot = None  # (screenshot_b64, screenshot_mime)
         self.last_verify_reason = ""
+        self._http_lock = Lock()
+        self._http_conn = None
+        self._http_last_used = 0.0
+        self._parsed_base = urllib.parse.urlsplit(self.base_url)
+
+    def _close_http_locked(self):
+        conn = self._http_conn
+        self._http_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self):
+        with self._http_lock:
+            self._close_http_locked()
+
+    def _post_keepalive(self, path, data_bytes, token, timeout=10):
+        scheme = (self._parsed_base.scheme or "http").lower()
+        host = self._parsed_base.hostname or "127.0.0.1"
+        port = self._parsed_base.port or (443 if scheme == "https" else 80)
+        base_path = self._parsed_base.path.rstrip("/")
+        target = f"{base_path}{path}"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "Connection": "keep-alive",
+        }
+        with self._http_lock:
+            for attempt in range(2):
+                now = time.monotonic()
+                reused = False
+                conn = self._http_conn
+                if conn is not None and conn.sock is not None and (now - self._http_last_used) <= 45.0:
+                    reused = True
+                else:
+                    self._close_http_locked()
+                    if scheme == "https":
+                        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+                    else:
+                        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+                    self._http_conn = conn
+                try:
+                    conn.timeout = timeout
+                    if conn.sock is None:
+                        conn.connect()
+                    if conn.sock is not None:
+                        try:
+                            conn.sock.settimeout(timeout)
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
+                    conn.request("POST", target, body=data_bytes, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    status = resp.status
+                    reason = resp.reason
+                    resp_headers = resp.headers
+                    if resp.will_close:
+                        self._close_http_locked()
+                    else:
+                        self._http_last_used = time.monotonic()
+                    if status >= 400:
+                        import io
+                        raise urllib.error.HTTPError(
+                            self.base_url + path, status, reason, resp_headers, io.BytesIO(raw)
+                        )
+                    return json.loads(raw.decode("utf-8")) if raw else {}
+                except urllib.error.HTTPError:
+                    raise
+                except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    self._close_http_locked()
+                    if reused and attempt == 0:
+                        continue
+                    raise
+        return {}
 
     def has_cached_screenshot(self):
         return self._last_screenshot is not None
@@ -750,14 +905,8 @@ class SignetBrowserClient:
         token = self._token()
         if not token:
             return None
-        req = urllib.request.Request(
-            self.base_url + path,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        data_bytes = json.dumps(payload).encode("utf-8")
+        return self._post_keepalive(path, data_bytes, token, timeout=timeout)
 
     def _screenshot_from_path(self, path_value):
         if not isinstance(path_value, str) or not path_value.strip():
@@ -1041,7 +1190,7 @@ class Chrome:
             return "cua_browser batch requires a non-empty steps list."
         if len(steps) > CUA_BATCH_MAX_STEPS:
             return f"cua_browser batch allows at most {CUA_BATCH_MAX_STEPS} steps."
-        delay_ms = args.get("delay_ms", 100)
+        delay_ms = args.get("delay_ms", 0)
         if isinstance(delay_ms, bool) or not isinstance(delay_ms, (int, float)) or delay_ms < 0 or delay_ms > 1000:
             return "cua_browser batch delay_ms must be between 0 and 1000."
         for idx, step in enumerate(steps):
@@ -1064,6 +1213,37 @@ class Chrome:
                 ref = step.get("ref")
                 if not isinstance(ref, str) or not ref.strip():
                     return f"Batch step {idx} ({s_action}) requires a semantic DOM ref."
+        return None
+
+    def _validate_desktop_batch_steps(self, args):
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return "cua_desktop batch requires a non-empty steps list."
+        if len(steps) > CUA_BATCH_MAX_STEPS:
+            return f"cua_desktop batch allows at most {CUA_BATCH_MAX_STEPS} steps."
+        delay_ms = args.get("delay_ms", 0)
+        if isinstance(delay_ms, bool) or not isinstance(delay_ms, (int, float)) or delay_ms < 0 or delay_ms > 1000:
+            return "cua_desktop batch delay_ms must be between 0 and 1000."
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                return f"Desktop batch step {idx} must be an object."
+            if not step.keys() <= CUA_DESKTOP_BATCH_STEP_FIELDS:
+                return f"Desktop batch step {idx} contains disallowed fields."
+            s_action = step.get("action")
+            if not isinstance(s_action, str) or s_action not in CUA_DESKTOP_BATCH_STEP_ACTIONS:
+                return f"Desktop batch step {idx} has unsupported action: {s_action}."
+            if s_action == "wait":
+                ms = step.get("ms", 0)
+                if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms < 0 or ms > 3000:
+                    return f"Desktop batch step {idx} wait ms must be between 0 and 3000."
+            elif s_action in ("press_key", "hotkey"):
+                combo = _normalize_desktop_key_combo(step)
+                if not combo or combo not in CUA_DESKTOP_SAFE_NAV_KEYS:
+                    return f"Desktop batch step {idx} ({s_action}) key '{combo or '<unknown>'}' is not allowed in batches."
+            elif s_action in ("click", "double_click", "set_value", "type_text"):
+                tok = step.get("element_token")
+                if not isinstance(tok, str) or not tok.strip():
+                    return f"Desktop batch step {idx} ({s_action}) requires a semantic element_token."
         return None
 
     def _perform_cua_extract(self, args, epoch, target, env, *, turn=None):
@@ -1170,10 +1350,43 @@ class Chrome:
             self.captured_sha256 = self.signet_client.observe_capture(out, page_id=surface)
         return out
 
+    def _refresh_post_action_observation(self, *, is_browser, args, epoch, target, env, turn=None):
+        """Fetch a lightweight post-action semantic/AX observation and refresh Signet grounding."""
+        if self.epoch() != epoch:
+            return None
+        _, window_id, pid = target
+        if is_browser and args.get("target_id") and args.get("tab_id"):
+            obs_args = {
+                "target_id": args["target_id"],
+                "tab_id": args["tab_id"],
+                "snapshot_format": "semantic_v2",
+            }
+            if args.get("session"):
+                obs_args["session"] = args["session"]
+            obs = self.cua_driver.call_tool("get_browser_state", obs_args, env=env)
+            surface = f"tab:{args['target_id']}:{args['tab_id']}"
+        else:
+            obs_args = {
+                "pid": args.get("pid") or pid,
+                "window_id": args.get("window_id") or window_id,
+                "include_screenshot": False,
+                "since": "latest",
+            }
+            if args.get("session"):
+                obs_args["session"] = args["session"]
+            obs = self.cua_driver.call_tool("get_window_state", obs_args, env=env)
+            surface = f"win:{obs_args['window_id']}"
+        if self.epoch() == epoch and (isinstance(obs, ToolContent) or (isinstance(obs, dict) and "error" not in obs)):
+            self.captured = (epoch, target, turn)
+            if self.signet_client is not None:
+                self.captured_sha256 = self.signet_client.observe_capture(obs, page_id=surface)
+            return obs if isinstance(obs, dict) else "captured"
+        return None
+
     def _perform_cua_browser_batch(self, args, epoch, target, env, *, turn=None):
         _, window_id, pid = target
         steps = args["steps"]
-        delay_ms = float(args.get("delay_ms", 100))
+        delay_ms = float(args.get("delay_ms", 0))
         observe_after = bool(args.get("observe_after", True))
         shared_ctx = {}
         for k in ("target_id", "tab_id", "session", "delivery_mode"):
@@ -1231,28 +1444,74 @@ class Chrome:
         }
         if observe_after and self.epoch() == epoch:
             if args.get("target_id") and args.get("tab_id"):
-                obs_args = {
-                    "target_id": args["target_id"],
-                    "tab_id": args["tab_id"],
-                    "snapshot_format": "semantic_v2",
-                }
-                if args.get("session"):
-                    obs_args["session"] = args["session"]
-                obs = self.cua_driver.call_tool("get_browser_state", obs_args, env=env)
-                surface = f"tab:{args['target_id']}:{args['tab_id']}"
+                obs = self._refresh_post_action_observation(
+                    is_browser=True, args=args, epoch=epoch, target=target, env=env, turn=turn
+                )
             else:
                 obs = self.cua_driver.call_tool(
                     "get_window_state",
                     {"pid": pid, "window_id": window_id, "include_screenshot": False},
                     env=env,
                 )
-                surface = f"win:{window_id}"
-            if self.epoch() == epoch and (isinstance(obs, ToolContent) or (isinstance(obs, dict) and "error" not in obs)):
-                self.captured = (epoch, target, turn)
-                if self.signet_client is not None:
-                    self.captured_sha256 = self.signet_client.observe_capture(obs, page_id=surface)
-                out["observation"] = obs if isinstance(obs, dict) else "captured"
+                if self.epoch() == epoch and (isinstance(obs, ToolContent) or (isinstance(obs, dict) and "error" not in obs)):
+                    self.captured = (epoch, target, turn)
+                    if self.signet_client is not None:
+                        self.captured_sha256 = self.signet_client.observe_capture(obs, page_id=f"win:{window_id}")
+                    obs = obs if isinstance(obs, dict) else "captured"
+                else:
+                    obs = None
+            if obs is not None:
+                out["observation"] = obs
         return out
+
+    def _perform_cua_desktop_batch(self, args, epoch, target, env, *, turn=None):
+        _, window_id, pid = target
+        steps = args["steps"]
+        delay_ms = int(args.get("delay_ms", 0))
+        observe_after = bool(args.get("observe_after", True))
+        target_pid = args.get("pid") or pid
+        target_win = args.get("window_id") or window_id
+
+        run_steps_list = []
+        for idx, step in enumerate(steps):
+            s_action = step["action"]
+            if s_action == "wait":
+                ms = float(step.get("ms", 0))
+                if ms > 0:
+                    time.sleep(ms / 1000.0)
+                continue
+            s_args = {k: v for k, v in step.items() if k not in ("action", "ms")}
+            if s_action in ("click", "double_click", "set_value", "type_text") and "post_action_wait" not in s_args and idx + 1 < len(steps):
+                s_args["post_action_wait"] = "none"
+            run_steps_list.append({"tool": s_action, "args": s_args})
+
+        if not run_steps_list:
+            return {"ok": True, "completed_steps": len(steps), "results": []}
+
+        driver_args = {
+            "pid": target_pid,
+            "window_id": target_win,
+            "steps": run_steps_list,
+        }
+        if delay_ms > 0:
+            driver_args["delay_ms"] = delay_ms
+        if args.get("delivery_mode"):
+            driver_args["delivery_mode"] = args["delivery_mode"]
+        if args.get("session"):
+            driver_args["session"] = args["session"]
+        if observe_after:
+            driver_args["observe"] = {"include_screenshot": False}
+
+        if self.epoch() != epoch:
+            raise ScreenError("Chrome control changed. Observe again after handback.")
+        res = self.cua_driver.call_tool("run_steps", driver_args, env=env)
+        if self.epoch() != epoch:
+            raise ScreenError("Chrome control changed. Observe again after handback.")
+        if observe_after and (isinstance(res, ToolContent) or (isinstance(res, dict) and "error" not in res)):
+            self.captured = (epoch, target, turn)
+            if self.signet_client is not None:
+                self.captured_sha256 = self.signet_client.observe_capture(res, page_id=f"win:{target_win}")
+        return res
 
     def _perform_cua(self, name, args, epoch, *, turn=None):
         if self.cua_driver is None:
@@ -1301,6 +1560,9 @@ class Chrome:
                     cua_args.pop("include_screenshot", None)
                 elif obs_target == "browser" and not (cua_args.get("target_id") and cua_args.get("tab_id")):
                     cua_args.pop("include_screenshot", None)
+                elif obs_target == "browser" and cua_args.get("target_id") and cua_args.get("tab_id"):
+                    if cua_args.get("include_snapshot") is not False:
+                        cua_args.setdefault("snapshot_format", "semantic_v2")
                 if obs_target in ("window", "browser") and not cua_args.get("target_id"):
                     cua_args.setdefault("pid", pid)
                     cua_args.setdefault("window_id", window_id)
@@ -1332,6 +1594,10 @@ class Chrome:
         else:
             if not isinstance(action, str) or action not in CUA_DESKTOP_ACTIONS or not args.keys() <= CUA_DESKTOP_FIELDS:
                 return {"error": "Invalid cua_desktop action or fields."}
+            if action == "batch":
+                batch_err = self._validate_desktop_batch_steps(args)
+                if batch_err:
+                    return {"error": batch_err}
             driver_tool = action
 
         if not self.codex_reviewed_input and not self.signet_reviewed_input:
@@ -1354,6 +1620,8 @@ class Chrome:
         env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
         if name == "cua_browser" and action == "batch":
             return self._perform_cua_browser_batch(args, epoch, target, env, turn=turn)
+        if name == "cua_desktop" and action == "batch":
+            return self._perform_cua_desktop_batch(args, epoch, target, env, turn=turn)
         cua_args = {k: v for k, v in args.items() if k not in ("action", "steps", "delay_ms", "observe_after")}
         if name == "cua_browser":
             if action == "prepare":
@@ -1381,6 +1649,25 @@ class Chrome:
         result = self.cua_driver.call_tool(driver_tool, cua_args, env=env)
         if self.epoch() != epoch:
             raise ScreenError("Chrome control changed. Observe again after handback.")
+
+        # Auto-refresh lightweight observation after successful actions so the next step can
+        # chain immediately without burning a separate cua_observe turn.
+        action_ok = isinstance(result, ToolContent) or (isinstance(result, dict) and "error" not in result)
+        if action_ok and name == "cua_browser":
+            auto_obs = action in CUA_BROWSER_AUTO_OBSERVE_ACTIONS and bool(args.get("target_id") and args.get("tab_id"))
+            want_obs = bool(args.get("observe_after", auto_obs))
+            if want_obs and args.get("target_id") and args.get("tab_id"):
+                obs = self._refresh_post_action_observation(
+                    is_browser=True, args=args, epoch=epoch, target=target, env=env, turn=turn
+                )
+                if obs is not None and isinstance(result, dict):
+                    result = {**result, "observation": obs}
+        elif action_ok and name == "cua_desktop" and args.get("observe_after") is True:
+            obs = self._refresh_post_action_observation(
+                is_browser=False, args=args, epoch=epoch, target=target, env=env, turn=turn
+            )
+            if obs is not None and isinstance(result, dict):
+                result = {**result, "observation": obs}
         return result
 
     def call(self, name, args, elicit):
@@ -1513,7 +1800,7 @@ class Chrome:
         elif act_tool == "cua_desktop":
             if self.cua_driver is None:
                 return {"error": "cua-driver is not installed on this host."}
-            if not isinstance(action, str) or action not in CUA_DESKTOP_ACTIONS or not act_args.keys() <= CUA_DESKTOP_FIELDS:
+            if not isinstance(action, str) or action == "batch" or action not in CUA_DESKTOP_ACTIONS or not act_args.keys() <= CUA_DESKTOP_FIELDS:
                 return {"error": "Invalid cua_desktop checkout_action."}
         elif act_tool == "chrome_input":
             if not isinstance(action, str) or action not in INPUT_ACTIONS or not act_args.keys() <= INPUT_FIELDS:
