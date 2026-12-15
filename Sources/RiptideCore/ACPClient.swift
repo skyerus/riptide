@@ -51,14 +51,45 @@ public struct ToolActivity: Codable, Sendable, Equatable {
               !raw.isEmpty else {
             return false
         }
-        let lower = raw.lowercased()
-        return lower == "set_activity_title"
-            || lower.hasSuffix(":set_activity_title")
-            || lower.hasSuffix("/set_activity_title")
-            || lower.hasSuffix(".set_activity_title")
-            || lower.hasSuffix("__set_activity_title")
-            || lower.hasSuffix("· set_activity_title")
-            || lower.hasSuffix(" set_activity_title")
+        return Self.matchesToolName("set_activity_title", in: raw)
+    }
+
+    public var displayTitle: String? {
+        guard let raw = title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let normalizedStatus = status?.lowercased()
+        if Self.matchesToolName("execute_approved_purchase", in: raw) {
+            switch normalizedStatus {
+            case "completed": return "Completed approved purchase"
+            case "failed": return "Could not complete purchase"
+            default: return "Completing approved purchase"
+            }
+        }
+        if Self.matchesToolName("request_purchase_approval", in: raw) {
+            switch normalizedStatus {
+            case "completed": return "Prepared purchase approval"
+            case "failed": return "Could not prepare purchase approval"
+            default: return "Preparing purchase approval"
+            }
+        }
+        return raw
+    }
+
+    private static func matchesToolName(_ toolName: String, in rawTitle: String) -> Bool {
+        let lower = rawTitle.lowercased()
+        let base = lower.split(whereSeparator: { $0 == "(" || $0.isWhitespace }).first.map(String.init) ?? lower
+        let target = toolName.lowercased()
+        return base == target
+            || base.hasSuffix(":\(target)")
+            || base.hasSuffix("/\(target)")
+            || base.hasSuffix(".\(target)")
+            || base.hasSuffix("__\(target)")
+            || lower == target
+            || lower.hasSuffix("· \(target)")
+            || lower.hasSuffix(" \(target)")
+            || lower.contains("· \(target)(")
+            || lower.contains(" \(target)(")
     }
 }
 

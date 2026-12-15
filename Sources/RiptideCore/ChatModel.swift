@@ -21,7 +21,9 @@ public struct QueuedChatMessage: Identifiable, Sendable {
     }
 
     public var displayText: String {
-        let baseText = ActionCardSubmission.parse(text)?.displaySummary ?? AssistantCitation.plainTextPreview(for: text)
+        let baseText = PurchaseApprovalSubmission.parse(text)?.displaySummary
+            ?? ActionCardSubmission.parse(text)?.displaySummary
+            ?? AssistantCitation.plainTextPreview(for: text)
         let message = ChatAttachment.messageText(baseText, attachments: attachments)
         return ([message] + codexTools.map(\.label)).filter { !$0.isEmpty }.joined(separator: "\n")
     }
@@ -110,6 +112,25 @@ public struct Transcript: Equatable, Sendable {
             guard entry.cronInvocation == nil else { return false }
             return SenderAttribution.isLocalSender(entry.sender, localSender: localSender)
         })?.id
+    }
+
+    /// Returns the active purchase approval turn currently being worked through by the agent, if any.
+    public func activePurchaseApproval(working: Bool) -> (entryID: UUID, submission: PurchaseApprovalSubmission)? {
+        guard working else { return nil }
+        for entry in entries.reversed() where entry.isConversationMessage {
+            switch entry.content {
+            case .message(.assistant, let text):
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return nil
+                }
+            case .message(.user, let text):
+                guard let submission = PurchaseApprovalSubmission.parse(text) else { return nil }
+                return (entry.id, submission)
+            default:
+                continue
+            }
+        }
+        return nil
     }
 
     public var firstActiveOutputID: UUID? {

@@ -103,6 +103,51 @@ final class ShoppingAndPurchaseUITests: XCTestCase {
     }
 
     @MainActor
+    func testInlinePurchaseApprovalShowsCleanReceiptAndWorkingStateThroughCompletion() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_FIXTURE_INLINE_PURCHASE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_AUTO_APPROVE_PURCHASE"] = "1"
+        app.launchEnvironment["RIPTIDE_MOONPOOL_MINUTE"] = "1100"
+        app.launch()
+
+        app.openAgentMainChat("hermes")
+        XCTAssertTrue(app.chatHeading.waitForExistence(timeout: 8))
+
+        let approve = app.buttons["purchase-approval-approve"]
+        XCTAssertTrue(approve.waitForExistence(timeout: 10), app.debugDescription)
+        approve.tap()
+
+        // Phase 1: Clean user approval receipt (zero raw mandate IDs or tool calls) + live working card.
+        let workingCard = app.descendants(matching: .any).matching(identifier: "purchase-approval-working").firstMatch
+        XCTAssertTrue(workingCard.waitForExistence(timeout: 6), app.debugDescription)
+        let approvalResponse = app.descendants(matching: .any).matching(identifier: "purchase-approval-user-response").firstMatch
+        XCTAssertTrue(approvalResponse.exists, app.debugDescription)
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "execute_approved_purchase")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "pm_fixture01aero")).firstMatch.exists)
+        capture(app, as: "08-purchase-approval-working")
+
+        // Phase 2: Humanized tool execution state while completing the approved purchase.
+        let workLog = app.buttons["collapsible-work-log-group"]
+        XCTAssertTrue(workLog.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(workLog.label, "Completing approved purchase")
+        Thread.sleep(forTimeInterval: 0.3)
+        capture(app, as: "09-purchase-approval-executing-tool")
+
+        // Phase 3: Order placed, card status updates cleanly to "Order submitted", confirmation reply lands.
+        let orderPlaced = app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "Order placed at Amazon UK")).firstMatch
+        XCTAssertTrue(orderPlaced.waitForExistence(timeout: 10), app.debugDescription)
+        let cardStatus = app.staticTexts["purchase-approval-status"]
+        XCTAssertTrue(cardStatus.waitForExistence(timeout: 6), app.debugDescription)
+        let submittedPredicate = NSPredicate(format: "label == %@", "Order submitted")
+        let submittedExpectation = expectation(for: submittedPredicate, evaluatedWith: cardStatus)
+        wait(for: [submittedExpectation], timeout: 6)
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "10-purchase-approval-completed")
+    }
+
+    @MainActor
     private func capture(_ app: XCUIApplication, as name: String) {
         let screenshot = app.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)

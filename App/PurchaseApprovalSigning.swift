@@ -56,28 +56,41 @@ enum PurchaseApprovalSigning {
         }
     }
 
-    static func sign(_ mandate: PurchaseMandate) async throws -> PurchaseSignatureProof {
-        let context = LAContext()
-        let policy = LAPolicy.deviceOwnerAuthentication
-        guard context.canEvaluatePolicy(policy, error: nil) else {
-            throw SigningError.authenticationUnavailable
-        }
+    private static var bypassAuthenticationForSimulatorFixture: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        let env = ProcessInfo.processInfo.environment
+        return env["RIPTIDE_FIXTURE_NAMESPACE"] != nil
+            && env["RIPTIDE_FIXTURE_INLINE_PURCHASE_DEMO"] == "1"
+            && env["RIPTIDE_FIXTURE_AUTO_APPROVE_PURCHASE"] == "1"
+        #else
+        return false
+        #endif
+    }
 
-        let reason = "Approve \(mandate.totalDisplay) purchase at \(mandate.merchant) (#\(mandate.verificationCode))."
-        do {
-            let verified = try await context.evaluatePolicy(policy, localizedReason: reason)
-            guard verified else { throw SigningError.authenticationFailed }
-        } catch let error as LAError {
-            switch error.code {
-            case .userCancel, .appCancel, .systemCancel:
-                throw SigningError.cancelled
-            case .passcodeNotSet, .biometryNotAvailable, .biometryNotEnrolled:
+    static func sign(_ mandate: PurchaseMandate) async throws -> PurchaseSignatureProof {
+        if !bypassAuthenticationForSimulatorFixture {
+            let context = LAContext()
+            let policy = LAPolicy.deviceOwnerAuthentication
+            guard context.canEvaluatePolicy(policy, error: nil) else {
                 throw SigningError.authenticationUnavailable
-            default:
+            }
+
+            let reason = "Approve \(mandate.totalDisplay) purchase at \(mandate.merchant) (#\(mandate.verificationCode))."
+            do {
+                let verified = try await context.evaluatePolicy(policy, localizedReason: reason)
+                guard verified else { throw SigningError.authenticationFailed }
+            } catch let error as LAError {
+                switch error.code {
+                case .userCancel, .appCancel, .systemCancel:
+                    throw SigningError.cancelled
+                case .passcodeNotSet, .biometryNotAvailable, .biometryNotEnrolled:
+                    throw SigningError.authenticationUnavailable
+                default:
+                    throw SigningError.authenticationFailed
+                }
+            } catch {
                 throw SigningError.authenticationFailed
             }
-        } catch {
-            throw SigningError.authenticationFailed
         }
 
         let deviceID = stableDeviceID()

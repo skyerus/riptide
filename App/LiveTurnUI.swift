@@ -37,7 +37,9 @@ struct TranscriptUserMessage: View {
             if !text.isEmpty {
                 let bubbleShape = UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22,
                                                           bottomTrailingRadius: 5, topTrailingRadius: 22, style: .continuous)
-                if let action = ActionCardSubmission.parse(text) {
+                if let purchase = PurchaseApprovalSubmission.parse(text) {
+                    TranscriptPurchaseApprovalBubble(submission: purchase, outgoing: true)
+                } else if let action = ActionCardSubmission.parse(text) {
                     TranscriptActionCardResponseBubble(submission: action, outgoing: true)
                 } else if AssistantCitation.containsCitation(text) {
                     let parsed = AssistantCitation.parseMessage(text)
@@ -117,7 +119,10 @@ struct TranscriptPeerUserMessage: View {
             }
             TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
             if !text.isEmpty {
-                if let action = ActionCardSubmission.parse(text) {
+                if let purchase = PurchaseApprovalSubmission.parse(text) {
+                    TranscriptPurchaseApprovalBubble(submission: purchase, outgoing: false)
+                        .accessibilityIdentifier("peer-user-message")
+                } else if let action = ActionCardSubmission.parse(text) {
                     TranscriptActionCardResponseBubble(submission: action, outgoing: false)
                         .accessibilityIdentifier("peer-user-message")
                 } else {
@@ -195,6 +200,142 @@ private struct TranscriptActionCardResponseBubble: View {
         .background(outgoing ? ChatTheme.bubble : ChatTheme.surface, in: shape)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("action-card-user-response")
+    }
+}
+
+private struct TranscriptPurchaseApprovalBubble: View {
+    let submission: PurchaseApprovalSubmission
+    let outgoing: Bool
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: outgoing ? 20 : 18,
+            bottomLeadingRadius: outgoing ? 20 : 18,
+            bottomTrailingRadius: outgoing ? 6 : 18,
+            topTrailingRadius: outgoing ? 20 : 18,
+            style: .continuous
+        )
+
+        HStack(alignment: .center, spacing: 11) {
+            ZStack {
+                Circle()
+                    .fill(ChatTheme.sidebarAccent.opacity(0.18))
+                RiptideIcon(glyph: .check, size: 11, weight: 2.1)
+                    .foregroundStyle(ChatTheme.sidebarAccent)
+            }
+            .frame(width: 26, height: 26)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    Text("Purchase approved")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChatTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("#\(submission.verificationCode)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(ChatTheme.muted.opacity(0.85))
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Purchase approved")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ChatTheme.ink)
+                            .lineLimit(1)
+                        Text("#\(submission.verificationCode)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(ChatTheme.muted.opacity(0.85))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(submission.totalDisplay)
+                        .font(.footnote.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(ChatTheme.ink.opacity(0.92))
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text("·")
+                        .font(.footnote)
+                        .foregroundStyle(ChatTheme.muted.opacity(0.7))
+                        .accessibilityHidden(true)
+                    Text(submission.merchant)
+                        .font(.footnote)
+                        .foregroundStyle(ChatTheme.muted)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(outgoing ? ChatTheme.bubble : ChatTheme.surface, in: shape)
+        .overlay {
+            shape
+                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.28), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Purchase approved, \(submission.totalDisplay) at \(submission.merchant), code \(submission.verificationCode)")
+        .accessibilityIdentifier("purchase-approval-user-response")
+    }
+}
+
+struct PurchaseApprovalWorkingCard: View {
+    let submission: PurchaseApprovalSubmission
+    let startedAt: Date?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        HStack(spacing: 12) {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(ChatTheme.sidebarAccent)
+                .frame(width: 18, height: 18)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                ActivityShimmer(
+                    title: "Completing your order…",
+                    baseColor: ChatTheme.ink.opacity(0.92),
+                    highlightColor: ChatTheme.ink,
+                    highlightTint: ChatTheme.sidebarAccent,
+                    cadence: 2.6
+                )
+                .font(.subheadline.weight(.medium))
+
+                HStack(spacing: 5) {
+                    Text(submission.merchant)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let startedAt {
+                        Text("·")
+                            .foregroundStyle(ChatTheme.muted.opacity(0.7))
+                            .accessibilityHidden(true)
+                        TimelineView(.periodic(from: startedAt, by: 1)) { timeline in
+                            Text(TurnDurationFormat.narrow(from: startedAt, to: timeline.date))
+                                .monospacedDigit()
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(ChatTheme.muted)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(ChatTheme.surface, in: shape)
+        .overlay {
+            shape
+                .strokeBorder(ChatTheme.sidebarAccent.opacity(0.28), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Completing your order at \(submission.merchant)")
+        .accessibilityIdentifier("purchase-approval-working")
     }
 }
 
@@ -782,7 +923,7 @@ struct CollapsibleWorkLogGroup: View {
 
     private var summaryTitle: String {
         if isWorking {
-            if let runningTitle = activeTool?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let runningTitle = activeTool?.displayTitle,
                !runningTitle.isEmpty {
                 return runningTitle
             }
@@ -918,7 +1059,7 @@ struct CollapsibleWorkLogGroup: View {
                 .frame(width: 16, height: 16)
                 .accessibilityHidden(true)
 
-            Text(tool.title ?? "Tool")
+            Text(tool.displayTitle ?? "Tool")
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(tool.status == "failed" ? ChatTheme.warning : ChatTheme.ink)
                 .lineLimit(2)

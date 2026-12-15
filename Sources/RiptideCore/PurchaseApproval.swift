@@ -135,6 +135,15 @@ public struct PurchaseMandate: Equatable, Sendable {
         "Approved purchase \(mandateID) (#\(verificationCode)) for \(totalDisplay) at \(merchant). Call execute_approved_purchase(mandate_id=\"\(mandateID)\") now to complete the order."
     }
 
+    public var approvalSubmission: PurchaseApprovalSubmission {
+        PurchaseApprovalSubmission(
+            mandateID: mandateID,
+            verificationCode: verificationCode,
+            totalDisplay: totalDisplay,
+            merchant: merchant
+        )
+    }
+
     public func remainingSeconds(now: Date = Date()) -> Int {
         max(0, Int(expiresAt.timeIntervalSince(now).rounded(.down)))
     }
@@ -214,6 +223,65 @@ public struct PurchaseApprovalDecisionResult: Equatable, Sendable {
         self.mandateSHA256 = mandateSHA256
         self.verificationCode = verificationCode
         self.status = status
+    }
+}
+
+/// Deterministic representation of Riptide's signed purchase approval follow-up turn.
+/// Used strictly to render Riptide's own protocol prompt cleanly in transcripts, queues, and previews.
+public struct PurchaseApprovalSubmission: Equatable, Hashable, Sendable {
+    public let mandateID: String
+    public let verificationCode: String
+    public let totalDisplay: String
+    public let merchant: String
+
+    public init(mandateID: String, verificationCode: String, totalDisplay: String, merchant: String) {
+        self.mandateID = mandateID
+        self.verificationCode = verificationCode
+        self.totalDisplay = totalDisplay
+        self.merchant = merchant
+    }
+
+    public var displaySummary: String {
+        "Approved \(totalDisplay) at \(merchant)"
+    }
+
+    public static func parse(_ rawText: String) -> PurchaseApprovalSubmission? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "Approved purchase "
+        guard trimmed.hasPrefix(prefix) else { return nil }
+        let afterPrefix = trimmed.dropFirst(prefix.count)
+
+        guard let codeMarker = afterPrefix.range(of: " (#") else { return nil }
+        let mandateID = String(afterPrefix[..<codeMarker.lowerBound])
+        guard PurchaseApprovalInvitation.isValidMandateID(mandateID) else { return nil }
+
+        let suffix = ". Call execute_approved_purchase(mandate_id=\"\(mandateID)\") now to complete the order."
+        let bodyAndSuffix = afterPrefix[codeMarker.upperBound...]
+        guard bodyAndSuffix.hasSuffix(suffix) else { return nil }
+        let inner = bodyAndSuffix.dropLast(suffix.count)
+
+        guard let forMarker = inner.range(of: ") for ") else { return nil }
+        let verificationCode = String(inner[..<forMarker.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !verificationCode.isEmpty else { return nil }
+
+        let amountAndMerchant = inner[forMarker.upperBound...]
+        guard let atMarker = amountAndMerchant.range(of: " at ") else { return nil }
+        let totalDisplay = String(amountAndMerchant[..<atMarker.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let merchant = String(amountAndMerchant[atMarker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !totalDisplay.isEmpty, !merchant.isEmpty else { return nil }
+
+        return PurchaseApprovalSubmission(
+            mandateID: mandateID,
+            verificationCode: verificationCode,
+            totalDisplay: totalDisplay,
+            merchant: merchant
+        )
+    }
+
+    public static func parseAttributed(_ rawText: String) -> (sender: String?, submission: PurchaseApprovalSubmission)? {
+        let attributed = SenderAttribution.parse(rawText)
+        guard let submission = parse(attributed.body) else { return nil }
+        return (attributed.sender, submission)
     }
 }
 
