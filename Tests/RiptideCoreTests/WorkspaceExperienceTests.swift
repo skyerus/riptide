@@ -36,6 +36,31 @@ struct WorkspaceExperienceTests {
         #expect(reading.canScrollAutomatically)
     }
 
+    @Test func scrollMetricsDetectsOvershootShrinkAndUnmaterializedBottom() {
+        let settled = TranscriptScrollMetrics(contentHeight: 4_000, containerHeight: 800, contentOffsetY: 3_084, topInset: 116)
+        #expect(settled.latestOffset == 3_200)
+        #expect(settled.atLatest)
+        #expect(!settled.overshot)
+        #expect(!settled.needsBottomSync(after: settled, bottomSentinelVisible: true))
+        #expect(settled.needsBottomSync(after: settled, bottomSentinelVisible: false))
+
+        let overshot = TranscriptScrollMetrics(contentHeight: 2_500, containerHeight: 800, contentOffsetY: 3_084, topInset: 116)
+        #expect(overshot.atLatest)
+        #expect(overshot.overshot)
+        #expect(overshot.needsBottomSync(after: settled, bottomSentinelVisible: true))
+
+        let clampedShrink = TranscriptScrollMetrics(contentHeight: 2_500, containerHeight: 800, contentOffsetY: 1_584, topInset: 116)
+        #expect(clampedShrink.atLatest)
+        #expect(!clampedShrink.overshot)
+        #expect(clampedShrink.needsBottomSync(after: settled, bottomSentinelVisible: true))
+
+        let shortChat = TranscriptScrollMetrics(contentHeight: 300, containerHeight: 800, contentOffsetY: -116, topInset: 116)
+        #expect(shortChat.latestOffset == 0)
+        #expect(shortChat.atLatest)
+        #expect(!shortChat.overshot)
+        #expect(!shortChat.needsBottomSync(after: shortChat, bottomSentinelVisible: false))
+    }
+
     @Test func searchCanCombineWorkspaceAndChatTermsAndPrefersExactNumbers() throws {
         let search = WorkspaceSearch("OPS 12 café incident 23")
         let exact = try #require(search.score(title: "Café Incident 23 Review", context: "Ops 12"))

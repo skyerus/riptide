@@ -28,7 +28,12 @@ struct RiptideApp: App {
         let environment = ProcessInfo.processInfo.environment
         let namespace = environment["RIPTIDE_FIXTURE_NAMESPACE"].flatMap(UUID.init(uuidString:))
         let demos = environment["RIPTIDE_DEMO"] == "1" || (namespace != nil && environment["RIPTIDE_DEMO"] != "0")
-        let historyDelay: Duration = environment["RIPTIDE_DELAYED_CHAT_HISTORY"] == "1" ? .seconds(14) : .zero
+        let historyDelay: Duration = {
+            if let ms = environment["RIPTIDE_DELAYED_CHAT_HISTORY_MS"].flatMap(Int.init), ms > 0 {
+                return .milliseconds(ms)
+            }
+            return environment["RIPTIDE_DELAYED_CHAT_HISTORY"] == "1" ? .seconds(14) : .zero
+        }()
         var targets = AgentTarget.demos
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
         let showMultiUserDemo = demos && environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
@@ -217,6 +222,8 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_JOBS_DEMO"] == "1"
             let chatImageDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_CHAT_IMAGE_DEMO"] == "1"
+            let longHistoryDemo = target.id == "hermes"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LONG_HISTORY"] == "1"
             let fixtureLocalSender = (multiUserDemo || actionCardDemo)
                 ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
                 : nil
@@ -241,6 +248,7 @@ struct RiptideApp: App {
                                                 cronMandateDemo: cronMandateDemo,
                                                 jobsDemo: jobsDemo,
                                                 chatImageDemo: chatImageDemo,
+                                                longHistoryDemo: longHistoryDemo,
                                                 localSender: fixtureLocalSender,
                                                 purchaseScreenshotData: (shoppingDemo || inlinePurchaseDemo) ? Self.fixtureCheckoutScreenshotPNG() : nil,
                                                 chatImageData: chatImageDemo ? Self.fixtureChatImagePNG() : nil,
@@ -248,6 +256,17 @@ struct RiptideApp: App {
                                                     && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_TIMEOUT_ON_STEER"] == "1",
                                                 reportsContextOnLoad:
                                                     ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_OMIT_CONTEXT_ON_LOAD"] != "1")
+            let useCache = namespace != nil && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_USE_CACHE"] == "1"
+            if useCache {
+                let cacheWorkspace = namespace.map { "fixture-\($0.uuidString)-\(target.id)" } ?? "fixture-\(target.id)"
+                let historyCache = ChatHistoryCache(workspace: cacheWorkspace)
+                let snapshotCache = WorkspaceSnapshotCache(workspace: cacheWorkspace)
+                let cachedTransport = transport
+                return AgentChatModel(target: target, historyCache: historyCache, snapshotCache: snapshotCache,
+                                      initialLocalSender: fixtureLocalSender, connect: {
+                    ACPClient(transport: cachedTransport)
+                })
+            }
             return AgentChatModel(target: target, client: ACPClient(transport: transport),
                                   initialLocalSender: fixtureLocalSender)
         } catch {

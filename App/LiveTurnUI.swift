@@ -14,9 +14,10 @@ extension View {
                                             showsJumpToLatest: showsJumpToLatest && showsBuiltInJumpToLatest))
     }
 
-    func transcriptColumn() -> some View {
+    func transcriptColumn(bottomPadding: CGFloat = 20) -> some View {
         padding(.horizontal, ChatTheme.gutter)
-            .padding(.vertical, 20)
+            .padding(.top, 20)
+            .padding(.bottom, bottomPadding)
             .frame(maxWidth: ChatTheme.readingWidth, alignment: .leading)
             .frame(maxWidth: .infinity)
     }
@@ -266,6 +267,44 @@ struct ToolCallsMenuButton: View {
     }
 }
 
+struct TranscriptBottomSentinel: View {
+    static let id = "riptide-transcript-bottom-sentinel"
+    @Environment(\.transcriptBottomObserver) private var observer
+
+    var body: some View {
+        Color.clear
+            .frame(height: 1)
+            .id(Self.id)
+            .accessibilityHidden(true)
+            .onAppear {
+                observer?.report(true)
+            }
+            .onDisappear {
+                observer?.report(false)
+            }
+    }
+}
+
+@MainActor
+private final class TranscriptBottomObserver: Equatable {
+    var isVisible = false
+    var onChange: ((Bool) -> Void)?
+
+    func report(_ visible: Bool) {
+        guard isVisible != visible else { return }
+        isVisible = visible
+        onChange?(visible)
+    }
+
+    nonisolated static func == (lhs: TranscriptBottomObserver, rhs: TranscriptBottomObserver) -> Bool {
+        lhs === rhs
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var transcriptBottomObserver: TranscriptBottomObserver? = nil
+}
+
 struct TranscriptViewport {
     var follow = TranscriptFollow()
     private(set) var jumpRequest = 0
@@ -286,16 +325,6 @@ struct TranscriptViewport {
 }
 
 private struct TranscriptViewportModifier: ViewModifier {
-    private struct Layout: Equatable {
-        let latestOffset: CGFloat
-        let atLatest: Bool
-
-        init(_ geometry: ScrollGeometry) {
-            latestOffset = TranscriptViewportModifier.liveOffset(geometry)
-            atLatest = TranscriptViewportModifier.isAtLatest(geometry)
-        }
-    }
-
     @Binding var viewport: TranscriptViewport
     let chat: WorkspaceChatID?
     let composerFocused: Bool
@@ -303,21 +332,41 @@ private struct TranscriptViewportModifier: ViewModifier {
     let showsJumpToLatest: Bool
     @State private var fingerDown = false
     @State private var position = ScrollPosition()
+    @State private var bottomObserver = TranscriptBottomObserver()
+    @State private var settleTask: Task<Void, Never>?
 
     func body(content: Content) -> some View {
-        content
+        bottomObserver.onChange = { visible in
+            if !visible && viewport.follow.canScrollAutomatically {
+                scheduleBottomConvergence()
+            } else if visible {
+                settleTask?.cancel()
+                settleTask = nil
+                if viewport.follow.canScrollAutomatically {
+                    position.scrollTo(edge: .bottom)
+                }
+            }
+        }
+        return content
+            .environment(\.transcriptBottomObserver, bottomObserver)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(shortContentAlignment, for: .alignment)
             .scrollPosition($position)
-            .onChange(of: chat, initial: true) {
-                viewport.jumpToLatest()
+            .onChange(of: chat, initial: true) { oldChat, newChat in
+                if oldChat != newChat || viewport.targetScrollID == nil {
+                    viewport.jumpToLatest()
+                }
             }
             .onChange(of: composerFocused) { _, focused in
                 if focused { viewport.jumpToLatest() }
             }
-            .onChange(of: viewport.jumpRequest) { scrollToLatest() }
-            .onChange(of: viewport.targetScrollRequest) {
+            .onChange(of: viewport.jumpRequest) {
+                scrollToLatest()
+            }
+            .onChange(of: viewport.targetScrollRequest, initial: true) {
                 if let target = viewport.targetScrollID {
+                    settleTask?.cancel()
+                    settleTask = nil
                     withAnimation(.easeInOut(duration: 0.25)) {
                         position.scrollTo(id: target, anchor: .center)
                     }
@@ -325,18 +374,24 @@ private struct TranscriptViewportModifier: ViewModifier {
             }
             .background {
                 TranscriptAppearanceObserver {
-                    if viewport.follow.canScrollAutomatically { scrollToLatest() }
+                    if viewport.follow.canScrollAutomatically {
+                        scrollToLatest()
+                    }
                 }
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
             }
-            .onScrollGeometryChange(for: Layout.self, of: Layout.init) { _, layout in
+            .onScrollGeometryChange(for: TranscriptScrollMetrics.self, of: Self.metrics) { previous, layout in
                 var next = viewport.follow
                 next.geometryChanged(nearBottom: layout.atLatest)
                 if next != viewport.follow {
                     viewport.follow = next
                 }
-                if !layout.atLatest && next.canScrollAutomatically { scrollToLatest() }
+                if next.canScrollAutomatically,
+                   layout.needsBottomSync(after: previous, bottomSentinelVisible: bottomObserver.isVisible) {
+                    let shrank = layout.latestOffset < previous.latestOffset - 1
+                    scrollToLatest(forceSentinel: layout.overshot || shrank)
+                }
             }
             .onScrollPhaseChange { _, phase, context in
                 let scrolling = phase == .interacting || phase == .decelerating
@@ -344,15 +399,25 @@ private struct TranscriptViewportModifier: ViewModifier {
                 let previous = viewport.follow.interaction
                 let geometry = context.geometry
                 var next = viewport.follow
-                next.phaseChanged(interaction, nearBottom: Self.isAtLatest(geometry))
+                next.phaseChanged(interaction, nearBottom: Self.metrics(geometry).atLatest)
                 if next != viewport.follow {
                     viewport.follow = next
                 }
-                if previous == .scrolling && next.canScrollAutomatically { scrollToLatest() }
+                if scrolling {
+                    settleTask?.cancel()
+                    settleTask = nil
+                }
+                if previous == .scrolling && next.canScrollAutomatically {
+                    scrollToLatest()
+                }
             }
             .contentShape(Rectangle())
             .gesture(TranscriptContact { down in
                 fingerDown = down
+                if down {
+                    settleTask?.cancel()
+                    settleTask = nil
+                }
                 guard viewport.follow.interaction != .scrolling else { return }
                 viewport.follow.phaseChanged(down ? .touching : .idle, nearBottom: false)
                 if down {
@@ -367,22 +432,47 @@ private struct TranscriptViewportModifier: ViewModifier {
                         .padding(.trailing, ChatTheme.gutter).padding(.bottom, 6)
                 }
             }
+            .onDisappear {
+                settleTask?.cancel()
+                settleTask = nil
+                bottomObserver.onChange = nil
+            }
     }
 
-    private func scrollToLatest() {
-        // The edge follows the transcript's layout when sending changes both the composer and the content.
-        position.scrollTo(edge: .bottom)
+    private func scrollToLatest(forceSentinel: Bool = false) {
+        if forceSentinel || !bottomObserver.isVisible {
+            position.scrollTo(id: TranscriptBottomSentinel.id, anchor: .bottom)
+            if !bottomObserver.isVisible {
+                scheduleBottomConvergence()
+            }
+        } else {
+            // The edge follows the transcript's layout when sending changes both the composer and the content.
+            position.scrollTo(edge: .bottom)
+        }
     }
 
-    private nonisolated static func isAtLatest(_ geometry: ScrollGeometry) -> Bool {
-        let offset = max(0, geometry.contentOffset.y + geometry.contentInsets.top)
-        // Allow rounding at the bottom while preserving even a short scroll into history.
-        return offset >= liveOffset(geometry) - 1
+    private func scheduleBottomConvergence() {
+        guard settleTask == nil else { return }
+        settleTask = Task { @MainActor in
+            defer { settleTask = nil }
+            // LazyVStack can pause mid-collapse when estimated heights shrink after load;
+            // re-anchor until the real bottom sentinel enters the viewport.
+            for _ in 0..<12 {
+                try? await Task.sleep(for: .milliseconds(40))
+                guard !Task.isCancelled, viewport.follow.canScrollAutomatically, !bottomObserver.isVisible else { return }
+                position.scrollTo(id: TranscriptBottomSentinel.id, anchor: .bottom)
+            }
+        }
     }
 
-    private nonisolated static func liveOffset(_ geometry: ScrollGeometry) -> CGFloat {
+    private nonisolated static func metrics(_ geometry: ScrollGeometry) -> TranscriptScrollMetrics {
         // The container already excludes the space reserved by the scroll insets.
-        max(0, geometry.contentSize.height - geometry.containerSize.height)
+        TranscriptScrollMetrics(
+            contentHeight: geometry.contentSize.height,
+            containerHeight: geometry.containerSize.height,
+            contentOffsetY: geometry.contentOffset.y,
+            topInset: geometry.contentInsets.top
+        )
     }
 }
 
