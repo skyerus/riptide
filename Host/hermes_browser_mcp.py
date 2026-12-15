@@ -3,11 +3,14 @@
 import argparse
 import base64
 from contextlib import contextmanager, nullcontext, redirect_stdout
+import hmac
 import http.client
 from importlib import import_module
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -139,6 +142,558 @@ HANDOFF_SOCKET_ENV = "RIPTIDE_HANDOFF_SOCKET"
 HANDOFF_TOKEN_ENV = "RIPTIDE_HANDOFF_TOKEN"
 HANDOFF_BRIDGE_TIMEOUT = 300
 PURCHASE_APPROVAL_BRIDGE_TIMEOUT = 1800
+PURCHASE_BINDING_TTL_SECONDS = PURCHASE_APPROVAL_BRIDGE_TIMEOUT + 300
+_SAFE_MANDATE_ID_RE = re.compile(r"^pm_[A-Za-z0-9_-]{8,64}$")
+_BROWSER_REF_BUCKETS = ("refs", "action_refs", "elements", "content_refs", "nodes", "interactive_elements")
+_REBINDABLE_BROWSER_ERROR_CODES = {
+    "browser_ref_stale",
+    "browser_consent_required",
+    "browser_requires_setup",
+    "browser_binding_stale",
+    "browser_binding_lost",
+    "browser_not_bound",
+    "browser_target_not_found",
+    "browser_tab_not_found",
+    "browser_session_not_found",
+    "browser_session_expired",
+    "invalid_target",
+    "unknown_target",
+    "target_not_found",
+    "tab_not_found",
+    "stale_ref",
+}
+_REBINDABLE_BROWSER_ERROR_SUBSTRINGS = (
+    "not a live binding",
+    "requires an explicit session",
+    "no live binding",
+    "not bound",
+    "unknown target",
+    "unknown tab",
+    "unknown session",
+    "session not found",
+    "session expired",
+    "stale ref",
+    "ref is stale",
+    "browser_ref_stale",
+    "browser_consent_required",
+    "browser_requires_setup",
+    "browser_binding_stale",
+    "browser_binding_lost",
+    "browser_target_not_found",
+    "browser_tab_not_found",
+    "browser_session_not_found",
+    "call get_browser_state",
+    "call browser_prepare",
+)
+_PREPARE_BROWSER_ERROR_CODES = {"browser_requires_setup", "browser_consent_required"}
+_PREPARE_BROWSER_ERROR_SUBSTRINGS = (
+    "browser_requires_setup",
+    "browser_consent_required",
+    "browser_prepare",
+)
+
+
+def _extract_cua_result_dict(result):
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, ToolContent):
+        candidates = []
+        for block in result.content:
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            txt = str(block.get("text") or "").strip()
+            if not txt.startswith("{"):
+                continue
+            try:
+                parsed = json.loads(txt)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                candidates.append(parsed)
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        for cand in candidates:
+            if any(
+                k in cand
+                for k in (
+                    "refs",
+                    "action_refs",
+                    "elements",
+                    "content_refs",
+                    "tabs",
+                    "target_id",
+                    "error",
+                    "refusal",
+                    "effect",
+                )
+            ):
+                return cand
+        return candidates[0]
+    return None
+
+
+def _format_driver_error_value(val):
+    if val is None or val is False:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        code = str(val.get("code") or "").strip()
+        msg = ""
+        for k in ("message", "reason", "error"):
+            v = val.get(k)
+            if isinstance(v, str) and v.strip():
+                msg = v.strip()
+                break
+        if not msg:
+            detail = val.get("detail")
+            if isinstance(detail, str) and detail.strip():
+                msg = detail.strip()
+            elif isinstance(detail, dict):
+                for k in ("message", "reason"):
+                    v = detail.get(k)
+                    if isinstance(v, str) and v.strip():
+                        msg = v.strip()
+                        break
+        if code and msg:
+            if msg.lower().startswith(code.lower()):
+                return msg
+            return f"{code}: {msg}"
+        if msg:
+            return msg
+        if code:
+            return code
+        return json.dumps(val, sort_keys=True, ensure_ascii=True) if val else ""
+    return str(val).strip()
+
+
+def _checkout_action_error(result):
+    """Return a non-empty error description if a checkout driver result failed or was refused."""
+    data = _extract_cua_result_dict(result)
+    if not isinstance(data, dict):
+        return ""
+    top_code = str(data.get("code") or "").strip()
+
+    def _with_top_code(msg):
+        if top_code and not msg.lower().startswith(top_code.lower()):
+            return f"{top_code}: {msg}"
+        return msg
+
+    if "error" in data and data["error"] not in (None, False, "", {}):
+        formatted = _format_driver_error_value(data["error"])
+        if formatted:
+            return _with_top_code(formatted)
+    if "refusal" in data and data["refusal"] not in (None, False, "", {}):
+        formatted = _format_driver_error_value(data["refusal"])
+        if formatted:
+            return _with_top_code(formatted)
+    effect = str(data.get("effect") or "").strip().lower()
+    if effect == "refused":
+        msg = ""
+        for k in ("message", "reason", "text"):
+            v = data.get(k)
+            if isinstance(v, str) and v.strip():
+                msg = v.strip()
+                break
+        if top_code and msg:
+            return f"{top_code}: {msg}"
+        return msg or top_code or "action refused by driver"
+    if data.get("ok") is False:
+        msg = ""
+        for k in ("reason", "message", "text"):
+            v = data.get(k)
+            if isinstance(v, str) and v.strip():
+                msg = v.strip()
+                break
+        if top_code and msg:
+            return f"{top_code}: {msg}"
+        return msg or top_code or "action returned ok=false"
+    return ""
+
+
+def _extract_driver_error_codes(data):
+    codes = set()
+    if not isinstance(data, dict):
+        return codes
+    for container in (data, data.get("error"), data.get("refusal"), data.get("detail")):
+        if isinstance(container, dict):
+            code = str(container.get("code") or "").strip().lower()
+            if code:
+                codes.add(code)
+            nested_detail = container.get("detail")
+            if isinstance(nested_detail, dict):
+                ncode = str(nested_detail.get("code") or "").strip().lower()
+                if ncode:
+                    codes.add(ncode)
+    return codes
+
+
+def _is_rebindable_browser_error(result):
+    err_text = _checkout_action_error(result)
+    if not err_text:
+        return False
+    data = _extract_cua_result_dict(result) or {}
+    if _extract_driver_error_codes(data) & _REBINDABLE_BROWSER_ERROR_CODES:
+        return True
+    lower = err_text.lower()
+    return any(sub in lower for sub in _REBINDABLE_BROWSER_ERROR_SUBSTRINGS)
+
+
+def _needs_browser_prepare(result):
+    data = _extract_cua_result_dict(result)
+    if not isinstance(data, dict):
+        return False
+    if _extract_driver_error_codes(data) & _PREPARE_BROWSER_ERROR_CODES:
+        return True
+    for container in (data, data.get("error"), data.get("refusal")):
+        if not isinstance(container, dict):
+            continue
+        detail = container.get("detail")
+        if isinstance(detail, dict):
+            if str(detail.get("next_action") or "").strip().lower() == "browser_prepare":
+                return True
+            next_call = detail.get("next_call")
+            if isinstance(next_call, dict):
+                tool = str(next_call.get("tool") or next_call.get("name") or "").strip().lower()
+                if tool == "browser_prepare":
+                    return True
+    err_text = _checkout_action_error(result).lower()
+    return any(sub in err_text for sub in _PREPARE_BROWSER_ERROR_SUBSTRINGS)
+
+
+def _url_origin(url):
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{scheme}://{parsed.netloc.lower()}"
+
+
+def _url_without_fragment(url):
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+
+
+def _normalize_ref_frame(item):
+    raw = item.get("frame")
+    if raw is None:
+        raw = item.get("frame_kind")
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, dict):
+        stable = {}
+        for k in ("kind", "name", "origin", "url", "is_main"):
+            v = raw.get(k)
+            if isinstance(v, str) and v.strip():
+                stable[k] = v.strip()
+            elif isinstance(v, bool):
+                stable[k] = v
+        if stable:
+            if set(stable) == {"kind"}:
+                return str(stable["kind"])
+            return json.dumps(stable, sort_keys=True, separators=(",", ":"))
+        return json.dumps(raw, sort_keys=True, separators=(",", ":"))
+    return ""
+
+
+def _extract_browser_url_from_payload(payload, *, tab_id=""):
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("url", "page_url"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for tab_key in ("active_tab", "tab", "page"):
+        obj = payload.get(tab_key)
+        if isinstance(obj, dict):
+            for key in ("url", "page_url"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    if tab_id and isinstance(payload.get("tabs"), list):
+        for tab in payload["tabs"]:
+            if not isinstance(tab, dict):
+                continue
+            tid = str(tab.get("tab_id") or tab.get("id") or "").strip()
+            if tid == tab_id:
+                for key in ("url", "page_url"):
+                    val = tab.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    return ""
+
+
+def _iter_browser_ref_buckets(payload):
+    if not isinstance(payload, dict):
+        return
+    seen_buckets = set()
+    for bucket in _BROWSER_REF_BUCKETS:
+        items = payload.get(bucket)
+        if isinstance(items, list):
+            seen_buckets.add(bucket)
+            yield bucket, items
+    for container_key in ("semantic", "snapshot"):
+        nested = payload.get(container_key)
+        if isinstance(nested, dict):
+            for bucket in _BROWSER_REF_BUCKETS:
+                if bucket in seen_buckets:
+                    continue
+                items = nested.get(bucket)
+                if isinstance(items, list):
+                    seen_buckets.add(bucket)
+                    yield bucket, items
+
+
+def _ref_descriptor_identity_key(desc):
+    actions = desc.get("actions") or []
+    norm_actions = tuple(sorted({str(a).strip().lower() for a in actions if isinstance(a, str) and a.strip()}))
+    return (
+        str(desc.get("bucket") or "").strip(),
+        str(desc.get("frame") or "").strip(),
+        " ".join(str(desc.get("role") or "").split()).lower(),
+        " ".join(str(desc.get("node") or "").split()).lower(),
+        " ".join(str(desc.get("name") or "").split()),
+        " ".join(str(desc.get("label") or "").split()),
+        "" if desc.get("value") is None else str(desc.get("value")).strip(),
+        norm_actions,
+    )
+
+
+def _has_ref_identity(desc):
+    if not isinstance(desc, dict):
+        return False
+    for k in ("role", "node", "name", "label", "value"):
+        v = desc.get(k)
+        if isinstance(v, str) and v.strip():
+            return True
+    return False
+
+
+def _extract_browser_ref_descriptors(payload, *, req_args=None, fallback_url=""):
+    if not isinstance(payload, dict):
+        return []
+    req_args = req_args or {}
+    tab_id = str(payload.get("tab_id") or req_args.get("tab_id") or "").strip()
+    url = _extract_browser_url_from_payload(payload, tab_id=tab_id) or str(fallback_url or "").strip()
+    snap_fmt = str(payload.get("snapshot_format") or "").strip()
+    if not snap_fmt and isinstance(payload.get("snapshot"), dict):
+        snap_fmt = str(payload["snapshot"].get("format") or payload["snapshot"].get("snapshot_format") or "").strip()
+    if not snap_fmt:
+        snap_fmt = str(req_args.get("snapshot_format") or "").strip()
+    query = str(req_args.get("query") or payload.get("query") or "").strip()
+
+    extracted = []
+    seen_refs = set()
+    for bucket, items in _iter_browser_ref_buckets(payload):
+        bucket_entries = []
+        counts = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ref_str = str(item.get("ref") or "").strip()
+            if not ref_str or ref_str in seen_refs:
+                continue
+            seen_refs.add(ref_str)
+            frame = _normalize_ref_frame(item)
+            role = " ".join(str(item.get("role") or "").split()).lower()
+            node = " ".join(str(item.get("node") or item.get("tag") or item.get("kind") or "").split()).lower()
+            name = " ".join(str(item.get("name") or "").split())
+            label = " ".join(str(item.get("label") or "").split())
+            if not name and not label:
+                label = " ".join(
+                    str(item.get("text") or item.get("title") or item.get("placeholder") or "").split()
+                )
+            raw_val = item.get("value")
+            value = "" if raw_val is None else str(raw_val).strip()
+            raw_actions = item.get("actions")
+            actions = (
+                sorted({str(a).strip().lower() for a in raw_actions if isinstance(a, str) and a.strip()})
+                if isinstance(raw_actions, list)
+                else []
+            )
+            desc = {
+                "bucket": bucket,
+                "snapshot_format": snap_fmt,
+                "url": url,
+                "query": query,
+                "frame": frame,
+                "role": role,
+                "node": node,
+                "name": name,
+                "label": label,
+                "value": value,
+                "actions": actions,
+            }
+            id_key = _ref_descriptor_identity_key(desc)
+            counts[id_key] = counts.get(id_key, 0) + 1
+            bucket_entries.append((ref_str, desc, id_key))
+
+        indices = {}
+        for ref_str, desc, id_key in bucket_entries:
+            occ_idx = indices.get(id_key, 0)
+            indices[id_key] = occ_idx + 1
+            desc["occurrence_index"] = occ_idx
+            desc["occurrence_count"] = counts[id_key]
+            extracted.append((ref_str, desc))
+    return extracted
+
+
+def _match_ref_descriptor(expected_desc, candidates):
+    if not _has_ref_identity(expected_desc):
+        return None, "Stored checkout ref descriptor lacks identifying attributes."
+    expected_count = expected_desc.get("occurrence_count", 1)
+    expected_index = expected_desc.get("occurrence_index", 0)
+    if (
+        isinstance(expected_count, bool)
+        or not isinstance(expected_count, int)
+        or expected_count < 1
+        or isinstance(expected_index, bool)
+        or not isinstance(expected_index, int)
+        or not (0 <= expected_index < expected_count)
+    ):
+        return None, "Stored checkout ref descriptor has invalid occurrence metadata."
+
+    expected_key = _ref_descriptor_identity_key(expected_desc)
+    matches = [ref_str for ref_str, cand_desc in candidates if _ref_descriptor_identity_key(cand_desc) == expected_key]
+    if not matches:
+        return None, "No matching checkout element found in refreshed snapshot."
+    if expected_count == 1:
+        if len(matches) == 1:
+            return matches[0], ""
+        return None, f"Ambiguous checkout element match: expected 1 match, found {len(matches)}."
+    if len(matches) == expected_count:
+        return matches[expected_index], ""
+    return (
+        None,
+        f"Ambiguous duplicate checkout element count changed: expected {expected_count} matches, found {len(matches)}.",
+    )
+
+
+def _extract_bind_tabs(bind_data):
+    if not isinstance(bind_data, dict):
+        return []
+    raw_tabs = []
+    if isinstance(bind_data.get("tabs"), list):
+        raw_tabs = bind_data["tabs"]
+    else:
+        for key in ("active_tab", "tab"):
+            if isinstance(bind_data.get(key), dict):
+                raw_tabs = [bind_data[key]]
+                break
+        if not raw_tabs and bind_data.get("tab_id"):
+            raw_tabs = [
+                {
+                    "tab_id": bind_data.get("tab_id"),
+                    "url": _extract_browser_url_from_payload(bind_data),
+                    "active": True,
+                }
+            ]
+    tabs = []
+    for tab in raw_tabs:
+        if not isinstance(tab, dict):
+            continue
+        tid = str(tab.get("tab_id") or tab.get("id") or "").strip()
+        if not tid:
+            continue
+        turl = str(tab.get("url") or tab.get("page_url") or "").strip()
+        tabs.append(
+            {
+                "tab_id": tid,
+                "url": turl,
+                "origin": _url_origin(turl),
+                "active": tab.get("active"),
+            }
+        )
+    return tabs
+
+
+def _select_rebind_tab(tabs, *, expected_url="", grounded_origin=""):
+    if not tabs:
+        return None, "No browser tabs returned when rebinding checkout target."
+    clean_expected_url = str(expected_url or "").strip()
+    grounded = _url_origin(grounded_origin)
+    expected_origin = _url_origin(clean_expected_url)
+    if grounded and expected_origin and grounded != expected_origin:
+        return (
+            None,
+            f"Checkout binding origin ({expected_origin}) does not match approved mandate origin ({grounded}).",
+        )
+    required_origin = grounded or expected_origin
+
+    active_tabs = [t for t in tabs if t.get("active") is True]
+    if len(active_tabs) > 1:
+        return None, "Ambiguous active tabs returned when rebinding checkout target."
+    if len(active_tabs) == 1:
+        active = active_tabs[0]
+        if required_origin:
+            if active["origin"] != required_origin:
+                observed = active["origin"] or active["url"] or "<unknown>"
+                return (
+                    None,
+                    f"Active checkout tab origin mismatch: expected {required_origin}, observed {observed}.",
+                )
+            return active, ""
+        if clean_expected_url:
+            if active["url"] != clean_expected_url and _url_without_fragment(active["url"]) != _url_without_fragment(clean_expected_url):
+                return (
+                    None,
+                    f"Active checkout tab URL mismatch: expected {clean_expected_url}, observed {active['url'] or '<unknown>'}.",
+                )
+            return active, ""
+        return active, ""
+
+    # No uniquely proven active tab (active is None/False on all tabs).
+    if required_origin:
+        origin_matches = [t for t in tabs if t["origin"] == required_origin]
+        if not origin_matches:
+            observed = ", ".join(t["origin"] or t["url"] or "<unknown>" for t in tabs)
+            return (
+                None,
+                f"Checkout tab origin mismatch: expected {required_origin}, observed [{observed}].",
+            )
+        if len(origin_matches) == 1:
+            return origin_matches[0], ""
+        if clean_expected_url:
+            exact = [t for t in origin_matches if t["url"] == clean_expected_url]
+            if len(exact) == 1:
+                return exact[0], ""
+            no_frag = [
+                t for t in origin_matches if _url_without_fragment(t["url"]) == _url_without_fragment(clean_expected_url)
+            ]
+            if len(no_frag) == 1:
+                return no_frag[0], ""
+        return None, f"Ambiguous checkout tabs on origin {required_origin} with no uniquely active tab."
+
+    if clean_expected_url:
+        exact = [t for t in tabs if t["url"] == clean_expected_url]
+        if len(exact) == 1:
+            return exact[0], ""
+        no_frag = [t for t in tabs if _url_without_fragment(t["url"]) == _url_without_fragment(clean_expected_url)]
+        if len(no_frag) == 1:
+            return no_frag[0], ""
+        return None, f"Checkout tab URL mismatch: expected {clean_expected_url}."
+
+    if len(tabs) == 1:
+        return tabs[0], ""
+    return None, "Ambiguous browser tabs when rebinding checkout target."
+
+
+def _is_coord_number(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
 def find_cua_driver(explicit=None, home=None):
@@ -1071,6 +1626,304 @@ class Chrome:
         self.captured = None
         self.captured_sha256 = ""
         self._last_desktop_env = None
+        self._browser_tab_urls = {}
+        self._browser_ref_descriptors = {}
+        self._browser_ref_by_ref = {}
+        self._purchase_bindings = {}
+
+    def _record_browser_observation(self, result, req_args=None):
+        if _checkout_action_error(result):
+            return
+        payload = _extract_cua_result_dict(result)
+        if not isinstance(payload, dict):
+            return
+        req_args = req_args or {}
+        target_id = str(payload.get("target_id") or req_args.get("target_id") or "").strip()
+        tab_id = str(payload.get("tab_id") or req_args.get("tab_id") or "").strip()
+
+        def _store_tab_url(tid_target, tid_tab, url_val):
+            clean = str(url_val or "").strip()
+            if not tid_tab or not clean:
+                return
+            key = (tid_target, tid_tab)
+            self._browser_tab_urls.pop(key, None)
+            self._browser_tab_urls[key] = clean
+            while len(self._browser_tab_urls) > 256:
+                self._browser_tab_urls.pop(next(iter(self._browser_tab_urls)))
+
+        if isinstance(payload.get("tabs"), list):
+            for tab in payload["tabs"]:
+                if not isinstance(tab, dict):
+                    continue
+                tid = str(tab.get("tab_id") or tab.get("id") or "").strip()
+                turl = str(tab.get("url") or tab.get("page_url") or "").strip()
+                if tid and turl:
+                    _store_tab_url(target_id, tid, turl)
+
+        for tab_key in ("active_tab", "tab", "page"):
+            obj = payload.get(tab_key)
+            if isinstance(obj, dict):
+                tid = str(obj.get("tab_id") or obj.get("id") or tab_id).strip()
+                turl = str(obj.get("url") or obj.get("page_url") or "").strip()
+                if tid and turl:
+                    _store_tab_url(target_id, tid, turl)
+
+        direct_url = _extract_browser_url_from_payload(payload, tab_id=tab_id)
+        if direct_url and tab_id:
+            _store_tab_url(target_id, tab_id, direct_url)
+        known_url = (
+            direct_url
+            or self._browser_tab_urls.get((target_id, tab_id), "")
+            or self._browser_tab_urls.get(("", tab_id), "")
+        )
+
+        descriptors = _extract_browser_ref_descriptors(payload, req_args=req_args, fallback_url=known_url)
+        for ref_str, desc in descriptors:
+            key = (target_id, tab_id, ref_str)
+            self._browser_ref_descriptors.pop(key, None)
+            self._browser_ref_descriptors[key] = desc
+            self._browser_ref_by_ref.pop(ref_str, None)
+            self._browser_ref_by_ref[ref_str] = desc
+        while len(self._browser_ref_descriptors) > 2000:
+            self._browser_ref_descriptors.pop(next(iter(self._browser_ref_descriptors)))
+        while len(self._browser_ref_by_ref) > 2000:
+            self._browser_ref_by_ref.pop(next(iter(self._browser_ref_by_ref)))
+
+    def _lookup_observed_ref_descriptor(self, act_args):
+        ref_str = str(act_args.get("ref") or "").strip()
+        if not ref_str:
+            return None
+        target_id = str(act_args.get("target_id") or "").strip()
+        tab_id = str(act_args.get("tab_id") or "").strip()
+        desc = None
+        if target_id and tab_id:
+            desc = self._browser_ref_descriptors.get((target_id, tab_id, ref_str))
+        else:
+            desc = self._browser_ref_descriptors.get((target_id, tab_id, ref_str)) or self._browser_ref_by_ref.get(ref_str)
+        if not isinstance(desc, dict):
+            return None
+        copied = dict(desc)
+        if isinstance(desc.get("actions"), list):
+            copied["actions"] = list(desc["actions"])
+        return copied
+
+    def _lookup_observed_browser_url(self, act_args, *, ref_descriptor=None, mandate=None):
+        if isinstance(ref_descriptor, dict):
+            desc_url = str(ref_descriptor.get("url") or "").strip()
+            if desc_url:
+                return desc_url
+        target_id = str(act_args.get("target_id") or "").strip()
+        tab_id = str(act_args.get("tab_id") or "").strip()
+        if tab_id:
+            url = self._browser_tab_urls.get((target_id, tab_id)) or self._browser_tab_urls.get(("", tab_id))
+            if url:
+                return url
+        if isinstance(mandate, dict):
+            g_url = str(mandate.get("grounded_url") or "").strip()
+            if g_url:
+                return g_url
+        return ""
+
+    def _purchase_bindings_dir(self):
+        bot_dir = Path(self.home) / "bot-desktop"
+        if not bot_dir.is_dir():
+            return None
+        return bot_dir / "purchase-bindings"
+
+    def _purchase_binding_path(self, mandate_id):
+        if not isinstance(mandate_id, str) or not _SAFE_MANDATE_ID_RE.fullmatch(mandate_id):
+            return None
+        bdir = self._purchase_bindings_dir()
+        if bdir is None:
+            return None
+        return bdir / f"{mandate_id}.json"
+
+    def _prune_purchase_bindings(self, *, now=None):
+        now = time.time() if now is None else float(now)
+        expired_mem = [
+            mid
+            for mid, rec in list(self._purchase_bindings.items())
+            if not isinstance(rec, dict)
+            or isinstance(rec.get("expires_at"), bool)
+            or not isinstance(rec.get("expires_at"), (int, float))
+            or now > float(rec["expires_at"])
+        ]
+        for mid in expired_mem:
+            self._purchase_bindings.pop(mid, None)
+
+        bdir = self._purchase_bindings_dir()
+        if bdir is None or not bdir.is_dir():
+            return
+        try:
+            entries = list(bdir.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                if name.endswith(".tmp"):
+                    st = entry.stat()
+                    if (now - st.st_mtime) > 300:
+                        entry.unlink(missing_ok=True)
+                    continue
+                if not name.endswith(".json"):
+                    continue
+                expired = False
+                try:
+                    raw = json.loads(entry.read_text("utf-8"))
+                    if isinstance(raw, dict) and isinstance(raw.get("expires_at"), (int, float)):
+                        expired = now > float(raw["expires_at"])
+                    else:
+                        st = entry.stat()
+                        expired = (now - st.st_mtime) > PURCHASE_BINDING_TTL_SECONDS
+                except (OSError, ValueError):
+                    st = entry.stat()
+                    expired = (now - st.st_mtime) > PURCHASE_BINDING_TTL_SECONDS
+                if expired:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+    def _persist_purchase_binding(self, mandate, *, capture_sha256, act_args, ttl_seconds=None):
+        mandate_id = str(mandate.get("mandate_id") or "").strip()
+        if not _SAFE_MANDATE_ID_RE.fullmatch(mandate_id):
+            return
+        now = time.time()
+        ttl = PURCHASE_BINDING_TTL_SECONDS
+        if isinstance(ttl_seconds, (int, float)) and not isinstance(ttl_seconds, bool):
+            ttl = max(ttl, float(ttl_seconds) + 300.0)
+        ref_str = str(act_args.get("ref") or "").strip()
+        ref_descriptor = self._lookup_observed_ref_descriptor(act_args) if ref_str else None
+        url = self._lookup_observed_browser_url(act_args, ref_descriptor=ref_descriptor, mandate=mandate)
+        record = {
+            "mandate_id": mandate_id,
+            "mandate_sha256": str(mandate.get("mandate_sha256") or "").strip(),
+            "capture_sha256": str(capture_sha256 or "").strip(),
+            "ref": ref_str,
+            "ref_descriptor": ref_descriptor,
+            "url": url,
+            "created_at": now,
+            "expires_at": now + ttl,
+        }
+        self._prune_purchase_bindings(now=now)
+        self._purchase_bindings[mandate_id] = record
+
+        target_path = self._purchase_binding_path(mandate_id)
+        if target_path is None:
+            return
+        bdir = target_path.parent
+        tmp_path = None
+        try:
+            bdir.mkdir(mode=0o700, exist_ok=True)
+            try:
+                os.chmod(bdir, 0o700)
+            except OSError:
+                pass
+            tmp_path = bdir / f".{mandate_id}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            payload_bytes = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fh = None
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                fh = os.fdopen(fd, "wb")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            with fh:
+                fh.write(payload_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(str(tmp_path), str(target_path))
+            tmp_path = None
+        except OSError as exc:
+            print(f"purchase binding persist failed: {exc}", file=sys.stderr)
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _delete_purchase_binding(self, mandate_id):
+        if isinstance(mandate_id, str) and mandate_id:
+            self._purchase_bindings.pop(mandate_id, None)
+        path = self._purchase_binding_path(mandate_id)
+        if path is not None:
+            try:
+                if not path.is_symlink():
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _consume_purchase_binding(self, mandate_id, *, mandate_sha256="", capture_sha256="", expected_ref=""):
+        """Read and unlink a single-use binding sidecar and verify it against the consumed mandate."""
+        if not isinstance(mandate_id, str) or not _SAFE_MANDATE_ID_RE.fullmatch(mandate_id):
+            return None, ""
+        now = time.time()
+        self._prune_purchase_bindings(now=now)
+
+        mem_record = self._purchase_bindings.pop(mandate_id, None)
+        disk_record = None
+        disk_present = False
+        disk_error = ""
+        path = self._purchase_binding_path(mandate_id)
+        if path is not None and (path.exists() or path.is_symlink()):
+            disk_present = True
+            try:
+                if path.is_symlink():
+                    disk_error = "Purchase binding sidecar must not be a symlink."
+                else:
+                    raw = path.read_text("utf-8")
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        disk_record = parsed
+                    else:
+                        disk_error = "Purchase binding sidecar is not a JSON object."
+            except (OSError, ValueError):
+                disk_error = "Purchase binding sidecar could not be parsed."
+            finally:
+                try:
+                    if not path.is_symlink():
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        record = mem_record if isinstance(mem_record, dict) else disk_record
+        if record is None:
+            if disk_present:
+                return None, disk_error or "Purchase binding sidecar is invalid."
+            return None, ""
+
+        expires_at = record.get("expires_at")
+        if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+            if now > float(expires_at):
+                return None, "Purchase binding sidecar has expired."
+        if str(record.get("mandate_id") or "").strip() != mandate_id:
+            return None, "Purchase binding mandate_id mismatch."
+
+        exp_sha = str(mandate_sha256 or "").strip().lower()
+        rec_sha = str(record.get("mandate_sha256") or "").strip().lower()
+        if not exp_sha or not rec_sha or not hmac.compare_digest(rec_sha, exp_sha):
+            return None, "Purchase binding mandate_sha256 mismatch."
+
+        exp_cap = str(capture_sha256 or "").strip().lower()
+        rec_cap = str(record.get("capture_sha256") or "").strip().lower()
+        if exp_cap:
+            if not rec_cap or not hmac.compare_digest(rec_cap, exp_cap):
+                return None, "Purchase binding capture_sha256 mismatch."
+
+        if str(record.get("ref") or "").strip() != str(expected_ref or "").strip():
+            return None, "Purchase binding ref mismatch."
+
+        return record, ""
 
     def route_status(self):
         route = (browser_route(self.paired_home) if self.paired_home is not None
@@ -1336,6 +2189,7 @@ class Chrome:
             if session:
                 b_args["session"] = session
             bs = self.cua_driver.call_tool("get_browser_state", b_args, env=env)
+            self._record_browser_observation(bs, b_args)
             out["browser_state"] = bs
 
         if self.epoch() != epoch:
@@ -1377,6 +2231,8 @@ class Chrome:
             obs = self.cua_driver.call_tool("get_window_state", obs_args, env=env)
             surface = f"win:{obs_args['window_id']}"
         if self.epoch() == epoch and (isinstance(obs, ToolContent) or (isinstance(obs, dict) and "error" not in obs)):
+            if is_browser and args.get("target_id") and args.get("tab_id"):
+                self._record_browser_observation(obs, obs_args)
             self.captured = (epoch, target, turn)
             if self.signet_client is not None:
                 self.captured_sha256 = self.signet_client.observe_capture(obs, page_id=surface)
@@ -1572,6 +2428,8 @@ class Chrome:
             if self.epoch() != epoch:
                 raise ScreenError("Chrome control changed. Observe again after handback.")
             if isinstance(result, ToolContent) or (isinstance(result, dict) and "error" not in result):
+                if obs_target == "browser":
+                    self._record_browser_observation(result, cua_args)
                 self.captured = (epoch, target, turn)
                 if self.signet_client is not None:
                     observed_window_id = cua_args.get("window_id") or window_id
@@ -1839,6 +2697,13 @@ class Chrome:
             return {"error": err or "Could not register Cart Mandate with Agent Signet."}
 
         mandate_id = str(mandate["mandate_id"])
+        if act_tool == "cua_browser":
+            self._persist_purchase_binding(
+                mandate,
+                capture_sha256=was_sha256,
+                act_args=act_args,
+                ttl_seconds=args.get("ttl_seconds", 90),
+            )
         wait_for_approval = bool(args.get("wait_for_approval") is True)
         if not wait_for_approval:
             self.desktop.touch_activity()
@@ -1875,6 +2740,7 @@ class Chrome:
             action_args=act_args,
         )
         if not ok:
+            self._delete_purchase_binding(mandate_id)
             return {
                 "status": "declined",
                 "mandate_id": mandate_id,
@@ -1882,20 +2748,39 @@ class Chrome:
             }
 
         if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+            self._delete_purchase_binding(mandate_id)
             return {
                 "error": "Chrome control or window changed during purchase approval. Observe again before retrying.",
                 "mandate_id": mandate_id,
             }
 
-        action_result = self._execute_checkout_action(act_tool, act_args, epoch, target)
+        effective_mandate = {**mandate, **consumed} if isinstance(consumed, dict) else mandate
+        action_result = self._execute_checkout_action(act_tool, act_args, epoch, target, mandate=effective_mandate)
+        action_err = _checkout_action_error(action_result)
+        safe_result = (
+            action_result
+            if isinstance(action_result, (dict, list, str, int, float, bool))
+            else (_extract_cua_result_dict(action_result) or ("failed" if action_err else "executed"))
+        )
+        if action_err:
+            return {
+                "status": "execution_failed",
+                "error": f"Checkout action failed after approval: {action_err}",
+                "mandate_id": mandate_id,
+                "mandate_sha256": effective_mandate.get("mandate_sha256", ""),
+                "verification_code": effective_mandate.get("verification_code", ""),
+                "merchant": mandate.get("merchant", ""),
+                "total_display": mandate.get("total_display", ""),
+                "action_result": safe_result,
+            }
         return {
             "status": "approved_and_executed",
             "mandate_id": mandate_id,
-            "mandate_sha256": (consumed or mandate).get("mandate_sha256", ""),
-            "verification_code": (consumed or mandate).get("verification_code", ""),
+            "mandate_sha256": effective_mandate.get("mandate_sha256", ""),
+            "verification_code": effective_mandate.get("verification_code", ""),
             "merchant": mandate.get("merchant", ""),
             "total_display": mandate.get("total_display", ""),
-            "action_result": action_result if isinstance(action_result, (dict, list, str, int, float, bool)) else "executed",
+            "action_result": safe_result,
         }
 
     def _perform_execute_approved_purchase(self, args, epoch, *, turn=None):
@@ -1918,7 +2803,7 @@ class Chrome:
                 {"pid": pid, "window_id": window_id, "include_screenshot": True},
                 env=env,
             )
-            if isinstance(obs_result, ToolContent) or (isinstance(obs_result, dict) and "error" not in obs_result):
+            if not _checkout_action_error(obs_result) and (isinstance(obs_result, ToolContent) or isinstance(obs_result, dict)):
                 live_sha256 = self.signet_client.observe_capture(obs_result, page_id=f"win:{window_id}")
         elif self.captured and self.captured[0] == epoch and self.captured[1] == target and self.captured_sha256:
             live_sha256 = self.captured_sha256
@@ -1928,7 +2813,7 @@ class Chrome:
                 {"action": "capture", "mode": "vision", "app": "chrome", "pid": pid, "window_id": window_id},
                 session_id=SERVER,
             ))
-            if isinstance(obs_result, ToolContent) or (isinstance(obs_result, dict) and "error" not in obs_result):
+            if not _checkout_action_error(obs_result) and (isinstance(obs_result, ToolContent) or isinstance(obs_result, dict)):
                 live_sha256 = self.signet_client.observe_capture(obs_result)
 
         if not live_sha256:
@@ -1953,6 +2838,7 @@ class Chrome:
         act_tool = signed_action.get("tool_name")
         act_args = signed_action.get("tool_args")
         if not isinstance(act_tool, str) or not isinstance(act_args, dict):
+            self._delete_purchase_binding(mandate_id)
             return {
                 "status": "not_executed",
                 "mandate_id": mandate_id,
@@ -1960,12 +2846,30 @@ class Chrome:
             }
 
         if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+            self._delete_purchase_binding(mandate_id)
             return {
                 "error": "Chrome control or window changed during purchase execution.",
                 "mandate_id": mandate_id,
             }
 
-        action_result = self._execute_checkout_action(act_tool, act_args, epoch, target)
+        action_result = self._execute_checkout_action(act_tool, act_args, epoch, target, mandate=consumed)
+        action_err = _checkout_action_error(action_result)
+        safe_result = (
+            action_result
+            if isinstance(action_result, (dict, list, str, int, float, bool))
+            else (_extract_cua_result_dict(action_result) or ("failed" if action_err else "executed"))
+        )
+        if action_err:
+            return {
+                "status": "execution_failed",
+                "error": f"Checkout action failed after approval: {action_err}",
+                "mandate_id": mandate_id,
+                "mandate_sha256": consumed.get("mandate_sha256", ""),
+                "verification_code": consumed.get("verification_code", ""),
+                "merchant": consumed.get("merchant", ""),
+                "total_display": consumed.get("total_display", ""),
+                "action_result": safe_result,
+            }
         return {
             "status": "approved_and_executed",
             "mandate_id": mandate_id,
@@ -1973,30 +2877,281 @@ class Chrome:
             "verification_code": consumed.get("verification_code", ""),
             "merchant": consumed.get("merchant", ""),
             "total_display": consumed.get("total_display", ""),
-            "action_result": action_result if isinstance(action_result, (dict, list, str, int, float, bool)) else "executed",
+            "action_result": safe_result,
         }
 
-    def _execute_checkout_action(self, act_tool, act_args, epoch, target):
+    def _rebind_and_execute_browser_checkout(self, act_args, driver_tool, cua_args, epoch, target, env, *, mandate=None):
+        _, window_id, pid = target
+        if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+            return {
+                "error": "Chrome control or window changed before checkout rebind.",
+                "code": "checkout_window_changed",
+            }
+
+        mandate = mandate if isinstance(mandate, dict) else {}
+        mandate_id = str(mandate.get("mandate_id") or "").strip()
+        mandate_sha256 = str(mandate.get("mandate_sha256") or "").strip()
+        expected_capture_sha256 = str(mandate.get("capture_sha256") or "").strip()
+        orig_ref = str(act_args.get("ref") or "").strip()
+
+        binding, invalid_reason = self._consume_purchase_binding(
+            mandate_id,
+            mandate_sha256=mandate_sha256,
+            capture_sha256=expected_capture_sha256,
+            expected_ref=orig_ref,
+        )
+        if invalid_reason:
+            return {
+                "error": f"Verified checkout binding is invalid: {invalid_reason}",
+                "code": "checkout_binding_invalid",
+            }
+
+        if cua_args.get("destination_ref"):
+            return {
+                "error": "Cross-turn checkout rebind does not support destination_ref actions.",
+                "code": "checkout_ref_rebind_unavailable",
+            }
+
+        ref_descriptor = None
+        if orig_ref:
+            if not isinstance(binding, dict) or not isinstance(binding.get("ref_descriptor"), dict) or not _has_ref_identity(binding["ref_descriptor"]):
+                return {
+                    "error": f"Cannot rebind checkout ref '{orig_ref}' without a verified Turn-1 element descriptor.",
+                    "code": "checkout_ref_rebind_unavailable",
+                }
+            ref_descriptor = binding["ref_descriptor"]
+        else:
+            action = act_args.get("action")
+            has_coords = (
+                (_is_coord_number(act_args.get("x")) and _is_coord_number(act_args.get("y")))
+                or (
+                    _is_coord_number(act_args.get("from_x"))
+                    and _is_coord_number(act_args.get("from_y"))
+                    and _is_coord_number(act_args.get("to_x"))
+                    and _is_coord_number(act_args.get("to_y"))
+                )
+            )
+            if not has_coords and action != "navigate":
+                return {
+                    "error": f"Cannot rebind checkout browser action '{action}' without ref or coordinates.",
+                    "code": "checkout_ref_rebind_unavailable",
+                }
+
+        session = str(act_args.get("session") or "").strip()
+        if not session:
+            suffix = mandate_id[-16:] if mandate_id else secrets.token_hex(6)
+            session = f"checkout-{suffix}"[:32]
+
+        bind_args = {"pid": pid, "window_id": window_id, "session": session}
+        bind_res = self.cua_driver.call_tool("get_browser_state", bind_args, env=env)
+        if _needs_browser_prepare(bind_res):
+            if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+                return {
+                    "error": "Chrome control or window changed before browser_prepare during checkout rebind.",
+                    "code": "checkout_window_changed",
+                }
+            prepare_args = {
+                "pid": pid,
+                "window_id": window_id,
+                "session": session,
+                "strategy": {"kind": "existing_profile"},
+            }
+            if sys.platform.startswith("linux"):
+                prepare_args["delivery_mode"] = "foreground"
+            prep_res = self.cua_driver.call_tool("browser_prepare", prepare_args, env=env)
+            prep_err = _checkout_action_error(prep_res)
+            if prep_err:
+                return {
+                    "error": f"browser_prepare failed during checkout rebind: {prep_err}",
+                    "code": "checkout_rebind_prepare_failed",
+                }
+            if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+                return {
+                    "error": "Chrome control or window changed after browser_prepare during checkout rebind.",
+                    "code": "checkout_window_changed",
+                }
+            bind_res = self.cua_driver.call_tool("get_browser_state", bind_args, env=env)
+
+        bind_err = _checkout_action_error(bind_res)
+        if bind_err:
+            return {
+                "error": f"get_browser_state bind failed during checkout rebind: {bind_err}",
+                "code": "checkout_rebind_failed",
+            }
+        bind_data = _extract_cua_result_dict(bind_res)
+        if not isinstance(bind_data, dict):
+            return {
+                "error": "get_browser_state bind returned an unreadable response during checkout rebind.",
+                "code": "checkout_rebind_failed",
+            }
+        if bind_data.get("mutation_allowed") is False or (
+            isinstance(bind_data.get("binding_quality"), str)
+            and bind_data["binding_quality"].strip()
+            and bind_data["binding_quality"].strip().lower() != "exact"
+        ):
+            return {
+                "error": "Rebound browser target is not an exact mutable binding.",
+                "code": "checkout_rebind_failed",
+            }
+        new_target_id = str(bind_data.get("target_id") or "").strip()
+        if not new_target_id:
+            return {
+                "error": "get_browser_state bind did not return a target_id during checkout rebind.",
+                "code": "checkout_rebind_failed",
+            }
+        self._record_browser_observation(bind_res, bind_args)
+
+        binding_url = str((binding or {}).get("url") or "").strip()
+        desc_url = str((ref_descriptor or {}).get("url") or "").strip()
+        grounded_url = str(mandate.get("grounded_url") or "").strip()
+        grounded_origin = str(mandate.get("grounded_origin") or "").strip()
+        expected_url = binding_url or desc_url or grounded_url
+
+        tabs = _extract_bind_tabs(bind_data)
+        selected_tab, tab_err = _select_rebind_tab(
+            tabs,
+            expected_url=expected_url,
+            grounded_origin=grounded_origin,
+        )
+        if tab_err or selected_tab is None:
+            return {
+                "error": tab_err or "Could not verify checkout browser tab.",
+                "code": "checkout_tab_mismatch",
+            }
+        new_tab_id = selected_tab["tab_id"]
+        required_origin = _url_origin(grounded_origin) or _url_origin(expected_url)
+
+        new_ref = ""
+        if orig_ref:
+            snap_fmt = str(ref_descriptor.get("snapshot_format") or "").strip()
+            if snap_fmt not in ("semantic_v2", "dom_refs_v1"):
+                snap_fmt = "semantic_v2"
+            snap_args = {
+                "target_id": new_target_id,
+                "tab_id": new_tab_id,
+                "session": session,
+                "snapshot_format": snap_fmt,
+            }
+            snap_query = str(ref_descriptor.get("query") or "").strip()
+            if snap_query:
+                snap_args["query"] = snap_query
+
+            matched_ref = None
+            last_match_err = ""
+            current_snap_args = snap_args
+            for _page_attempt in range(4):
+                snap_res = self.cua_driver.call_tool("get_browser_state", current_snap_args, env=env)
+                snap_err = _checkout_action_error(snap_res)
+                if snap_err:
+                    return {
+                        "error": f"Checkout snapshot failed during rebind: {snap_err}",
+                        "code": "checkout_ref_rebind_failed",
+                    }
+                snap_data = _extract_cua_result_dict(snap_res)
+                if not isinstance(snap_data, dict):
+                    return {
+                        "error": "Checkout snapshot returned an unreadable response during rebind.",
+                        "code": "checkout_ref_rebind_failed",
+                    }
+                snap_url = _extract_browser_url_from_payload(snap_data, tab_id=new_tab_id)
+                has_explicit_url_field = any(k in snap_data for k in ("url", "page_url"))
+                if required_origin and (snap_url or has_explicit_url_field):
+                    snap_origin = _url_origin(snap_url)
+                    if snap_origin != required_origin:
+                        return {
+                            "error": f"Checkout page origin drifted during snapshot: expected {required_origin}, observed {snap_origin or snap_url or '<unknown>'}.",
+                            "code": "checkout_tab_mismatch",
+                        }
+                self._record_browser_observation(snap_res, current_snap_args)
+                candidates = _extract_browser_ref_descriptors(
+                    snap_data,
+                    req_args=current_snap_args,
+                    fallback_url=snap_url or selected_tab["url"],
+                )
+                matched_ref, last_match_err = _match_ref_descriptor(ref_descriptor, candidates)
+                if matched_ref:
+                    break
+                # Only follow continuation if zero candidates matched on this page in semantic_v2.
+                if "No matching checkout element" not in last_match_err or snap_fmt != "semantic_v2":
+                    break
+                cont = str(snap_data.get("continuation") or "").strip()
+                if not cont and isinstance(snap_data.get("snapshot"), dict):
+                    cont = str(snap_data["snapshot"].get("continuation") or "").strip()
+                if not cont:
+                    break
+                current_snap_args = {
+                    "target_id": new_target_id,
+                    "tab_id": new_tab_id,
+                    "session": session,
+                    "snapshot_format": snap_fmt,
+                    "continuation": cont,
+                }
+
+            if not matched_ref:
+                return {
+                    "error": last_match_err or f"Could not uniquely rebind checkout element '{orig_ref}'.",
+                    "code": "checkout_ref_rebind_failed",
+                }
+            new_ref = matched_ref
+
+        if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+            return {
+                "error": "Chrome control or window changed before executing rebound checkout action.",
+                "code": "checkout_window_changed",
+            }
+
+        rebound_args = dict(cua_args)
+        rebound_args["target_id"] = new_target_id
+        rebound_args["tab_id"] = new_tab_id
+        rebound_args["session"] = session
+        if orig_ref:
+            rebound_args["ref"] = new_ref
+        return self.cua_driver.call_tool(driver_tool, rebound_args, env=env)
+
+    def _execute_checkout_action(self, act_tool, act_args, epoch, target, *, mandate=None):
         action = act_args.get("action")
         _, window_id, pid = target
+        mandate_id = str((mandate or {}).get("mandate_id") or "").strip()
         if act_tool in ("cua_browser", "cua_desktop"):
             env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
-            driver_tool = CUA_BROWSER_ACTIONS[action] if act_tool == "cua_browser" else action
-            cua_args = {k: v for k, v in act_args.items() if k != "action"}
+            if act_tool == "cua_browser":
+                if not isinstance(action, str) or action == "batch" or action not in CUA_BROWSER_ACTIONS:
+                    return {"error": f"Invalid cua_browser checkout action: {action}"}
+                driver_tool = CUA_BROWSER_ACTIONS[action]
+            else:
+                if not isinstance(action, str) or action == "batch" or action not in CUA_DESKTOP_ACTIONS:
+                    return {"error": f"Invalid cua_desktop checkout action: {action}"}
+                driver_tool = action
+            cua_args = {k: v for k, v in act_args.items() if k not in ("action", "steps", "delay_ms", "observe_after")}
             if act_tool == "cua_browser":
                 if action == "prepare":
                     cua_args.setdefault("pid", pid)
                     cua_args.setdefault("window_id", window_id)
                     cua_args.setdefault("strategy", {"kind": "existing_profile"})
-                elif action == "pointer" and "pointer_action" in cua_args:
-                    cua_args["action"] = cua_args.pop("pointer_action")
-                elif action in ("click", "dialog") and "delivery_mode" not in cua_args and sys.platform.startswith("linux"):
-                    cua_args["delivery_mode"] = "foreground"
+                else:
+                    if action == "pointer" and "pointer_action" in cua_args:
+                        cua_args["action"] = cua_args.pop("pointer_action")
+                    if action in ("click", "dialog", "pointer") and "delivery_mode" not in cua_args and sys.platform.startswith("linux"):
+                        cua_args["delivery_mode"] = "foreground"
             else:
                 if action not in ("launch_app",) and "target" not in cua_args:
                     cua_args.setdefault("pid", pid)
                     cua_args.setdefault("window_id", window_id)
-            return self.cua_driver.call_tool(driver_tool, cua_args, env=env)
+                if (
+                    action in ("click", "double_click", "right_click", "type_text", "press_key", "hotkey", "scroll", "drag")
+                    and "delivery_mode" not in cua_args
+                    and not cua_args.get("element_token")
+                    and sys.platform.startswith("linux")
+                ):
+                    cua_args["delivery_mode"] = "foreground"
+            first_result = self.cua_driver.call_tool(driver_tool, cua_args, env=env)
+            if act_tool == "cua_browser" and action != "prepare" and _is_rebindable_browser_error(first_result):
+                return self._rebind_and_execute_browser_checkout(
+                    act_args, driver_tool, cua_args, epoch, target, env, mandate=mandate
+                )
+            if mandate_id and not _checkout_action_error(first_result):
+                self._delete_purchase_binding(mandate_id)
+            return first_result
 
         def approve_once(_target, _description, **_scopes):
             still_targeted = self.epoch() == epoch and self.window(epoch, open_or_activate=False) == target
