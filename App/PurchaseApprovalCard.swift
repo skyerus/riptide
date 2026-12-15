@@ -131,6 +131,12 @@ struct PurchaseApprovalCard: View {
         .task(id: loadTaskID) {
             await loadMandate()
         }
+        .onChange(of: model.selected.working) { wasWorking, isWorking in
+            guard isInline, wasWorking, !isWorking,
+                  let currentMandate = mandate,
+                  effectiveStatus(for: currentMandate) == "approved" else { return }
+            Task { await refreshMandateStatusSilently() }
+        }
         .task(id: mandate?.expiresAt) {
             guard let mandate, effectiveStatus(for: mandate) == "pending" else { return }
             let remaining = mandate.expiresAt.timeIntervalSinceNow
@@ -305,20 +311,20 @@ struct PurchaseApprovalCard: View {
             HStack(spacing: 6) {
                 RiptideIcon(glyph: .check, size: 12, weight: 1.8)
                     .foregroundStyle(ChatTheme.sidebarAccent)
-                Text("Approved and submitted")
+                Text("Order submitted")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(ChatTheme.sidebarAccent)
+                    .accessibilityIdentifier("purchase-approval-status")
             }
-            .accessibilityIdentifier("purchase-approval-status")
         case "approved":
             HStack(spacing: 6) {
                 RiptideIcon(glyph: .check, size: 12, weight: 1.8)
                     .foregroundStyle(ChatTheme.sidebarAccent)
-                Text("Approved · completing order…")
+                Text("Approved")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(ChatTheme.sidebarAccent)
+                    .accessibilityIdentifier("purchase-approval-status")
             }
-            .accessibilityIdentifier("purchase-approval-status")
         case "declined":
             Text("Purchase declined")
                 .font(.caption)
@@ -484,6 +490,17 @@ struct PurchaseApprovalCard: View {
             errorMessage = error.localizedDescription
         }
         loading = false
+    }
+
+    private func refreshMandateStatusSilently() async {
+        guard scenePhase == .active, model.connectionPhase.isConnected else { return }
+        guard let refreshed = try? await model.readPurchaseMandate(mandateID) else { return }
+        mandate = refreshed
+        resolvedStatus = nil
+        expired = refreshed.isExpired()
+        if screenshotImage == nil {
+            screenshotImage = refreshed.screenshotData.flatMap(UIImage.init(data:))
+        }
     }
 
     private func approve(_ mandate: PurchaseMandate) {

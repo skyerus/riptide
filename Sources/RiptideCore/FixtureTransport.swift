@@ -677,6 +677,15 @@ public actor FixtureTransport: ACPTransport {
                 sessions.insert(item, at: 0)
                 let stampedHistory = localSender.map { SenderAttribution.stamp(history, sender: $0) } ?? history
                 try record(Self.chunk("user_message_chunk", id: UUID().uuidString, text: stampedHistory), in: sessionID, live: false)
+                if let purchaseApproval = PurchaseApprovalSubmission.parse(text) {
+                    let toolID = UUID().uuidString
+                    let reply = [
+                        "Order placed at \(purchaseApproval.merchant) (#\(purchaseApproval.verificationCode)) for \(purchaseApproval.totalDisplay). Confirmation is on its way."
+                    ]
+                    turns[sessionID] = Turn(id: id, toolID: toolID, response: reply)
+                    runPurchaseCompletionTurn(in: sessionID, id: id, toolID: toolID, response: reply)
+                    return
+                }
                 let toolID = UUID().uuidString
                 try record([
                     "sessionUpdate": "tool_call", "toolCallId": .string(toolID),
@@ -691,6 +700,46 @@ public actor FixtureTransport: ACPTransport {
         } catch {
             emit(.failure(id, code: -32603, message: "Could not save the demo conversation."))
         }
+    }
+
+    private func runPurchaseCompletionTurn(in sessionID: String, id: JSON, toolID: String, response: [String]) {
+        let thinkingDelay: Duration = pace >= .milliseconds(100) ? .seconds(4.2) : pace
+        let executionDelay: Duration = pace >= .milliseconds(100) ? .seconds(2.8) : pace
+        turns[sessionID]?.work = Task { [weak self, thinkingDelay, executionDelay, pace] in
+            do { try await Task.sleep(for: thinkingDelay) } catch { return }
+            guard let self else { return }
+            guard await self.startPurchaseExecutionTool(toolID: toolID, in: sessionID, id: id) else { return }
+            do { try await Task.sleep(for: executionDelay) } catch { return }
+            await self.finishPurchaseExecutionTool(in: sessionID, id: id)
+            let messageID = UUID().uuidString
+            for chunk in response {
+                do { try await Task.sleep(for: pace) } catch { return }
+                guard await self.append(chunk, messageID: messageID, in: sessionID, id: id) else { return }
+            }
+            await self.complete(sessionID, id: id)
+        }
+    }
+
+    private func startPurchaseExecutionTool(toolID: String, in sessionID: String, id: JSON) -> Bool {
+        guard let turn = turns[sessionID], turn.id == id else { return false }
+        do {
+            try record([
+                "sessionUpdate": "tool_call",
+                "toolCallId": .string(toolID),
+                "title": "mcp.riptide_hermes_browser.execute_approved_purchase",
+                "status": "in_progress"
+            ], in: sessionID)
+            return true
+        } catch {
+            fail(sessionID)
+            return false
+        }
+    }
+
+    private func finishPurchaseExecutionTool(in sessionID: String, id: JSON) {
+        purchaseMandateStatus = "consumed"
+        guard let turn = turns[sessionID], turn.id == id else { return }
+        _ = try? recordTool(turn, status: "completed", in: sessionID)
     }
 
     private func prepare(in sessionID: String, id: JSON, needsApproval: Bool) {

@@ -148,4 +148,82 @@ struct ShoppingAndPurchaseTests {
         #expect(approved.status == "approved")
         #expect(approved.verificationCode == "7F4C-29A1")
     }
+
+    @Test func parsesPurchaseApprovalCompletionPromptStrictly() {
+        let realPrompt = """
+        Approved purchase pm_av8AZ9GsPgqtE_zgVns6AQ (#0760-EEBF) for £280.00 at Astrid & Miyu. Call execute_approved_purchase(mandate_id="pm_av8AZ9GsPgqtE_zgVns6AQ") now to complete the order.
+        """
+        let parsed = PurchaseApprovalSubmission.parse(realPrompt)
+        #expect(parsed == PurchaseApprovalSubmission(
+            mandateID: "pm_av8AZ9GsPgqtE_zgVns6AQ",
+            verificationCode: "0760-EEBF",
+            totalDisplay: "£280.00",
+            merchant: "Astrid & Miyu"
+        ))
+        #expect(parsed?.displaySummary == "Approved £280.00 at Astrid & Miyu")
+
+        let dottedMerchant = PurchaseMandate(
+            mandateID: "pm_test12345678",
+            mandateSHA256: String(repeating: "b", count: 64),
+            verificationCode: "7F4C-29A1",
+            status: "approved",
+            merchant: "Home at Last Ltd.",
+            groundedURL: "https://example.co.uk/checkout",
+            groundedOrigin: "https://example.co.uk",
+            items: [PurchaseLineItem(title: "Lamp", quantity: 1, unitPrice: "£45.00")],
+            totalMinor: 4500,
+            currency: "GBP",
+            totalDisplay: "£45.00"
+        )
+        let roundTripped = PurchaseApprovalSubmission.parse(dottedMerchant.completionPrompt)
+        #expect(roundTripped == dottedMerchant.approvalSubmission)
+
+        let stamped = SenderAttribution.stamp(realPrompt, sender: "Skye")
+        let attributed = PurchaseApprovalSubmission.parseAttributed(stamped)
+        #expect(attributed?.sender == "Skye")
+        #expect(attributed?.submission == parsed)
+
+        let mismatchedID = """
+        Approved purchase pm_1111111111 (#0760-EEBF) for £280.00 at Astrid & Miyu. Call execute_approved_purchase(mandate_id="pm_2222222222") now to complete the order.
+        """
+        #expect(PurchaseApprovalSubmission.parse(mismatchedID) == nil)
+        #expect(PurchaseApprovalSubmission.parse("Approved purchase for £280.00 at Astrid & Miyu") == nil)
+        #expect(PurchaseApprovalSubmission.parse("I approved the purchase") == nil)
+
+        let queued = QueuedChatMessage(text: realPrompt)
+        #expect(queued.displayText == "Approved £280.00 at Astrid & Miyu")
+        #expect(NotificationPreviewText.preview(for: stamped) == "Approved £280.00 at Astrid & Miyu")
+    }
+
+    @Test func humanizesPurchaseApprovalToolActivityTitles() {
+        #expect(ToolActivity(id: "1", title: "execute_approved_purchase", status: "in_progress").displayTitle == "Completing approved purchase")
+        #expect(ToolActivity(id: "2", title: "mcp.riptide_hermes_browser.execute_approved_purchase", status: "completed").displayTitle == "Completed approved purchase")
+        #expect(ToolActivity(id: "3", title: "hermes_browser:execute_approved_purchase", status: "failed").displayTitle == "Could not complete purchase")
+        #expect(ToolActivity(id: "4", title: "mcp.riptide_hermes_browser.request_purchase_approval", status: "in_progress").displayTitle == "Preparing purchase approval")
+        #expect(ToolActivity(id: "5", title: "mcp.riptide_hermes_browser.request_purchase_approval", status: "completed").displayTitle == "Prepared purchase approval")
+        #expect(ToolActivity(id: "6", title: "Read file", status: "completed").displayTitle == "Read file")
+        #expect(ToolActivity(id: "7", title: "   ", status: "completed").displayTitle == nil)
+    }
+
+    @Test func tracksActivePurchaseApprovalUntilAssistantRepliesOrTurnEnds() {
+        let prompt = """
+        Approved purchase pm_av8AZ9GsPgqtE_zgVns6AQ (#0760-EEBF) for £280.00 at Astrid & Miyu. Call execute_approved_purchase(mandate_id="pm_av8AZ9GsPgqtE_zgVns6AQ") now to complete the order.
+        """
+        var transcript = Transcript()
+        transcript.apply(.message(sessionID: "s1", messageID: "u1", role: .user, text: prompt, timestamp: nil))
+
+        let active = transcript.activePurchaseApproval(working: true)
+        #expect(active?.submission.merchant == "Astrid & Miyu")
+        #expect(active?.submission.totalDisplay == "£280.00")
+        #expect(transcript.activePurchaseApproval(working: false) == nil)
+
+        // Tool calls and ephemeral assistant progress keep the approval turn active.
+        transcript.apply(.tool(sessionID: "s1", activity: ToolActivity(id: "t1", title: "mcp.riptide_hermes_browser.execute_approved_purchase", status: "in_progress")))
+        transcript.apply(.assistantProgress(sessionID: "s1", messageID: "p1", text: "Submitting order…"))
+        #expect(transcript.activePurchaseApproval(working: true)?.entryID == active?.entryID)
+
+        // Once a real assistant reply lands, the approval is no longer pending completion.
+        transcript.apply(.message(sessionID: "s1", messageID: "a1", role: .assistant, text: "Order placed at Astrid & Miyu.", timestamp: nil))
+        #expect(transcript.activePurchaseApproval(working: true) == nil)
+    }
 }

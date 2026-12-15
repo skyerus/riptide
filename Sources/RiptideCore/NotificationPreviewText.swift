@@ -11,6 +11,12 @@ public enum NotificationPreviewText {
         if let cron = CronInvocation.parse(rawText) {
             return cron.previewText
         }
+        if let purchase = PurchaseApprovalSubmission.parseAttributed(rawText)?.submission {
+            return purchase.displaySummary
+        }
+        if let action = ActionCardSubmission.parseAttributed(rawText)?.submission {
+            return action.displaySummary
+        }
         let withoutCitations = AssistantCitation.plainTextPreview(for: rawText)
         return plainTextLine(from: withoutCitations)
     }

@@ -187,19 +187,28 @@ struct ChatScreen: View {
     private var activeToolTitle: String? {
         let activeCalls = chatState.transcript.activeToolCalls
         let current = activeCalls.last { $0.status == nil || $0.status == "in_progress" || $0.status == "pending" }
-        guard let title = current?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+        guard let title = current?.displayTitle, !title.isEmpty else {
             return nil
         }
         return title
     }
 
+    private var activePurchaseApproval: (entryID: UUID, submission: PurchaseApprovalSubmission)? {
+        chatState.transcript.activePurchaseApproval(working: chatState.working)
+    }
+
     private var floatingStatus: FloatingTurnStatus? {
         let chat = chatState
         if chat.working {
-            // Avoid duplicating the live tool status when the inline tool card is already visible.
+            // Avoid duplicating the live tool or approval status when an inline progress card is already visible.
             let showsInlineWorkLog = !hasVisiblePairingRequest && !chat.transcript.activeToolCalls.isEmpty
-            if !showsInlineWorkLog || !viewport.follow.following {
-                return .working(label: activeToolTitle ?? "Working", startedAt: chat.turnStartedAt)
+            let showsInlinePurchaseApprovalWork = !hasVisiblePairingRequest
+                && chat.transcript.activeCompaction == nil
+                && chat.transcript.activeToolCalls.isEmpty
+                && activePurchaseApproval != nil
+            if (!showsInlineWorkLog && !showsInlinePurchaseApprovalWork) || !viewport.follow.following {
+                let fallbackLabel = activePurchaseApproval != nil ? "Completing order" : "Working"
+                return .working(label: activeToolTitle ?? fallbackLabel, startedAt: chat.turnStartedAt)
             }
             return nil
         }
@@ -606,6 +615,7 @@ struct ChatScreen: View {
     }
 
     private func deliverFollowUpPrompt(_ prompt: String) {
+        viewport.jumpToLatest()
         if model.submit(prompt) { return }
         if workspace.alwaysSteer && model.selected.working && model.selected.canSteer {
             let sessionID = model.selectedID
@@ -954,6 +964,7 @@ struct ChatScreen: View {
         let history = chat.displayTranscript
         let localSender = model.localSender
         let latestLocalUserMessageID = history.latestLocalUserMessageID(localSender: localSender)
+        let activeApproval = chat.transcript.activePurchaseApproval(working: chat.working)
         let actionCardResolutions = ActionCardResolution.resolve(entries: history.entries)
         let entries = history.visibleEntries(showCompletedToolCalls: true)
         let built = buildTranscriptBlocks(from: entries, localSender: localSender)
@@ -1037,8 +1048,9 @@ struct ChatScreen: View {
                                     onOpenCitationSource: { openCitationSource($0) }
                                 )
                             } else {
+                                let showReceipt = entry.id == latestLocalUserMessageID && entry.id != activeApproval?.entryID
                                 TranscriptUserMessage(text: text, photos: entry.photos,
-                                                      receipt: entry.id == latestLocalUserMessageID ? entry.receipt : nil,
+                                                      receipt: showReceipt ? entry.receipt : nil,
                                                       timestamp: entry.timestamp,
                                                       onOpenCitationSource: { openCitationSource($0) })
                             }
@@ -1222,6 +1234,11 @@ struct ChatScreen: View {
                     CollapsibleWorkLogGroup(
                         tools: chat.transcript.activeToolCalls,
                         isWorking: true
+                    )
+                } else if let activeApproval, !hasVisiblePairingRequest {
+                    PurchaseApprovalWorkingCard(
+                        submission: activeApproval.submission,
+                        startedAt: chat.turnStartedAt
                     )
                 }
                 TranscriptBottomSentinel()
