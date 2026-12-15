@@ -143,8 +143,9 @@ struct CodexArchivedChatScreen: View {
                         if turns.allSatisfy({ $0.visibleEntries(isActive: false).isEmpty }) {
                             Text("This chat has no messages.").foregroundStyle(.secondary)
                         }
+                        TranscriptBottomSentinel()
                     }
-                    .transcriptColumn()
+                    .transcriptColumn(bottomPadding: 0)
                 }
                 .transcriptViewport($viewport, chat: chat.id, composerFocused: false)
                 .accessibilityIdentifier("codex-archived-transcript")
@@ -675,8 +676,9 @@ struct CodexSavedChatScreen: View {
                     }
                     .id(activeTurnID)
                 }
+                TranscriptBottomSentinel()
             }
-            .transcriptColumn()
+            .transcriptColumn(bottomPadding: 0)
         }
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("codex-saved-transcript")

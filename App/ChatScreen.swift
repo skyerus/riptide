@@ -556,6 +556,8 @@ struct ChatScreen: View {
         .onChange(of: chatKey) {
             delayedHeaderStatus = nil
             delayedHeaderStatusShownAt = nil
+            viewport.jumpToLatest()
+            consumePendingCitationJumpIfNeeded()
         }
         .task(id: HeaderStatusKey(chat: chatKey, label: rawHeaderStatusLabel)) {
             let target = rawHeaderStatusLabel
@@ -1222,8 +1224,9 @@ struct ChatScreen: View {
                         isWorking: true
                     )
                 }
+                TranscriptBottomSentinel()
             }
-            .transcriptColumn()
+            .transcriptColumn(bottomPadding: 0)
         }
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("chat-transcript")

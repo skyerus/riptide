@@ -935,6 +935,92 @@ final class AgentChatsUITests: XCTestCase {
     }
 
     @MainActor
+    func testLongChatOpensWithLatestMessageVisible() {
+        continueAfterFailure = false
+
+        // 1. Cold open of a long, top-heavy transcript with delayed history load.
+        let coldApp = XCUIApplication()
+        coldApp.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        coldApp.launchEnvironment["RIPTIDE_FIXTURE_LONG_HISTORY"] = "1"
+        coldApp.launchEnvironment["RIPTIDE_FIXTURE_LONG_HISTORY_MODE"] = "tall-top-short-bottom"
+        coldApp.launchEnvironment["RIPTIDE_FIXTURE_USE_CACHE"] = "1"
+        coldApp.launchEnvironment["RIPTIDE_DELAYED_CHAT_HISTORY_MS"] = "500"
+        coldApp.launch()
+
+        openMainChat(coldApp, agent: "hermes")
+        let coldTranscript = coldApp.scrollViews["chat-transcript"]
+        let coldComposer = coldApp.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        let coldFinal = coldTranscript.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Final checkpoint ready for launch.")
+        ).firstMatch
+        XCTAssertTrue(coldFinal.waitForExistence(timeout: 6),
+                      "Latest message should materialize without scrolling on cold open.")
+        let coldVisible = coldTranscript.frame.intersection(
+            CGRect(x: 0, y: 0, width: coldApp.frame.maxX, height: coldComposer.frame.minY)
+        )
+        XCTAssertGreaterThan(coldVisible.intersection(coldFinal.frame).height, 0,
+                             "Latest message should be visible above the composer without scrolling.")
+        XCTAssertFalse(coldApp.buttons["jump-to-latest"].exists)
+        capture(coldApp, as: "long-chat-cold-open-latest")
+
+        coldTranscript.swipeDown()
+        let coldJump = coldApp.buttons["jump-to-latest"]
+        XCTAssertTrue(coldJump.waitForExistence(timeout: 5),
+                      "Scrolling up into history should still show Jump to latest.")
+        coldJump.tap()
+        XCTAssertTrue(coldJump.waitForNonExistence(timeout: 5))
+        XCTAssertGreaterThan(coldVisible.intersection(coldFinal.frame).height, 0)
+        coldApp.terminate()
+
+        // 2. Reopening a cached transcript whose live history shrinks after initial display.
+        let cacheNamespace = UUID().uuidString
+        let cachedApp = XCUIApplication()
+        cachedApp.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = cacheNamespace
+        cachedApp.launchEnvironment["RIPTIDE_FIXTURE_LONG_HISTORY"] = "1"
+        cachedApp.launchEnvironment["RIPTIDE_FIXTURE_LONG_HISTORY_MODE"] = "shrink-after-open"
+        cachedApp.launchEnvironment["RIPTIDE_FIXTURE_USE_CACHE"] = "1"
+        cachedApp.launch()
+
+        openMainChat(cachedApp, agent: "hermes")
+        let cachedTranscript = cachedApp.scrollViews["chat-transcript"]
+        XCTAssertTrue(cachedTranscript.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Working pass 14.")
+        ).firstMatch.waitForExistence(timeout: 6))
+        cachedApp.terminate()
+
+        cachedApp.launchEnvironment["RIPTIDE_DELAYED_CHAT_HISTORY_MS"] = "6000"
+        cachedApp.launchEnvironment["RIPTIDE_FIXTURE_SHRINK_PHASE"] = "2"
+        cachedApp.launch()
+        let threadRow = cachedApp.buttons["thread-row-hermes-demo-hermes-main"]
+        if threadRow.waitForExistence(timeout: 5) {
+            threadRow.tap()
+        } else {
+            openMainChat(cachedApp, agent: "hermes")
+        }
+        let workingPass14 = cachedTranscript.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Working pass 14.")
+        ).firstMatch
+        XCTAssertTrue(workingPass14.waitForExistence(timeout: 4),
+                      "Cached transcript should display before live history arrives.")
+        XCTAssertTrue(workingPass14.waitForNonExistence(timeout: 10),
+                      "Live reload should replace the cached trailing passes.")
+        let reloadedFinal = cachedTranscript.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Final checkpoint ready for launch.")
+        ).firstMatch
+        XCTAssertTrue(reloadedFinal.waitForExistence(timeout: 4),
+                      "Latest message should remain visible after live history shrinks past the cached tail.")
+        let reloadedComposer = cachedApp.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        let reloadedVisible = cachedTranscript.frame.intersection(
+            CGRect(x: 0, y: 0, width: cachedApp.frame.maxX, height: reloadedComposer.frame.minY)
+        )
+        XCTAssertGreaterThan(reloadedVisible.intersection(reloadedFinal.frame).height, 0,
+                             "Latest message should sit above the composer after cached-history shrink.")
+        XCTAssertFalse(cachedApp.buttons["jump-to-latest"].exists)
+        capture(cachedApp, as: "long-chat-after-cached-shrink-latest")
+        cachedApp.terminate()
+    }
+
+    @MainActor
     private func title(_ app: XCUIApplication) -> XCUIElement {
         app.chatHeading
     }

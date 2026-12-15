@@ -46,6 +46,7 @@ public actor FixtureTransport: ACPTransport {
     private let cronMandateDemo: Bool
     private let jobsDemo: Bool
     private let chatImageDemo: Bool
+    private let longHistoryDemo: Bool
     private let localSender: String?
     private let purchaseScreenshotBase64: String?
     private let chatImageData: Data?
@@ -118,6 +119,7 @@ public actor FixtureTransport: ACPTransport {
                 multiUserDemo: Bool = false, actionCardDemo: Bool = false, nativeDemoShowcase: Bool = false,
                 browserDemo: Bool = false, signetOAuthDemo: Bool = false, cronMandateDemo: Bool = false, jobsDemo: Bool = false,
                 chatImageDemo: Bool = false,
+                longHistoryDemo: Bool = false,
                 localSender: String? = nil,
                 purchaseScreenshotData: Data? = nil,
                 chatImageData: Data? = nil,
@@ -145,6 +147,7 @@ public actor FixtureTransport: ACPTransport {
         self.cronMandateDemo = cronMandateDemo
         self.jobsDemo = jobsDemo
         self.chatImageDemo = chatImageDemo
+        self.longHistoryDemo = longHistoryDemo
         self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.chatImageData = chatImageData
@@ -154,7 +157,8 @@ public actor FixtureTransport: ACPTransport {
         cwd = target.cwd
         mainSessionID = target.mainSessionID
         fixtureJobs = Self.defaultFixtureJobs(for: target.id)
-        if let file, FileManager.default.fileExists(atPath: file.path) {
+        if let file, FileManager.default.fileExists(atPath: file.path),
+           ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SHRINK_PHASE"] != "2" {
             sessions = try JSONDecoder().decode([SavedSession].self, from: Data(contentsOf: file))
         } else {
             let initialUpdates: [JSON]
@@ -168,6 +172,8 @@ public actor FixtureTransport: ACPTransport {
                         "content": ["type": "image", "mimeType": "image/png", "data": ""]
                     ]
                 ]
+            } else if longHistoryDemo {
+                initialUpdates = Self.longHistoryWelcomeUpdates
             } else if jobsDemo {
                 initialUpdates = Self.jobsDemoWelcomeUpdates
             } else if cronMandateDemo {
@@ -1743,6 +1749,44 @@ public actor FixtureTransport: ACPTransport {
             "size": .integer(session.model == "atlas-mini" ? 64_000 : 128_000)
         ], in: session.id)
     }
+
+    private static let longHistoryWelcomeUpdates: [JSON] = {
+        var updates: [JSON] = []
+        let mode = ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LONG_HISTORY_MODE"] ?? "tall-top-short-bottom"
+        if mode == "shrink-after-open" {
+            for turn in 1...25 {
+                updates.append(chunk("user_message_chunk", id: "sh-u-\(turn)", text: "Step \(turn)"))
+                updates.append(chunk("agent_message_chunk", id: "sh-a-\(turn)", text: "Completed step \(turn) cleanly with zero errors across the cluster."))
+            }
+            updates.append(chunk("user_message_chunk", id: "sh-u-26", text: "Run the final check"))
+            updates.append(chunk("agent_message_chunk", id: "sh-a-26", text: "Final checkpoint ready for launch."))
+            if ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_SHRINK_PHASE"] != "2" {
+                for pass in 1...14 {
+                    let filler = (1...6).map {
+                        "Working pass \(pass).\($0): scanning logs, verifying checkpoints, and inspecting cache state."
+                    }.joined(separator: "\n\n")
+                    updates.append(chunk("agent_message_chunk", id: "sh-p-\(pass)", text: filler))
+                }
+            }
+            return updates
+        }
+        // Top-heavy transcript: tall early turns followed by many short turns so LazyVStack
+        // initially overestimates total content height before collapsing to the real tail.
+        for turn in 1...6 {
+            updates.append(chunk("user_message_chunk", id: "ttsb-u-\(turn)", text: "Generate the complete subsystem specification for phase \(turn)."))
+            let huge = (1...14).map {
+                "### Phase \(turn).\($0)\n\nDetailed specification paragraph covering protocol framing, persistence guarantees, retry jitter, and UI state reconciliation across reconnect boundaries.\n"
+            }.joined(separator: "\n")
+            updates.append(chunk("agent_message_chunk", id: "ttsb-a-\(turn)", text: huge))
+        }
+        for turn in 7...60 {
+            updates.append(chunk("user_message_chunk", id: "ttsb-u-\(turn)", text: "Ping \(turn)"))
+            updates.append(chunk("agent_message_chunk", id: "ttsb-a-\(turn)", text: "Ack \(turn)."))
+        }
+        updates.append(chunk("user_message_chunk", id: "ttsb-u-61", text: "Ready to ship?"))
+        updates.append(chunk("agent_message_chunk", id: "ttsb-a-61", text: "Final checkpoint ready for launch."))
+        return updates
+    }()
 
     private static let browserDemoWelcomeUpdates: [JSON] = [
         chunk("user_message_chunk", id: "browser-demo-u1", text: "Check the failed deploy webhook on GitHub and re-enable it."),

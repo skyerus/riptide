@@ -204,8 +204,9 @@ struct CodexLiveScreen: View {
                     if let issue = session?.sendIssue ?? session?.issue {
                         Text(issue).font(.footnote).foregroundStyle(.secondary)
                     }
+                    TranscriptBottomSentinel()
                 }
-                .transcriptColumn()
+                .transcriptColumn(bottomPadding: 0)
             }
             .scrollDismissesKeyboard(.interactively)
             .transcriptViewport($viewport, composerFocused: editorFocused)
