@@ -1242,6 +1242,212 @@ class ACPDaemonTests(unittest.IsolatedAsyncioTestCase):
             riptide_acp_daemon.PREWARM_RETRY_DELAYS = orig_delays
             await daemon.stop()
 
+    def test_workspace_log_name_disambiguates_profile_workspace_dirs(self):
+        from riptide_acp_daemon import _workspace_log_name
+        self.assertEqual(_workspace_log_name("/root/.hermes/profiles/rack/workspace"), "rack/workspace")
+        self.assertEqual(_workspace_log_name("/root/.hermes"), ".hermes")
+        self.assertEqual(_workspace_log_name("/tmp/custom-ws"), "custom-ws")
+
+    async def test_resume_stamps_history_update_count_on_live_cached_and_overflow_replays(self):
+        state_file = self.root / "overflow_state.json"
+        state_file.write_text(json.dumps({"count": 600, "rows": 600, "digest": "a" * 64}), encoding="utf-8")
+        overflow_agent = self.root / "overflow_agent.py"
+        overflow_agent.write_text(
+            "import json, os, sys\n"
+            f"state_file = {str(state_file)!r}\n"
+            "resume_calls = 0\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    params = pkt.get('params') or {}\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        resume_calls += 1\n"
+            "        st = json.loads(open(state_file).read())\n"
+            "        sid = params['sessionId']\n"
+            "        cur_cp = {'rows': st['rows'], 'digest': st['digest']}\n"
+            "        req_cp = params.get('checkpoint')\n"
+            "        reuse = req_cp == cur_cp\n"
+            "        if not reuse:\n"
+            "            for i in range(st['count']):\n"
+            "                print(json.dumps({'jsonrpc':'2.0','method':'_riptide/session/history','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','messageId':str(i),'content':{'type':'text','text':f'm{i}'}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'checkpoint':cur_cp,'reuseHistory':reuse,'configOptions':[],'resumeCalls':resume_calls}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        cmd = [sys.executable, "-u", str(overflow_agent)]
+        key = (str(self.root), tuple(cmd))
+        daemon = ACPDaemon(self.sock, profiles=[key], enforce_allowlist=True, replenish_delay=60.0)
+        await daemon.start()
+        try:
+            r1, w1, _ = await self._attach(command=cmd)
+            try:
+                # 1. Cold full resume with 600 updates (> MAX_CACHED_DELTA_LINES=512):
+                #    daemon must stamp exact historyUpdateCount == 600.
+                res1, notifs1 = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [],
+                })
+                hist1 = [n for n in notifs1 if n.get("method") == "_riptide/session/history"]
+                self.assertEqual(len(hist1), 600)
+                self.assertEqual(res1["result"]["historyUpdateCount"], 600)
+                self.assertFalse(res1["result"]["reuseHistory"])
+
+                # 2. Exact checkpoint hit from daemon memory must stamp historyUpdateCount == 0.
+                cp1 = res1["result"]["checkpoint"]
+                res2, notifs2 = await self._rpc(r1, w1, 2, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp1,
+                })
+                self.assertEqual(res2["result"]["resumeCalls"], 1)
+                self.assertTrue(res2["result"]["reuseHistory"])
+                self.assertEqual(res2["result"]["historyUpdateCount"], 0)
+                self.assertEqual([n for n in notifs2 if n.get("method") == "_riptide/session/history"], [])
+
+                # 3. Overflowing checkpoint_miss (>512 updates) stamps 600 on live response and
+                #    MUST NOT cache a truncated delta_key in resume_cache.
+                stale_cp = {"rows": 10, "digest": "0" * 64}
+                res3, notifs3 = await self._rpc(r1, w1, 3, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": stale_cp,
+                })
+                self.assertEqual(res3["result"]["resumeCalls"], 2)
+                self.assertEqual(res3["result"]["historyUpdateCount"], 600)
+                self.assertEqual(len([n for n in notifs3 if n.get("method") == "_riptide/session/history"]), 600)
+                active_worker = next(iter(daemon._active))
+                stale_cache_keys = [k for k in active_worker.resume_cache if k[3] == 10]
+                self.assertEqual(stale_cache_keys, [])
+            finally:
+                w1.close()
+                await w1.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_resume_integrity_mismatch_fails_closed_and_is_not_cached(self):
+        corrupt_agent = self.root / "corrupt_count_agent.py"
+        corrupt_agent.write_text(
+            "import json, sys\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    params = pkt.get('params') or {}\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        sid = params['sessionId']\n"
+            "        for i in range(5):\n"
+            "            print(json.dumps({'jsonrpc':'2.0','method':'_riptide/session/history','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'c{i}'}}}}), flush=True)\n"
+            "        # Claim 20 updates were sent when only 5 arrived.\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'checkpoint':{'rows':20,'digest':'e'*64},'reuseHistory':False,'historyUpdateCount':20,'configOptions':[]}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        cmd = [sys.executable, "-u", str(corrupt_agent)]
+        key = (str(self.root), tuple(cmd))
+        daemon = ACPDaemon(self.sock, profiles=[key], enforce_allowlist=True, replenish_delay=60.0)
+        await daemon.start()
+        try:
+            r1, w1, _ = await self._attach(command=cmd)
+            try:
+                res, _ = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [],
+                })
+                self.assertIn("error", res)
+                self.assertNotIn("result", res)
+                active_worker = next(iter(daemon._active))
+                self.assertTrue(active_worker.unparkable)
+                self.assertEqual(active_worker.resume_cache, {})
+            finally:
+                w1.close()
+                await w1.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_active_turn_lease_is_never_cached_in_resume_cache(self):
+        db_file = self.root / "state.db"
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.executescript("""
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, message_count INTEGER, transcript_revision INTEGER,
+                    model TEXT, model_config TEXT, title TEXT, ended_at REAL, last_activity_at REAL, session_key TEXT
+                );
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT, content TEXT);
+                CREATE TABLE session_turn_leases (conversation_id TEXT PRIMARY KEY, holder TEXT, acquired_at REAL, expires_at REAL);
+                INSERT INTO sessions VALUES ('main', 2, 1, 'gpt', '{}', 'Main Chat', NULL, 100.0, 'key:main');
+                INSERT INTO messages (session_id, role, content) VALUES ('main', 'user', 'hi'), ('main', 'assistant', 'hello');
+                INSERT INTO session_turn_leases VALUES ('key:main', 'worker', 100.0, 9999999999.0);
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+
+        key = (str(self.root), tuple(self.command))
+        daemon = ACPDaemon(self.sock, profiles=[key], enforce_allowlist=True, replenish_delay=60.0)
+        await daemon.start()
+        try:
+            r1, w1, _ = await self._attach()
+            try:
+                cp = {"rows": 2, "digest": "a" * 64}
+                res1, _ = await self._rpc(r1, w1, 1, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res1["result"]["resumeCalls"], 1)
+                active_worker = next(iter(daemon._active))
+                self.assertEqual(active_worker.resume_cache, {})
+
+                # Even with unchanged DB stat, the second resume must go live while the lease is active!
+                res2, _ = await self._rpc(r1, w1, 2, "_riptide/session/resume", {
+                    "sessionId": "main", "cwd": str(self.root), "mcpServers": [], "checkpoint": cp,
+                })
+                self.assertEqual(res2["result"]["resumeCalls"], 2)
+            finally:
+                w1.close()
+                await w1.wait_closed()
+        finally:
+            await daemon.stop()
+
+    async def test_timed_out_prewarm_marks_worker_unparkable_and_does_not_park(self):
+        import riptide_acp_daemon
+        stalling_agent = self.root / "stalling_prewarm_agent.py"
+        stalling_agent.write_text(
+            "import json, os, sys, time\n"
+            "for raw in sys.stdin:\n"
+            "    pkt = json.loads(raw)\n"
+            "    mid = pkt.get('id')\n"
+            "    method = pkt.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == 'session/list':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessions':[{'sessionId':'main','cwd':os.getcwd()}]}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        time.sleep(0.5)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','method':'_riptide/session/history','params':{'sessionId':'main','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'stray'}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'checkpoint':{'rows':1,'digest':'f'*64},'reuseHistory':False,'configOptions':[]}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        cmd = [sys.executable, "-u", str(stalling_agent)]
+        key = (str(self.root), tuple(cmd))
+        orig_timeout = riptide_acp_daemon.PREWARM_RESUME_TIMEOUT_SECONDS
+        riptide_acp_daemon.PREWARM_RESUME_TIMEOUT_SECONDS = 0.12
+        daemon = ACPDaemon(
+            self.sock,
+            profiles=[key],
+            enforce_allowlist=True,
+            replenish_delay=60.0,
+            profile_meta={key: {"mcp_servers": []}},
+        )
+        await daemon.start()
+        try:
+            # Wait for the initial replenish task to finish (timeout ~0.12s).
+            for _ in range(80):
+                if key not in daemon._replenish_tasks:
+                    break
+                await asyncio.sleep(0.02)
+            # Timed-out prewarm worker MUST be discarded instead of parked in pool.
+            self.assertNotIn(key, daemon.pool)
+        finally:
+            riptide_acp_daemon.PREWARM_RESUME_TIMEOUT_SECONDS = orig_timeout
+            await daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

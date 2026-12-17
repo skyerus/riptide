@@ -16,9 +16,34 @@ struct ChatHistoryCheckpoint: Codable, Equatable, Sendable {
     }
 }
 
-struct ChatHistorySnapshot: Codable, Sendable {
+struct ChatHistorySnapshot: Codable, Equatable, Sendable {
+    /// Schema v2 requires explicit integrity verification (`verifiedUpdateCount`) so any
+    /// legacy v1 cache entry persisted before end-to-end replay count validation is
+    /// automatically evicted on first read instead of pinning a truncated transcript.
+    static let currentSchemaVersion = 2
+
+    let schemaVersion: Int?
     let checkpoint: ChatHistoryCheckpoint
     let updates: [JSON]
+    let verifiedUpdateCount: Int?
+
+    init(
+        checkpoint: ChatHistoryCheckpoint,
+        updates: [JSON],
+        verifiedUpdateCount: Int? = nil,
+        schemaVersion: Int? = ChatHistorySnapshot.currentSchemaVersion
+    ) {
+        self.schemaVersion = schemaVersion
+        self.checkpoint = checkpoint
+        self.updates = updates
+        self.verifiedUpdateCount = verifiedUpdateCount ?? updates.count
+    }
+
+    var isIntegrityValid: Bool {
+        guard schemaVersion == Self.currentSchemaVersion else { return false }
+        guard let verifiedUpdateCount, verifiedUpdateCount == updates.count else { return false }
+        return true
+    }
 }
 
 public struct ChatHistoryCache: Sendable {
@@ -53,9 +78,15 @@ public struct ChatHistoryCache: Sendable {
 
     private func readSynchronously(_ chat: String) -> ChatHistorySnapshot? {
         let url = file(chat)
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.byteLimit,
-              let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(ChatHistorySnapshot.self, from: data)
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return nil }
+        guard size <= Self.byteLimit,
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(ChatHistorySnapshot.self, from: data),
+              decoded.isIntegrityValid else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return decoded
     }
 
     func modifiedAt(_ chat: String) -> Date? {
@@ -68,7 +99,9 @@ public struct ChatHistoryCache: Sendable {
         let copy = self
         Self.ioQueue.async {
             let url = copy.file(chat)
-            guard let data = try? JSONEncoder().encode(snapshot), data.count <= Self.byteLimit else {
+            guard snapshot.isIntegrityValid,
+                  let data = try? JSONEncoder().encode(snapshot),
+                  data.count <= Self.byteLimit else {
                 try? FileManager.default.removeItem(at: url)
                 return
             }
@@ -86,6 +119,12 @@ public struct ChatHistoryCache: Sendable {
             } catch {
                 // A locked or unavailable cache never prevents connecting to the live chat.
             }
+        }
+    }
+
+    func remove(_ chat: String) {
+        Self.ioQueue.sync {
+            try? FileManager.default.removeItem(at: file(chat))
         }
     }
 

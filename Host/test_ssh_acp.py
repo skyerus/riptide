@@ -514,3 +514,73 @@ for line in sys.stdin:
         self.assertNotIn(SENDER_METADATA_KEY, init_packet["result"]["agentCapabilities"]["_meta"])
         advertise_host_capabilities(init_packet, sender="Eric")
         self.assertEqual(init_packet["result"]["agentCapabilities"]["_meta"][SENDER_METADATA_KEY], "Eric")
+
+    def test_no_daemon_resume_stamps_and_verifies_history_update_count(self):
+        agent = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    packet = json.loads(line)\n"
+            "    method = packet.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':packet['id'],'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+            "    elif method == '_riptide/session/resume':\n"
+            "        sid = packet['params']['sessionId']\n"
+            "        if sid == 'ok':\n"
+            "            for i in range(3):\n"
+            "                print(json.dumps({'jsonrpc':'2.0','method':'_riptide/session/history','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'u{i}'}}}}), flush=True)\n"
+            "            print(json.dumps({'jsonrpc':'2.0','id':packet['id'],'result':{'checkpoint':{'rows':3,'digest':'a'*64},'reuseHistory':False,'configOptions':[]}}), flush=True)\n"
+            "        elif sid == 'corrupt':\n"
+            "            for i in range(2):\n"
+            "                print(json.dumps({'jsonrpc':'2.0','method':'_riptide/session/history','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'u{i}'}}}}), flush=True)\n"
+            "            print(json.dumps({'jsonrpc':'2.0','id':packet['id'],'result':{'checkpoint':{'rows':10,'digest':'b'*64},'reuseHistory':False,'historyUpdateCount':10,'configOptions':[]}}), flush=True)\n"
+        )
+        wrapper = Path(__file__).resolve().with_name("ssh_acp.py")
+        with tempfile.TemporaryDirectory() as workspace:
+            with subprocess.Popen(
+                [sys.executable, str(wrapper), "--workspace", workspace,
+                 "--no-daemon", "--", sys.executable, "-c", agent],
+                env={**os.environ, "SSH_ORIGINAL_COMMAND": "riptide-acp"},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            ) as process:
+                read_buf = bytearray()
+
+                def read_packet():
+                    while b"\n" not in read_buf:
+                        self.assertTrue(select.select([process.stdout], [], [], 5)[0], "No ACP reply")
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        self.assertTrue(chunk, "ACP process exited unexpectedly")
+                        read_buf.extend(chunk)
+                    nl = read_buf.index(b"\n")
+                    raw = bytes(read_buf[:nl])
+                    del read_buf[:nl + 1]
+                    return json.loads(raw.decode("utf-8"))
+
+                def call(request_id, method, params):
+                    payload = json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}).encode("utf-8") + b"\n"
+                    process.stdin.write(payload)
+                    process.stdin.flush()
+                    notifs = []
+                    while True:
+                        pkt = read_packet()
+                        if pkt.get("id") == request_id and "method" not in pkt:
+                            return pkt, notifs
+                        notifs.append(pkt)
+
+                try:
+                    init_reply, _ = call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+                    self.assertIn("result", init_reply)
+
+                    ok_reply, ok_notifs = call(2, "_riptide/session/resume", {
+                        "sessionId": "ok", "cwd": workspace, "mcpServers": [],
+                    })
+                    self.assertEqual(len(ok_notifs), 3)
+                    self.assertEqual(ok_reply["result"]["historyUpdateCount"], 3)
+
+                    bad_reply, bad_notifs = call(3, "_riptide/session/resume", {
+                        "sessionId": "corrupt", "cwd": workspace, "mcpServers": [],
+                    })
+                    self.assertEqual(len(bad_notifs), 2)
+                    self.assertIn("error", bad_reply)
+                    self.assertNotIn("result", bad_reply)
+                finally:
+                    process.terminate()

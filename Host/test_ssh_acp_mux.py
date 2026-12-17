@@ -909,6 +909,140 @@ for line in sys.stdin:
                     except asyncio.CancelledError:
                         pass
 
+    async def test_websocket_backpressure_delivers_large_history_replay_above_queue_maxsize_without_dropping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            priv, pub = _make_keypair()
+            keys_path = root / "authorized_keys"
+            large_replay_script = root / "large_replay_agent.py"
+            total_updates = 2500
+            large_replay_script.write_text(
+                "import json, sys\n"
+                f"TOTAL = {total_updates}\n"
+                "for raw in sys.stdin:\n"
+                "    pkt = json.loads(raw)\n"
+                "    method = pkt.get('method')\n"
+                "    if method == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':pkt['id'],'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True,'_meta':{'app.riptide.fastResume':1}}}}), flush=True)\n"
+                "    elif method == '_riptide/session/resume':\n"
+                "        sid = pkt['params']['sessionId']\n"
+                "        for i in range(TOTAL):\n"
+                "            print(json.dumps({'jsonrpc':'2.0','method':'_riptide/session/history','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','messageId':str(i),'content':{'type':'text','text':f'u{i}'}}}}), flush=True)\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':pkt['id'],'result':{'checkpoint':{'rows':TOTAL,'digest':'a'*64},'reuseHistory':False,'configOptions':[]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            wrapper = Path(__file__).resolve().with_name("ssh_acp.py")
+            cmd = shlex.join([
+                sys.executable, str(wrapper),
+                "--workspace", str(ws_dir),
+                "--", sys.executable, "-u", str(large_replay_script),
+            ]).replace('"', r'\"')
+            keys_path.write_text(f'restrict,command="{cmd}" {pub} riptide-large-replay\n', encoding="utf-8")
+            os.chmod(keys_path, 0o600)
+
+            class PacedFakeWebSocket:
+                def __init__(self):
+                    self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+                    self.sent: list[dict] = []
+                    self.resume_done = asyncio.Event()
+                    self.close_codes: list[int] = []
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    item = await self.inbound.get()
+                    if item is None:
+                        raise StopAsyncIteration
+                    return item
+
+                async def send(self, payload: str):
+                    # Simulate a paced network consumer (slower than local pipe reads,
+                    # forcing async backpressure across out_queue maxsize=32).
+                    if len(self.sent) % 64 == 0:
+                        await asyncio.sleep(0.002)
+                    else:
+                        await asyncio.sleep(0)
+                    msg = json.loads(payload)
+                    self.sent.append(msg)
+                    if msg.get("mux") == "data" and msg.get("msg", {}).get("id") == 2:
+                        self.resume_done.set()
+
+                async def close(self, code: int = 1000):
+                    self.close_codes.append(code)
+                    await self.inbound.put(None)
+
+            fake_ws = PacedFakeWebSocket()
+            server_task = asyncio.create_task(
+                ssh_acp_mux.serve_mux_websocket(
+                    fake_ws,
+                    keys_path,
+                    outbound_queue_maxsize=32,
+                    outbound_drain_timeout=2.0,
+                    require_auth_timeout=5.0,
+                )
+            )
+            try:
+                for _ in range(50):
+                    if fake_ws.sent:
+                        break
+                    await asyncio.sleep(0.02)
+                challenge = fake_ws.sent[0]["challenge"]
+
+                await fake_ws.inbound.put(json.dumps({
+                    "mux": "open",
+                    "ch": "c1",
+                    "workspace": str(ws_dir),
+                    "publicKey": pub,
+                    "signature": _sign(priv, challenge, "c1", str(ws_dir)),
+                }))
+                for _ in range(100):
+                    if any(m.get("mux") == "opened" for m in fake_ws.sent):
+                        break
+                    await asyncio.sleep(0.02)
+
+                await fake_ws.inbound.put(json.dumps({
+                    "mux": "data",
+                    "ch": "c1",
+                    "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}},
+                }))
+                for _ in range(100):
+                    if any(m.get("mux") == "data" and m.get("msg", {}).get("id") == 1 for m in fake_ws.sent):
+                        break
+                    await asyncio.sleep(0.02)
+
+                await fake_ws.inbound.put(json.dumps({
+                    "mux": "data",
+                    "ch": "c1",
+                    "msg": {"jsonrpc": "2.0", "id": 2, "method": "_riptide/session/resume", "params": {"sessionId": "main", "cwd": str(ws_dir), "mcpServers": []}},
+                }))
+
+                await asyncio.wait_for(fake_ws.resume_done.wait(), timeout=10.0)
+                history_frames = [
+                    m["msg"]["params"]["update"]["messageId"]
+                    for m in fake_ws.sent
+                    if m.get("mux") == "data" and m.get("msg", {}).get("method") == "_riptide/session/history"
+                ]
+                self.assertEqual(len(history_frames), total_updates)
+                self.assertEqual(history_frames[0], "0")
+                self.assertEqual(history_frames[-1], str(total_updates - 1))
+                reply = next(m["msg"] for m in fake_ws.sent if m.get("mux") == "data" and m.get("msg", {}).get("id") == 2)
+                self.assertEqual(reply["result"]["historyUpdateCount"], total_updates)
+                self.assertEqual(fake_ws.close_codes, [])
+
+                await fake_ws.inbound.put(None)
+                await asyncio.wait_for(server_task, timeout=3.0)
+                self.assertEqual(fake_ws.close_codes, [1000])
+            finally:
+                if not server_task.done():
+                    server_task.cancel()
+                    try:
+                        await server_task
+                    except asyncio.CancelledError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

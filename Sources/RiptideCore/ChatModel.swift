@@ -710,7 +710,9 @@ public final class AgentChatModel {
     @ObservationIgnored private var cachedHistorySnapshots: [String: ChatHistorySnapshot] = [:]
     @ObservationIgnored private var cachedHistoryModifiedAt: [String: Date] = [:]
     @ObservationIgnored private var hydratedHistoryCheckpoints: [String: ChatHistoryCheckpoint] = [:]
+    @ObservationIgnored private var hydratedHistoryUpdateCounts: [String: Int] = [:]
     @ObservationIgnored private var loadedHistoryCheckpoints: [String: ChatHistoryCheckpoint] = [:]
+    @ObservationIgnored private var loadedHistoryUpdateCounts: [String: Int] = [:]
     @ObservationIgnored private var persistedSnapshotTranscripts = Set<String>()
     private var cachedSessionMetadata: [String: CachedSessionSummary] = [:]
     @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
@@ -957,10 +959,22 @@ public final class AgentChatModel {
         cachedHistorySnapshots.removeAll()
         cachedHistoryModifiedAt.removeAll()
         hydratedHistoryCheckpoints.removeAll()
+        hydratedHistoryUpdateCounts.removeAll()
         loadedHistoryCheckpoints.removeAll()
+        loadedHistoryUpdateCounts.removeAll()
         persistedSnapshotTranscripts.removeAll()
         snapshotCache?.removeWorkspace()
         cachedSessionMetadata.removeAll()
+    }
+
+    private func evictCachedHistory(for sessionID: String) {
+        cachedHistorySnapshots.removeValue(forKey: sessionID)
+        cachedHistoryModifiedAt.removeValue(forKey: sessionID)
+        hydratedHistoryCheckpoints.removeValue(forKey: sessionID)
+        hydratedHistoryUpdateCounts.removeValue(forKey: sessionID)
+        loadedHistoryCheckpoints.removeValue(forKey: sessionID)
+        loadedHistoryUpdateCounts.removeValue(forKey: sessionID)
+        historyCache?.remove(sessionID)
     }
 
     public func cachedPreview(for sessionID: String) -> String? {
@@ -1332,6 +1346,7 @@ public final class AgentChatModel {
             }
             chats[targetSessionID]?.transcript.addJobChange(event.asJobCard())
             loadedHistoryCheckpoints.removeValue(forKey: targetSessionID)
+            loadedHistoryUpdateCounts.removeValue(forKey: targetSessionID)
         }
     }
 
@@ -1509,6 +1524,7 @@ public final class AgentChatModel {
         guard !transcript.entries.isEmpty else { return }
         transcript.restorePhotos(from: photoStore, in: sessionID)
         hydratedHistoryCheckpoints.removeValue(forKey: sessionID)
+        hydratedHistoryUpdateCounts.removeValue(forKey: sessionID)
         persistedSnapshotTranscripts.insert(sessionID)
         chats[sessionID, default: ChatState()].provisionalTranscript = transcript
         recordActivityDate(sessionID)
@@ -1688,6 +1704,7 @@ public final class AgentChatModel {
         let canReuseHydratedTranscript =
             cached != nil
             && hydratedHistoryCheckpoints[sessionID] == cached?.checkpoint
+            && hydratedHistoryUpdateCounts[sessionID] == cached?.updates.count
             && chats[sessionID]?.provisionalTranscript != nil
         do {
             let opened = try await client.load(
@@ -1713,6 +1730,29 @@ public final class AgentChatModel {
                 snapshotSavedAt = .now
             }
             markLoaded(opened, snapshotSavedAt: snapshotSavedAt)
+        } catch ACPError.historyIncomplete where !Task.isCancelled {
+            guard self.client === client || self.client == nil else { return }
+            preview?.cancel()
+            evictCachedHistory(for: sessionID)
+            if makeClient != nil {
+                if self.client === client {
+                    observer?.cancel()
+                    clearConnection(expired: false, suppressError: true)
+                }
+                Task { await client.close() }
+                // Retry cleanly without any stale cache; if a cache-free fast resume also
+                // failed integrity checks, fall back to standard `session/load`.
+                await load(sessionID, allowFastResume: allowFastResume && cached != nil)
+            } else if allowFastResume {
+                chats[sessionID]?.loading = false
+                liveEventsDuringLoad.removeValue(forKey: sessionID)
+                await load(sessionID, allowFastResume: false)
+            } else if self.client === client {
+                chats[sessionID]?.error = ACPError.historyIncomplete.localizedDescription
+                if !chats.values.contains(where: \.loaded) {
+                    connectionPhase = .offline(ACPError.historyIncomplete.localizedDescription)
+                }
+            }
         } catch ACPError.fastResumeDisconnected where makeClient != nil && !Task.isCancelled {
             guard self.client === client || self.client == nil else { return }
             preview?.cancel()
@@ -1743,6 +1783,7 @@ public final class AgentChatModel {
         guard !transcript.entries.isEmpty else { return }
         transcript.restorePhotos(from: photoStore, in: sessionID)
         hydratedHistoryCheckpoints[sessionID] = cached.checkpoint
+        hydratedHistoryUpdateCounts[sessionID] = cached.updates.count
         chats[sessionID, default: ChatState()].provisionalTranscript = transcript
         recordActivityDate(sessionID)
     }
@@ -1765,6 +1806,7 @@ public final class AgentChatModel {
         guard transcript.entries.count != countBefore || adoptedPreview else { return }
         transcript.restorePhotos(from: photoStore, in: sessionID)
         hydratedHistoryCheckpoints.removeValue(forKey: sessionID)
+        hydratedHistoryUpdateCounts.removeValue(forKey: sessionID)
         chat.provisionalTranscript = transcript
         chats[sessionID] = chat
     }
@@ -2067,6 +2109,7 @@ public final class AgentChatModel {
             if outcome == .accepted {
                 chats[sessionID]?.transcript.addSteering(message.text, photos: message.photos, sender: localSender)
                 loadedHistoryCheckpoints.removeValue(forKey: sessionID)
+                loadedHistoryUpdateCounts.removeValue(forKey: sessionID)
                 return true
             }
             if let photoID { photoStore.remove(id: photoID.uuidString, chat: sessionID) }
@@ -2707,7 +2750,9 @@ public final class AgentChatModel {
         attachmentDeliveries.removeAll()
         liveEventsDuringLoad.removeAll()
         let previousLoadedCheckpoints = loadedHistoryCheckpoints
+        let previousLoadedUpdateCounts = loadedHistoryUpdateCounts
         loadedHistoryCheckpoints.removeAll()
+        loadedHistoryUpdateCounts.removeAll()
         newlyCreatedOpenClawKeys.removeAll()
         for id in Array(chats.keys) {
             guard var chat = chats[id] else { continue }
@@ -2716,10 +2761,13 @@ public final class AgentChatModel {
                 preserved.finishPrompt()
                 preserved.closeOpenMessage()
                 chat.provisionalTranscript = preserved
-                if let checkpoint = previousLoadedCheckpoints[id] {
+                if let checkpoint = previousLoadedCheckpoints[id],
+                   let updateCount = previousLoadedUpdateCounts[id] {
                     hydratedHistoryCheckpoints[id] = checkpoint
+                    hydratedHistoryUpdateCounts[id] = updateCount
                 } else {
                     hydratedHistoryCheckpoints.removeValue(forKey: id)
+                    hydratedHistoryUpdateCounts.removeValue(forKey: id)
                 }
             } else if !chat.transcript.entries.isEmpty, chat.provisionalTranscript == nil {
                 var preserved = chat.transcript
@@ -2727,8 +2775,10 @@ public final class AgentChatModel {
                 preserved.closeOpenMessage()
                 chat.provisionalTranscript = preserved
                 hydratedHistoryCheckpoints.removeValue(forKey: id)
+                hydratedHistoryUpdateCounts.removeValue(forKey: id)
             } else if chat.provisionalTranscript == nil {
                 hydratedHistoryCheckpoints.removeValue(forKey: id)
+                hydratedHistoryUpdateCounts.removeValue(forKey: id)
             }
             if chat.loaded {
                 chat.connectionLost = true
@@ -2785,9 +2835,11 @@ public final class AgentChatModel {
         switch event {
         case .message, .photo, .assistantProgress:
             loadedHistoryCheckpoints.removeValue(forKey: sessionID)
+            loadedHistoryUpdateCounts.removeValue(forKey: sessionID)
             attachmentDeliveries.removeValue(forKey: sessionID)?()
         case .tool, .contextCompaction:
             loadedHistoryCheckpoints.removeValue(forKey: sessionID)
+            loadedHistoryUpdateCounts.removeValue(forKey: sessionID)
         case .turnActivity(_, let working, _, _):
             recordWorkingState(sessionID)
             if working {
@@ -2829,12 +2881,22 @@ public final class AgentChatModel {
                     self.observedReconciliations.removeValue(forKey: sessionID)
                 }
             }
-            guard let opened = try? await client.fastResumeHistory(
-                sessionID: sessionID,
-                cwd: cwd,
-                cachedHistory: cached
-            ), !Task.isCancelled else { return }
-            guard let self, self.client === client, !Task.isCancelled else { return }
+            let opened: OpenedSession?
+            do {
+                opened = try await client.fastResumeHistory(
+                    sessionID: sessionID,
+                    cwd: cwd,
+                    cachedHistory: cached
+                )
+            } catch ACPError.historyIncomplete {
+                if let self, self.client === client {
+                    self.evictCachedHistory(for: sessionID)
+                }
+                return
+            } catch {
+                return
+            }
+            guard let self, let opened, self.client === client, !Task.isCancelled else { return }
             self.applyObservedTurnReconciliation(opened, previousCachedCheckpoint: cached?.checkpoint)
         }
     }
@@ -2844,15 +2906,8 @@ public final class AgentChatModel {
         previousCachedCheckpoint: ChatHistoryCheckpoint?
     ) {
         let sessionID = opened.id
-        if let snapshot = opened.historySnapshot {
-            cachedHistorySnapshots[sessionID] = snapshot
-            if snapshot.checkpoint != previousCachedCheckpoint {
-                let writtenAt = Date.now
-                historyCache?.write(snapshot, chat: sessionID, writtenAt: writtenAt)
-                cachedHistoryModifiedAt[sessionID] = writtenAt
-            }
-        }
-        guard !opened.reusedCachedHistoryUnchanged,
+        guard opened.observedTurnWorking != true,
+              !opened.reusedCachedHistoryUnchanged,
               var chat = chats[sessionID],
               chat.loaded, !chat.loading, !chat.working, !chat.submittingPrompt, !chat.preparingPrompt,
               prompts[sessionID] == nil else { return }
@@ -2866,12 +2921,21 @@ public final class AgentChatModel {
         let reconciledMessages = reconciledChat.transcript.entries.count { $0.isConversationMessage }
         let existingMessages = previous.entries.count { $0.isConversationMessage }
         guard reconciledMessages >= existingMessages else { return }
+        if let snapshot = opened.historySnapshot {
+            cachedHistorySnapshots[sessionID] = snapshot
+            if snapshot.checkpoint != previousCachedCheckpoint {
+                let writtenAt = Date.now
+                historyCache?.write(snapshot, chat: sessionID, writtenAt: writtenAt)
+                cachedHistoryModifiedAt[sessionID] = writtenAt
+            }
+        }
         reconciledChat.transcript.preserveEntryIDs(from: previous)
         chat.transcript = reconciledChat.transcript
         if let options = opened.configOptions { chat.configOptions = options }
         chat.reportedModelName = opened.reportedModelName
         chats[sessionID] = chat
         loadedHistoryCheckpoints[sessionID] = opened.historySnapshot?.checkpoint
+        loadedHistoryUpdateCounts[sessionID] = opened.historySnapshot?.updates.count
         if let reply = chat.transcript.latestAssistantReply {
             let replyDate = reply.timestamp ?? .now
             if completedReplies[sessionID]?.preview != reply.preview || completedReplies[sessionID]?.date != replyDate {
@@ -2932,6 +2996,16 @@ public final class AgentChatModel {
                 } else {
                     opened = nil
                 }
+            } catch ACPError.historyIncomplete {
+                guard let self, self.client === client, !Task.isCancelled else { return }
+                self.evictCachedHistory(for: sessionID)
+                if let current = self.chats[sessionID],
+                   current.loaded, !current.loading,
+                   (current.working && self.prompts[sessionID] == nil) || expectCompletedReply {
+                    opened = try? await client.load(sessionID: sessionID, cwd: cwd)
+                } else {
+                    return
+                }
             } catch {
                 return
             }
@@ -2953,17 +3027,9 @@ public final class AgentChatModel {
     ) {
         let sessionID = opened.id
         let checkpointChanged = opened.historySnapshot?.checkpoint != previousCachedCheckpoint
-        if let snapshot = opened.historySnapshot {
-            cachedHistorySnapshots[sessionID] = snapshot
-            if checkpointChanged {
-                let writtenAt = Date.now
-                historyCache?.write(snapshot, chat: sessionID, writtenAt: writtenAt)
-                cachedHistoryModifiedAt[sessionID] = writtenAt
-            }
-        }
         guard var chat = chats[sessionID], chat.loaded, !chat.loading else { return }
 
-        // Host confirmed a turn is still active: keep live state untouched.
+        // Host confirmed a turn is still active: keep live state and history cache untouched.
         if opened.observedTurnWorking == true {
             return
         }
@@ -3055,8 +3121,17 @@ public final class AgentChatModel {
         if let options = opened.configOptions { chat.configOptions = options }
         chat.reportedModelName = opened.reportedModelName
         chats[sessionID] = chat
-        if updatedTranscript != nil {
+        if updatedTranscript != nil, !chat.working {
+            if let snapshot = opened.historySnapshot {
+                cachedHistorySnapshots[sessionID] = snapshot
+                if checkpointChanged {
+                    let writtenAt = Date.now
+                    historyCache?.write(snapshot, chat: sessionID, writtenAt: writtenAt)
+                    cachedHistoryModifiedAt[sessionID] = writtenAt
+                }
+            }
             loadedHistoryCheckpoints[sessionID] = opened.historySnapshot?.checkpoint
+            loadedHistoryUpdateCounts[sessionID] = opened.historySnapshot?.updates.count
         }
         recordWorkingState(sessionID)
         recordActivityDate(sessionID)
@@ -3118,11 +3193,13 @@ public final class AgentChatModel {
             && opened.events.isEmpty
             && opened.historySnapshot != nil
             && hydratedHistoryCheckpoints[opened.id] == opened.historySnapshot?.checkpoint
+            && hydratedHistoryUpdateCounts[opened.id] == opened.historySnapshot?.updates.count
             && chat.provisionalTranscript != nil
         let reusedHydratedDelta =
             !reusedHydratedTranscript
             && opened.reusedCachedHistoryDeltaBase != nil
             && hydratedHistoryCheckpoints[opened.id] == opened.reusedCachedHistoryDeltaBase
+            && hydratedHistoryUpdateCounts[opened.id] == opened.reusedCachedHistoryDeltaBaseUpdateCount
             && chat.provisionalTranscript != nil
         if reusedHydratedTranscript, var hydrated = chat.provisionalTranscript {
             if let preview = chat.notificationReply {
@@ -3167,6 +3244,7 @@ public final class AgentChatModel {
             chat.notificationReply = nil
         }
         hydratedHistoryCheckpoints.removeValue(forKey: opened.id)
+        hydratedHistoryUpdateCounts.removeValue(forKey: opened.id)
         if chat.agentWorking {
             chat.transcript.beginObservedTurn()
             if !chat.turnStartIsAuthoritative, chat.preservedTurnStartedAt == nil,
@@ -3191,6 +3269,7 @@ public final class AgentChatModel {
         }
         chats[opened.id] = chat
         loadedHistoryCheckpoints[opened.id] = opened.historySnapshot?.checkpoint
+        loadedHistoryUpdateCounts[opened.id] = opened.historySnapshot?.updates.count
         recordWorkingState(opened.id)
         recordApprovalState(opened.id)
         recordQueuedState(opened.id)

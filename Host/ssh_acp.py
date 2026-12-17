@@ -624,7 +624,8 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
                         antigravity_audio_probe=None, usage_config=None, jobs_config=None, purchase_config=None,
                         daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None,
-                        ui_cards=False, owner_key=None, python_executable=None, on_ready=None):
+                        ui_cards=False, owner_key=None, python_executable=None, on_ready=None,
+                        drain_outbound=None):
     sender = validate_sender(sender)
     if purchase_config is None:
         try:
@@ -666,6 +667,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
     opened = set()
     config_requests = {}
     session_settings = {}
+    resume_requests = {}  # req_id -> [session_id, history_count, ambiguous]
     initialize_id = None
     initialized = asyncio.Event()
 
@@ -801,6 +803,15 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                     initialize_id = packet["id"]
                 if method in (*SESSION_OPENINGS, "session/set_config_option") and len(config_requests) < 128:
                     config_requests[packet["id"]] = packet["params"].get("sessionId")
+                if method == "_riptide/session/resume" and rpc_id(packet.get("id")) and len(resume_requests) < 128:
+                    resume_sid = packet["params"].get("sessionId")
+                    if isinstance(resume_sid, str) and resume_sid:
+                        ambiguous = False
+                        for existing in resume_requests.values():
+                            if existing[0] == resume_sid:
+                                existing[2] = True
+                                ambiguous = True
+                        resume_requests[packet["id"]] = [resume_sid, 0, ambiguous]
                 should_watch_attention = False
                 if attention_socket:
                     if method in SESSION_OPENINGS and len(openings) < 128:
@@ -874,10 +885,42 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                     chat = held_id or packet["result"].get("sessionId")
                     if isinstance(chat, str) and len(opened) < 128:
                         opened.add(chat)
+            if packet.get("method") == "_riptide/session/history":
+                params = packet.get("params")
+                if isinstance(params, dict) and isinstance(params.get("sessionId"), str):
+                    history_sid = params["sessionId"]
+                    matches = [entry for entry in resume_requests.values() if entry[0] == history_sid]
+                    if len(matches) > 1:
+                        for entry in matches:
+                            entry[2] = True
+                    for entry in matches:
+                        entry[1] += 1
+            if rpc_id(request_id) and "method" not in packet and request_id in resume_requests:
+                _, observed_count, ambiguous = resume_requests.pop(request_id)
+                result = packet.get("result")
+                if isinstance(result, dict):
+                    raw_count = result.get("historyUpdateCount")
+                    if raw_count is not None:
+                        if not ambiguous and (
+                            type(raw_count) is not int or raw_count < 0 or raw_count != observed_count
+                        ):
+                            line = json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": request_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "History replay was incomplete; reconnect to reload.",
+                                },
+                            }, separators=(",", ":")).encode("utf-8") + b"\n"
+                    elif not ambiguous:
+                        result["historyUpdateCount"] = observed_count
+                        line = json.dumps(packet, separators=(",", ":")).encode("utf-8") + b"\n"
             if isinstance(packet.get("method"), str) and rpc_id(request_id):
                 if len(pending) >= 128:
                     raise ValueError("Too many pending ACP requests.")
                 pending.add(request_id)
+            if drain_outbound is not None:
+                await drain_outbound()
             write(line)
 
     if callable(on_ready):

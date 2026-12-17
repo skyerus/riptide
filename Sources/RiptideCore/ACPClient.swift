@@ -143,6 +143,7 @@ public enum ACPEvent: Sendable, Equatable {
 public enum ACPError: LocalizedError, Equatable {
     case disconnected, malformedResponse, protocolVersion, historyUnavailable, sessionListUnavailable
     case fastResumeDisconnected
+    case historyIncomplete
     case permissionExpired
     case methodUnavailable(String)
     case invalidParameters(String)
@@ -151,6 +152,7 @@ public enum ACPError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .disconnected, .fastResumeDisconnected: "The agent connection closed."
+        case .historyIncomplete: "Chat history was incomplete. Reconnecting to reload the full conversation."
         case .malformedResponse: "The agent returned an incomplete response."
         case .protocolVersion: "This agent did not negotiate ACP v1."
         case .historyUnavailable: "This agent cannot reopen saved conversations over ACP."
@@ -183,6 +185,7 @@ public actor ACPClient {
     private var replaying: [String: [ACPEvent]] = [:]
     private var resumingHistory: [String: [JSON]] = [:]
     private var resumingTurnWorking: [String: Bool] = [:]
+    private var inflightResumeIDs: [String: Set<JSON>] = [:]
     private var permissions: [UUID: (wireID: JSON, request: PermissionRequest)] = [:]
     private var activePrompts = Set<String>()
     private var voiceReplies: [String: String] = [:]
@@ -249,7 +252,8 @@ public actor ACPClient {
         } catch is CancellationError {
             return false
         } catch ACPError.methodUnavailable, ACPError.sessionListUnavailable,
-                ACPError.invalidParameters, ACPError.rejected, ACPError.malformedResponse {
+                ACPError.invalidParameters, ACPError.rejected, ACPError.malformedResponse,
+                ACPError.historyIncomplete {
             // Receiving a JSON-RPC error from the peer proves the transport is alive.
             return !disconnected
         } catch {
@@ -414,10 +418,13 @@ public actor ACPClient {
         cwd: String,
         cachedHistory: ChatHistorySnapshot?
     ) async throws -> OpenedSession? {
-        guard initialization != nil, resumingHistory[sessionID] == nil else { return nil }
+        guard initialization != nil,
+              resumingHistory[sessionID] == nil,
+              !hasInflightResume(for: sessionID) else { return nil }
         let capabilities = try await initialize()
         guard capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1),
-              resumingHistory[sessionID] == nil else { return nil }
+              resumingHistory[sessionID] == nil,
+              !hasInflightResume(for: sessionID) else { return nil }
         do {
             return try await resume(
                 sessionID: sessionID,
@@ -438,6 +445,7 @@ public actor ACPClient {
         skipEventDecodingWhenUnchanged: Bool
     ) async throws -> OpenedSession? {
         guard !disconnected else { throw ACPError.disconnected }
+        guard !hasInflightResume(for: sessionID) else { throw ACPError.historyIncomplete }
         let initTask = startInitialize()
         // Wait only for the local write of `initialize` (not its network reply) so
         // `initialize` is guaranteed to precede `_riptide/session/resume` on the wire.
@@ -451,6 +459,7 @@ public actor ACPClient {
             }
         }
         guard !disconnected else { throw ACPError.disconnected }
+        guard !hasInflightResume(for: sessionID) else { throw ACPError.historyIncomplete }
         resumingHistory[sessionID] = []
         resumingTurnWorking.removeValue(forKey: sessionID)
         defer {
@@ -462,30 +471,34 @@ public actor ACPClient {
         let resumeTask = Task<JSON, any Error> {
             try await self.call("_riptide/session/resume", .object(params))
         }
-        let capabilities: JSON
-        do {
-            capabilities = try await initTask.value
-        } catch {
+        return try await withTaskCancellationHandler {
+            let capabilities: JSON
+            do {
+                capabilities = try await initTask.value
+            } catch {
+                resumeTask.cancel()
+                throw error
+            }
+            guard capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1) else {
+                resumeTask.cancel()
+                return nil
+            }
+            do {
+                let response = try await resumeTask.value
+                return try buildResumedSession(
+                    sessionID: sessionID,
+                    response: response,
+                    cache: cache,
+                    capabilities: capabilities,
+                    skipEventDecodingWhenUnchanged: skipEventDecodingWhenUnchanged
+                )
+            } catch ACPError.methodUnavailable, ACPError.invalidParameters {
+                return nil
+            } catch ACPError.disconnected {
+                throw ACPError.fastResumeDisconnected
+            }
+        } onCancel: {
             resumeTask.cancel()
-            throw error
-        }
-        guard capabilities["_meta"]?["app.riptide.fastResume"] == .integer(1) else {
-            resumeTask.cancel()
-            return nil
-        }
-        do {
-            let response = try await resumeTask.value
-            return try buildResumedSession(
-                sessionID: sessionID,
-                response: response,
-                cache: cache,
-                capabilities: capabilities,
-                skipEventDecodingWhenUnchanged: skipEventDecodingWhenUnchanged
-            )
-        } catch ACPError.methodUnavailable, ACPError.invalidParameters {
-            return nil
-        } catch ACPError.disconnected {
-            throw ACPError.fastResumeDisconnected
         }
     }
 
@@ -496,8 +509,22 @@ public actor ACPClient {
         for waiter in waiters { waiter.resume() }
     }
 
+    private func hasInflightResume(for sessionID: String) -> Bool {
+        inflightResumeIDs[sessionID]?.isEmpty == false
+    }
+
+    private func clearInflightResumeID(_ id: JSON) {
+        for sessionID in Array(inflightResumeIDs.keys) {
+            inflightResumeIDs[sessionID]?.remove(id)
+            if inflightResumeIDs[sessionID]?.isEmpty == true {
+                inflightResumeIDs.removeValue(forKey: sessionID)
+            }
+        }
+    }
+
     private func resume(sessionID: String, cwd: String, cache: ChatHistorySnapshot?, capabilities: JSON,
                         skipEventDecodingWhenUnchanged: Bool = false) async throws -> OpenedSession {
+        guard !hasInflightResume(for: sessionID) else { throw ACPError.historyIncomplete }
         resumingHistory[sessionID] = []
         resumingTurnWorking.removeValue(forKey: sessionID)
         defer {
@@ -524,10 +551,27 @@ public actor ACPClient {
         skipEventDecodingWhenUnchanged: Bool
     ) throws -> OpenedSession {
         guard let checkpoint = ChatHistoryCheckpoint(wire: response["checkpoint"]),
-              case .boolean(let useCache)? = response["reuseHistory"], !useCache || cache != nil else {
+              case .boolean(let useCache)? = response["reuseHistory"] else {
             throw ACPError.malformedResponse
         }
+        if useCache && cache == nil {
+            throw ACPError.historyIncomplete
+        }
         let delta = resumingHistory[sessionID] ?? []
+        if let rawCount = response["historyUpdateCount"] {
+            guard let expectedCount = rawCount.integer,
+                  expectedCount >= 0,
+                  expectedCount == delta.count else {
+                throw ACPError.historyIncomplete
+            }
+        }
+        if useCache, let cache {
+            if cache.checkpoint == checkpoint {
+                guard delta.isEmpty else { throw ACPError.historyIncomplete }
+            } else {
+                guard checkpoint.rows > cache.checkpoint.rows else { throw ACPError.historyIncomplete }
+            }
+        }
         let unchanged = useCache && delta.isEmpty && cache?.checkpoint == checkpoint
         let deltaOnHydratedBase = skipEventDecodingWhenUnchanged && useCache && !delta.isEmpty && cache != nil
         let updates = unchanged ? (cache?.updates ?? []) : ((useCache ? cache?.updates ?? [] : []) + delta)
@@ -545,11 +589,16 @@ public actor ACPClient {
             response: response,
             capabilities: capabilities,
             events: decodedEvents,
-            historySnapshot: ChatHistorySnapshot(checkpoint: checkpoint, updates: updates)
+            historySnapshot: ChatHistorySnapshot(
+                checkpoint: checkpoint,
+                updates: updates,
+                verifiedUpdateCount: updates.count
+            )
         )
         opened.reusedCachedHistoryUnchanged = unchanged
         if deltaOnHydratedBase {
             opened.reusedCachedHistoryDeltaBase = cache?.checkpoint
+            opened.reusedCachedHistoryDeltaBaseUpdateCount = cache?.updates.count
         }
         opened.observedTurnWorking = resumingTurnWorking[sessionID]
         return opened
@@ -1394,15 +1443,24 @@ public actor ACPClient {
             await self?.fail(id, error: timeoutError ?? ACPError.rejected("The agent did not respond in time."))
         }
         defer { timeoutTask?.cancel() }
+        let resumeSessionID = method == "_riptide/session/resume" ? params["sessionId"]?.string : nil
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 pending[id] = continuation
                 Task {
                     guard pending[id] != nil else { return }
+                    if let resumeSessionID {
+                        inflightResumeIDs[resumeSessionID, default: []].insert(id)
+                    }
                     do {
                         try await send(.request(method, id: id, params: params))
                         await onWritten?()
-                    } catch { fail(id, error: error) }
+                    } catch {
+                        if resumeSessionID != nil {
+                            clearInflightResumeID(id)
+                        }
+                        fail(id, error: error)
+                    }
                 }
             }
         } onCancel: {
@@ -1484,7 +1542,9 @@ public actor ACPClient {
                     emit.yield(event)
                 }
             }
-        } else if let id = message["id"], let request = pending.removeValue(forKey: id) {
+        } else if let id = message["id"] {
+            clearInflightResumeID(id)
+            guard let request = pending.removeValue(forKey: id) else { return }
             if let error = message["error"]?["message"]?.string {
                 switch message["error"]?["code"]?.integer {
                 case -32601: request.resume(throwing: ACPError.methodUnavailable(error))
@@ -1626,6 +1686,7 @@ public actor ACPClient {
 
     private func disconnect() {
         disconnected = true
+        inflightResumeIDs.removeAll()
         markInitFirstRequestWritten()
         let waiting = pending.values
         pending.removeAll()
