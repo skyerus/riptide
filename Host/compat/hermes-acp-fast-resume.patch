@@ -171,7 +171,7 @@ index a24e257..75975ba 100644
          if self._conn:
              # The editor replays the live transcript in stored order, as main's ACP did; archived rows
              # (summarized away by a compression) are display-only.
-@@ -479,8 +573,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -479,8 +573,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                  live = [message for message in live
                          if not (isinstance(meta := message.get("display_metadata"), dict)
                                  and meta.get(ASSISTANT_PROGRESS) is True)]
@@ -183,14 +183,16 @@ index a24e257..75975ba 100644
 +            else:
 +                checkpoint, reuse = await asyncio.to_thread(_history_checkpoint, live, riptide_checkpoint)
 +                start = riptide_checkpoint["rows"] if reuse else 0
++                history_update_count = 0
 +                for update in _history_replay_updates(live[start:]):
 +                    await self._conn.ext_notification("riptide/session/history", {
 +                        "sessionId": held_id, "update": _riptide_history_update(update)})
-+                history = {"riptide_history": {"checkpoint": checkpoint, "reuseHistory": reuse}}
++                    history_update_count += 1
++                history = {"riptide_history": {"checkpoint": checkpoint, "reuseHistory": reuse, "historyUpdateCount": history_update_count}}
              last_message = next((m for m in reversed(live) if m.get("role") in {"user", "assistant"}), {})
              if (last_message.get("display_kind") == "failed_turn"
                      and isinstance(meta := last_message.get("display_metadata"), dict)
-@@ -490,7 +592,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -490,7 +594,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
              self._permission(session_id, pending)
          await self._notify_unknown(session_id)
          await self._request_live_reasoning(client, session_id)

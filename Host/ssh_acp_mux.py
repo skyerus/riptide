@@ -31,7 +31,8 @@ MAX_DISCOVER_KEYS = 32
 MAX_MUX_FRAME = ssh_acp.MAX_FRAME + 8192
 DEFAULT_WS_AUTH_TIMEOUT_SECONDS = 10.0
 DEFAULT_WS_MAX_AUTH_FAILURES = 3
-DEFAULT_WS_OUTBOUND_QUEUE_MAXSIZE = 2048
+DEFAULT_WS_OUTBOUND_QUEUE_MAXSIZE = 8192
+DEFAULT_WS_OUTBOUND_DRAIN_TIMEOUT_SECONDS = 1.5
 
 SUBPROCESS_SERVICE_COMMANDS: dict[str, str] = {
     "terminal": "riptide-terminal",
@@ -534,6 +535,7 @@ async def serve_mux(
     require_auth_timeout: float | None = None,
     max_auth_failures: int = DEFAULT_WS_MAX_AUTH_FAILURES,
     send_frame=None,
+    drain_outbound=None,
     on_abort=None,
 ):
     """Run the multiplexed ACP server loop over stdio, WebSocket adapter, or test streams."""
@@ -545,6 +547,15 @@ async def serve_mux(
             lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
         )
 
+    abort_event = asyncio.Event()
+
+    def trigger_abort(reason: str):
+        if not abort_event.is_set():
+            abort_event.set()
+            if on_abort is not None:
+                with suppress(Exception):
+                    on_abort(reason)
+
     def send_raw(payload: bytes):
         try:
             if send_frame is not None:
@@ -555,7 +566,19 @@ async def serve_mux(
                 sys.stdout.buffer.write(payload)
                 sys.stdout.buffer.flush()
         except OSError:
-            pass
+            trigger_abort("stdout_error")
+
+    async def wait_outbound_ready():
+        if abort_event.is_set():
+            raise ConnectionError("Multiplexed connection aborted.")
+        if drain_outbound is not None:
+            await drain_outbound()
+        elif writer is not None:
+            try:
+                await writer.drain()
+            except OSError:
+                trigger_abort("stdout_error")
+                raise
 
     def send_control(obj: dict):
         send_raw(json.dumps(obj, separators=(",", ":")).encode("utf-8") + b"\n")
@@ -573,14 +596,6 @@ async def serve_mux(
     if authenticated:
         auth_event.set()
     auth_failures = 0
-    abort_event = asyncio.Event()
-
-    def trigger_abort(reason: str):
-        if not abort_event.is_set():
-            abort_event.set()
-            if on_abort is not None:
-                with suppress(Exception):
-                    on_abort(reason)
 
     def note_auth_failure():
         nonlocal auth_failures
@@ -631,6 +646,7 @@ async def serve_mux(
             assert proc.stdout is not None
             try:
                 while line := await proc.stdout.readline():
+                    await wait_outbound_ready()
                     ch_write_line(line)
             except (asyncio.CancelledError, OSError, ValueError):
                 pass
@@ -743,7 +759,13 @@ async def serve_mux(
 
                 async def run_channel():
                     try:
-                        await ssh_acp.serve_channel(ch_read_line, ch_write_line, on_ready=ch_on_ready, **kwargs)
+                        await ssh_acp.serve_channel(
+                            ch_read_line,
+                            ch_write_line,
+                            on_ready=ch_on_ready,
+                            drain_outbound=wait_outbound_ready,
+                            **kwargs,
+                        )
                     except asyncio.CancelledError:
                         raise
                     except (OSError, ValueError, json.JSONDecodeError):
@@ -1043,10 +1065,13 @@ async def serve_mux_websocket(
     require_auth_timeout: float = DEFAULT_WS_AUTH_TIMEOUT_SECONDS,
     max_auth_failures: int = DEFAULT_WS_MAX_AUTH_FAILURES,
     outbound_queue_maxsize: int = DEFAULT_WS_OUTBOUND_QUEUE_MAXSIZE,
+    outbound_drain_timeout: float = DEFAULT_WS_OUTBOUND_DRAIN_TIMEOUT_SECONDS,
 ):
     """Bridge one WebSocket connection into `serve_mux` using Ed25519 per-channel auth."""
     in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
     out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=max(1, int(outbound_queue_maxsize)))
+    outbound_space = asyncio.Event()
+    outbound_space.set()
     reader = _WebSocketLineReader(in_queue)
     abort_reason: list[str] = []
 
@@ -1062,7 +1087,27 @@ async def serve_mux_websocket(
     def on_abort(reason: str):
         if not abort_reason or abort_reason[-1] != reason:
             abort_reason.append(reason)
+        outbound_space.set()
         wake_reader_eof()
+
+    async def drain_outbound():
+        """Apply bounded async backpressure while the WebSocket drains long replay bursts.
+
+        Healthy slow links pace upstream reads smoothly with zero dropped frames; truly
+        wedged/suspended sockets that stop draining past `outbound_drain_timeout` still
+        abort promptly with code 1008 so clients reconnect cleanly.
+        """
+        while out_queue.full() and not abort_reason:
+            outbound_space.clear()
+            if not out_queue.full() or abort_reason:
+                break
+            try:
+                await asyncio.wait_for(outbound_space.wait(), timeout=outbound_drain_timeout)
+            except TimeoutError:
+                on_abort("outbound_overflow")
+                raise ConnectionError("WebSocket outbound queue stalled.")
+        if abort_reason:
+            raise ConnectionError("WebSocket connection aborted.")
 
     def enqueue_outbound(payload: bytes):
         if abort_reason:
@@ -1072,6 +1117,8 @@ async def serve_mux_websocket(
             return
         try:
             out_queue.put_nowait(frame)
+            if out_queue.full():
+                outbound_space.clear()
         except asyncio.QueueFull:
             # Never silently drop frames while keeping the socket alive for pings;
             # abort immediately so the client reconnects and reconciles cleanly.
@@ -1093,11 +1140,15 @@ async def serve_mux_websocket(
         try:
             while True:
                 item = await out_queue.get()
+                if not out_queue.full():
+                    outbound_space.set()
                 if item is None:
                     break
                 await websocket.send(item.decode("utf-8"))
         except Exception:
             wake_reader_eof()
+        finally:
+            outbound_space.set()
 
     inbound_task = asyncio.create_task(pump_inbound())
     outbound_task = asyncio.create_task(pump_outbound())
@@ -1111,6 +1162,7 @@ async def serve_mux_websocket(
             require_auth_timeout=require_auth_timeout,
             max_auth_failures=max_auth_failures,
             send_frame=enqueue_outbound,
+            drain_outbound=drain_outbound,
             on_abort=on_abort,
         )
     finally:
