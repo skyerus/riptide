@@ -111,6 +111,31 @@ class T3BridgeTests(unittest.TestCase):
             urllib.request.urlopen(req, timeout=5)
         self.assertEqual(ctx.exception.code, 401)
 
+    def test_direct_rpc_t3_list_peers_returns_local_peer(self):
+        client = mcp_http_bridge.HTTPBridgeClient(
+            url=f"http://127.0.0.1:{self.port}/rpc",
+            token_file=self.token_file,
+        )
+        listed = client.post_rpc("tools/list", {})
+        names = [t["name"] for t in listed["tools"]]
+        self.assertIn("t3_list_peers", names)
+
+        reply = client.post_rpc("tools/call", {"name": "t3_list_peers", "arguments": {}})
+        self.assertEqual(
+            reply["result"],
+            {
+                "defaultPeer": "skye-laptop",
+                "peers": [
+                    {
+                        "id": "skye-laptop",
+                        "name": "Skye's Laptop",
+                        "default": True,
+                        "online": True,
+                    }
+                ],
+            },
+        )
+
     def test_stdio_proxy_end_to_end(self):
         client = mcp_http_bridge.HTTPBridgeClient(
             url=f"http://127.0.0.1:{self.port}/rpc",
@@ -243,18 +268,22 @@ class RiptideBridgeTests(unittest.TestCase):
 
         self._loop = asyncio.new_event_loop()
         self._ready = threading.Event()
+        self._release_slow_turn = threading.Event()
+        self._slow_turn_started = threading.Event()
         self._stop_event = None
         self._server_thread = threading.Thread(target=self._run_mock_daemon, daemon=True)
         self._server_thread.start()
         self._ready.wait(timeout=5)
 
-        service = riptide_bridge_server.RiptideBridgeService(self.sock_path, self.daemon_cfg, self.manifest)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), riptide_bridge_server.make_handler(service, self.token))
+        self.service = riptide_bridge_server.RiptideBridgeService(self.sock_path, self.daemon_cfg, self.manifest)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), riptide_bridge_server.make_handler(self.service, self.token))
         self.port = self.httpd.server_address[1]
         self.http_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.http_thread.start()
 
     def tearDown(self):
+        self._release_slow_turn.set()
+        self.service.wait_background_turns(timeout=5.0)
         self.httpd.shutdown()
         self.httpd.server_close()
         if self._stop_event is not None:
@@ -296,6 +325,9 @@ class RiptideBridgeTests(unittest.TestCase):
                         out = {"jsonrpc": "2.0", "id": rid, "result": {}}
                     elif method == "session/prompt":
                         prompt_text = params["prompt"][0]["text"]
+                        if "slow-async" in prompt_text:
+                            self._slow_turn_started.set()
+                            await asyncio.to_thread(self._release_slow_turn.wait, 5.0)
                         if "ask-permission" in prompt_text:
                             perm = {"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission",
                                     "params": {"toolCall": {"title": "Dangerous write"}, "options": []}}
@@ -355,6 +387,63 @@ class RiptideBridgeTests(unittest.TestCase):
         self.assertEqual(fresh["sessionId"], "sess-created-1")
         self.assertEqual(len(fresh["declinedPermissionRequests"]), 1)
         self.assertEqual(fresh["declinedPermissionRequests"][0]["toolCall"]["title"], "Dangerous write")
+
+    def test_riptide_send_message_async_wait_false_dispatch_and_read_progress(self):
+        client = mcp_http_bridge.HTTPBridgeClient(
+            url=f"http://127.0.0.1:{self.port}/rpc",
+            token_file=self.token_file,
+        )
+        # Schema exposes wait boolean (default true) on riptide_send_message
+        send_schema = next(t for t in mcp_http_bridge.RIPTIDE_TOOLS if t["name"] == "riptide_send_message")
+        self.assertEqual(send_schema["inputSchema"]["properties"]["wait"]["type"], "boolean")
+        self.assertIs(send_schema["inputSchema"]["properties"]["wait"]["default"], True)
+
+        # Invalid wait type rejected cleanly
+        bad_wait = client.post_rpc("tools/call", {
+            "name": "riptide_send_message",
+            "arguments": {"profile": "rack", "message": "hello", "wait": "no"},
+        })["result"]
+        self.assertIn("wait must be a boolean", bad_wait["error"])
+
+        # Async dispatch returns immediately before slow turn completes
+        ack = client.post_rpc("tools/call", {
+            "name": "riptide_send_message",
+            "arguments": {
+                "profile": "rack",
+                "message": "slow-async ask-permission task",
+                "new_session": True,
+                "wait": False,
+                "timeout_seconds": 30,
+            },
+        })["result"]
+        self.assertTrue(ack["ok"])
+        self.assertTrue(ack["dispatched"])
+        self.assertFalse(ack["waiting"])
+        self.assertEqual(ack["profile"], "rack")
+        self.assertEqual(ack["sessionId"], "sess-created-1")
+        self.assertEqual(ack["timeoutSeconds"], 30)
+        self.assertIn("riptide_read_session", ack["note"])
+
+        # Background turn is running and visible in riptide_read_session
+        self.assertTrue(self._slow_turn_started.wait(timeout=5.0))
+        mid = client.post_rpc("tools/call", {
+            "name": "riptide_read_session",
+            "arguments": {"profile": "rack", "session_id": "sess-created-1"},
+        })["result"]
+        self.assertEqual(mid["backgroundTurn"]["status"], "running")
+
+        # Release the turn -> background worker finishes, declines permission cleanly, and records final reply
+        self._release_slow_turn.set()
+        self.service.wait_background_turns(timeout=5.0)
+
+        done = client.post_rpc("tools/call", {
+            "name": "riptide_read_session",
+            "arguments": {"profile": "rack", "session_id": "sess-created-1"},
+        })["result"]
+        self.assertEqual(done["backgroundTurn"]["status"], "completed")
+        self.assertEqual(done["backgroundTurn"]["stopReason"], "end_turn")
+        self.assertEqual(done["backgroundTurn"]["reply"], "echo:slow-async ask-permission task")
+        self.assertEqual(len(done["backgroundTurn"]["declinedPermissionRequests"]), 1)
 
 
 class DeployHelpersTests(unittest.TestCase):

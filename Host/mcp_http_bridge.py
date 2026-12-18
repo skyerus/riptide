@@ -164,7 +164,11 @@ RIPTIDE_TOOLS = [
     },
     {
         "name": "riptide_send_message",
-        "description": "Invoke a Riptide VPS agent profile in its main chat, a specific session, or a new session, and return its reply.",
+        "description": (
+            "Invoke a Riptide VPS agent profile in its main chat, a specific session, or a new session. "
+            "Waits for and returns the reply by default (wait=true); pass wait=false for long-running turns "
+            "to dispatch asynchronously and poll progress/reply with riptide_read_session."
+        ),
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
             "type": "object",
@@ -175,6 +179,7 @@ RIPTIDE_TOOLS = [
                 "message": {"type": "string", "description": "Message to send to the Riptide VPS agent."},
                 "session_id": {"type": "string", "description": "Existing session ID. Omit to use the profile's main Riptide chat unless new_session is true."},
                 "new_session": {"type": "boolean", "default": False, "description": "Create a fresh session instead of messaging an existing one."},
+                "wait": {"type": "boolean", "default": True, "description": "Wait for the turn to complete and return the reply. Pass false to dispatch asynchronously and poll riptide_read_session."},
                 "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600, "default": 180},
             },
         },
@@ -381,7 +386,7 @@ class ProxyMCPServer:
                 return {"error": str(exc)}
             client = self.peer_registry.client_for(peer)
             timeout = client.timeout
-            if isinstance(req_args.get("timeout_seconds"), (int, float)):
+            if req_args.get("wait") is not False and isinstance(req_args.get("timeout_seconds"), (int, float)):
                 timeout = max(timeout, float(req_args["timeout_seconds"]) + 15.0)
             reply = client.post_rpc("tools/call", {"name": name, "arguments": req_args}, timeout=timeout)
             result = self._unwrap(reply)
@@ -404,7 +409,7 @@ class ProxyMCPServer:
         req_args = dict(arguments)
         req_args.pop("peer", None)
         timeout = self.client.timeout
-        if isinstance(req_args.get("timeout_seconds"), (int, float)):
+        if req_args.get("wait") is not False and isinstance(req_args.get("timeout_seconds"), (int, float)):
             timeout = max(timeout, float(req_args["timeout_seconds"]) + 15.0)
         reply = self.client.post_rpc("tools/call", {"name": name, "arguments": req_args}, timeout=timeout)
         return self._unwrap(reply)
