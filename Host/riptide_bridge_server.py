@@ -19,6 +19,8 @@ import os
 from pathlib import Path
 import stat
 import sys
+import threading
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcp_http_bridge import RIPTIDE_TOOLS
@@ -146,13 +148,15 @@ class ACPDaemonSession:
         self.writer.write(json.dumps(frame, separators=(",", ":")).encode("utf-8") + b"\n")
         await self.writer.drain()
 
-    async def rpc(self, method: str, params: dict, *, timeout: float = 30.0,
-                  on_notification=None, permission_log: list[dict] | None = None) -> dict:
-        assert self.reader is not None
+    async def send_rpc(self, method: str, params: dict) -> int:
         req_id = self._next_id
         self._next_id += 1
         await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        return req_id
 
+    async def wait_rpc(self, req_id: int, method: str, *, timeout: float = 30.0,
+                       on_notification=None, permission_log: list[dict] | None = None) -> dict:
+        assert self.reader is not None
         async with asyncio.timeout(timeout):
             while True:
                 line = await self.reader.readline()
@@ -196,6 +200,17 @@ class ACPDaemonSession:
                 result = packet.get("result")
                 return result if isinstance(result, dict) else {"value": result}
 
+    async def rpc(self, method: str, params: dict, *, timeout: float = 30.0,
+                  on_notification=None, permission_log: list[dict] | None = None) -> dict:
+        req_id = await self.send_rpc(method, params)
+        return await self.wait_rpc(
+            req_id,
+            method,
+            timeout=timeout,
+            on_notification=on_notification,
+            permission_log=permission_log,
+        )
+
     async def initialize(self) -> dict:
         return await self.rpc(
             "initialize",
@@ -209,10 +224,41 @@ class ACPDaemonSession:
 
 
 class RiptideBridgeService:
+    _MAX_TRACKED_TURNS = 64
+
     def __init__(self, daemon_socket: Path, daemon_config: Path, pairing_manifest: Path | None = None):
         self.daemon_socket = daemon_socket
         self.daemon_config = daemon_config
         self.pairing_manifest = pairing_manifest
+        self._bg_lock = threading.Lock()
+        self._bg_turns: dict[tuple[str, str], dict] = {}
+        self._bg_threads: set[threading.Thread] = set()
+
+    def _record_bg_turn(self, profile_id: str, session_id: str, info: dict) -> None:
+        key = (profile_id, session_id)
+        with self._bg_lock:
+            self._bg_turns[key] = dict(info)
+            if len(self._bg_turns) > self._MAX_TRACKED_TURNS:
+                oldest = min(
+                    self._bg_turns.items(),
+                    key=lambda kv: (kv[1].get("status") == "running", kv[1].get("updatedAt", 0.0)),
+                )[0]
+                self._bg_turns.pop(oldest, None)
+
+    def _get_bg_turn(self, profile_id: str, session_id: str) -> dict | None:
+        with self._bg_lock:
+            entry = self._bg_turns.get((profile_id, session_id))
+            return dict(entry) if entry is not None else None
+
+    def wait_background_turns(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._bg_lock:
+            threads = list(self._bg_threads)
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
 
     def _profiles(self) -> dict[str, dict]:
         return load_profiles(self.daemon_config, self.pairing_manifest)
@@ -304,13 +350,17 @@ class RiptideBridgeService:
             total_chars += len(text)
             trimmed.append({"role": msg["role"], "text": text})
 
-        return {
+        response = {
             "profile": profile["profile"],
             "name": profile["name"],
             "sessionId": resolved_id,
             "totalMessages": len(messages),
             "messages": trimmed,
         }
+        bg = self._get_bg_turn(profile["profile"], resolved_id)
+        if bg is not None:
+            response["backgroundTurn"] = bg
+        return response
 
     async def _send_message(self, profile: dict, message: str, session_id: str | None,
                             new_session: bool, timeout_seconds: int) -> dict:
@@ -370,6 +420,162 @@ class RiptideBridgeService:
             response["declinedPermissionRequests"] = permissions
         return response
 
+    def _dispatch_message_async(self, profile: dict, message: str, session_id: str | None,
+                                new_session: bool, timeout_seconds: int) -> dict:
+        dispatched_event = threading.Event()
+        dispatch_result: dict = {}
+
+        async def _run_bg_turn() -> None:
+            chunks: list[str] = []
+            permissions: list[dict] = []
+            resolved_id: str | None = None
+            started_at = time.time()
+
+            def collect_reply(packet: dict) -> None:
+                if packet.get("method") != "session/update":
+                    return
+                params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+                update = params.get("update") if isinstance(params.get("update"), dict) else {}
+                role, text = _extract_update_text(update)
+                if role == "assistant" and text:
+                    chunks.append(text)
+                    if resolved_id is not None:
+                        partial = "".join(chunks).strip()
+                        if len(partial) > MAX_TEXT_CHARS:
+                            partial = partial[:MAX_TEXT_CHARS] + "...[truncated]"
+                        self._record_bg_turn(profile["profile"], resolved_id, {
+                            "status": "running",
+                            "startedAt": started_at,
+                            "updatedAt": time.time(),
+                            "reply": partial,
+                        })
+
+            try:
+                async with ACPDaemonSession(self.daemon_socket, profile) as acp:
+                    await acp.initialize()
+                    if new_session:
+                        created = await acp.rpc(
+                            "session/new",
+                            {"cwd": profile["workspace"], "mcpServers": []},
+                            timeout=30.0,
+                        )
+                        resolved_id = created.get("sessionId")
+                        if not isinstance(resolved_id, str) or not resolved_id:
+                            raise RuntimeError("ACP session/new did not return a sessionId.")
+                    else:
+                        resolved_id = await self._resolve_session_id(acp, profile, session_id)
+                        await acp.rpc(
+                            "session/load",
+                            {"sessionId": resolved_id, "cwd": profile["workspace"], "mcpServers": []},
+                            timeout=30.0,
+                        )
+
+                    req_id = await acp.send_rpc(
+                        "session/prompt",
+                        {
+                            "sessionId": resolved_id,
+                            "prompt": [{"type": "text", "text": message}],
+                        },
+                    )
+                    self._record_bg_turn(profile["profile"], resolved_id, {
+                        "status": "running",
+                        "startedAt": started_at,
+                        "updatedAt": time.time(),
+                    })
+                    dispatch_result["ok"] = True
+                    dispatch_result["sessionId"] = resolved_id
+                    dispatched_event.set()
+
+                    prompt_result = await acp.wait_rpc(
+                        req_id,
+                        "session/prompt",
+                        timeout=float(timeout_seconds),
+                        on_notification=collect_reply,
+                        permission_log=permissions,
+                    )
+                    reply_text = "".join(chunks).strip()
+                    if len(reply_text) > MAX_TEXT_CHARS:
+                        reply_text = reply_text[:MAX_TEXT_CHARS] + "...[truncated]"
+                    final_entry: dict = {
+                        "status": "completed",
+                        "stopReason": prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None,
+                        "reply": reply_text,
+                        "startedAt": started_at,
+                        "updatedAt": time.time(),
+                        "finishedAt": time.time(),
+                    }
+                    if permissions:
+                        final_entry["declinedPermissionRequests"] = permissions
+                    self._record_bg_turn(profile["profile"], resolved_id, final_entry)
+            except TimeoutError:
+                if not dispatched_event.is_set():
+                    dispatch_result["error"] = "Timed out while starting Riptide VPS agent session."
+                    dispatched_event.set()
+                elif resolved_id is not None:
+                    reply_text = "".join(chunks).strip()
+                    if len(reply_text) > MAX_TEXT_CHARS:
+                        reply_text = reply_text[:MAX_TEXT_CHARS] + "...[truncated]"
+                    entry: dict = {
+                        "status": "timed_out",
+                        "error": f"Background turn exceeded {timeout_seconds}s timeout.",
+                        "reply": reply_text,
+                        "startedAt": started_at,
+                        "updatedAt": time.time(),
+                        "finishedAt": time.time(),
+                    }
+                    if permissions:
+                        entry["declinedPermissionRequests"] = permissions
+                    self._record_bg_turn(profile["profile"], resolved_id, entry)
+            except Exception as exc:
+                if not dispatched_event.is_set():
+                    dispatch_result["error"] = str(exc)
+                    dispatched_event.set()
+                elif resolved_id is not None:
+                    reply_text = "".join(chunks).strip()
+                    if len(reply_text) > MAX_TEXT_CHARS:
+                        reply_text = reply_text[:MAX_TEXT_CHARS] + "...[truncated]"
+                    entry = {
+                        "status": "error",
+                        "error": str(exc),
+                        "reply": reply_text,
+                        "startedAt": started_at,
+                        "updatedAt": time.time(),
+                        "finishedAt": time.time(),
+                    }
+                    if permissions:
+                        entry["declinedPermissionRequests"] = permissions
+                    self._record_bg_turn(profile["profile"], resolved_id, entry)
+
+        def _thread_main() -> None:
+            try:
+                asyncio.run(_run_bg_turn())
+            finally:
+                with self._bg_lock:
+                    self._bg_threads.discard(threading.current_thread())
+
+        worker = threading.Thread(target=_thread_main, name=f"riptide-bg-{profile['profile']}", daemon=True)
+        with self._bg_lock:
+            self._bg_threads.add(worker)
+        worker.start()
+
+        if not dispatched_event.wait(timeout=75.0):
+            return {"error": "Timed out waiting for Riptide VPS agent session dispatch."}
+        if not dispatch_result.get("ok"):
+            return {"error": str(dispatch_result.get("error") or "Failed to dispatch message.")}
+        return {
+            "ok": True,
+            "dispatched": True,
+            "waiting": False,
+            "profile": profile["profile"],
+            "name": profile["name"],
+            "sessionId": dispatch_result["sessionId"],
+            "timeoutSeconds": timeout_seconds,
+            "note": (
+                "Message dispatched asynchronously to the Riptide VPS agent. "
+                "Poll riptide_read_session with this profile and session_id to read progress and the final reply."
+            ),
+        }
+
     def call_tool(self, name: str, arguments: dict) -> dict:
         try:
             if name == "riptide_list_agents":
@@ -420,10 +626,15 @@ class RiptideBridgeService:
                 new_session = arguments.get("new_session", False)
                 if not isinstance(new_session, bool):
                     return {"error": "new_session must be a boolean."}
+                wait = arguments.get("wait", True)
+                if not isinstance(wait, bool):
+                    return {"error": "wait must be a boolean."}
                 timeout_seconds = arguments.get("timeout_seconds", 180)
                 if type(timeout_seconds) is not int or not 5 <= timeout_seconds <= 600:
                     return {"error": "timeout_seconds must be an integer between 5 and 600."}
                 profile = self._get_profile(profile_name)
+                if not wait:
+                    return self._dispatch_message_async(profile, message, session_id, new_session, timeout_seconds)
                 return asyncio.run(
                     self._send_message(profile, message, session_id, new_session, timeout_seconds)
                 )

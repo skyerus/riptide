@@ -59,10 +59,20 @@ def load_projects_config(path: Path | None) -> list[dict]:
 
 
 class T3BridgeService:
-    def __init__(self, t3_bin: Path, config_path: Path | None = None, base_dir: Path | None = None):
+    def __init__(
+        self,
+        t3_bin: Path,
+        config_path: Path | None = None,
+        base_dir: Path | None = None,
+        *,
+        peer_id: str = "local-workstation",
+        peer_name: str = "Local Workstation",
+    ):
         self.t3_bin = t3_bin
         self.config_path = config_path
         self.base_dir = base_dir
+        self.peer_id = peer_id
+        self.peer_name = peer_name
 
     def _projects(self) -> list[dict]:
         return load_projects_config(self.config_path)
@@ -113,6 +123,19 @@ class T3BridgeService:
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         try:
+            if name == "t3_list_peers":
+                return {
+                    "defaultPeer": self.peer_id,
+                    "peers": [
+                        {
+                            "id": self.peer_id,
+                            "name": self.peer_name,
+                            "default": True,
+                            "online": True,
+                        }
+                    ],
+                }
+
             if name == "t3_list_projects":
                 return {"projects": self._projects()}
 
@@ -235,8 +258,12 @@ class T3BridgeService:
             return {"error": str(exc)}
 
 
-def make_handler(service: T3BridgeService, token: str, *, peer_id: str = "local-workstation",
-                 peer_name: str = "Local Workstation"):
+def make_handler(service: T3BridgeService, token: str, *, peer_id: str | None = None,
+                 peer_name: str | None = None):
+    resolved_peer_id = peer_id if peer_id is not None else service.peer_id
+    resolved_peer_name = peer_name if peer_name is not None else service.peer_name
+    service.peer_id = resolved_peer_id
+    service.peer_name = resolved_peer_name
     expected = f"Bearer {token}".encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
@@ -261,8 +288,8 @@ def make_handler(service: T3BridgeService, token: str, *, peer_id: str = "local-
                 self._send_json(200, {
                     "ok": True,
                     "service": "t3-bridge",
-                    "peerId": peer_id,
-                    "peerName": peer_name,
+                    "peerId": resolved_peer_id,
+                    "peerName": resolved_peer_name,
                 })
                 return
             self._send_json(404, {"error": "Not found."})
@@ -326,7 +353,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--host must be a loopback address.")
 
     token = load_token(args.token_file)
-    service = T3BridgeService(args.t3_bin, config_path=args.config, base_dir=args.base_dir)
+    service = T3BridgeService(
+        args.t3_bin,
+        config_path=args.config,
+        base_dir=args.base_dir,
+        peer_id=args.peer_id,
+        peer_name=args.peer_name,
+    )
     server = ThreadingHTTPServer(
         (args.host, args.port),
         make_handler(service, token, peer_id=args.peer_id, peer_name=args.peer_name),
