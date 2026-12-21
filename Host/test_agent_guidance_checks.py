@@ -49,22 +49,27 @@ class AgentGuidanceChecksTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_real_repo_passes_all_checks_via_api_and_cli(self):
-        results = self.checker.run_all_checks(REPO_ROOT, strict=False)
-        self.assertEqual(len(results), 9)
-        for r in results:
-            self.assertTrue(r.passed, f"{r.check_id} ({r.name}) failed: {r.errors}")
+        for strict in (False, True):
+            results = self.checker.run_all_checks(REPO_ROOT, strict=strict)
+            self.assertEqual(len(results), 9)
+            for r in results:
+                self.assertTrue(
+                    r.passed,
+                    f"{r.check_id} ({r.name}, strict={strict}) failed: {r.errors}",
+                )
 
-        proc = subprocess.run(
-            [sys.executable, "-BS", str(CHECKER_PATH), "--json"],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        payload = json.loads(proc.stdout)
-        self.assertEqual(payload["failed"], 0)
-        self.assertEqual(payload["passed"], payload["total"])
+        for cli_args in (["--json"], ["--strict", "--json"]):
+            proc = subprocess.run(
+                [sys.executable, "-BS", str(CHECKER_PATH), *cli_args],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["failed"], 0)
+            self.assertEqual(payload["passed"], payload["total"])
 
     def test_dynamic_sync_profile_ui_cards_matches_riptide_ui_mcp_tools(self):
         import riptide_ui_mcp
@@ -88,21 +93,27 @@ class AgentGuidanceChecksTests(unittest.TestCase):
     def test_chk01_catches_oversized_agents_md_and_oversized_skill_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write(root, "AGENTS.md", "# Rules\n" + ("word " * 700) + "\n")
-            _write(root, "Host/custom-skill/SKILL.md", "---\nname: custom\ndescription: x\n---\n" + ("a" * 6500))
+            _write(root, "AGENTS.md", "# Rules\n" + ("word " * 500) + "\n")
+            _write(root, "README.md", "# Readme\n" + ("x" * 5600) + "\n")
+            _write(root, "docs/oversized.md", "# Docs\n" + ("d" * 5100) + "\n")
+            _write(root, "Host/compat/oversized.md", "# Compat\n" + ("c" * 3600) + "\n")
+            _write(root, "Host/custom-skill/SKILL.md", "---\nname: custom\ndescription: x\n---\n" + ("a" * 4100))
             _write(root, ".agents/skills/bloated/SKILL.md", "---\nname: bloated\ndescription: x\n---\n" + ("b" * 26_000))
 
             res = self.checker.check_guidance_budgets(root, strict=False)
             self.assertFalse(res.passed)
             joined = "\n".join(res.errors)
             self.assertIn("AGENTS.md", joined)
+            self.assertIn("README.md", joined)
+            self.assertIn("docs/oversized.md", joined)
+            self.assertIn("Host/compat/oversized.md", joined)
             self.assertIn("Host/custom-skill/SKILL.md", joined)
             self.assertIn(".agents/skills/bloated", joined)
 
     def test_chk01_catches_too_many_lines_in_agents_md(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write(root, "AGENTS.md", "\n".join(f"- line {i}" for i in range(45)) + "\n")
+            _write(root, "AGENTS.md", "\n".join(f"- line {i}" for i in range(35)) + "\n")
             res = self.checker.check_guidance_budgets(root, strict=False)
             self.assertFalse(res.passed)
             self.assertTrue(any("lines" in e for e in res.errors))
@@ -123,6 +134,7 @@ class AgentGuidanceChecksTests(unittest.TestCase):
                     "See [missing file](nope.md).\n"
                     "See [bad anchor](../README.md#missing-anchor).\n"
                     "Run `Host/does_not_exist.py`.\n"
+                    "Local path /Users/alice/dev/repo/file.txt.\n"
                     '<img src="screenshots/missing.png">\n'
                 ),
             )
@@ -138,6 +150,7 @@ class AgentGuidanceChecksTests(unittest.TestCase):
             self.assertIn("nope.md", joined)
             self.assertIn("missing-anchor", joined)
             self.assertIn("Host/does_not_exist.py", joined)
+            self.assertIn("hardcoded personal path", joined)
             self.assertIn("screenshots/missing.png", joined)
             self.assertIn("Broken symlink", joined)
             self.assertIn("must not be a symlink", joined)
@@ -432,6 +445,22 @@ class AgentGuidanceChecksTests(unittest.TestCase):
             self.assertIn("apns_key.p8", joined)
             self.assertIn("codex_auth.json", joined)
             self.assertIn("project.pbxproj", joined)
+
+            # Strict mode also requires --strict in .github/workflows/ci.yml
+            _write(
+                root,
+                ".github/workflows/ci.yml",
+                (
+                    "jobs:\n  test:\n    steps:\n"
+                    "      - run: python3 -B scripts/check-agent-guidance.py\n"
+                    "      - run: python3 -m unittest test_alpha test_beta\n"
+                ),
+            )
+            res_strict = self.checker.check_ci_completeness_and_secret_hygiene(root, strict=True)
+            self.assertFalse(res_strict.passed)
+            self.assertTrue(
+                any("scripts/check-agent-guidance.py --strict" in e for e in res_strict.errors)
+            )
 
 
 if __name__ == "__main__":

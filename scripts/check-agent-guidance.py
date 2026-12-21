@@ -24,32 +24,22 @@ import subprocess
 import sys
 
 # ---------------------------------------------------------------------------
-# Baseline configuration (Step 2 budgets: enforce no further growth today;
-# tightened to strict targets after Step 3/4 pruning).
+# Post-pruning strict guidance budgets (zero legacy doc drift allowlists).
 # ---------------------------------------------------------------------------
 
-AGENTS_MD_MAX_BYTES = 2500
-AGENTS_MD_MAX_LINES = 35
+AGENTS_MD_MAX_BYTES = 2200
+AGENTS_MD_MAX_LINES = 32
 
-DEFAULT_HOST_SKILL_MAX_BYTES = 6000
-DEFAULT_COMPAT_DOC_MAX_BYTES = 4500
-DEFAULT_DOCS_MD_MAX_BYTES = 6000
+README_MAX_BYTES = 5500
+DEFAULT_HOST_SKILL_MAX_BYTES = 4000
+DEFAULT_COMPAT_DOC_MAX_BYTES = 3500
+DEFAULT_DOCS_MD_MAX_BYTES = 5000
 DEFAULT_SKILL_BUNDLE_MAX_BYTES = 25_000
-STRICT_README_MAX_BYTES = 6000
 
-# Tightened after Step 3/4 pruning: Step 2 per-file ceilings prevent any
-# further prose growth while keeping the unmodified Step 2 baseline green.
-BASELINE_FILE_BYTE_CEILINGS: dict[str, int] = {
-    "README.md": 43_000,
-    "docs/agent-connectors.md": 8200,
-    "Host/compat/hermes-execution-runtime-acp.md": 9000,
-    "Host/hermes-browser-handoff/SKILL.md": 7500,
-}
-
-# Tightened after Step 3/4 pruning: vendored React Stageshow bundle allowlisted
-# only at its Step 2 baseline footprint so no new oversized skill can land.
-BASELINE_SKILL_BUNDLE_ALLOWLIST: dict[str, int] = {
-    "stageshow": 205_000,
+# Explicit budget for the vendored on-demand Stageshow promo skill bundle so
+# it stays intact without growing while any new skill bundle stays <= 25 KB.
+VENDORED_SKILL_BUNDLE_BUDGETS: dict[str, int] = {
+    "stageshow": 202_000,
 }
 
 # Host-only runtime filenames referenced in operator docs that intentionally do
@@ -61,30 +51,11 @@ HOST_RUNTIME_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
     "mcp_config.json",
 })
 
-# Tightened after Step 3/4 pruning: pre-existing legacy doc drift entries that
-# fail under --strict while blocking any NEW broken references on default runs.
-BASELINE_LEGACY_BACKTICK_PATHS: frozenset[tuple[str, str]] = frozenset({
-    ("README.md", "hermes_mobile.py"),
-})
-BASELINE_LEGACY_CONNECTOR_ROWS: frozenset[str] = frozenset({
-    "Codex",
-})
-BASELINE_LEGACY_UITEST_REFS: frozenset[tuple[str, str]] = frozenset({
-    (
-        "docs/stageshow-rehearsal.md",
-        "AgentChatsUITests.testChatPickerSearchesAndSwitchesBetweenMainAndSideChat",
-    ),
-})
-BASELINE_LEGACY_HERMES_SHAS: frozenset[tuple[str, str]] = frozenset({
-    ("README.md", "8fc0374447313e276f6b9a2764bfc750190c966a"),
-    ("Host/compat/acp-steering.md", "8fc0374447313e276f6b9a2764bfc750190c966a"),
-    ("Host/compat/hermes-gateway-chat-speed.md", "8fc0374447313e276f6b9a2764bfc750190c966a"),
-    ("Host/compat/hermes-gateway-pairing.md", "8fc0374447313e276f6b9a2764bfc750190c966a"),
-})
-
-# Tightened after Step 3/4 pruning: pre-existing Hermes 8fc03744 patches still
-# kept on disk until legacy compat cleanup; any NEW unreferenced patch fails.
-LEGACY_UNREFERENCED_HERMES_PATCHES: frozenset[str] = frozenset({
+# Preserved historical/non-staged Hermes compat patches kept on disk (for
+# example, hermes-acp-fast-resume.patch is maintained outside the execution
+# runtime staging script). Any NEW unreferenced Host/compat/hermes-*.patch
+# fails immediately in both default and --strict runs.
+ARCHIVED_HERMES_PATCHES: frozenset[str] = frozenset({
     "hermes-acp-fast-resume.patch",
     "hermes-acp-progress-resume.patch",
     "hermes-acp-reconnected-steering.patch",
@@ -116,6 +87,9 @@ MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 HTML_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 BACKTICK_PATH_RE = re.compile(
     r"`([^`\s]+?\.(?:py|sh|swift|patch|mjs|yml|yaml|service|timer))`"
+)
+PERSONAL_PATH_RE = re.compile(
+    r"(?:/Users/[A-Za-z0-9._-]+/|/home/sgill/|C:\\Users\\[A-Za-z0-9._-]+\\)"
 )
 UITEST_REF_RE = re.compile(r"\b([A-Za-z0-9_]+UITests)\.(test[A-Za-z0-9_]+)\b")
 CLI_INVOCATION_RE = re.compile(r"(Host/[A-Za-z0-9_./-]+\.py)([^\n`]*)")
@@ -311,9 +285,8 @@ def check_guidance_budgets(root: Path, *, strict: bool = False) -> CheckResult:
     readme = root / "README.md"
     if readme.is_file():
         size = readme.stat().st_size
-        limit = STRICT_README_MAX_BYTES if strict else BASELINE_FILE_BYTE_CEILINGS["README.md"]
-        if size > limit:
-            errors.append(f"README.md is {size} bytes (budget <= {limit}).")
+        if size > README_MAX_BYTES:
+            errors.append(f"README.md is {size} bytes (budget <= {README_MAX_BYTES}).")
 
     for rel in files:
         if not rel.endswith(".md") or rel in EXCLUDED_NON_GUIDANCE_MD:
@@ -324,23 +297,11 @@ def check_guidance_budgets(root: Path, *, strict: bool = False) -> CheckResult:
         size = path.stat().st_size
         limit: int | None = None
         if re.fullmatch(r"Host/[^/]+/SKILL\.md", rel):
-            limit = (
-                DEFAULT_HOST_SKILL_MAX_BYTES
-                if strict
-                else BASELINE_FILE_BYTE_CEILINGS.get(rel, DEFAULT_HOST_SKILL_MAX_BYTES)
-            )
+            limit = DEFAULT_HOST_SKILL_MAX_BYTES
         elif re.fullmatch(r"Host/compat/[^/]+\.md", rel):
-            limit = (
-                DEFAULT_COMPAT_DOC_MAX_BYTES
-                if strict
-                else BASELINE_FILE_BYTE_CEILINGS.get(rel, DEFAULT_COMPAT_DOC_MAX_BYTES)
-            )
+            limit = DEFAULT_COMPAT_DOC_MAX_BYTES
         elif re.fullmatch(r"docs/[^/]+\.md", rel):
-            limit = (
-                DEFAULT_DOCS_MD_MAX_BYTES
-                if strict
-                else BASELINE_FILE_BYTE_CEILINGS.get(rel, DEFAULT_DOCS_MD_MAX_BYTES)
-            )
+            limit = DEFAULT_DOCS_MD_MAX_BYTES
         if limit is not None and size > limit:
             errors.append(f"{rel} is {size} bytes (budget <= {limit}).")
 
@@ -355,12 +316,9 @@ def check_guidance_budgets(root: Path, *, strict: bool = False) -> CheckResult:
                 for p in bundle.rglob("*.md")
                 if p.is_file() and not p.is_symlink()
             )
-            if strict:
-                limit = DEFAULT_SKILL_BUNDLE_MAX_BYTES
-            else:
-                limit = BASELINE_SKILL_BUNDLE_ALLOWLIST.get(
-                    bundle.name, DEFAULT_SKILL_BUNDLE_MAX_BYTES
-                )
+            limit = VENDORED_SKILL_BUNDLE_BUDGETS.get(
+                bundle.name, DEFAULT_SKILL_BUNDLE_MAX_BYTES
+            )
             if total_md > limit:
                 errors.append(
                     f".agents/skills/{bundle.name} markdown bundle is {total_md} bytes "
@@ -489,8 +447,6 @@ def check_links_paths_and_symlinks(root: Path, *, strict: bool = False) -> Check
                 continue
             if token in HOST_RUNTIME_FILENAME_ALLOWLIST or Path(token).name in HOST_RUNTIME_FILENAME_ALLOWLIST:
                 continue
-            if not strict and (rel, token) in BASELINE_LEGACY_BACKTICK_PATHS:
-                continue
             exists = (
                 token in tracked_set
                 or token in basenames
@@ -499,6 +455,10 @@ def check_links_paths_and_symlinks(root: Path, *, strict: bool = False) -> Check
             )
             if not exists:
                 errors.append(f"{rel}: dead backtick file reference `{token}`")
+
+        # Hardcoded personal / machine-local paths
+        for match in PERSONAL_PATH_RE.finditer(text):
+            errors.append(f"{rel}: hardcoded personal path `{match.group(0)}`")
 
     # 3. docs/agent-connectors.md connector table parity with RemoteKind.allCases
     connectors_doc = root / "docs" / "agent-connectors.md"
@@ -525,8 +485,6 @@ def check_links_paths_and_symlinks(root: Path, *, strict: bool = False) -> Check
             actual_set = set(table_rows)
             missing_rows = sorted(expected_set - actual_set)
             extra_rows = sorted(actual_set - expected_set)
-            if not strict:
-                extra_rows = [r for r in extra_rows if r not in BASELINE_LEGACY_CONNECTOR_ROWS]
             if missing_rows:
                 errors.append(
                     f"docs/agent-connectors.md missing active RemoteKind.allCases rows: {missing_rows}"
@@ -786,8 +744,6 @@ def check_uitest_and_cli_flag_integrity(root: Path, *, strict: bool = False) -> 
         for match in UITEST_REF_RE.finditer(text):
             suite, method = match.groups()
             token = f"{suite}.{method}"
-            if not strict and (rel, token) in BASELINE_LEGACY_UITEST_REFS:
-                continue
             uitest_file = root / "UITests" / f"{suite}.swift"
             if not uitest_file.is_file():
                 errors.append(f"{rel}: references missing UITest suite UITests/{suite}.swift ({token})")
@@ -888,14 +844,12 @@ def check_hermes_compat_and_sha_consistency(root: Path, *, strict: bool = False)
                 for sha in SHA40_RE.findall(stripped_urls):
                     if sha == active_pin:
                         continue
-                    if not strict and (rel, sha) in BASELINE_LEGACY_HERMES_SHAS:
-                        continue
                     errors.append(
                         f"{rel}:{lineno}: Hermes revision SHA `{sha}` drifts from active deploy pin `{active_pin}`."
                     )
 
     # Verify every compat patch referenced in stage-hermes-execution-runtime.py exists,
-    # and every Host/compat/hermes-*.patch on disk is referenced by Host/deploy/ or explicitly retired.
+    # and every Host/compat/hermes-*.patch on disk is referenced by Host/deploy/ or explicitly archived.
     compat_dir = root / "Host" / "compat"
     deploy_dir = root / "Host" / "deploy"
     if compat_dir.is_dir() and deploy_dir.is_dir():
@@ -914,8 +868,12 @@ def check_hermes_compat_and_sha_consistency(root: Path, *, strict: bool = False)
         for patch_path in sorted(compat_dir.glob("hermes-*.patch")):
             name = patch_path.name
             if name in deploy_text:
+                if strict and name in ARCHIVED_HERMES_PATCHES:
+                    errors.append(
+                        f"Host/compat/{name} is referenced in Host/deploy/ and should be removed from ARCHIVED_HERMES_PATCHES."
+                    )
                 continue
-            if not strict and name in LEGACY_UNREFERENCED_HERMES_PATCHES:
+            if name in ARCHIVED_HERMES_PATCHES:
                 continue
             errors.append(
                 f"Host/compat/{name} is not referenced by any script in Host/deploy/."
@@ -1513,6 +1471,8 @@ def check_ci_completeness_and_secret_hygiene(root: Path, *, strict: bool = False
         ci_text = ci_path.read_text(encoding="utf-8", errors="replace")
         if "scripts/check-agent-guidance.py" not in ci_text:
             errors.append(".github/workflows/ci.yml does not invoke `scripts/check-agent-guidance.py`.")
+        elif strict and "scripts/check-agent-guidance.py --strict" not in ci_text:
+            errors.append(".github/workflows/ci.yml must invoke `scripts/check-agent-guidance.py --strict`.")
         stdlib_suites, all_suites, probe_err = _discover_stdlib_host_suites(host_dir)
         if probe_err is not None:
             errors.append(probe_err)

@@ -1,14 +1,14 @@
 # Riptide
 
-A native iPhone client for agents you already run: Hermes, OpenClaw, Devin CLI, Grok Build, or another compatible ACP v1 runtime. Open an agent’s Main Chat, switch to a side chat, or catch up across agents in Inbox. [Connector setup and compatibility](docs/agent-connectors.md)
+A native iPhone client for agents you already run: Hermes, OpenClaw, Devin CLI, Grok Build, or another compatible ACP v1 runtime. Open an agent's Main Chat, switch to a side chat, or triage across agents in Inbox.
 
 <img src="docs/screenshots/agent-connectors.png" alt="Riptide first-run connector choices on iPhone" width="235">
-<img src="docs/screenshots/pair-acp.png" alt="Riptide’s private ACP pairing form on iPhone" width="235">
-<img src="docs/screenshots/unified-agent-chat.png" alt="A paired ACP chat using Riptide’s iPhone composer and transcript" width="235">
+<img src="docs/screenshots/pair-acp.png" alt="Riptide's private ACP pairing form on iPhone" width="235">
+<img src="docs/screenshots/unified-agent-chat.png" alt="A paired ACP chat using Riptide's iPhone composer and transcript" width="235">
 
 ## Run locally
 
-Requires Xcode with a Swift 6.2-or-newer toolchain, an iOS 18-or-newer simulator, XcodeGen, and Node.js for building the bundled renderers.
+Requires Xcode with Swift 6.2+, an iOS 18+ simulator, XcodeGen, Node.js, and Python 3.11+ for Host tools.
 
 ```sh
 npm ci --prefix Rendering
@@ -17,278 +17,44 @@ xcodegen generate
 open Riptide.xcodeproj
 ```
 
-Run the **Riptide** scheme to connect your first agent. To try the local fixtures instead, set `RIPTIDE_DEMO=1` in the Debug scheme's Run environment. The demo opens on Inbox with sample OpenClaw and Hermes agents. In **Agents**, tap an avatar to open its Main Chat. Choose **Side chats** from the ellipsis menu to find or start a chat with that agent.
+Run the **Riptide** scheme to pair an agent, or set `RIPTIDE_DEMO=1` in the Debug scheme to run against local fixtures (send `approval` for a permission card or `formatting demo` for rich Markdown, Mermaid, code, and diff rendering).
 
-The composer’s model picker and context ring show session-specific settings and simulated usage from the demo backend. Send any text to see a streamed reply, tool status and a Markdown table; include `approval` to try the permission card. Chats and their settings stay in the app’s local fixture store across relaunches.
+Verify locally:
 
-`swift test` runs the ACP fixture and session tests. Xcode's **Product → Test** also runs the simulator flow.
+```sh
+python3 -BS scripts/check-agent-guidance.py --strict
+node --test Rendering/hermes-screen.test.mjs
+swift test
+```
 
-## UI rehearsal
+Run Host Python tests from `Host/` (see [CI workflow](.github/workflows/ci.yml) for the full zero-dependency stdlib unittest list, plus `test_acp_bridge` and `test_agent_profile` when `websockets` and Pillow are installed).
 
-[Stageshow](.agents/skills/stageshow/SKILL.md) is installed as a project skill, not an app dependency. [The native rehearsal](docs/stageshow-rehearsal.md) describes the reference scenes and the simulator checks for Inbox, workspace navigation, and streaming chat.
+## Architecture
 
-## Switch and triage
-
-- **Inbox**, **Agents**, and **Groups** are the top-level tabs. Tap an agent to open its workspace, or touch and hold its avatar to choose a profile photo stored on this device. In a chat, **Switch** (or **⌘K**) finds live, recent and saved chats across workspaces. Search reads a bounded catalog, not message text. Drafts stay in memory when switching; they aren’t written to the host.
-- **Inbox** separates approvals and input from missed replies and chats marked **Save to Inbox**. A chat appears once under its highest-priority item; its saved follow-up stays saved after an approval clears. Tap an item to open that exact chat. In a busy Inbox, search by workspace, chat title, or attention reason. A connector is a paired ACP workspace, not an automatically integrated Slack or email account. The private relay can also supply attention events.
-- Follow streamed text, plans, tool activity, and approval state without leaving the chat. The transcript follows incoming text, pauses while you hold it, and stays in place if you scroll back. Switch workspaces without losing your place, or tap **Latest** to return to the live edge. Swipe left and hold to see the date and time beside each message.
-- During a reply, **Steer** sends a follow-up to the active turn on a compatible backend. **Queue** sends it after the current reply and is the default on standard ACP connections. You can also choose Queue by holding Send when steering is available. Tap the queue count to review or remove a follow-up. The queue pauses on Stop or disconnect. Hermes and OpenClaw hosts need the [ACP steering adapter](Host/compat/acp-steering.md) for live steering.
-- ACP approvals are shown only when Riptide observes the owning connection. A host can publish its own attention events; ACP does not itself guarantee a cross-session or background event feed.
-
-## Desktop-aware notifications
-
-Choose **Inbox → bell → When I’m away**. Riptide holds alerts only for the workspace with a fresh desktop-active signal. Other workspaces still alert. The companion checks whether a selected app is frontmost and the Mac has recent input. It sends the configured workspace ID and whether the workspace is active. Reply alerts can include the first non-empty line of the reply.
-
-**With no relay** the Inbox still works for connected agents. Local alerts apply only to events Riptide can observe while iOS is letting it run. For alerts while Riptide is suspended, use a push-provisioned build and a private relay that receives host-side events. Nothing is hosted or set up automatically.
-
-### Hermes over SSH
-
-A push-enabled Riptide build can register through an existing Hermes SSH pairing. Choose **Inbox → bell → Deliver alerts → Always** or **When I’m away** and allow iOS notifications. The private host relay checks completed replies in each registered Hermes profile and paired workspace. This includes scheduled and agent-initiated replies while the phone is disconnected. It starts with new completions and keeps its place across relay restarts. The existing gateway subscription carries approvals and input requests for turns started in Riptide. An explicit HTTPS relay takes priority when one is configured in the app. The SSH relay currently treats an unreported desktop as away.
-
-On a systemd host, stage this revision under `/usr/local/libexec/riptide/attention/releases/<full-git-sha>`. Install the pure Python dependencies in `Host/deploy/hermes-attention-http2.txt` into that release's `dependencies` directory. The other Python modules come from the installed Hermes runtime. Copy the service template and install the example configuration as `/etc/riptide-hermes-attention.conf` with the actual release paths, Hermes profile, Python interpreter, workspace, and Apple key identifiers. Run the service as the same OS account as the Hermes gateway and the restricted SSH pairing. Install the production APNs key for `app.riptide.client` as `/var/lib/riptide-hermes-attention/apns.p8` with mode `0600` in a directory with mode `0700`. Start and enable `riptide-hermes-attention.service`.
-
-Run `Host/deploy/enable-hermes-attention.py` from that same revision with `--authorized-keys`, `--hermes`, `--releases`, `--revision`, and `--socket /var/lib/riptide-hermes-attention/attention.sock`. It checks the private relay and updates existing restricted keys that use the configured Hermes launcher. Newly approved **Connect agent** pairings inherit the relay from the trusted pairing that enrolled them. For manually paired keys, rerun the same command.
-
-The service's `HERMES_HOME` points to the default Hermes home, which contains `profiles/` for named profiles. The relay keeps a separate set of registrations and chat subscriptions for each profile and workspace. It retains existing registrations for the default workspace. Riptide registers additional workspaces when the app comes to the foreground. Keep the key and device state outside the source tree.
-
-### HTTPS relay
-
-1. On a trusted host make two distinct random token files (mode `0600`): a client pairing token and a publisher token. Run `python Host/attention_relay.py --client-token-file <client-file> --publisher-token-file <publisher-file>`. It binds to loopback on port `8766`. Put a certificate-validated HTTPS origin on your own private network in front of it. Enter the client token in Riptide’s notification settings; it goes into Keychain.
-2. On the Mac, build the helper with `swiftc -parse-as-library Host/desktop_presence.swift -o desktop-presence`. Run `./desktop-presence https://<private-relay> <publisher-token-file> <workspace-id> <desktop-app-bundle-id>` in the desktop user’s session. Copy the workspace ID from the paired agent’s context menu. Use one reporter per workspace and supply additional bundle IDs only for apps that work on that same workspace. The reporter does not infer the account or open conversation from the frontmost app. Stop the helper to stop reporting presence.
-3. To enable suspended delivery, install `Host/attention-requirements.txt` and run the relay with `--apns-key-file`, `--apns-key-id`, `--apns-team`, `--apns-topic` (the app bundle identifier), and `--device-file` (inside a mode-`0700` directory). Sign the iPhone build with a push-enabled Apple profile and set `RIPTIDE_PUSH_ENTITLEMENTS=App/RiptidePush.entitlements` and `RIPTIDE_PUSH_ENVIRONMENT=development` (or `production` to match signing). Test on a real device before relying on suspended delivery.
-
-The relay holds alerts while the desktop is active and gives brief app switches a 12-second grace period. Run the relay on an always-on host if you want alerts when the Mac sleeps. Publishers must reuse the same event ID when resolving a request. This prevents late or retried updates from clearing a replacement request or re-alerting for one you already answered. The relay stores private device registration and policy on disk. Its event queue and presence are temporary. APNs receives the alert text and opaque routing identifiers. Reply alerts use the first non-empty line when available and display “Reply ready” as a fallback. Never use a shared public relay or put pairing tokens or signing keys in the repository.
-
-For local UX testing, the simulator suite can seed 14 workspaces, 288 extra chats, and 12 concurrently waiting approvals.
-
-To exercise authenticated pairing and session replay, use the loopback ACP fixtures described in the [connector guide](docs/agent-connectors.md).
-
-The agent rename UI test uses `python Host/test_agent_profile.py --cert <localhost-cert> --key <localhost-key> --port-file <file>`. Use a certificate for `127.0.0.1` trusted by the simulator and pass the port as `TEST_RUNNER_RIPTIDE_PROFILE_FIXTURE_PORT`. Start a fresh fixture for each run.
-
-## Rich replies
-
-Send `formatting demo` to a fixture agent for streamed Markdown, a Mermaid diagram, syntax-highlighted code, and a numbered diff.
-
-Riptide uses SwiftUI, Mermaid, and Highlight.js for rich replies. Both renderer libraries ship in the app and work offline; diagram config overrides are disabled, external navigation is blocked, and invalid diagrams retain their copyable source.
-
-## Backend boundary
-
-`ACPClient` speaks ACP v1 JSON-RPC for initialization, session creation/listing/replay, prompts, cancellation and permission replies. The composer reads session configuration and usage events and only displays controls the backend reports. Its `ACPTransport` exchanges complete JSON-RPC messages; the demo implements the other end of that interface in process. Private remotes use certificate-validated WebSockets. The app does not ship live host settings, credentials or a hosted relay.
-
-Agent targets explicitly map to an existing main session. Hermes and OpenClaw pairing verify the session against the backend’s workspace catalog and require history replay. The other ACP connectors verify replay of the exact session and check its workspace against the server catalog when the backend advertises listing. On reconnect Riptide loads the same ID. The backend owns history replay and reissues any still-pending approval on the new connection.
+- **`Sources/RiptideCore/`** — ACP v1 JSON-RPC client (`ACPClient.swift`), multiplexed WSS/SSH transport, and shared structured contracts (`ActionCard.swift`, `ShoppingCards.swift`, `DemoArtifact.swift`, `SignetCronMandates.swift`, `SessionControls.swift`, `SenderAttribution.swift`, `RemoteProfile.swift`).
+- **`App/`** — Native SwiftUI client (Inbox, Agents, Groups, shared `ChatComposer`, model/speed/intelligence controls, context ring, and rich transcript).
+- **`Rendering/`** — Offline bundled Mermaid (strict mode) and Highlight.js renderers.
+- **`Host/`** — Host-side adapters, MCP servers, and versioned deployment automation:
+  - `Host/riptide_acp_daemon.py` & `Host/ssh_acp.py` — Multiplexed WSS (`/mux`) and restricted SSH ACP wrapper.
+  - `Host/acp_bridge.py` — Private WebSocket (`/acp` + `/riptide-dictation`) ACP bridge.
+  - `Host/acp_setup.py` — Read-only ACP v1 launcher verification tool (Python 3.11+ stdlib only).
+  - `Host/riptide_ui_mcp.py`, `Host/agent_profile.py`, `Host/agent_pairing_mcp.py`, `Host/hermes_browser_mcp.py` — Host-owned MCP servers for interactive UI cards, staged demo media, profile updates, one-tap Hermes pairing, and CUA browser/desktop tools.
+  - `Host/attention_relay.py`, `Host/hermes_attention.py`, `Host/desktop_presence.swift` — Private push and desktop-presence notification relays.
+  - `Host/update_ssh_release.py` & `Host/deploy/` — Reproducible versioned host staging and rollout scripts.
 
 ## Pair private remotes
 
-On first launch, choose your agent type and connect it to open Inbox. To add another agent later, use **pencil → Pair remote**. For WebSocket connections, provide a private `wss://` endpoint and its capability token. ACP backends also require the absolute workspace on the host and an existing main session ID. Riptide stores the capability token in this device’s Keychain.
+On first launch (or via **pencil → Pair remote**), choose your agent backend and connection transport (`App/PairRemoteScreen.swift`):
 
-- **ACP:** Run the runtime’s ACP stdio command on your own host, then use pinned SSH or the private WebSocket bridge. The [connector guide](docs/agent-connectors.md) lists launcher commands, session requirements, and the steps for adding a new runtime.
+- **WSS (Device Key)** — Connect to `wss://host.example/mux` by authorizing Riptide's on-device Ed25519 public key on your Riptide daemon host (`Host/riptide_acp_daemon.py`). Chats, alerts, terminal, and browser channels multiplex over TLS on port 443 with no SSH required. Existing pinned SSH pairings also remain compatible through `Host/ssh_acp.py` and `Host/update_ssh_release.py`.
+- **WebSocket** — Connect to a private TLS `wss://` endpoint fronted over `Host/acp_bridge.py` with a mode-`0600` host bearer token.
 
-### Chat attachments
+Provider credentials and host tokens stay on the host or in the iPhone Keychain—never in this repository. Pairing validates the existing main session and workspace before saving the remote.
 
-Tap **+** in a chat to take a photo, pick from Photos, or browse Files. Use the editor’s Paste action or Command-V to attach copied files and images. Review or remove the attachments in the draft, then send them with optional text. Each message accepts up to four attachments. In ACP chats, follow-ups containing attachments queue for the next turn. Hermes group attachments are staged on the paired host for the group’s agents to read by path.
+## Documentation
 
-ACP uses the agent's advertised image capability and a 1 MB limit. Update the Riptide SSH launcher or WebSocket bridge on the paired host to send arbitrary files. The bridge stages them in private temporary directories on that host, where the agent can read them by path until the host clears its temporary files. Older ACP connections can still attach small UTF-8 text files.
-
-### Direct ACP over SSH
-
-For a host you already reach by SSH, choose **SSH** in the ACP pairing form. Enter `ssh://user@host` (add a port if needed), the workspace, an existing main chat ID, and the OpenSSH SHA-256 host-key fingerprint from a trusted source. On the server you can read the Ed25519 fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. A change in fingerprint fails closed.
-
-Copy the public key from Riptide and authorize it for a fixed command in the agent account’s `authorized_keys`. Install `Host/ssh_acp.py` at a trusted, non-writable path, then use a key entry such as:
-
-```text
-restrict,command="/usr/bin/python3 /usr/local/libexec/riptide/ssh_acp.py --workspace /srv/agent-workspace -- /home/agent/.local/bin/hermes-acp" ssh-ed25519 PUBLIC_KEY riptide-device
-```
-
-Use absolute paths for the regular agent account, workspace, and native ACP launcher. The key disallows SSH shell access, terminal allocation, and port forwarding. The launcher limits chat to the paired workspace and refuses client-supplied MCP servers and approval-policy changes. Use a trusted device and the least-privilege agent account available, since prompts reach the real agent with its configured tools. Removing the key on the host revokes access. The private key stays in the device’s Keychain. Voice keeps its separate native endpoint.
-
-Fast mode over Hermes SSH requires a Hermes gateway that advertises the ACP `service_tier` option and the Riptide SSH wrapper from this release. Apply the wrapper to an existing versioned pairing with the [SSH release updater](Host/update_ssh_release.py). Apply the [gateway chat speed patch](Host/compat/hermes-gateway-chat-speed.md) to remember each chat’s speed across gateway restarts.
-
-### Send files privately to an SSH-paired host
-
-In the chat composer, tap **+ → Send File to VPS**, choose a file up to 100 MiB, and confirm **Upload**. Riptide streams the file in chunks over the existing pinned SSH pairing and shows progress as the VPS acknowledges each chunk. The file and its path stay outside the transcript. Use **Copy VPS Path** to use the uploaded file from the paired account. The VPS stores completed files in temporary directories with owner-only permissions and removes incomplete uploads when the connection closes. Move the file to its intended location or remove the temporary copy after use.
-
-This option is available for SSH-paired agents, including Hermes group chats through their paired host. For files over 1 MiB, update both the iPhone app and the VPS wrapper. Install the current `Host/ssh_acp.py` or apply the versioned [SSH release updater](Host/update_ssh_release.py) to the existing key. The transfer uses the existing restricted key and SSH port.
-
-### Update a paired agent’s profile from chat
-
-In a paired ACP chat, say “Change your name to Harbor.” The `set_display_name` tool updates that agent’s label in Riptide, including its chat header and entry under **Agents**. Riptide saves the new label on the device when it receives the update. The same pairing keeps its chats, photo, and favorites.
-
-Say “Generate a minimal avatar and set it as your Riptide profile picture.” The agent can create the image with its available tools and call `set_profile_photo` with a PNG, JPEG, or WebP filename directly in its paired workspace. The host saves the photo for that agent and sends it to Riptide over the existing private connection. You can still change or reset the avatar locally. Reconnecting leaves that choice in place until the agent sets a new photo.
-
-Each paired agent also has `set_activity_title`, which lets it set a short plain-text title (3–8 words, up to 100 characters) shown under its name in Riptide’s Active list for what it has been most recently working on. The host stores it alongside the profile state file (`.topic`) and pushes updates over `_riptide/agent/profile`; Riptide persists it on device and falls back to a cleaned last-message preview when no activity title has been set yet. For Hermes profiles, run `python3 Host/deploy/sync-profile-activity-title-guidance.py` to add the managed `AGENTS.md` guidance block across all profiles.
-
-With the updated iPhone app and host payload, create a directory owned by the agent’s host account with mode `0700`. Use a distinct absolute state file inside it for each agent, such as `/home/agent/.local/state/riptide-profiles/harbor.json`. Keep the same file across releases. The tool creates the file on its first successful call.
-
-- **SSH** — Add `--agent-profile-state /absolute/path/to/agent.json` before the `--` separator in the paired key’s fixed `ssh_acp.py` command. For an existing versioned pairing, pass the same option to `Host/update_ssh_release.py`. Repeat for each agent you want to enable, with its own file.
-- **Private WebSocket ACP** — Pass `--agent-profile-state /absolute/path/to/agent.json` to `Host/acp_bridge.py` before the fixed agent command. For profile photos, also pass `--agent-profile-workspace /absolute/paired/workspace`.
-- **Hermes using Codex App Server** — Apply [the Hermes gateway pairing adapter and profile photo patch](Host/compat/hermes-gateway-pairing.md). Reconnect the chat after enabling the feature. The native Hermes MCP route uses the shared tools directly.
-
-Install Pillow in the same Python environment that runs the SSH wrapper or WebSocket bridge to enable profile photos. The SSH tool uses the fixed workspace already bound to the key. Profile photos are stored beside the name state file, in its owner-only directory.
-
-### Hermes group chats over SSH
-
-Open **Groups → +** in Riptide, choose the Hermes connection that serves your bots, name the group, and select two to six bots from that gateway. The Groups tab lists rooms from every paired Hermes connection with group access, including rooms created in Hermes Desktop. Each room names the connection that owns it. Send to the group or use the **@** menu to address individual bots. Each reply shows its author, and **Reply in thread** continues a topic. Hermes stores the shared transcript and runs the turns while Riptide is closed.
-
-Group chats require a running Hermes gateway that advertises a group driver. The picker uses its seatable profiles. If a profile-bound gateway leaves out a bot, configure it in the gateway’s `hosted_rooms.profiles` using the [Hermes Bot Mode guide](https://hermes-agent.nousresearch.com/docs/user-guide/bot-mode). Riptide can open existing gateway-owned rooms with peer members. Creating a room in Riptide uses bots from the selected gateway and supports text messages.
-
-Stage the versioned Riptide host payload and run `Host/update_ssh_release.py` with the existing pairing fingerprint and release arguments plus `--enable-hermes-groups`. The updater reuses the paired Hermes profile and launcher from the screen route and verifies `groups.capabilities` before changing the key. For a pairing without a screen route, install `hermes_groups.py`, `hermes_screen.py`, and `hermes_mobile.py` alongside the updated `ssh_acp.py`, with the `websockets` Python dependency. Add `--hermes-groups /absolute/hermes/profile/home /absolute/path/to/hermes` before `--` in the fixed command. Grant this option to devices trusted to read and operate the group chats accessible to that profile. It uses the existing authenticated SSH pairing and Hermes’s local gateway ticket.
-
-### One-tap Hermes pairing
-
-An existing trusted Hermes-over-SSH pairing can offer a **Connect agent** button in chat for another Hermes profile on that host. Riptide creates a fresh key on-device only after the tap, sends just the public key over the current pinned SSH connection, checks the new connection, and saves it as a separate remote. It doesn't re-use the existing device key or let the invitation change the SSH host.
-
-To enable it, deploy the versioned Host payload and give the **existing pairing's** fixed `ssh_acp.py` command an additional `--pairing-config /absolute/path/to/hermes-pairing.json` before its `--` separator. For a versioned installation, pass that same option to `Host/update_ssh_release.py` when switching the existing pairing to this release. Keep its existing workspace, SSH restrictions and agent command. Only grant this option to devices allowed to connect the profiles in the list. Keep the config owner-controlled and do not add the option to the new child pairings. Example:
-
-```json
-{
-  "authorizedKeys": "/home/agent/.ssh/authorized_keys",
-  "hermes": "/home/agent/.local/bin/hermes",
-  "targets": {
-    "bookkeeper": {
-      "name": "Bookkeeper",
-      "workspace": "/srv/bookkeeper",
-      "mainSessionID": "an-existing-hermes-acp-chat-id"
-    }
-  }
-}
-```
-
-Use the precise directory and ID returned by `hermes -p bookkeeper acp`'s `session/list`; creating a plain CLI chat does not make it visible to that catalog. The host verifies the configured chat before registering any key. The new key is restricted to `hermes -p <profile> acp` in the configured workspace. Existing keys are preserved. As with manual pairing, remove the generated restricted entry from `authorized_keys` to revoke a device's host access.
-
-The SSH launcher adds the `riptide_pairing` MCP server to the paired chat when `--pairing-config` is set. Agents discover eligible profiles with `list_pairable_agents` and request device consent with `request_agent_pairing`. Both tools use the host manifest. The phone still validates and saves the new connection after the **Connect agent** tap. For several agents the runtime requests one approval per profile in the same chat.
-
-Hermes' native runtime uses MCP form elicitation. For Hermes chats running through Codex App Server, apply [the gateway pairing adapter](Host/compat/hermes-gateway-pairing.md) to route the same form into the current Riptide chat. Install or update `Host/hermes-pairing/SKILL.md` under the source profile's `skills/riptide-hermes-pairing/` for pairing guidance and the native `clarify` fallback on older trusted connections.
-
-For a gateway-managed Hermes chat, [the reconnect status patch](Host/compat/hermes-acp-turn-status.patch) lets Riptide recover the **Working** indicator from the same chat when SSH reconnects. Apply the patch from the Riptide release to the Hermes source at revision `8fc0374447313e276f6b9a2764bfc750190c966a`. Run `git apply --check /path/to/riptide/Host/compat/hermes-acp-turn-status.patch` before applying it with `git apply`. The next SSH connection starts a fresh ACP process and picks up the patch. Use `git apply -R` with the same patch to roll back. The patch can be applied alongside the gateway pairing and ACP steering compatibility patches.
-
-Apply [the assistant progress patch](Host/compat/hermes-codex-assistant-progress.patch) after the reconnect status patch on that revision. Run `git apply --check`, then `git apply` with the patch path from the Riptide release, and restart the Hermes gateway after active turns finish. To roll back, use `git apply -R` and restart the gateway again.
-
-Update trusted Hermes SSH pairings to the versioned wrapper that admits assistant progress before clients send the new capability. Use the same wrapper for future pairings.
-
-ACP clients opt in with `clientCapabilities._meta["app.riptide.assistantProgress"] = true`. An `agent_message_chunk` with the same flag in `_meta` carries a complete progress update and uses the same `messageId` as any earlier deltas for that item. The app shows it until the turn ends. Connectors omit those updates from completed history. Codex App Server connections use the native message phase directly.
-
-Apply [the screenshot transcript patch](Host/compat/hermes-codex-image-view-transcript.patch) after the assistant progress patch. It keeps Codex screenshot viewing activity out of new assistant replies and omits legacy screenshot records when ACP reopens a chat. Use the same apply, restart, and rollback procedure.
-
-Apply [the context compaction patch](Host/compat/hermes-codex-context-compaction.patch) after the assistant progress patch to show live Codex compaction in gateway-managed Hermes chats. Use the same apply, restart, and rollback procedure. The patched gateway sends the lifecycle through ACP session metadata. Riptide can also display compactions from previously saved Hermes history.
-
-Apply [the Codex turn timeout patch](Host/compat/hermes-codex-turn-timeout.patch) on the same Hermes revision after the pairing, reconnect status, reconnect steering, assistant progress, and context compaction patches. Use the same apply, restart, and rollback procedure. A Codex turn can run for up to one hour with progress and times out after ten minutes without it. The gateway reports the timeout through ACP metadata and tells clients when it can confirm that a follow-up never reached the agent.
-
-For fast resume over a pinned Hermes SSH pairing, apply [the fast resume adapter patch](Host/compat/hermes-acp-fast-resume.patch) after the timeout patch, and stage the matching Riptide SSH wrapper with [the release updater](Host/update_ssh_release.py). If the initial fast resume patch from PR #91 is already installed, reverse that exact version first. Existing pairings pick up the changes on their next SSH connection. Hermes advertises fast resume only to clients that opt in with `clientCapabilities._meta["app.riptide.fastResume"] = true`. The first successful open saves a bounded, protected transcript on the device. On reconnect, the app fetches recent messages while Hermes validates the cached history and restores live state and pending requests. If the fast resume connection closes, the app retries with a fresh connection and the regular ACP load. Older apps and hosts use the regular load path.
-
-Full reply preloading uses the private Hermes push relay and its matching SSH wrapper from the same versioned release. Sign both `app.riptide.client` and `app.riptide.client.notification-service` with the `group.app.riptide.client` App Group. When the app next registers Hermes reply notifications, the paired host authorizes a second key in its `~/.ssh/authorized_keys` for exact alert-reply reads. The extension downloads the reply directly over pinned SSH and writes it to the shared on-device cache. APNs receives the notification preview and an event ID. If the download is unavailable, the alert opens with the existing preview and normal reconnect path.
-
-Apply [the progress resume patch](Host/compat/hermes-acp-progress-resume.patch) after the fast resume patch. It declares the compaction state in the gateway protocol and restores the latest progress message from a running Codex turn on either ACP load path. Restart the gateway after active turns finish so the gateway and new ACP connections use the same version.
-
-Apply [the generated image transcript patch](Host/compat/hermes-codex-image-generation-transcript.patch) after the screenshot transcript and progress resume patches. Hermes reports the result of an image-only turn as a short status and keeps the image file on the agent host. Reopening a chat replaces older raw image records with the same status and refreshes any affected local transcript cache. Use the same apply, restart, and rollback procedure.
-
-Apply [the inline generated images patch](Host/compat/hermes-codex-generated-images.patch) after the generated image transcript patch and stage the matching SSH wrapper with the [release updater](Host/update_ssh_release.py). Updated Riptide clients show new Codex-generated images inline in Hermes chats, including when reopening them. The app downloads image bytes through the paired connection when needed. Existing text receipts stay visible if they were saved without an image reference.
-
-Apply [the Hermes message timestamps patch](Host/compat/hermes-acp-message-timestamps.patch) after the inline generated images patch to include stored dates when reopening Hermes chats. The first reopen refreshes any older fast-resume cache. Connectors that replay messages without timestamps can show times for messages observed live.
-
-### Hermes browser handoff over SSH
-
-Configure [Hermes Bot Screen](https://hermes-agent.nousresearch.com/docs/user-guide/features/bot-screen) on the Linux gateway. Install its desktop packages, set `bot_desktop.auto_start: true` and `model.openai_runtime: codex_app_server` in the paired profile, and apply [the Hermes gateway patches](Host/compat/hermes-gateway-pairing.md). The SSH wrapper needs `websockets` and `--hermes-screen /absolute/hermes/profile/home /absolute/path/to/hermes` in the key’s forced command. Give this option only to devices trusted to control the profile’s desktop.
-
-On Debian or Ubuntu, run this from the exact Riptide release as the owner of the Hermes profile. It installs Google Chrome Stable and Hermes’s native desktop driver. The desktop launcher opens Chrome with the existing profile and its sessions.
-
-```sh
-bash Host/deploy/install-hermes-stable-chrome.sh /absolute/path/to/hermes /absolute/hermes/profile/home
-```
-
-For a host where Chrome should be the default for all current and future Hermes pairings, run the rollout from the exact Riptide release using Hermes’s Python environment. It preserves the existing approved target list, migrates trusted Hermes keys, and prepares each configured Hermes profile. The manifest’s `chrome` policy prepares new profiles when you approve **Connect agent** in Riptide.
-
-```sh
-/absolute/hermes/venv/bin/python -B Host/deploy/enable-hermes-chrome.py \
-  --manifest /absolute/hermes/home/riptide-pairing-manifest.json \
-  --home /absolute/hermes/home --source /absolute/hermes/source \
-  --python /absolute/hermes/venv/bin/python \
-  --releases /absolute/riptide/releases --revision "$release_sha" --reload-gateway
-```
-
-Pass `--previous-releases` for any superseded versioned host roots and `--legacy-wrapper` for an approved non-versioned SSH wrapper. Add future profiles to the existing target list using their ACP main chat and workspace. The browser uses each profile's own desktop and persistent Chrome data by default.
-
-For an existing versioned SSH deployment, stage the matching release and enable the Chrome connector for the paired device:
-
-```sh
-python3 -B Host/update_ssh_release.py --fingerprint 'SHA256:…' \
-  --releases-dir /absolute/riptide/releases \
-  --previous "$previous_sha" --revision "$release_sha" \
-  --hermes-browser-mcp /absolute/hermes/venv/bin/python /absolute/path/to/hermes-source
-```
-
-For a paired profile without a Bot Screen route, pass `--hermes-screen /absolute/hermes/profile/home /absolute/path/to/hermes` in the same update. The profile home must match the Hermes profile used by that pairing.
-
-Install `Host/hermes-browser-handoff/SKILL.md` under the profile’s `skills/riptide-browser-handoff/` and reopen the paired chat. Codex App Server uses Chrome through Hermes’s Linux computer-use driver. Its browser tools are scoped to the paired profile and follow the Bot Screen control lease. Chrome input uses Codex’s configured approval reviewer. The sign-in handoff uses the Riptide browser card.
-
-Choose **Chat actions → Open VPS browser** or tap the browser card. Riptide takes control of the active Chrome tab. The card URL is a description of where the agent stopped. Opening it leaves the page, sign-in and any half-completed form in place. **Done** hands control back and tells the chat to continue. **Close** returns without sending a message.
-
-On a matching host, the paired SSH adapter connects to the existing Chrome process through the profile’s loopback DevTools socket. While the phone holds the lease, Chrome renders the page at the phone’s size and handles touch gestures, including pinch and momentum. Tap a field to type directly with the iPhone keyboard. The adapter sends committed text to Chrome without putting it on the desktop clipboard. The page still runs on the VPS, so responsiveness depends on the network.
-
-Use the menu beside the address and choose **Show Desktop** for an operating-system dialog or a control outside the page. **Use Phone Layout** reconnects to the same Chrome session. Hosts without touch support keep the WebRTC or SSH desktop stream and its manual keyboard. If the connection drops, reopen the browser. For credential setup, follow the handoff skill’s private transfer and verification workflow.
-
-#### Share one existing Chrome desktop among trusted agents
-
-By default every pairing uses its own Hermes desktop. To opt in on a VPS,
-deploy this versioned Host release to the browser-enabled pairings. Then create
-`riptide-shared-browser.json` in the root Hermes home (not in a named profile)
-as an owner-controlled file, for example:
-
-```json
-{"owner":"browser-owner","members":["browser-owner","default","another-trusted-agent"]}
-```
-
-Use the slug of the existing Hermes profile whose desktop already has the Chrome
-windows and sign-ins you want. The owner must also be a member. Include only
-agents and their paired devices that you trust to see and interact with every
-open Chrome window and signed-in browser session on that desktop. This does
-not migrate, copy, or merge browser data or share any other agent capability.
-
-If the pairing manifest is dedicated to agents you trust with the shared
-desktop, pass `--share-with-pairable-agents` to the Chrome rollout above.
-This adds the owner-controlled manifest as `pairing_manifest` in the existing
-shared browser policy. A Chrome-enabled Riptide pairing for any current or
-future target in that manifest then uses the shared desktop automatically.
-Adding a target to that manifest carries the same desktop access as adding
-it to `members`. Use explicit members for sharing with selected profiles.
-
-On reconnect, listed Riptide pairings use that same desktop for browser
-capture, reviewed input, and the phone's **Open VPS browser** handoff. The
-desktop's human control lease applies to all members, and input must follow
-the latest capture across agents.
-Before opening a sign-in page, agents call `computer_use(action="status")` to
-read the current route and whether a shared desktop is configured without
-opening Chrome. If the route changes, the old connector requires a reconnect
-before browser use. Verify the requested Chrome profile on that desktop.
-Check **Open VPS browser** from two listed pairings and confirm you see the
-same tab; take control from one and confirm agent capture is blocked until
-handback. To revoke a profile's shared desktop access, remove it from all
-configured membership sources and reconnect the affected chats. Remove
-`pairing_manifest` to return to explicit membership for all pairings.
-
-## Composer dictation
-
-Tap the microphone in a chat with a dictation relay. Tap **Stop Dictation** to add the transcript to your editable draft, or tap **Send** to transcribe and send it in one step. Recording stops after two minutes. The paired host forwards confirmed recordings to ChatGPT transcription using its existing Codex sign-in.
-
-Enable the dictation relay on the host with Python 3.11+, curl, and the signed-in Codex account’s absolute, mode-0600 `auth.json` path. Sign in using ChatGPT. For Codex hosts, use the same sign-in as App Server. If Codex uses the OS credential store, select file storage with `cli_auth_credentials_store = "file"` and sign in there first. Run the relay as the OS user who owns that sign-in.
-
-- **ACP over SSH.** Install `Host/codex_dictation.py` alongside the updated `Host/ssh_acp.py`. Add `--codex-dictation-auth /absolute/path/to/.codex/auth.json` to the device’s forced command before `--`. New Hermes profiles paired through **Connect agent** inherit this setting from the trusted pairing that approved them. For a previously paired profile, pass the same option to `Host/update_ssh_release.py` with its fingerprint. The dictation channel uses its existing SSH key and pinned host.
-- **ACP over WebSocket.** Install `Host/codex_dictation.py` alongside the updated `Host/acp_bridge.py`. Add `--codex-dictation-auth /absolute/path/to/.codex/auth.json` before `--` in the bridge command. Route `/riptide-dictation` to the same loopback bridge as `/acp`, on the same private TLS origin, with the Authorization header.
-
-The host rereads the Codex sign-in for each request. Renew an expired sign-in through Codex. ChatGPT receives the recording when you confirm it and applies its service retention. The paired host relays the recording in memory and returns only the transcription to the phone.
-
-## Hermes and OpenClaw voice
-
-Pair the agent's ACP chat first. The phone button calls in the open chat. Long-press it for **New voice chat** or **Voice settings**. Hermes profiles paired over SSH use that pairing to start a subscription call unless a manual route has already been saved. WebRTC carries live audio. Manual routes need a trusted TLS endpoint with the same hostname as the chat endpoint and may use a different port.
-
-- **Hermes calls (ChatGPT subscription)** use the host’s Codex sign-in and the same local Hermes profile for voice and ACP.
-  - To enable native Codex calls in the selected Hermes chat, stage `Host/deploy/stage-hermes-execution-runtime.py --owned-codex-voice` against the pinned Hermes checkout. Restart the gateway through its normal service manager so Codex sessions negotiate experimental app-server requests. Stage and activate the pairings with `Host/deploy/stage-hermes-voice.py --owner-app-server --all-pairings`, using the same versioned host and Hermes paths as below. This route uses Codex’s native WebRTC start and text history from that exact thread. If the gateway has released its connection, it resumes the saved thread before opening the call. Older chats without a Codex binding start a native thread with recent text from the selected chat. Hermes queues new text turns until hangup. Tool requests that need additional permission are refused during the call and can be made in a normal chat turn.
-  - For **all Hermes profiles paired over SSH** on a compatible gateway, build the Codex voice helper for the gateway's OS and architecture with Rust 1.99.1, a C compiler, and OpenSSL development headers on Linux. Run `python3 Host/codex-voice/build.py /absolute/path/to/riptide-codex-voice`. The build pins Codex 0.173.0 and its call libraries. Run `Host/deploy/stage-hermes-voice.py --all-pairings` with the built `--codex-voice` executable, installed `--hermes` launcher, root `--hermes-home`, absolute `--releases-dir` and private `--state-dir`, the full Riptide `--revision`, installed `--hermes-source` and `--hermes-python`, and existing `--codex-auth`. The script stages the versioned helper, checks the voice route for every matching restricted SSH key, then switches them together. Profiles added later through **Connect agent** inherit the host’s voice setup and use the profile and workspace bound to their own key. No Dashboard listener, second phone pairing, or gateway restart is required.
-  - To enable a single existing SSH pairing, use `--fingerprint` instead of `--all-pairings`. Pass the printed private configuration path as `--hermes-talk-config` to `Host/update_ssh_release.py` for that fingerprint and revision.
-  - Dashboard routes require the [Hermes Talk plugin](https://github.com/TheSmokeDev/hermes-talk/blob/55ae7b29082faf5aaebac7cb7d692c3c2f8ade4f/docs/GPT-LIVE.md), `TALK_VOICE_MODE=live`, `TALK_LIVE_AUTH=subscription`, and the ACP chat in Talk’s authorized task catalog. To use a local Dashboard over SSH, give the updater a mode-0600 configuration with `port` for the loopback Dashboard, `profile` for the key’s Hermes profile, `dashboardToken` for its session token, and `talkToken` if configured.
-  - For manual setup, choose **Talk · ChatGPT subscription** and enter the private Dashboard HTTPS origin and session token, the Hermes profile if applicable, and the Talk token if required.
-- **Hermes built-in GPT-Live (API billing):** This separate, explicitly selected route uses the [Hermes built-in voice API](https://hermes-agent.nousresearch.com/docs/user-guide/features/voice-mode). The host provisions its voice provider. Riptide seeds the call from the open chat and routes delegated requests back into its ACP session with existing approvals. No provider key goes on the phone.
-- **OpenClaw:** Use a Gateway and voice provider that support [gateway-controlled WebRTC Talk](https://docs.openclaw.ai/gateway/protocol/transport#gateway-controlled-webrtc-talk). Enter the private Gateway `wss://` endpoint and its pairing credential. If prompted, approve the exact device request on the Gateway and retry; Riptide saves the device's scoped `operator.talk` token instead of the shared credential. The Gateway owns voice turns and their approvals. The ACP host must report the selected chat's Gateway session key. A new voice chat starts only if the host confirms a distinct key.
-
-Riptide checks the OAuth subscription lane before opening Codex WebRTC audio. With `--owner-app-server`, Codex reads recent text from the selected thread and starts the realtime call through that thread’s existing connection. The iPhone plays the native audio stream directly. The previous SSH helper route relays completed speech as chat requests and sends the answers back to the voice session. Manually paired Hermes routes and OpenClaw use the voice configured on their host. Riptide reloads the selected chat through ACP to pick up saved history. After deployment, verify audio capture, playback, and the system call controls on a physical iPhone.
-
-Hermes and OpenClaw calls are outgoing. CallKit handles their system call controls, interruptions, and audio while Riptide is in the background.
+- [Agent connectors & ACP v1 adapter contract](docs/agent-connectors.md)
+- [Live steering over ACP](Host/compat/acp-steering.md)
+- [Hermes execution runtime (Codex / Antigravity), staging & voice](Host/compat/hermes-execution-runtime-acp.md) — automated staging against pinned Hermes revision `2e0157dd930767521e3f9ed1a7f61a7b59a0576d` via `Host/deploy/stage-hermes-execution-runtime.py` and `Host/deploy/stage-hermes-voice.py`
+- [Native iOS UI rehearsal](docs/stageshow-rehearsal.md) (on-demand demo skill: [Stageshow](.agents/skills/stageshow/SKILL.md))
+- Runtime Hermes skills: [Browser handoff](Host/hermes-browser-handoff/SKILL.md) · [Hermes pairing](Host/hermes-pairing/SKILL.md)

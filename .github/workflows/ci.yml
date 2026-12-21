@@ -26,6 +26,7 @@ jobs:
         App/Moonpool/moonpool-dawn.webp,App/Moonpool/moonpool-day.webp,
         App/Moonpool/moonpool-sky.webp,App/Moonpool/moonpool-sunset.webp
       require_agents_md: true
+      max_agents_bytes: 2200
       pr_media_labels: "flagship,launch"
       pr_ui_screenshot_paths: "App/"
       pr_ui_screenshot_mode: "warn"
@@ -41,7 +42,7 @@ jobs:
         with:
           node-version: 22
       - name: Run agent guidance and invariant checks
-        run: python3 -B scripts/check-agent-guidance.py
+        run: python3 -BS scripts/check-agent-guidance.py --strict
       - name: Run Rendering unit tests
         run: node --test Rendering/hermes-screen.test.mjs
       - name: Run zero-dependency Host Python unit tests
