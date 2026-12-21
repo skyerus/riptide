@@ -55,7 +55,6 @@ jobs:
             test_agent_bridge \
             test_agent_guidance_checks \
             test_agent_jobs \
-            test_agent_pairing_mcp \
             test_agent_usage \
             test_antigravity_call \
             test_antigravity_dictation \
@@ -64,8 +63,6 @@ jobs:
             test_hermes_attention \
             test_hermes_chrome_rollout \
             test_hermes_codex_voice \
-            test_hermes_config_contract \
-            test_hermes_cron_completion_notes \
             test_hermes_gateway_talk \
             test_hermes_owned_codex_call \
             test_hermes_pairing \
@@ -75,7 +72,6 @@ jobs:
             test_riptide_terminal \
             test_riptide_ui_mcp \
             test_signet_oauth \
-            test_ssh_acp \
             test_sync_profile_ui_cards_guidance \
             test_update_hermes_harnesses \
             test_update_ssh_release \

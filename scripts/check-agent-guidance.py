@@ -1452,6 +1452,16 @@ def _discover_stdlib_host_suites(host_dir: Path) -> tuple[set[str], set[str], st
     return stdlib_suites, all_suites, None
 
 
+# Suites that import only stdlib locally but require privileged `/root/.hermes`
+# or host-local SSH pairing state unavailable on the unprivileged Linux CI runner.
+CI_EXCLUDED_HOST_ENV_SUITES = frozenset({
+    "test_agent_pairing_mcp",
+    "test_hermes_config_contract",
+    "test_hermes_cron_completion_notes",
+    "test_ssh_acp",
+})
+
+
 def check_ci_completeness_and_secret_hygiene(root: Path, *, strict: bool = False) -> CheckResult:
     errors: list[str] = []
     files = _repo_files(root)
@@ -1478,7 +1488,7 @@ def check_ci_completeness_and_secret_hygiene(root: Path, *, strict: bool = False
             errors.append(probe_err)
         elif all_suites:
             ci_suites = set(re.findall(r"\b(test_[a-z0-9_]+)\b", ci_text))
-            missing = sorted(stdlib_suites - ci_suites)
+            missing = sorted(stdlib_suites - CI_EXCLUDED_HOST_ENV_SUITES - ci_suites)
             stale = sorted(ci_suites - all_suites)
             if missing:
                 errors.append(
