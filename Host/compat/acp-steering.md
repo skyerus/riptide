@@ -1,8 +1,14 @@
 # Live steering over ACP
 
-Riptide sends `_riptide/session/steer` for an active ACP reply. The paired adapter accepts `sessionId` and either literal `text` or standard ACP `prompt` content blocks (when advertising `agentCapabilities._meta["riptide.app/steering-attachments"] = 1`). It returns `steered` after the running turn accepts the input, or `idle` when that turn has already ended. An unavailable extension or refusal leaves the draft in the composer. Queue is available over ordinary ACP.
+Riptide sends `_riptide/session/steer` to inject follow-up input into an active ACP turn.
 
-Apply the matching patch from a checkout at the pinned revision. Check it with `git apply --check <patch>` before `git apply <patch>`. Rebuild or restart the ACP adapter from that source and reopen the chat. The HTTPS bridge passes the extension through. For SSH, stage the revised Riptide SSH payload with `Host/update_ssh_release.py` so the forced command admits the extension.
+## Wire contract
 
-- [Hermes](hermes-acp-steering.patch) targets `8fc0374447313e276f6b9a2764bfc750190c966a` and the gateway-backed ACP adapter. Apply the [reconnect steering patch](hermes-acp-reconnected-steering.patch) on top of the steering and [turn status](hermes-acp-turn-status.patch) patches. On existing SSH pairings, stage the updated wrapper before applying the reconnect patch, then reopen the chat. The adapter reports the active admission ID for the attached chat. Riptide sends that ID back after reconnect so the gateway can verify the execution generation and steer the same reply. The native correction uses `turn/steer` on a Codex-backed execution.
-- [OpenClaw](openclaw-acp-steering.patch) targets `e088e2e019ee1a31bd577e72191578b3859dc5ea`. Its gateway must authorize `sessions.steerTarget` and `sessions.steerActive` for the ACP connection. OpenClaw requires `gateway.sessionControl.steeringEnabled` and a current authenticated person with write access to the session. Shared-secret-only pairings can still send idle messages and queue follow-ups.
+- **Capabilities:** Advertise `agentCapabilities._meta["riptide.app/steering"] = 1` for text steering and `"riptide.app/steering-attachments": 1` to accept standard ACP `prompt` content blocks (e.g. text + images).
+- **Request params:** `sessionId` plus either literal `text` or `prompt` content blocks, and optional `admissionId` (returned by gateway adapters so reconnected clients verify the active execution generation).
+- **Response:** Return `{"status": "steered"}` once the active turn accepts the input, or `{"status": "idle"}` if no turn is running. If the extension is unavailable or refuses the request, Riptide keeps the draft in the composer; standard ACP connections fall back to Queue.
+
+## Adapter staging
+
+- **Hermes:** Stage the versioned compat patch stack (including `hermes-acp-execution-steering.patch` and `hermes-acp-steering-attachments.patch`) via `Host/deploy/stage-hermes-execution-runtime.py` against pinned Hermes revision `2e0157dd930767521e3f9ed1a7f61a7b59a0576d`, then stage matching host payloads with `Host/update_ssh_release.py`.
+- **OpenClaw:** Apply `Host/compat/openclaw-acp-steering.patch` against OpenClaw `e088e2e019ee1a31bd577e72191578b3859dc5ea`. The gateway must enable `gateway.sessionControl.steeringEnabled` and authorize `sessions.steerTarget` and `sessions.steerActive` for an authenticated user with session write access.

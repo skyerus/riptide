@@ -1,21 +1,28 @@
 # Riptide project instructions
 
+Native iOS ACP v1 client (`Sources/RiptideCore`, `App`, `Rendering`, `Host`).
+
+## Build and test
+
+- Guidance & invariant checks: `python3 -BS scripts/check-agent-guidance.py --strict`
+- Rendering tests: `node --test Rendering/hermes-screen.test.mjs`
+- Host Python stdlib suites: `(cd Host && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. python3 -BS -m unittest test_acp_setup test_agent_guidance_checks test_ssh_acp test_riptide_ui_mcp ...)` (see [CI workflow](.github/workflows/ci.yml) for the full CI suite list; `test_acp_bridge` and `test_agent_profile` also run with `websockets`/Pillow)
+- Core Swift tests: `swift test`
+- Renderer bundle & Xcode project: `npm run build --prefix Rendering && xcodegen generate`
+
 ## Chat intent
 
-- Never infer user intent or trigger a workflow by matching words or phrases in chat messages. Pass natural-language messages to the agent and handle its decisions through structured tool calls or protocol events. Require explicit UI actions for consent where the app must verify it independently.
+- Never infer user intent or trigger workflows by matching chat message phrases. Pass natural language to the agent and handle decisions via structured tool calls, protocol events, and explicit UI consent actions.
 
 ## Cross-runtime features
 
-- Design user-facing agent features to be harness- and agent-agnostic. Put the workflow, consent, and result in a shared structured contract. Use runtime adapters for transport and capability discovery, and verify the complete workflow on each supported route before calling it done.
+- Keep user-facing agent features harness- and agent-agnostic using a shared structured contract and capability discovery. Verify the full workflow on every supported transport route (WSS mux/SSH and private WebSocket) before finishing.
 
 ## UI changes
 
-- Prefer native iOS controls, pickers, and presentation styles wherever they meet the feature’s needs. Keep system defaults for appearance, navigation, and dismissal where possible.
-- Use the shared `ChatComposer` and model controls for Codex, Hermes, OpenClaw, and any new agent. Keep model, intelligence, Fast mode, dictation, and send/stop consistent wherever the backend supports them. Each connector must read capabilities and apply settings through its native protocol for the selected chat.
-- Keep the context window ring visible in every chat composer. Show usage reported by the backend and an unavailable state when there are no usage figures.
-- For every user-visible UI change, run the updated app on an iPhone simulator or device, capture the changed screens or states, and include the screenshots in the final reply. Attach or embed the images; a description or local path alone is not enough.
-- Use fixture or sanitized data in screenshots. Keep captures out of Git unless requested. If capture is blocked, say why rather than substituting a mockup for the running app.
+- Prefer native iOS controls, pickers, sheets, and system defaults for appearance, navigation, and dismissal wherever they fit.
+- For every user-visible UI change, run the updated app on an iPhone simulator or device with fixture or sanitized data and attach screenshots of the changed states in the final reply (or explain the blocker; never substitute mockups).
 
 ## VPS changes
 
-- Make every Riptide VPS runtime, configuration, and deployment change reproducible from this repository. Commit the implementation, deployment automation, or configuration templates before applying them. Use the versioned deployment path so a fresh VPS can reproduce the setup without manual edits or dashboard clicks.
+- Commit all VPS runtime code, config templates, and deployment scripts to this repository before applying them through the versioned deployment path—never rely on manual host edits or dashboard clicks.
