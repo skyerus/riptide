@@ -2631,5 +2631,575 @@ class AntigravityGeneratedImageTests(unittest.TestCase):
             self.assertNotIn("<available_skills>", seeded_text)
 
 
+class TransientNotFoundRecoveryTests(unittest.TestCase):
+    NOT_FOUND_ERROR = "\n\u26a0 NOT_FOUND (code 404): Requested entity was not found.\n"
+
+    def test_transient_not_found_matchers_and_stripper(self):
+        self.assertTrue(antigravity_media_recovery.is_pure_transient_not_found_reply(self.NOT_FOUND_ERROR))
+        self.assertTrue(antigravity_media_recovery.is_pure_transient_not_found_reply(
+            "\u26a0\ufe0f NOT_FOUND (code 404): Requested entity was not found."
+        ))
+        self.assertTrue(antigravity_media_recovery.is_pure_transient_not_found_reply(
+            "Error: NOT_FOUND (code 404):\nRequested entity was not found."
+        ))
+        self.assertFalse(antigravity_media_recovery.is_pure_transient_not_found_reply(
+            "\u26a0 NOT_FOUND (code 404): Requested entity was not found. Here is what caused it."
+        ))
+        self.assertFalse(antigravity_media_recovery.is_pure_transient_not_found_reply("HTTP 404 page not found"))
+
+        self.assertTrue(antigravity_media_recovery.ends_with_transient_not_found_error(
+            "Checked HMRC.\n\n\u26a0 NOT_FOUND (code 404): Requested entity was not found.\n"
+        ))
+        self.assertFalse(antigravity_media_recovery.ends_with_transient_not_found_error(
+            "I saw NOT_FOUND (code 404): Requested entity was not found. in the logs."
+        ))
+
+        self.assertEqual(
+            antigravity_media_recovery.strip_trailing_transient_not_found_error(self.NOT_FOUND_ERROR),
+            "",
+        )
+        self.assertEqual(
+            antigravity_media_recovery.strip_trailing_transient_not_found_error(
+                "Checked HMRC.\n\n\u26a0 NOT_FOUND (code 404): Requested entity was not found.\n"
+            ),
+            "Checked HMRC.",
+        )
+        prose = "Explanation quoting NOT_FOUND (code 404): Requested entity was not found. inline."
+        self.assertEqual(
+            antigravity_media_recovery.strip_trailing_transient_not_found_error(prose),
+            prose,
+        )
+
+        self.assertTrue(antigravity_media_recovery.could_be_recoverable_error_prefix("\n"))
+        self.assertTrue(antigravity_media_recovery.could_be_recoverable_error_prefix("\n\u26a0 "))
+        self.assertTrue(antigravity_media_recovery.could_be_recoverable_error_prefix(self.NOT_FOUND_ERROR))
+        self.assertFalse(antigravity_media_recovery.could_be_recoverable_error_prefix("\u26a0 Heads up"))
+        self.assertFalse(antigravity_media_recovery.could_be_recoverable_error_prefix("Hello"))
+
+    def test_turn_output_defers_post_tool_not_found_error_without_delaying_normal_text(self):
+        streamed = []
+        out = TurnOutput(
+            streamed.append, lambda *_: None, lambda *_: None, "t-404",
+            defer_recoverable_error=True,
+        )
+        out.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Checking now."}})
+        self.assertEqual(streamed, ["Checking now."])
+        out.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "cua_observe", "status": "pending"})
+        out.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+        out.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": self.NOT_FOUND_ERROR}})
+        self.assertEqual(streamed, ["Checking now."])
+        out.flush()
+        self.assertEqual(streamed, ["Checking now.", self.NOT_FOUND_ERROR])
+
+        warn_streamed = []
+        out2 = TurnOutput(
+            warn_streamed.append, lambda *_: None, lambda *_: None, "t-warn",
+            defer_recoverable_error=True,
+        )
+        out2.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "cua_observe", "status": "pending"})
+        out2.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+        out2.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\u26a0 "}})
+        self.assertEqual(warn_streamed, [])
+        out2.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Check HMRC"}})
+        self.assertEqual(warn_streamed, ["\u26a0 ", "Check HMRC"])
+
+    def test_mid_turn_not_found_retries_on_fresh_process_resuming_conv_and_merges_tools(self):
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        streamed = []
+        tool_starts = []
+        tool_finishes = []
+        calls = []
+        closed = []
+        created = []
+
+        class MidTurn404ACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = None
+                self._alive = False
+                created.append(self)
+
+            def start(self):
+                self._alive = True
+                return self
+
+            def is_alive(self):
+                return self._alive
+
+            def set_idle(self, idle):
+                pass
+
+            def rebind(self, **kwargs):
+                self.update = kwargs["update"]
+
+            def close(self):
+                self._alive = False
+                closed.append(self)
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append((resume_session_id, blocks))
+                if before_prompt:
+                    before_prompt()
+                if len(calls) == 1:
+                    self.session_id = "conv-hmrc-1"
+                    self.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "cua_observe", "status": "pending"})
+                    self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+                    self.update({"sessionUpdate": "tool_call", "toolCallId": "tc2", "title": "cua_browser", "status": "pending"})
+                    self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc2", "status": "completed"})
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TransientNotFoundRecoveryTests.NOT_FOUND_ERROR}})
+                    return "end_turn"
+                self.session_id = resume_session_id or "conv-unexpected"
+                self.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "cua_browser", "status": "pending"})
+                self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "HMRC updated."}})
+                return "end_turn"
+
+        persisted_rows = []
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _a, turn, msgs: (persisted_rows.extend(turn.projected_messages), msgs.extend(turn.projected_messages), True)[-1],
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "Seeded context")
+        agent = SimpleNamespace(
+            _interrupt_requested=False,
+            _fire_stream_delta=streamed.append,
+            tool_start_callback=lambda tid, name, args: tool_starts.append((tid, name)),
+            tool_complete_callback=lambda tid, name, args, res: tool_finishes.append((tid, name)),
+            _session_db=object(),
+        )
+        messages = [{"role": "user", "content": "Signed you in"}]
+        state = SimpleNamespace(turn_id="t-hmrc", user_message="Signed you in", messages=messages)
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": store,
+            "hermes_session_id": "hermes-hmrc",
+        }))
+        try:
+            runtime_turn._ACP_POOL.close_all()
+            with patch.object(runtime_turn, "ACPProcess", MidTurn404ACP), \
+                 patch.object(runtime_turn, "TRANSIENT_NOT_FOUND_BACKOFF_SECONDS", (0.0, 0.0)), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+            self.assertEqual(len(created), 2)
+            self.assertEqual(closed, [created[0]])
+            self.assertIn("hermes-hmrc", runtime_turn._ACP_POOL._entries)
+            self.assertIs(runtime_turn._ACP_POOL._entries["hermes-hmrc"].process, created[1])
+        finally:
+            runtime_turn._ACP_POOL.close_all()
+            owner.CURRENT.reset(token)
+
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["final_response"], "HMRC updated.")
+        self.assertEqual(streamed, ["HMRC updated."])
+        self.assertEqual([c[0] for c in calls], [None, "conv-hmrc-1"])
+        self.assertEqual(calls[1][1], [{"type": "text", "text": runtime_turn.TRANSIENT_NOT_FOUND_CONTINUATION_PROMPT}])
+        tool_call_rows = [r for r in persisted_rows if r.get("tool_calls")]
+        self.assertEqual(len(tool_call_rows), 3)
+        self.assertEqual(len({r["tool_calls"][0]["id"] for r in tool_call_rows}), 3)
+        assistant_texts = [r["content"] for r in persisted_rows if r.get("role") == "assistant" and r.get("content")]
+        self.assertEqual(assistant_texts, ["HMRC updated."])
+        binding = antigravity_session.read_binding(store, "hermes-hmrc")
+        self.assertEqual(binding["conversation_id"], "conv-hmrc-1")
+        next_prior = antigravity_session.prior_turns_before_user(
+            [*messages, {"role": "user", "content": "Thanks"}], "Thanks",
+        )
+        self.assertEqual(antigravity_session.resumable_conversation(binding, "/tmp/work", next_prior), "conv-hmrc-1")
+
+    def test_zero_tool_fresh_not_found_retries_with_fresh_seeded_session(self):
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        streamed = []
+        calls = []
+
+        class FreshZeroTool404ACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = None
+                self._alive = False
+
+            def start(self):
+                self._alive = True
+                return self
+
+            def is_alive(self):
+                return self._alive
+
+            def set_idle(self, idle):
+                pass
+
+            def rebind(self, **kwargs):
+                self.update = kwargs["update"]
+
+            def close(self):
+                self._alive = False
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append((resume_session_id, blocks))
+                if before_prompt:
+                    before_prompt()
+                if len(calls) == 1:
+                    self.session_id = "conv-bad-0"
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TransientNotFoundRecoveryTests.NOT_FOUND_ERROR}})
+                    return "end_turn"
+                self.session_id = "conv-fresh-1"
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Clean reply."}})
+                return "end_turn"
+
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _a, turn, msgs: (msgs.extend(turn.projected_messages), True)[-1],
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "Seeded history")
+        agent = SimpleNamespace(_interrupt_requested=False, _fire_stream_delta=streamed.append, _session_db=object())
+        state = SimpleNamespace(turn_id="t-zero", user_message="Hi", messages=[{"role": "user", "content": "Hi"}])
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": store,
+            "hermes_session_id": "hermes-zero",
+        }))
+        try:
+            runtime_turn._ACP_POOL.close_all()
+            with patch.object(runtime_turn, "ACPProcess", FreshZeroTool404ACP), \
+                 patch.object(runtime_turn, "TRANSIENT_NOT_FOUND_BACKOFF_SECONDS", (0.0, 0.0)), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+        finally:
+            runtime_turn._ACP_POOL.close_all()
+            owner.CURRENT.reset(token)
+
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["final_response"], "Clean reply.")
+        self.assertEqual(streamed, ["Clean reply."])
+        self.assertEqual([c[0] for c in calls], [None, None])
+        self.assertEqual(calls[1][1][0]["text"], "Seeded history")
+        self.assertEqual(antigravity_session.read_binding(store, "hermes-zero")["conversation_id"], "conv-fresh-1")
+
+    def test_exhausted_not_found_retries_surfaces_single_error_preserves_tools_and_evicts_pool(self):
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        streamed = []
+        calls = []
+        closed = []
+
+        class Always404ACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = "conv-always-404"
+                self._alive = False
+
+            def start(self):
+                self._alive = True
+                return self
+
+            def is_alive(self):
+                return self._alive
+
+            def set_idle(self, idle):
+                pass
+
+            def rebind(self, **kwargs):
+                self.update = kwargs["update"]
+
+            def close(self):
+                self._alive = False
+                closed.append(self)
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append(resume_session_id)
+                if before_prompt:
+                    before_prompt()
+                if len(calls) <= 2:
+                    self.update({"sessionUpdate": "tool_call", "toolCallId": f"tc{len(calls)}", "title": "cua_observe", "status": "pending"})
+                    self.update({"sessionUpdate": "tool_call_update", "toolCallId": f"tc{len(calls)}", "status": "completed"})
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TransientNotFoundRecoveryTests.NOT_FOUND_ERROR}})
+                return "end_turn"
+
+        persisted_rows = []
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _a, turn, msgs: (persisted_rows.extend(turn.projected_messages), msgs.extend(turn.projected_messages), True)[-1],
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        agent = SimpleNamespace(_interrupt_requested=False, _fire_stream_delta=streamed.append, _session_db=object())
+        state = SimpleNamespace(turn_id="t-exhaust", user_message="Go", messages=[{"role": "user", "content": "Go"}])
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": store,
+            "hermes_session_id": "hermes-exhaust",
+        }))
+        try:
+            runtime_turn._ACP_POOL.close_all()
+            with patch.object(runtime_turn, "ACPProcess", Always404ACP), \
+                 patch.object(runtime_turn, "TRANSIENT_NOT_FOUND_BACKOFF_SECONDS", (0.0, 0.0)), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+            self.assertEqual(runtime_turn._ACP_POOL._entries, {})
+        finally:
+            runtime_turn._ACP_POOL.close_all()
+            owner.CURRENT.reset(token)
+
+        self.assertEqual(calls, [None, "conv-always-404", "conv-always-404"])
+        self.assertEqual(len(closed), 3)
+        self.assertEqual(streamed, [self.NOT_FOUND_ERROR])
+        self.assertEqual(result["final_response"], self.NOT_FOUND_ERROR)
+        tool_call_rows = [r for r in persisted_rows if r.get("tool_calls")]
+        self.assertEqual(len(tool_call_rows), 2)
+        assistant_texts = [r["content"] for r in persisted_rows if r.get("role") == "assistant" and r.get("content")]
+        self.assertEqual(assistant_texts, [self.NOT_FOUND_ERROR])
+        self.assertEqual(antigravity_session.read_binding(store, "hermes-exhaust")["conversation_id"], "conv-always-404")
+
+    def test_mid_turn_not_found_after_prose_preserves_prose_and_merges_continuation(self):
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        streamed = []
+        calls = []
+
+        class ProseThen404ACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = "conv-prose-1"
+                self._alive = False
+
+            def start(self):
+                self._alive = True
+                return self
+
+            def is_alive(self):
+                return self._alive
+
+            def set_idle(self, idle):
+                pass
+
+            def rebind(self, **kwargs):
+                self.update = kwargs["update"]
+
+            def close(self):
+                self._alive = False
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append(resume_session_id)
+                if before_prompt:
+                    before_prompt()
+                if len(calls) == 1:
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Checking HMRC now."}})
+                    self.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "cua_observe", "status": "pending"})
+                    self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TransientNotFoundRecoveryTests.NOT_FOUND_ERROR}})
+                    return "end_turn"
+                self.update({"sessionUpdate": "tool_call", "toolCallId": "tc2", "title": "cua_browser", "status": "pending"})
+                self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc2", "status": "completed"})
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "All done!"}})
+                return "end_turn"
+
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _a, turn, msgs: (msgs.extend(turn.projected_messages), True)[-1],
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        agent = SimpleNamespace(_interrupt_requested=False, _fire_stream_delta=streamed.append, _session_db=object())
+        messages = [{"role": "user", "content": "Update HMRC"}]
+        state = SimpleNamespace(turn_id="t-prose", user_message="Update HMRC", messages=messages)
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": store,
+            "hermes_session_id": "hermes-prose",
+        }))
+        try:
+            runtime_turn._ACP_POOL.close_all()
+            with patch.object(runtime_turn, "ACPProcess", ProseThen404ACP), \
+                 patch.object(runtime_turn, "TRANSIENT_NOT_FOUND_BACKOFF_SECONDS", (0.0, 0.0)), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+        finally:
+            runtime_turn._ACP_POOL.close_all()
+            owner.CURRENT.reset(token)
+
+        self.assertTrue(result["completed"])
+        self.assertEqual(streamed, ["Checking HMRC now.", "All done!"])
+        self.assertEqual(result["final_response"], "Checking HMRC now.\n\nAll done!")
+        binding = antigravity_session.read_binding(store, "hermes-prose")
+        next_prior = antigravity_session.prior_turns_before_user(
+            [*messages, {"role": "user", "content": "Next"}], "Next",
+        )
+        self.assertEqual(antigravity_session.resumable_conversation(binding, "/tmp/work", next_prior), "conv-prose-1")
+
+    def test_not_found_retry_aborts_cleanly_on_user_interrupt(self):
+        streamed = []
+        calls = []
+
+        class InterruptOn404ACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = "conv-int-1"
+                self._alive = False
+
+            def start(self):
+                self._alive = True
+                return self
+
+            def is_alive(self):
+                return self._alive
+
+            def set_idle(self, idle):
+                pass
+
+            def rebind(self, **kwargs):
+                self.update = kwargs["update"]
+
+            def close(self):
+                self._alive = False
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append(resume_session_id)
+                if before_prompt:
+                    before_prompt()
+                self.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "cua_observe", "status": "pending"})
+                self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TransientNotFoundRecoveryTests.NOT_FOUND_ERROR}})
+                agent._interrupt_requested = True
+                return "end_turn"
+
+        persisted_rows = []
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda a: (bool(a._interrupt_requested), None),
+            _persist_projected_messages=lambda _a, turn, msgs: (persisted_rows.extend(turn.projected_messages), True)[-1],
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        agent = SimpleNamespace(_interrupt_requested=False, _fire_stream_delta=streamed.append, _session_db=object())
+        state = SimpleNamespace(turn_id="t-int", user_message="Go", messages=[{"role": "user", "content": "Go"}])
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": None,
+            "hermes_session_id": "hermes-int",
+        }))
+        try:
+            runtime_turn._ACP_POOL.close_all()
+            with patch.object(runtime_turn, "ACPProcess", InterruptOn404ACP), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+        finally:
+            runtime_turn._ACP_POOL.close_all()
+            owner.CURRENT.reset(token)
+
+        self.assertEqual(calls, [None])
+        self.assertTrue(result["interrupted"])
+        self.assertEqual(streamed, [])
+        self.assertEqual(result["final_response"], "")
+        self.assertEqual(len([r for r in persisted_rows if r.get("tool_calls")]), 1)
+
+    def test_ephemeral_turn_recovers_from_transient_not_found(self):
+        streamed = []
+        calls = []
+
+        class Ephemeral404ACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = "conv-cron-1"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append((resume_session_id, blocks))
+                if before_prompt:
+                    before_prompt()
+                if len(calls) == 1:
+                    self.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "cua_observe", "status": "pending"})
+                    self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TransientNotFoundRecoveryTests.NOT_FOUND_ERROR}})
+                    return "end_turn"
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Cron succeeded."}})
+                return "end_turn"
+
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda *_: True,
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        agent = SimpleNamespace(_interrupt_requested=False, _fire_stream_delta=streamed.append, _session_db=None)
+        state = SimpleNamespace(turn_id="t-cron", user_message="Run digest", messages=[{"role": "user", "content": "Run digest"}])
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": None,
+            "hermes_session_id": None,
+        }))
+        try:
+            with patch.object(runtime_turn, "ACPProcess", Ephemeral404ACP), \
+                 patch.object(runtime_turn, "TRANSIENT_NOT_FOUND_BACKOFF_SECONDS", (0.0, 0.0)), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+        finally:
+            owner.CURRENT.reset(token)
+
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["final_response"], "Cron succeeded.")
+        self.assertEqual(streamed, ["Cron succeeded."])
+        self.assertEqual([c[0] for c in calls], [None, "conv-cron-1"])
+
+
 if __name__ == "__main__":
     unittest.main()

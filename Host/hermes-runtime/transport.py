@@ -12,7 +12,7 @@ import subprocess
 from threading import Lock, Thread
 import time
 
-from .antigravity_media_recovery import could_be_poisoned_media_prefix
+from .antigravity_media_recovery import could_be_recoverable_error_prefix
 
 
 class ACPFailure(RuntimeError):
@@ -568,7 +568,8 @@ class ACPProcess:
 class TurnOutput:
     """Translate events to Hermes's ordinary streaming and transcript surfaces."""
 
-    def __init__(self, stream, started, finished, turn_id, compaction=None, *, defer_poisoned_error=False):
+    def __init__(self, stream, started, finished, turn_id, compaction=None, *,
+                 defer_poisoned_error=False, defer_recoverable_error=False):
         self.stream = stream
         self.started = started
         self.finished = finished
@@ -582,9 +583,10 @@ class TurnOutput:
         self._segments = []
         self._current_text = []
         self._has_steers = False
-        self._defer_poisoned_error = bool(defer_poisoned_error)
+        self._defer_recoverable_error = bool(defer_poisoned_error or defer_recoverable_error)
         self._deferred_error_chunks = []
         self._streamed_any = False
+        self._at_text_segment_start = True
 
     def flush(self):
         with self._lock:
@@ -592,6 +594,7 @@ class TurnOutput:
             self._deferred_error_chunks.clear()
             if pending:
                 self._streamed_any = True
+                self._at_text_segment_start = False
         for chunk in pending:
             self.stream(chunk)
 
@@ -626,18 +629,20 @@ class TurnOutput:
                 with self._lock:
                     self.text.append(text)
                     self._current_text.append(text)
-                    if self._defer_poisoned_error and not self._streamed_any and not self.tools:
+                    if self._defer_recoverable_error and self._at_text_segment_start:
                         candidate = "".join(self._deferred_error_chunks) + text
-                        if could_be_poisoned_media_prefix(candidate):
+                        if could_be_recoverable_error_prefix(candidate):
                             self._deferred_error_chunks.append(text)
                         else:
                             to_stream = list(self._deferred_error_chunks)
                             self._deferred_error_chunks.clear()
                             to_stream.append(text)
                             self._streamed_any = True
+                            self._at_text_segment_start = False
                     else:
                         to_stream = [text]
                         self._streamed_any = True
+                        self._at_text_segment_start = False
                 for chunk in to_stream:
                     self.stream(chunk)
         if kind == "compaction_update":
@@ -671,16 +676,26 @@ class TurnOutput:
                     self._emit_compaction(compaction_id, running=True, started_at_ms=start_ms)
         if kind in {"tool_call", "tool_call_update"} and (wire_id := event.get("toolCallId")):
             self.flush()
-            tool = self.tools.get(wire_id)
-            if tool is None:
-                stable_id = "acp_" + hashlib.sha256(f"{self.turn_id}:{wire_id}".encode()).hexdigest()[:24]
-                tool = self.tools[wire_id] = {"id": stable_id, "name": event.get("title") or "Antigravity tool",
-                                             "status": "pending"}
-                self.started(tool["id"], tool["name"], {})
-            status = event.get("status")
-            if status in {"completed", "failed"} and tool["status"] not in {"completed", "failed"}:
-                tool["status"] = status
-                self.finished(tool["id"], tool["name"], {}, {"status": status})
+            with self._lock:
+                self._at_text_segment_start = True
+                tool = self.tools.get(wire_id)
+                if tool is None:
+                    stable_id = "acp_" + hashlib.sha256(f"{self.turn_id}:{wire_id}".encode()).hexdigest()[:24]
+                    tool = self.tools[wire_id] = {"id": stable_id, "name": event.get("title") or "Antigravity tool",
+                                                 "status": "pending"}
+                    started_tool = (tool["id"], tool["name"])
+                else:
+                    started_tool = None
+                status = event.get("status")
+                if status in {"completed", "failed"} and tool["status"] not in {"completed", "failed"}:
+                    tool["status"] = status
+                    finished_tool = (tool["id"], tool["name"], status)
+                else:
+                    finished_tool = None
+            if started_tool is not None:
+                self.started(started_tool[0], started_tool[1], {})
+            if finished_tool is not None:
+                self.finished(finished_tool[0], finished_tool[1], {}, {"status": finished_tool[2]})
 
     def record_steer(self, text):
         cleaned = str(text or "").strip()
@@ -689,6 +704,7 @@ class TurnOutput:
         self.flush()
         with self._lock:
             self._has_steers = True
+            self._at_text_segment_start = True
             if prior := "".join(self._current_text):
                 self._segments.append({"role": "assistant", "content": prior})
                 self._current_text.clear()
