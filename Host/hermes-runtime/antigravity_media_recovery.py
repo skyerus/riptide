@@ -38,6 +38,18 @@ _PREFIX_STARTS = (
     "INVALID_ARGUMENT",
     "Error: INVALID_ARGUMENT",
 )
+_PURE_TRANSIENT_NOT_FOUND_RE = re.compile(
+    r"^(?:[\u26a0\ufe0f\u274c]\s*|error:\s*)*NOT_FOUND\s*\(\s*code\s*404\s*\)\s*:\s*"
+    r"Requested entity was not found\.?$",
+    re.IGNORECASE,
+)
+_TRANSIENT_NOT_FOUND_PREFIX_STARTS = (
+    "\u26a0\ufe0f NOT_FOUND",
+    "\u26a0 NOT_FOUND",
+    "\u274c NOT_FOUND",
+    "NOT_FOUND",
+    "Error: NOT_FOUND",
+)
 _MEDIA_MIME_RE = re.compile(
     r"^(?:application/pdf|image/[a-z0-9.+-]+|audio/[a-z0-9.+-]+|video/[a-z0-9.+-]+)$",
     re.IGNORECASE,
@@ -104,6 +116,73 @@ def could_be_poisoned_media_prefix(text: str | None) -> bool:
         if upper.startswith(p_upper):
             return True
     return False
+
+
+def is_pure_transient_not_found_reply(text: str | None) -> bool:
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped or len(stripped) > 500:
+        return False
+    joined = " ".join(line.strip() for line in stripped.splitlines() if line.strip())
+    return bool(joined and len(joined) <= 500 and _PURE_TRANSIENT_NOT_FOUND_RE.fullmatch(joined))
+
+
+def ends_with_transient_not_found_error(text: str | None) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if not lines:
+        return False
+    for width in (1, 2, 3):
+        if len(lines) < width:
+            continue
+        candidate = " ".join(lines[-width:])
+        if len(candidate) <= 500 and _PURE_TRANSIENT_NOT_FOUND_RE.fullmatch(candidate):
+            return True
+    return False
+
+
+def strip_trailing_transient_not_found_error(text: str | None) -> str:
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    raw_lines = text.splitlines()
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    non_empty_indices = [idx for idx, line in enumerate(raw_lines) if line.strip()]
+    for width in (1, 2, 3):
+        if len(non_empty_indices) < width:
+            continue
+        start_idx = non_empty_indices[-width]
+        candidate = " ".join(line.strip() for line in raw_lines[start_idx:] if line.strip())
+        if len(candidate) <= 500 and _PURE_TRANSIENT_NOT_FOUND_RE.fullmatch(candidate):
+            kept = raw_lines[:start_idx]
+            while kept and not kept[-1].strip():
+                kept.pop()
+            return "\n".join(kept).rstrip()
+    return text
+
+
+def could_be_transient_not_found_prefix(text: str | None) -> bool:
+    if not isinstance(text, str):
+        return False
+    stripped = text.lstrip()
+    if not stripped:
+        return len(text) <= 16
+    if len(stripped) > 200:
+        return False
+    upper = stripped.upper()
+    for prefix in _TRANSIENT_NOT_FOUND_PREFIX_STARTS:
+        p_upper = prefix.upper()
+        if p_upper.startswith(upper):
+            return True
+        if upper.startswith(p_upper):
+            return True
+    return False
+
+
+def could_be_recoverable_error_prefix(text: str | None) -> bool:
+    return could_be_poisoned_media_prefix(text) or could_be_transient_not_found_prefix(text)
 
 
 def gemini_dir_from_argv(argv) -> str:

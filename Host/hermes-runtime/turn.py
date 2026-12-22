@@ -26,8 +26,10 @@ from .antigravity_generated_images import (
 from .antigravity_media_recovery import (
     conversation_db_path,
     ends_with_poisoned_media_error,
+    ends_with_transient_not_found_error,
     is_pure_poisoned_media_reply,
     sanitize_conversation_db,
+    strip_trailing_transient_not_found_error,
 )
 from .antigravity_session import (
     clear_binding, prior_turns_before_user, read_binding, resumable_conversation,
@@ -340,6 +342,69 @@ def _browser_handoff_bridge(agent, mcp_servers, touch):
 
 PERSISTENT_ACP_IDLE_TTL_SECONDS = 1800.0
 PERSISTENT_ACP_MAX_SESSIONS = 4
+TRANSIENT_NOT_FOUND_MAX_RETRIES = 2
+TRANSIENT_NOT_FOUND_BACKOFF_SECONDS = (1.0, 2.0)
+TRANSIENT_NOT_FOUND_CONTINUATION_PROMPT = (
+    "[Riptide automatic retry after a transient upstream Antigravity 404 error. "
+    "Continue from the latest completed step above without repeating already-completed "
+    "actions, and finish your response to the user.]"
+)
+
+
+def _sleep_interruptible(seconds, interrupted_fn):
+    if seconds <= 0:
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        if interrupted_fn():
+            raise InterruptedError()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.1, remaining))
+
+
+def _project_merged_outputs(prior_outputs, final_output, *, strip_final_transient_error=False):
+    if not prior_outputs and not strip_final_transient_error:
+        rows, text = final_output.projected_messages_and_final()
+        return rows, text, list(final_output.inline_images), "".join(final_output.text)
+
+    rows = []
+    prose_parts = []
+    inline_images = []
+    all_text_parts = []
+    for prev in prior_outputs:
+        prev_rows, _ = prev.projected_messages_and_final()
+        if prev_rows and prev_rows[-1].get("role") == "assistant" and "tool_calls" not in prev_rows[-1]:
+            cleaned = strip_trailing_transient_not_found_error(prev_rows[-1].get("content"))
+            if cleaned:
+                prev_rows[-1] = {**prev_rows[-1], "content": cleaned}
+                prose_parts.append(cleaned)
+                all_text_parts.append(cleaned)
+            else:
+                prev_rows.pop()
+        rows.extend(prev_rows)
+        inline_images.extend(prev.inline_images)
+
+    final_rows, final_text = final_output.projected_messages_and_final()
+    if strip_final_transient_error:
+        if final_rows and final_rows[-1].get("role") == "assistant" and "tool_calls" not in final_rows[-1]:
+            cleaned_final = strip_trailing_transient_not_found_error(final_rows[-1].get("content"))
+            if cleaned_final:
+                final_rows[-1] = {**final_rows[-1], "content": cleaned_final}
+            else:
+                final_rows.pop()
+        final_text = strip_trailing_transient_not_found_error(final_text)
+
+    rows.extend(final_rows)
+    inline_images.extend(final_output.inline_images)
+    if final_text:
+        all_text_parts.append(final_text)
+    if prose_parts and final_text:
+        combined_text = "\n\n".join([*prose_parts, final_text])
+    else:
+        combined_text = final_text or ("\n\n".join(prose_parts) if prose_parts else "")
+    return rows, combined_text, inline_images, "\n".join(all_text_parts)
 
 
 class _PersistentACPEntry:
@@ -463,17 +528,19 @@ def run_selected_turn(agent, state):
     tool_complete_cb = getattr(agent, "tool_complete_callback", None) or (lambda *_: None)
     compaction_cb = getattr(agent, "codex_compaction_callback", None)
 
-    def _make_output(*, defer_poisoned_error=False):
+    def _make_output(*, defer_poisoned_error=False, defer_recoverable_error=False, turn_id=None):
         return TurnOutput(
             agent._fire_stream_delta,
             tool_start_cb,
             tool_complete_cb,
-            state.turn_id,
+            turn_id or state.turn_id,
             compaction=compaction_cb,
             defer_poisoned_error=defer_poisoned_error,
+            defer_recoverable_error=defer_recoverable_error,
         )
 
-    output = _make_output()
+    output = _make_output(defer_recoverable_error=True)
+    prior_outputs = []
     stop_reason, error, attempted = None, None, False
     store = config.get("session_store") if isinstance(config, dict) else None
     hermes_session_id = config.get("hermes_session_id") if isinstance(config, dict) else None
@@ -492,8 +559,6 @@ def run_selected_turn(agent, state):
         prompt_blocks = _prompt_blocks(state.user_message)
         binding = read_binding(store, hermes_session_id)
         resume_id = resumable_conversation(binding, workspace, prior_turns)
-        if resume_id:
-            output = _make_output(defer_poisoned_error=True)
 
         def seeded_blocks():
             blocks = list(prompt_blocks)
@@ -564,7 +629,7 @@ def run_selected_turn(agent, state):
                 sanitized = sanitize_conversation_db(db_path, strip_latest_fallback=True)
                 recovered = False
                 if sanitized.stripped_count > 0:
-                    retry_output = _make_output(defer_poisoned_error=True)
+                    retry_output = _make_output(defer_recoverable_error=True)
                     try:
                         retry_reason, retry_conv_id = run_fresh(prompt_blocks, resume_id, retry_output)
                     except (ACPFailure, OSError):
@@ -578,7 +643,7 @@ def run_selected_turn(agent, state):
                         recovered = True
                 if not recovered:
                     clear_binding(store, hermes_session_id)
-                    seeded_output = _make_output(defer_poisoned_error=False)
+                    seeded_output = _make_output(defer_recoverable_error=True)
                     stop_reason, antigravity_conversation_id = run_fresh(seeded_blocks(), None, seeded_output)
                     output = seeded_output
                 raw_text = "".join(output.text)
@@ -588,6 +653,75 @@ def run_selected_turn(agent, state):
                 sanitized = sanitize_conversation_db(db_path, strip_latest_fallback=True)
                 if sanitized.stripped_count == 0:
                     poisoned_unhealed = True
+
+        def _recover_transient_not_found_turn(run_fresh):
+            nonlocal output, stop_reason, antigravity_conversation_id, poisoned_unhealed
+            retried = False
+            for retry_idx in range(TRANSIENT_NOT_FOUND_MAX_RETRIES):
+                raw_text = "".join(output.text)
+                if stop_reason != "end_turn" or not ends_with_transient_not_found_error(raw_text):
+                    break
+                if interrupted_fn():
+                    raise InterruptedError()
+                backoff = (
+                    TRANSIENT_NOT_FOUND_BACKOFF_SECONDS[retry_idx]
+                    if retry_idx < len(TRANSIENT_NOT_FOUND_BACKOFF_SECONDS)
+                    else TRANSIENT_NOT_FOUND_BACKOFF_SECONDS[-1]
+                )
+                touch(
+                    f"antigravity acp: retrying after upstream 404 "
+                    f"({retry_idx + 1}/{TRANSIENT_NOT_FOUND_MAX_RETRIES})"
+                )
+                _sleep_interruptible(backoff, interrupted_fn)
+                has_progress = (
+                    bool(output.tools)
+                    or any(bool(prev.tools) for prev in prior_outputs)
+                    or bool(strip_trailing_transient_not_found_error(raw_text))
+                )
+                active_conv_id = antigravity_conversation_id or resume_id
+                defer_next = (retry_idx + 1) < TRANSIENT_NOT_FOUND_MAX_RETRIES
+                retry_output = _make_output(
+                    defer_recoverable_error=defer_next,
+                    turn_id=f"{state.turn_id}:retry{retry_idx + 1}",
+                )
+                try:
+                    if active_conv_id and (has_progress or resume_id is not None):
+                        retry_blocks = [{"type": "text", "text": TRANSIENT_NOT_FOUND_CONTINUATION_PROMPT}]
+                        retry_reason, retry_conv_id = run_fresh(retry_blocks, active_conv_id, retry_output)
+                    else:
+                        retry_reason, retry_conv_id = run_fresh(seeded_blocks(), None, retry_output)
+                except ACPFailure as exc:
+                    if exc.code == -32002 and not has_progress:
+                        clear_binding(store, hermes_session_id)
+                        fallback_output = _make_output(
+                            defer_recoverable_error=defer_next,
+                            turn_id=f"{state.turn_id}:retry{retry_idx + 1}:seeded",
+                        )
+                        try:
+                            retry_reason, retry_conv_id = run_fresh(seeded_blocks(), None, fallback_output)
+                        except (ACPFailure, OSError):
+                            break
+                        retry_output = fallback_output
+                    else:
+                        break
+                except OSError:
+                    break
+                retried = True
+                prior_outputs.append(output)
+                output = retry_output
+                stop_reason = retry_reason
+                if retry_conv_id:
+                    antigravity_conversation_id = retry_conv_id
+
+            if retried and stop_reason == "end_turn" and ends_with_poisoned_media_error("".join(output.text)):
+                db_path = conversation_db_path(antigravity_conversation_id or resume_id, argv=argv)
+                sanitized = sanitize_conversation_db(db_path, strip_latest_fallback=True)
+                if sanitized.stripped_count == 0:
+                    poisoned_unhealed = True
+
+        def _recover_turn(run_fresh):
+            _recover_poisoned_turn(run_fresh)
+            _recover_transient_not_found_turn(run_fresh)
 
         if hermes_session_id and _supports_persistent_pool(ACPProcess):
             skills_digest = skill_sync.digest if skill_sync else ""
@@ -629,8 +763,12 @@ def run_selected_turn(agent, state):
                             settings=settings, resume_session_id=target_resume_id,
                         )
                     conv_id = cur.process.session_id
-                    poisoned = ends_with_poisoned_media_error("".join(active_output.text))
-                    if reason == "end_turn" and conv_id and cur.process.is_alive() and not poisoned:
+                    raw_turn_text = "".join(active_output.text)
+                    unhealthy = (
+                        ends_with_poisoned_media_error(raw_turn_text)
+                        or ends_with_transient_not_found_error(raw_turn_text)
+                    )
+                    if reason == "end_turn" and conv_id and cur.process.is_alive() and not unhealthy:
                         keep = True
                     return reason, conv_id
                 finally:
@@ -661,7 +799,7 @@ def run_selected_turn(agent, state):
                     entry.close()
                 stop_reason, antigravity_conversation_id = _run_persistent(seeded_blocks(), None, None)
 
-            _recover_poisoned_turn(
+            _recover_turn(
                 lambda blocks, target_resume_id, target_output: _run_persistent(
                     blocks, target_resume_id, existing_entry=None, target_output=target_output,
                 )
@@ -690,7 +828,7 @@ def run_selected_turn(agent, state):
                 else:
                     stop_reason, antigravity_conversation_id = _run_ephemeral(seeded_blocks(), None, output)
 
-                _recover_poisoned_turn(_run_ephemeral)
+                _recover_turn(_run_ephemeral)
         if stop_reason not in {"end_turn", "cancelled"}:
             error = "Antigravity ended the turn early (" + str(stop_reason) + ")."
     except InterruptedError:
@@ -699,16 +837,23 @@ def run_selected_turn(agent, state):
         error = str(exc)
     except (OSError, KeyError, ValueError, TypeError):
         error = "The official Antigravity ACP connection failed."
-    output.flush()
+    strip_cancelled_transient_404 = (
+        stop_reason == "cancelled" and ends_with_transient_not_found_error("".join(output.text))
+    )
+    if not strip_cancelled_transient_404:
+        output.flush()
     interrupted = _consume_user_interrupt(agent)
-    rows, text = output.projected_messages_and_final()
+    rows, text, merged_inline_images, all_text = _project_merged_outputs(
+        prior_outputs,
+        output,
+        strip_final_transient_error=strip_cancelled_transient_404,
+    )
     if stop_reason == "end_turn" and not error and not poisoned_unhealed:
         active_brain_dir = conversation_brain_dir(antigravity_conversation_id or resume_id, argv=argv)
         before_snap = pre_brain_snapshot if (active_brain_dir is not None and active_brain_dir == pre_brain_dir) else {}
-        all_text = "".join(output.text) or text
         staged_refs = collect_and_stage_turn_images(
-            text=all_text,
-            inline_images=output.inline_images,
+            text=all_text or text,
+            inline_images=merged_inline_images,
             workspace=workspace,
             brain_dir=active_brain_dir,
             before_brain_snapshot=before_snap,
