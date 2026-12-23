@@ -391,6 +391,14 @@ class AttentionRelayTests(unittest.TestCase):
                 "![](https://example.com/photo.png)",
                 "Sent an image",
             ),
+            (
+                '```action-card\n{\n  "card_id": "card_1",\n  "badge": "£7,146.67",\n\nNothing has been sent yet.\n\n```action-card\n{"card_id": "card_1", "title": "Review Invoice 006"}\n```',
+                "Nothing has been sent yet.",
+            ),
+            (
+                '```action-card\n{\n  "card_id": "card_1",\n```action-card\n{"card_id": "card_1", "title": "Review Invoice 006"}\n```',
+                "Review Invoice 006",
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):

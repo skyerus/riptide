@@ -7,7 +7,8 @@ public enum AssistantMessageCopyText {
     public static func copyableText(from source: String) -> String {
         guard !source.isEmpty else { return "" }
 
-        let lines = source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let normalized = CardMarkdownNormalizer.normalize(source, streaming: false)
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var keptLines: [String] = []
         keptLines.reserveCapacity(lines.count)
 
@@ -124,24 +125,7 @@ public enum AssistantMessageCopyText {
     }
 
     private static func isRenderedCardBlock(language: String, body: String) -> Bool {
-        switch language {
-        case "shopping", "products":
-            return ShoppingShelf(jsonSource: body) != nil
-        case "purchase-approval":
-            return PurchaseApprovalBlock(jsonSource: body) != nil
-        case "signet-connect":
-            return SignetConnectBlock(jsonSource: body) != nil
-        case "signet-cron-mandate":
-            return SignetCronMandateBlock(jsonSource: body) != nil
-        case "action-card":
-            return ActionCard(jsonSource: body) != nil
-        case "job-card":
-            return JobCard(jsonSource: body) != nil
-        case "demo":
-            return DemoArtifact(jsonSource: body) != nil
-        default:
-            return false
-        }
+        CardMarkdownNormalizer.isValidCardBlock(language: language, body: body)
     }
 
     private static func collapseBlankLineRuns(in text: String) -> String {

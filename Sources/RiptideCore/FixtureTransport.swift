@@ -40,6 +40,7 @@ public actor FixtureTransport: ACPTransport {
     private let inlinePurchaseDemo: Bool
     private let multiUserDemo: Bool
     private let actionCardDemo: Bool
+    private let actionCardRecoveryDemo: Bool
     private let nativeDemoShowcase: Bool
     private let browserDemo: Bool
     private let signetOAuthDemo: Bool
@@ -116,7 +117,7 @@ public actor FixtureTransport: ACPTransport {
                 signetDelay: Duration = .zero, pairingDemo: Bool = false,
                 progressDemo: Bool = false, observedTurnDemo: Bool = false, compactionDemo: Bool = false,
                 antigravityDemo: Bool = false, shoppingDemo: Bool = false, inlinePurchaseDemo: Bool = false,
-                multiUserDemo: Bool = false, actionCardDemo: Bool = false, nativeDemoShowcase: Bool = false,
+                multiUserDemo: Bool = false, actionCardDemo: Bool = false, actionCardRecoveryDemo: Bool = false, nativeDemoShowcase: Bool = false,
                 browserDemo: Bool = false, signetOAuthDemo: Bool = false, cronMandateDemo: Bool = false, jobsDemo: Bool = false,
                 chatImageDemo: Bool = false,
                 longHistoryDemo: Bool = false,
@@ -141,6 +142,7 @@ public actor FixtureTransport: ACPTransport {
         self.inlinePurchaseDemo = inlinePurchaseDemo
         self.multiUserDemo = multiUserDemo
         self.actionCardDemo = actionCardDemo
+        self.actionCardRecoveryDemo = actionCardRecoveryDemo
         self.nativeDemoShowcase = nativeDemoShowcase
         self.browserDemo = browserDemo
         self.signetOAuthDemo = signetOAuthDemo
@@ -148,7 +150,7 @@ public actor FixtureTransport: ACPTransport {
         self.jobsDemo = jobsDemo
         self.chatImageDemo = chatImageDemo
         self.longHistoryDemo = longHistoryDemo
-        self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo) ? "Skye" : nil)
+        self.localSender = SenderAttribution.validName(localSender) ?? ((multiUserDemo || actionCardDemo || actionCardRecoveryDemo) ? "Skye" : nil)
         self.purchaseScreenshotBase64 = purchaseScreenshotData?.base64EncodedString()
         self.chatImageData = chatImageData
         self.timeoutOnSteer = timeoutOnSteer
@@ -184,6 +186,8 @@ public actor FixtureTransport: ACPTransport {
                 initialUpdates = Self.browserDemoWelcomeUpdates
             } else if nativeDemoShowcase {
                 initialUpdates = Self.nativeDemoWelcomeUpdates
+            } else if actionCardRecoveryDemo {
+                initialUpdates = Self.actionCardRecoveryWelcomeUpdates
             } else if actionCardDemo {
                 initialUpdates = Self.actionCardWelcomeUpdates
             } else if multiUserDemo {
@@ -1379,6 +1383,50 @@ public actor FixtureTransport: ACPTransport {
               )),
         chunk("agent_message_chunk", id: "action-card-assistant-2",
               text: "Locked in **v2.4 release notes** from Eric’s approval. Waiting on your call for **Launch thread opener**.")
+    ]
+
+    private static let actionCardRecoveryWelcomeUpdates: [JSON] = [
+        chunk("user_message_chunk", id: "action-card-recovery-user-1",
+              text: SenderAttribution.stamp(
+                  "Invoice Sam for the Northwind website. Include the one-time fee and a year of hosting. Show me the amount before you send.",
+                  sender: "Skye"
+              )),
+        chunk("agent_message_chunk", id: "action-card-recovery-assistant-1", text: """
+            Here is the breakdown for **Northwind Studio** based on the signed agreement — nothing has been created or sent yet:
+
+            ```action-card
+            {
+              "card_id": "card_invoice_006",
+              "kind": "approval",
+              "title": "Review Invoice 006 before sending to Sam",
+              "subtitle": "Northwind website + 1 year hosting · £7,146.67",
+              "badge": "£7,146.67 total",
+
+            Nothing has been created or sent yet. Based on the signed **Website Agreement**, the total for **Northwind** (one-time build + 12 months hosting) is **£7,146.67**.
+
+            ```action-card
+            {
+              "card_id": "card_invoice_006",
+              "kind": "approval",
+              "title": "Review Invoice 006 before sending to Sam",
+              "subtitle": "Northwind website + 1 year hosting · £7,146.67",
+              "badge": "£7,146.67 total",
+              "body": "**Proposed Invoice `006` (not yet created or sent)**\\n\\n- **Website design & development:** **£6,666.67**\\n- **12 months UI + CMS hosting:** **£480.00** *(12 × £40/mo)*\\n- **Total due:** **£7,146.67** *(no VAT; 7-day terms)*",
+              "metadata": [
+                { "label": "Recipient", "value": "Sam Rivera (sam@northwind.example)" },
+                { "label": "Contact", "value": "Northwind Media Ltd" },
+                { "label": "Development Fee", "value": "£6,666.67" },
+                { "label": "12-Month Hosting", "value": "£480.00" },
+                { "label": "Total", "value": "£7,146.67 (GBP, no VAT)" }
+              ],
+              "actions": [
+                { "id": "approve_send", "label": "Approve & Send Invoice 006", "style": "primary" },
+                { "id": "edit_details", "label": "Change Details", "style": "secondary", "collects_input": true, "input_placeholder": "Adjust billing entity or line items…" },
+                { "id": "cancel", "label": "Cancel", "style": "destructive" }
+              ]
+            }
+            ```
+            """)
     ]
 
     private static let nativeDemoWelcomeUpdates: [JSON] = [

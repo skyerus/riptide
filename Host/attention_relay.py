@@ -578,6 +578,50 @@ def _parse_cron_invocation_preview(raw_text):
     return _truncate_preview(f"Scheduled run · {job_name}")
 
 
+def _swallowed_card_recovery(lines, open_idx, close_idx):
+    """If an unclosed card fence swallowed prose and a valid inner card, return `(inner_idx, prose_lines)`."""
+    inner_openers = []
+    for pos in range(open_idx + 1, close_idx):
+        parsed = _parse_fence_opener(lines[pos])
+        if parsed is not None and parsed[2] in _CARD_LANGUAGES:
+            inner_openers.append((pos, parsed))
+    if not inner_openers:
+        return None
+    has_valid_inner = False
+    for pos, (f_char, f_len, f_lang) in reversed(inner_openers):
+        if _is_fence_closer(lines[close_idx], f_char, f_len):
+            if _card_block_fallback(f_lang, "\n".join(lines[pos + 1 : close_idx])) is not None:
+                has_valid_inner = True
+                break
+    if not has_valid_inner:
+        return None
+    first_inner = inner_openers[0][0]
+    prefix = lines[open_idx + 1 : first_inner]
+    cursor = 0
+    while cursor < len(prefix) and not prefix[cursor].strip():
+        cursor += 1
+    if cursor >= len(prefix):
+        return (first_inner, [])
+    first_stripped = prefix[cursor].strip()
+    if not first_stripped.startswith(("{", "[")):
+        return (first_inner, prefix[cursor:])
+    # Skip aborted JSON lines until the first non-JSON prose line.
+    saw_blank = False
+    for offset in range(cursor, len(prefix)):
+        raw = prefix[offset]
+        stripped = raw.strip()
+        if not stripped:
+            saw_blank = True
+            continue
+        if saw_blank:
+            if not raw.startswith((" ", "\t")) and not stripped.startswith(("{", "[", "}", "]")):
+                return (first_inner, prefix[offset:])
+        if not stripped.startswith(("{", "[", "}", "]", '"', ",")) and not re.match(r"^-?\d|^(?:true|false|null)\b", stripped):
+            return (first_inner, prefix[offset:])
+        saw_blank = False
+    return (first_inner, [])
+
+
 def _plain_text_line(raw_text):
     if not raw_text:
         return None
@@ -608,6 +652,16 @@ def _plain_text_line(raw_text):
                         fallback_card = card_summary
                     idx = closing_idx + 1
                     continue
+                if language in _CARD_LANGUAGES:
+                    recovered = _swallowed_card_recovery(lines, idx, closing_idx)
+                    if recovered is not None:
+                        inner_idx, prose_lines = recovered
+                        for prose_line in prose_lines:
+                            rendered = _render_block_line(prose_line)
+                            if rendered:
+                                return _truncate_preview(rendered)
+                        idx = inner_idx
+                        continue
                 for code_line in body_lines:
                     cleaned_code = _normalize_whitespace(code_line[:-1] if code_line.endswith("\r") else code_line)
                     if cleaned_code:

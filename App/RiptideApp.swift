@@ -38,8 +38,9 @@ struct RiptideApp: App {
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
         let showMultiUserDemo = demos && environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
         let showActionCardDemo = demos && environment["RIPTIDE_FIXTURE_ACTION_CARD_DEMO"] == "1"
+        let showActionCardRecoveryDemo = demos && environment["RIPTIDE_FIXTURE_ACTION_CARD_RECOVERY"] == "1"
         let showActivityTitlesDemo = demos && environment["RIPTIDE_FIXTURE_ACTIVITY_TITLES"] == "1"
-        if showMultiUserDemo || showActionCardDemo {
+        if showMultiUserDemo || showActionCardDemo || showActionCardRecoveryDemo {
             targets = [
                 AgentTarget(id: "sable-socials", name: "Sable Socials", mainSessionID: "demo-sable-socials-main", cwd: "/demo")
             ]
@@ -210,6 +211,8 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
             let actionCardDemo = target.id == "sable-socials"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_ACTION_CARD_DEMO"] == "1"
+            let actionCardRecoveryDemo = target.id == "sable-socials"
+                && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_ACTION_CARD_RECOVERY"] == "1"
             let nativeDemoShowcase = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_NATIVE_DEMO"] == "1"
             let browserDemo = target.id == "hermes"
@@ -224,7 +227,7 @@ struct RiptideApp: App {
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_CHAT_IMAGE_DEMO"] == "1"
             let longHistoryDemo = target.id == "hermes"
                 && ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LONG_HISTORY"] == "1"
-            let fixtureLocalSender = (multiUserDemo || actionCardDemo)
+            let fixtureLocalSender = (multiUserDemo || actionCardDemo || actionCardRecoveryDemo)
                 ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
                 : nil
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
@@ -242,6 +245,7 @@ struct RiptideApp: App {
                                                 inlinePurchaseDemo: inlinePurchaseDemo,
                                                 multiUserDemo: multiUserDemo,
                                                 actionCardDemo: actionCardDemo,
+                                                actionCardRecoveryDemo: actionCardRecoveryDemo,
                                                 nativeDemoShowcase: nativeDemoShowcase,
                                                 browserDemo: browserDemo,
                                                 signetOAuthDemo: signetOAuthDemo,
