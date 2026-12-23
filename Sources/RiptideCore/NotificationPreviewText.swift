@@ -40,7 +40,8 @@ public enum NotificationPreviewText {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let strippedComments = stripHTMLComments(from: normalizedNewlines)
-        let lines = strippedComments.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let normalizedCards = CardMarkdownNormalizer.normalize(strippedComments, streaming: false)
+        let lines = normalizedCards.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
         var fallbackCardSummary: String?
         var index = 0

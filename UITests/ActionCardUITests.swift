@@ -78,6 +78,47 @@ final class ActionCardUITests: XCTestCase {
     }
 
     @MainActor
+    func testInterruptedActionCardRecoversNativeCardAndResolvesCleanly() throws {
+        continueAfterFailure = false
+
+        let app = XCUIApplication()
+        app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
+        app.launchEnvironment["RIPTIDE_DEMO"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_ACTION_CARD_RECOVERY"] = "1"
+        app.launchEnvironment["RIPTIDE_FIXTURE_LOCAL_SENDER"] = "Skye"
+        app.launch()
+
+        app.openAgentMainChat("sable-socials")
+        XCTAssertTrue(app.chatHeading.waitForExistence(timeout: 8), app.debugDescription)
+
+        let approveButton = app.buttons["action-card-card_invoice_006-button-approve_send"]
+        let editButton = app.buttons["action-card-card_invoice_006-button-edit_details"]
+        let cancelButton = app.buttons["action-card-card_invoice_006-button-cancel"]
+        XCTAssertTrue(approveButton.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(editButton.exists, app.debugDescription)
+        XCTAssertTrue(cancelButton.exists, app.debugDescription)
+
+        // Confirm no raw broken action-card code block leaked into the transcript.
+        XCTAssertFalse(
+            app.buttons["copy-code"].exists,
+            "Recovered action-card must render natively rather than falling back to a raw code block."
+        )
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS '\"card_id\"'")).firstMatch.exists,
+            "Raw action-card JSON must not appear in the transcript."
+        )
+        Thread.sleep(forTimeInterval: 0.4)
+        capture(app, as: "04-action-card-recovered-pending")
+
+        approveButton.tap()
+        let resolvedCard = app.descendants(matching: .any)["action-card-resolved-card_invoice_006"].firstMatch
+        XCTAssertTrue(resolvedCard.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(approveButton.waitForNonExistence(timeout: 6), app.debugDescription)
+        Thread.sleep(forTimeInterval: 0.5)
+        capture(app, as: "05-action-card-recovered-resolved")
+    }
+
+    @MainActor
     private func capture(_ app: XCUIApplication, as name: String) {
         let screenshot = app.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)

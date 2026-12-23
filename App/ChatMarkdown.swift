@@ -132,7 +132,8 @@ private struct FormattedMarkdown: View, Equatable {
     }
 
     var body: some View {
-        let blocks = MarkdownParseCache.blocks(for: source)
+        let normalizedSource = CardMarkdownNormalizer.normalize(source, streaming: streaming)
+        let blocks = MarkdownParseCache.blocks(for: normalizedSource)
         let footer = streaming ? nil : ChatSourceFooter(blocks: blocks)
         let handleURL: (URL) -> Void = { url in
             if url.scheme == "riptide-citation" {
@@ -180,7 +181,7 @@ private struct FormattedMarkdown: View, Equatable {
         VStack(alignment: .leading, spacing: ChatSourceSpacing.footer) {
             MarkdownBlocks(
                 blocks: Array(blocks.dropLast(footer?.blockCount ?? 0)),
-                sourceLines: source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline),
+                sourceLines: normalizedSource.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline),
                 streaming: streaming,
                 footer: footer,
                 requestBuy: requestBuy,
@@ -761,6 +762,7 @@ private struct MarkdownBlocks: View {
             requestBuy: requestBuy,
             purchaseApprovalModel: purchaseApprovalModel,
             onPurchaseApproved: onPurchaseApproved,
+            onSignetConnected: onSignetConnected,
             openLink: openLink,
             actionCardResolutions: actionCardResolutions,
             onActionCardSubmit: onActionCardSubmit,

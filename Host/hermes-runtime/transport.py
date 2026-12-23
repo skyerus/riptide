@@ -587,6 +587,7 @@ class TurnOutput:
         self._deferred_error_chunks = []
         self._streamed_any = False
         self._at_text_segment_start = True
+        self._at_line_start = True
 
     def flush(self):
         with self._lock:
@@ -639,10 +640,25 @@ class TurnOutput:
                             to_stream.append(text)
                             self._streamed_any = True
                             self._at_text_segment_start = False
+                            self._at_line_start = text.endswith("\n")
+                    elif self._defer_recoverable_error and (
+                        self._deferred_error_chunks or self._at_line_start or text.startswith("\n")
+                    ):
+                        candidate = "".join(self._deferred_error_chunks) + text
+                        if candidate.lstrip() and could_be_recoverable_error_prefix(candidate):
+                            self._deferred_error_chunks.append(text)
+                        else:
+                            to_stream = list(self._deferred_error_chunks)
+                            self._deferred_error_chunks.clear()
+                            to_stream.append(text)
+                            self._streamed_any = True
+                            self._at_text_segment_start = False
+                            self._at_line_start = text.endswith("\n")
                     else:
                         to_stream = [text]
                         self._streamed_any = True
                         self._at_text_segment_start = False
+                        self._at_line_start = text.endswith("\n")
                 for chunk in to_stream:
                     self.stream(chunk)
         if kind == "compaction_update":
@@ -678,6 +694,7 @@ class TurnOutput:
             self.flush()
             with self._lock:
                 self._at_text_segment_start = True
+                self._at_line_start = True
                 tool = self.tools.get(wire_id)
                 if tool is None:
                     stable_id = "acp_" + hashlib.sha256(f"{self.turn_id}:{wire_id}".encode()).hexdigest()[:24]
@@ -705,6 +722,7 @@ class TurnOutput:
         with self._lock:
             self._has_steers = True
             self._at_text_segment_start = True
+            self._at_line_start = True
             if prior := "".join(self._current_text):
                 self._segments.append({"role": "assistant", "content": prior})
                 self._current_text.clear()

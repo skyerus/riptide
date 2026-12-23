@@ -39,6 +39,7 @@ from .antigravity_skills import (
     adapt_hermes_instructions_for_antigravity,
     sync_antigravity_skills,
 )
+from .card_markdown import normalize_card_fences, sanitize_prior_retry_text
 from .owner import CURRENT, acp_argv
 from .profile_mcp import hydrate_signet_turn_context, profile_signet_env
 from .transport import ACPFailure, ACPProcess, TurnOutput
@@ -364,27 +365,28 @@ def _sleep_interruptible(seconds, interrupted_fn):
         time.sleep(min(0.1, remaining))
 
 
+def _normalize_assistant_rows(rows):
+    normalized = []
+    for row in rows:
+        if (
+            isinstance(row, dict)
+            and row.get("role") == "assistant"
+            and "tool_calls" not in row
+            and isinstance(row.get("content"), str)
+        ):
+            fixed = normalize_card_fences(row["content"])
+            normalized.append({**row, "content": fixed} if fixed != row["content"] else row)
+        else:
+            normalized.append(row)
+    return normalized
+
+
 def _project_merged_outputs(prior_outputs, final_output, *, strip_final_transient_error=False):
     if not prior_outputs and not strip_final_transient_error:
         rows, text = final_output.projected_messages_and_final()
+        rows = _normalize_assistant_rows(rows)
+        text = normalize_card_fences(text)
         return rows, text, list(final_output.inline_images), "".join(final_output.text)
-
-    rows = []
-    prose_parts = []
-    inline_images = []
-    all_text_parts = []
-    for prev in prior_outputs:
-        prev_rows, _ = prev.projected_messages_and_final()
-        if prev_rows and prev_rows[-1].get("role") == "assistant" and "tool_calls" not in prev_rows[-1]:
-            cleaned = strip_trailing_transient_not_found_error(prev_rows[-1].get("content"))
-            if cleaned:
-                prev_rows[-1] = {**prev_rows[-1], "content": cleaned}
-                prose_parts.append(cleaned)
-                all_text_parts.append(cleaned)
-            else:
-                prev_rows.pop()
-        rows.extend(prev_rows)
-        inline_images.extend(prev.inline_images)
 
     final_rows, final_text = final_output.projected_messages_and_final()
     if strip_final_transient_error:
@@ -395,15 +397,37 @@ def _project_merged_outputs(prior_outputs, final_output, *, strip_final_transien
             else:
                 final_rows.pop()
         final_text = strip_trailing_transient_not_found_error(final_text)
+    final_rows = _normalize_assistant_rows(final_rows)
+    final_text = normalize_card_fences(final_text)
+
+    rows = []
+    prose_parts = []
+    inline_images = []
+    all_text_parts = []
+    for prev in prior_outputs:
+        prev_rows, _ = prev.projected_messages_and_final()
+        if prev_rows and prev_rows[-1].get("role") == "assistant" and "tool_calls" not in prev_rows[-1]:
+            cleaned = strip_trailing_transient_not_found_error(prev_rows[-1].get("content"))
+            cleaned = sanitize_prior_retry_text(cleaned, final_text)
+            cleaned = normalize_card_fences(cleaned) if cleaned else ""
+            if cleaned:
+                prev_rows[-1] = {**prev_rows[-1], "content": cleaned}
+                prose_parts.append(cleaned)
+                all_text_parts.append(cleaned)
+            else:
+                prev_rows.pop()
+        prev_rows = _normalize_assistant_rows(prev_rows)
+        rows.extend(prev_rows)
+        inline_images.extend(prev.inline_images)
 
     rows.extend(final_rows)
     inline_images.extend(final_output.inline_images)
     if final_text:
         all_text_parts.append(final_text)
     if prose_parts and final_text:
-        combined_text = "\n\n".join([*prose_parts, final_text])
+        combined_text = normalize_card_fences("\n\n".join([*prose_parts, final_text]))
     else:
-        combined_text = final_text or ("\n\n".join(prose_parts) if prose_parts else "")
+        combined_text = final_text or (normalize_card_fences("\n\n".join(prose_parts)) if prose_parts else "")
     return rows, combined_text, inline_images, "\n".join(all_text_parts)
 
 

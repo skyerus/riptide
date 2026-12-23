@@ -18,7 +18,7 @@ sys.modules[package.__name__] = package
 
 from riptide_execution_test import (
     antigravity_generated_images, antigravity_media_recovery, antigravity_session,
-    antigravity_skills, owner, transport as runtime_transport, turn as runtime_turn,
+    antigravity_skills, card_markdown, owner, transport as runtime_transport, turn as runtime_turn,
 )
 from riptide_execution_test.transport import ACPFailure, ACPProcess, TurnOutput, approval_reply
 from riptide_execution_test.turn import _prompt_blocks
@@ -3199,6 +3199,155 @@ class TransientNotFoundRecoveryTests(unittest.TestCase):
         self.assertEqual(result["final_response"], "Cron succeeded.")
         self.assertEqual(streamed, ["Cron succeeded."])
         self.assertEqual([c[0] for c in calls], [None, "conv-cron-1"])
+
+    def test_mid_card_not_found_retry_drops_aborted_card_draft_and_defers_404_stream(self):
+        state_meta = {}
+        store = SimpleNamespace(state_meta=SimpleNamespace(get=state_meta.get, set=state_meta.__setitem__))
+        streamed = []
+        calls = []
+        aborted_attempt = (
+            "Here is the breakdown — nothing has been created or sent yet:\n\n"
+            "```action-card\n"
+            "{\n"
+            '  "card_id": "card_25cad00546f8",\n'
+            '  "kind": "approval",\n'
+            '  "title": "Review Invoice 006 before sending to Sam",\n'
+            '  "badge": "£7,146.67 total",\n'
+        )
+        complete_retry = (
+            "Nothing has been created or sent yet. Total is **£7,146.67**.\n\n"
+            "```action-card\n"
+            "{\n"
+            '  "card_id": "card_25cad00546f8",\n'
+            '  "kind": "approval",\n'
+            '  "title": "Review Invoice 006 before sending to Sam",\n'
+            '  "badge": "£7,146.67 total",\n'
+            '  "actions": [{"id": "approve_send", "label": "Approve & Send", "style": "primary"}]\n'
+            "}\n"
+            "```"
+        )
+
+        class MidCard404ACP:
+            def __init__(self, argv, workspace, interrupted, update, approve, **kwargs):
+                self.update = update
+                self.session_id = "conv-invoice-1"
+                self._alive = False
+
+            def start(self):
+                self._alive = True
+                return self
+
+            def is_alive(self):
+                return self._alive
+
+            def set_idle(self, idle):
+                pass
+
+            def rebind(self, **kwargs):
+                self.update = kwargs["update"]
+
+            def close(self):
+                self._alive = False
+
+            def turn(self, blocks, servers, before_prompt=None, settings=None, *, resume_session_id=None):
+                calls.append(resume_session_id)
+                if before_prompt:
+                    before_prompt()
+                if len(calls) == 1:
+                    self.update({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "present_ui_card", "status": "pending"})
+                    self.update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": aborted_attempt}})
+                    self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TransientNotFoundRecoveryTests.NOT_FOUND_ERROR}})
+                    return "end_turn"
+                self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": complete_retry}})
+                return "end_turn"
+
+        persisted_rows = []
+        fake_codex = SimpleNamespace(
+            _close_codex_session=lambda _: None,
+            _consume_user_interrupt=lambda _: (False, None),
+            _persist_projected_messages=lambda _a, turn, msgs: (persisted_rows.extend(turn.projected_messages), msgs.extend(turn.projected_messages), True)[-1],
+            _stored_codex_thread_id=lambda _: None,
+            _store_codex_thread_id=lambda *_: None,
+            _transform_codex_reply=lambda _a, turn, _tid: {"final_response": turn.final_text},
+            _turn_result=lambda interrupted, messages, **kw: {"interrupted": interrupted[0], **kw},
+            _codex_developer_instructions=lambda _: "",
+        )
+        fake_seed = SimpleNamespace(render_history_seed=lambda _: "")
+        agent = SimpleNamespace(_interrupt_requested=False, _fire_stream_delta=streamed.append, _session_db=object())
+        messages = [{"role": "user", "content": "Invoice Sam for website"}]
+        state = SimpleNamespace(turn_id="t-card-404", user_message="Invoice Sam for website", messages=messages)
+        token = owner.CURRENT.set(("/tmp/work", {
+            "argv": owner.OFFICIAL_ACP_COMMAND,
+            "settings": {},
+            "session_store": store,
+            "hermes_session_id": "hermes-card-404",
+        }))
+        try:
+            runtime_turn._ACP_POOL.close_all()
+            with patch.object(runtime_turn, "ACPProcess", MidCard404ACP), \
+                 patch.object(runtime_turn, "TRANSIENT_NOT_FOUND_BACKOFF_SECONDS", (0.0, 0.0)), \
+                 patch.dict(sys.modules, {
+                     "agent.codex_runtime": fake_codex,
+                     "agent.codex_runtime_history_seed": fake_seed,
+                 }):
+                result = runtime_turn.run_selected_turn(agent, state)
+        finally:
+            runtime_turn._ACP_POOL.close_all()
+            owner.CURRENT.reset(token)
+
+        self.assertTrue(result["completed"])
+        # The mid-reply 404 line was deferred and never streamed live.
+        self.assertFalse(any("NOT_FOUND" in chunk for chunk in streamed))
+        # Persisted transcript drops the aborted half-card draft and keeps all tool calls + clean retry.
+        self.assertEqual(result["final_response"], complete_retry)
+        tool_call_rows = [r for r in persisted_rows if r.get("tool_calls")]
+        self.assertEqual(len(tool_call_rows), 1)
+        assistant_texts = [r["content"] for r in persisted_rows if r.get("role") == "assistant" and r.get("content")]
+        self.assertEqual(assistant_texts, [complete_retry])
+        binding = antigravity_session.read_binding(store, "hermes-card-404")
+        next_prior = antigravity_session.prior_turns_before_user(
+            [*messages, {"role": "user", "content": "Approve"}], "Approve",
+        )
+        self.assertEqual(antigravity_session.resumable_conversation(binding, "/tmp/work", next_prior), "conv-invoice-1")
+
+    def test_card_markdown_retry_sanitization_and_normalization_edge_cases(self):
+        # 1. Retry emitted only the card (no prose): keep Attempt 1's intro prose, drop aborted fence.
+        prior_with_intro = (
+            "Detailed breakdown above.\n\n"
+            "```action-card\n"
+            "{\n"
+            '  "card_id": "card_abc",\n'
+        )
+        card_only_retry = '```action-card\n{"card_id": "card_abc", "title": "Approve"}\n```'
+        self.assertEqual(
+            card_markdown.sanitize_prior_retry_text(prior_with_intro, card_only_retry),
+            "Detailed breakdown above.",
+        )
+
+        # 2. Unclosed non-card code block before retry gets closed so it cannot swallow final_text.
+        prior_python = "Snippet:\n\n```python\ndef foo():\n    return 1"
+        sanitized_py = card_markdown.sanitize_prior_retry_text(prior_python, "Done.")
+        self.assertEqual(sanitized_py, "Snippet:\n\n```python\ndef foo():\n    return 1\n```")
+
+        # 3. Single-attempt swallowed card block normalizes cleanly while keeping malformed/nested intact.
+        swallowed = (
+            "Intro:\n\n"
+            "```action-card\n"
+            '{\n  "card_id": "c1",\n  "badge": "£50",\n\n'
+            "Retried prose.\n\n"
+            '```action-card\n{"card_id": "c1", "title": "Send invoice"}\n```'
+        )
+        fixed = card_markdown.normalize_card_fences(swallowed)
+        self.assertEqual(fixed.count("```action-card"), 1)
+        self.assertIn("Intro:", fixed)
+        self.assertIn("Retried prose.", fixed)
+        self.assertIn('"title": "Send invoice"', fixed)
+
+        malformed = "Invalid:\n\n```action-card\nnot valid json\n```"
+        self.assertEqual(card_markdown.normalize_card_fences(malformed), malformed)
+        nested = '````markdown\n```action-card\n{"card_id": "x"\n```action-card\n{"title": "Ok"}\n```\n````'
+        self.assertEqual(card_markdown.normalize_card_fences(nested), nested)
 
 
 if __name__ == "__main__":
