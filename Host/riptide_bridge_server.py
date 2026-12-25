@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import threading
@@ -107,6 +108,203 @@ def _extract_update_text(update: dict) -> tuple[str | None, str]:
         if isinstance(text, str):
             return role, text
     return None, ""
+
+
+_RUNTIME_ALIASES = {
+    "codex": "codex_app_server",
+    "codex_app_server": "codex_app_server",
+    "openai-codex": "codex_app_server",
+    "antigravity": "antigravity_acp",
+    "antigravity_acp": "antigravity_acp",
+    "google antigravity": "antigravity_acp",
+    "agy": "antigravity_acp",
+}
+
+_EFFORT_ALIASES = {
+    "extra": "xhigh",
+    "extra high": "xhigh",
+    "extra-high": "xhigh",
+    "max": "xhigh",
+}
+
+
+def _norm_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9.]+", "-", value.strip().lower()).strip("-")
+
+
+def _flatten_select_options(option: dict) -> list[dict]:
+    choices: list[dict] = []
+    for entry in option.get("options") or []:
+        if not isinstance(entry, dict):
+            continue
+        nested = entry.get("options")
+        if isinstance(nested, list):
+            choices.extend(c for c in nested if isinstance(c, dict))
+        else:
+            choices.append(entry)
+    return choices
+
+
+def _find_config_option(config_options: list[dict], *, ids: tuple[str, ...] = (),
+                        category: str | None = None) -> dict | None:
+    for wanted_id in ids:
+        for opt in config_options:
+            if isinstance(opt, dict) and opt.get("id") == wanted_id:
+                return opt
+    if category is not None:
+        for opt in config_options:
+            if isinstance(opt, dict) and opt.get("category") == category:
+                return opt
+    return None
+
+
+def _match_choice(option: dict, requested: str, *, aliases: dict[str, str] | None = None) -> str | None:
+    raw = requested.strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if aliases and lower in aliases:
+        raw = aliases[lower]
+        lower = raw.lower()
+    norm = _norm_key(raw)
+    choices = _flatten_select_options(option)
+    for choice in choices:
+        val = choice.get("value")
+        if isinstance(val, str) and (val == raw or val.lower() == lower):
+            return val
+    for choice in choices:
+        val = choice.get("value")
+        if isinstance(val, str) and ":" in val:
+            suffix = val.split(":", 1)[1]
+            if suffix.lower() == lower or _norm_key(suffix) == norm:
+                return val
+    for choice in choices:
+        val = choice.get("value")
+        name = choice.get("name")
+        if isinstance(val, str) and _norm_key(val) == norm:
+            return val
+        if isinstance(val, str) and isinstance(name, str):
+            if name.strip().lower() == lower or _norm_key(name) == norm:
+                return val
+            if "·" in name:
+                tail = name.split("·", 1)[1].strip()
+                if tail.lower() == lower or _norm_key(tail) == norm:
+                    return val
+    return None
+
+
+def _choice_values(option: dict | None) -> list[str]:
+    if not isinstance(option, dict):
+        return []
+    return [c["value"] for c in _flatten_select_options(option) if isinstance(c.get("value"), str)]
+
+
+def _config_summary(config_options: list[dict]) -> dict:
+    summary: dict[str, str] = {}
+    rt_opt = _find_config_option(config_options, ids=("execution_runtime",))
+    if rt_opt and isinstance(rt_opt.get("currentValue"), str):
+        summary["runtime"] = rt_opt["currentValue"]
+    model_opt = _find_config_option(config_options, category="model", ids=("antigravity_model", "model"))
+    if model_opt and isinstance(model_opt.get("currentValue"), str):
+        summary["model"] = model_opt["currentValue"]
+    effort_opt = _find_config_option(
+        config_options,
+        category="thought_level",
+        ids=("antigravity_thought_level", "reasoning_effort", "reasoning"),
+    )
+    if effort_opt and isinstance(effort_opt.get("currentValue"), str):
+        summary["reasoningEffort"] = effort_opt["currentValue"]
+    return summary
+
+
+async def _apply_session_overrides(
+    acp: "ACPDaemonSession",
+    session_id: str,
+    session_result: dict,
+    *,
+    runtime: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+) -> dict:
+    if runtime is None and model is None and reasoning_effort is None:
+        return {}
+    config_options = list(session_result.get("configOptions") or [])
+
+    async def set_opt(config_id: str, value: str) -> list[dict]:
+        updated = await acp.rpc(
+            "session/set_config_option",
+            {"sessionId": session_id, "configId": config_id, "value": value},
+            timeout=30.0,
+        )
+        opts = updated.get("configOptions")
+        return list(opts) if isinstance(opts, list) else config_options
+
+    if runtime is not None:
+        rt_opt = _find_config_option(config_options, ids=("execution_runtime",))
+        if rt_opt is None:
+            raise ValueError("This Riptide profile does not support runtime overrides.")
+        matched_rt = _match_choice(rt_opt, runtime, aliases=_RUNTIME_ALIASES)
+        if matched_rt is None:
+            raise ValueError(
+                f"Unknown runtime '{runtime}'. Available: {', '.join(_choice_values(rt_opt))}"
+            )
+        if rt_opt.get("currentValue") != matched_rt:
+            config_options = await set_opt(rt_opt["id"], matched_rt)
+
+    if model is not None:
+        model_opt = _find_config_option(config_options, category="model", ids=("antigravity_model", "model"))
+        matched_model = _match_choice(model_opt, model) if model_opt is not None else None
+        seen_models: list[str] = list(_choice_values(model_opt))
+
+        if matched_model is None and runtime is None:
+            rt_opt = _find_config_option(config_options, ids=("execution_runtime",))
+            original_rt = rt_opt.get("currentValue") if isinstance(rt_opt, dict) else None
+            alt_runtimes = [
+                v for v in _choice_values(rt_opt)
+                if isinstance(v, str) and v != original_rt
+            ]
+            switched = False
+            for alt_rt in alt_runtimes:
+                assert rt_opt is not None
+                probe_options = await set_opt(rt_opt["id"], alt_rt)
+                probe_model_opt = _find_config_option(
+                    probe_options, category="model", ids=("antigravity_model", "model")
+                )
+                seen_models.extend(_choice_values(probe_model_opt))
+                candidate = _match_choice(probe_model_opt, model) if probe_model_opt is not None else None
+                if candidate is not None:
+                    config_options = probe_options
+                    model_opt = probe_model_opt
+                    matched_model = candidate
+                    switched = True
+                    break
+            if not switched and isinstance(original_rt, str) and rt_opt is not None:
+                config_options = await set_opt(rt_opt["id"], original_rt)
+
+        if matched_model is None or model_opt is None:
+            deduped = list(dict.fromkeys(seen_models))
+            avail = ", ".join(deduped) if deduped else "(none reported)"
+            raise ValueError(f"Unknown model '{model}'. Available: {avail}")
+        if model_opt.get("currentValue") != matched_model:
+            config_options = await set_opt(model_opt["id"], matched_model)
+
+    if reasoning_effort is not None:
+        effort_opt = _find_config_option(
+            config_options,
+            category="thought_level",
+            ids=("antigravity_thought_level", "reasoning_effort", "reasoning"),
+        )
+        if effort_opt is None:
+            raise ValueError("Active runtime does not expose a reasoning_effort/thinking level control.")
+        matched_effort = _match_choice(effort_opt, reasoning_effort, aliases=_EFFORT_ALIASES)
+        if matched_effort is None:
+            raise ValueError(
+                f"Unknown reasoning_effort '{reasoning_effort}'. Available: {', '.join(_choice_values(effort_opt))}"
+            )
+        if effort_opt.get("currentValue") != matched_effort:
+            config_options = await set_opt(effort_opt["id"], matched_effort)
+
+    return _config_summary(config_options)
 
 
 class ACPDaemonSession:
@@ -216,7 +414,7 @@ class ACPDaemonSession:
             "initialize",
             {
                 "protocolVersion": 1,
-                "clientCapabilities": {},
+                "clientCapabilities": {"session": {"configOptions": {"boolean": True}}},
                 "clientInfo": {"name": "Riptide Agent Bridge", "version": "1.0.0"},
             },
             timeout=20.0,
@@ -363,7 +561,9 @@ class RiptideBridgeService:
         return response
 
     async def _send_message(self, profile: dict, message: str, session_id: str | None,
-                            new_session: bool, timeout_seconds: int) -> dict:
+                            new_session: bool, timeout_seconds: int,
+                            *, runtime: str | None = None, model: str | None = None,
+                            reasoning_effort: str | None = None) -> dict:
         chunks: list[str] = []
         permissions: list[dict] = []
 
@@ -379,21 +579,30 @@ class RiptideBridgeService:
         async with ACPDaemonSession(self.daemon_socket, profile) as acp:
             await acp.initialize()
             if new_session:
-                created = await acp.rpc(
+                session_result = await acp.rpc(
                     "session/new",
                     {"cwd": profile["workspace"], "mcpServers": []},
                     timeout=30.0,
                 )
-                resolved_id = created.get("sessionId")
+                resolved_id = session_result.get("sessionId")
                 if not isinstance(resolved_id, str) or not resolved_id:
                     raise RuntimeError("ACP session/new did not return a sessionId.")
             else:
                 resolved_id = await self._resolve_session_id(acp, profile, session_id)
-                await acp.rpc(
+                session_result = await acp.rpc(
                     "session/load",
                     {"sessionId": resolved_id, "cwd": profile["workspace"], "mcpServers": []},
                     timeout=30.0,
                 )
+
+            applied = await _apply_session_overrides(
+                acp,
+                resolved_id,
+                session_result,
+                runtime=runtime,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
 
             prompt_result = await acp.rpc(
                 "session/prompt",
@@ -416,12 +625,16 @@ class RiptideBridgeService:
             "stopReason": prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None,
             "reply": reply_text,
         }
+        if applied:
+            response["appliedConfig"] = applied
         if permissions:
             response["declinedPermissionRequests"] = permissions
         return response
 
     def _dispatch_message_async(self, profile: dict, message: str, session_id: str | None,
-                                new_session: bool, timeout_seconds: int) -> dict:
+                                new_session: bool, timeout_seconds: int,
+                                *, runtime: str | None = None, model: str | None = None,
+                                reasoning_effort: str | None = None) -> dict:
         dispatched_event = threading.Event()
         dispatch_result: dict = {}
 
@@ -454,21 +667,30 @@ class RiptideBridgeService:
                 async with ACPDaemonSession(self.daemon_socket, profile) as acp:
                     await acp.initialize()
                     if new_session:
-                        created = await acp.rpc(
+                        session_result = await acp.rpc(
                             "session/new",
                             {"cwd": profile["workspace"], "mcpServers": []},
                             timeout=30.0,
                         )
-                        resolved_id = created.get("sessionId")
+                        resolved_id = session_result.get("sessionId")
                         if not isinstance(resolved_id, str) or not resolved_id:
                             raise RuntimeError("ACP session/new did not return a sessionId.")
                     else:
                         resolved_id = await self._resolve_session_id(acp, profile, session_id)
-                        await acp.rpc(
+                        session_result = await acp.rpc(
                             "session/load",
                             {"sessionId": resolved_id, "cwd": profile["workspace"], "mcpServers": []},
                             timeout=30.0,
                         )
+
+                    applied = await _apply_session_overrides(
+                        acp,
+                        resolved_id,
+                        session_result,
+                        runtime=runtime,
+                        model=model,
+                        reasoning_effort=reasoning_effort,
+                    )
 
                     req_id = await acp.send_rpc(
                         "session/prompt",
@@ -484,6 +706,8 @@ class RiptideBridgeService:
                     })
                     dispatch_result["ok"] = True
                     dispatch_result["sessionId"] = resolved_id
+                    if applied:
+                        dispatch_result["appliedConfig"] = applied
                     dispatched_event.set()
 
                     prompt_result = await acp.wait_rpc(
@@ -562,7 +786,7 @@ class RiptideBridgeService:
             return {"error": "Timed out waiting for Riptide VPS agent session dispatch."}
         if not dispatch_result.get("ok"):
             return {"error": str(dispatch_result.get("error") or "Failed to dispatch message.")}
-        return {
+        ack = {
             "ok": True,
             "dispatched": True,
             "waiting": False,
@@ -575,6 +799,9 @@ class RiptideBridgeService:
                 "Poll riptide_read_session with this profile and session_id to read progress and the final reply."
             ),
         }
+        if dispatch_result.get("appliedConfig"):
+            ack["appliedConfig"] = dispatch_result["appliedConfig"]
+        return ack
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         try:
@@ -629,14 +856,35 @@ class RiptideBridgeService:
                 wait = arguments.get("wait", True)
                 if not isinstance(wait, bool):
                     return {"error": "wait must be a boolean."}
+                runtime = arguments.get("runtime")
+                if runtime is not None:
+                    if not isinstance(runtime, str) or not runtime.strip():
+                        return {"error": "runtime must be a non-empty string."}
+                    runtime = runtime.strip()
+                model = arguments.get("model")
+                if model is not None:
+                    if not isinstance(model, str) or not model.strip():
+                        return {"error": "model must be a non-empty string."}
+                    model = model.strip()
+                reasoning_effort = arguments.get("reasoning_effort")
+                if reasoning_effort is not None:
+                    if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
+                        return {"error": "reasoning_effort must be a non-empty string."}
+                    reasoning_effort = reasoning_effort.strip()
                 timeout_seconds = arguments.get("timeout_seconds", 180)
                 if type(timeout_seconds) is not int or not 5 <= timeout_seconds <= 600:
                     return {"error": "timeout_seconds must be an integer between 5 and 600."}
                 profile = self._get_profile(profile_name)
                 if not wait:
-                    return self._dispatch_message_async(profile, message, session_id, new_session, timeout_seconds)
+                    return self._dispatch_message_async(
+                        profile, message, session_id, new_session, timeout_seconds,
+                        runtime=runtime, model=model, reasoning_effort=reasoning_effort,
+                    )
                 return asyncio.run(
-                    self._send_message(profile, message, session_id, new_session, timeout_seconds)
+                    self._send_message(
+                        profile, message, session_id, new_session, timeout_seconds,
+                        runtime=runtime, model=model, reasoning_effort=reasoning_effort,
+                    )
                 )
 
             return {"error": f"Unknown tool: {name}"}
