@@ -166,8 +166,9 @@ RIPTIDE_TOOLS = [
         "name": "riptide_send_message",
         "description": (
             "Invoke a Riptide VPS agent profile in its main chat, a specific session, or a new session. "
-            "Waits for and returns the reply by default (wait=true); pass wait=false for long-running turns "
-            "to dispatch asynchronously and poll progress/reply with riptide_read_session."
+            "Supports optional per-turn runtime/model/reasoning_effort overrides (auto-switching between "
+            "Antigravity and Codex runtimes when needed). Waits for and returns the reply by default (wait=true); "
+            "pass wait=false for long-running turns to dispatch asynchronously and poll progress/reply with riptide_read_session."
         ),
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         "inputSchema": {
@@ -179,6 +180,9 @@ RIPTIDE_TOOLS = [
                 "message": {"type": "string", "description": "Message to send to the Riptide VPS agent."},
                 "session_id": {"type": "string", "description": "Existing session ID. Omit to use the profile's main Riptide chat unless new_session is true."},
                 "new_session": {"type": "boolean", "default": False, "description": "Create a fresh session instead of messaging an existing one."},
+                "runtime": {"type": "string", "description": "Optional execution runtime override (e.g. 'antigravity_acp'/'antigravity' or 'codex_app_server'/'codex'). Auto-inferred from model when omitted."},
+                "model": {"type": "string", "description": "Optional model override (e.g. 'gemini-4-neon', 'gpt-6.3-astra', 'claude-opus-5-5'). Leaves profile default (Gemini 4 Neon) unchanged when omitted."},
+                "reasoning_effort": {"type": "string", "description": "Optional thinking/reasoning effort override (e.g. 'low', 'medium', 'high', 'xhigh')."},
                 "wait": {"type": "boolean", "default": True, "description": "Wait for the turn to complete and return the reply. Pass false to dispatch asynchronously and poll riptide_read_session."},
                 "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600, "default": 180},
             },

@@ -270,6 +270,7 @@ class RiptideBridgeTests(unittest.TestCase):
         self._ready = threading.Event()
         self._release_slow_turn = threading.Event()
         self._slow_turn_started = threading.Event()
+        self._config_calls: list[tuple[str, str, str]] = []
         self._stop_event = None
         self._server_thread = threading.Thread(target=self._run_mock_daemon, daemon=True)
         self._server_thread.start()
@@ -296,6 +297,85 @@ class RiptideBridgeTests(unittest.TestCase):
         asyncio.set_event_loop(self._loop)
 
         async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            state = {
+                "runtime": "antigravity_acp",
+                "antigravity_model": "gemini-4-neon",
+                "antigravity_thought_level": "high",
+                "codex_model": "openai-codex:gpt-6-luna",
+                "reasoning_effort": "medium",
+            }
+
+            def current_config_options() -> list[dict]:
+                opts = [
+                    {
+                        "id": "execution_runtime",
+                        "name": "Execution runtime",
+                        "category": "other",
+                        "type": "select",
+                        "currentValue": state["runtime"],
+                        "options": [
+                            {"value": "codex_app_server", "name": "Codex"},
+                            {"value": "antigravity_acp", "name": "Google Antigravity"},
+                        ],
+                    }
+                ]
+                if state["runtime"] == "antigravity_acp":
+                    opts.extend([
+                        {
+                            "id": "antigravity_model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": state["antigravity_model"],
+                            "options": [
+                                {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                                {"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+                                {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                            ],
+                        },
+                        {
+                            "id": "antigravity_thought_level",
+                            "name": "Thinking Level",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": state["antigravity_thought_level"],
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"},
+                                {"value": "xhigh", "name": "Extra"},
+                            ],
+                        },
+                    ])
+                else:
+                    opts.extend([
+                        {
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": state["codex_model"],
+                            "options": [
+                                {"value": "openai-codex:gpt-6.3-astra", "name": "ChatGPT or Codex Subscription · gpt-6.3-astra"},
+                                {"value": "openai-codex:gpt-6-luna", "name": "ChatGPT or Codex Subscription · gpt-6-luna"},
+                            ],
+                        },
+                        {
+                            "id": "reasoning_effort",
+                            "name": "Reasoning",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": state["reasoning_effort"],
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"},
+                                {"value": "xhigh", "name": "Extra High"},
+                            ],
+                        },
+                    ])
+                return opts
+
             try:
                 first = await reader.readline()
                 header = json.loads(first.decode("utf-8"))
@@ -314,7 +394,10 @@ class RiptideBridgeTests(unittest.TestCase):
                             "sessions": [{"sessionId": "sess-rack-main", "title": "Main", "cwd": header["workspace"]}]
                         }}
                     elif method == "session/new":
-                        out = {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-created-1"}}
+                        out = {"jsonrpc": "2.0", "id": rid, "result": {
+                            "sessionId": "sess-created-1",
+                            "configOptions": current_config_options(),
+                        }}
                     elif method == "session/load":
                         for role_evt, text in (("user_message_chunk", "hi"), ("agent_message_chunk", "hello back")):
                             notif = {"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -322,7 +405,26 @@ class RiptideBridgeTests(unittest.TestCase):
                                 "update": {"sessionUpdate": role_evt, "content": {"type": "text", "text": text}},
                             }}
                             writer.write(json.dumps(notif).encode() + b"\n")
-                        out = {"jsonrpc": "2.0", "id": rid, "result": {}}
+                        out = {"jsonrpc": "2.0", "id": rid, "result": {
+                            "configOptions": current_config_options(),
+                        }}
+                    elif method == "session/set_config_option":
+                        cid = params.get("configId")
+                        val = params.get("value")
+                        self._config_calls.append((params.get("sessionId"), cid, val))
+                        if cid == "execution_runtime":
+                            state["runtime"] = val
+                        elif cid == "antigravity_model":
+                            state["antigravity_model"] = val
+                        elif cid == "antigravity_thought_level":
+                            state["antigravity_thought_level"] = val
+                        elif cid == "model":
+                            state["codex_model"] = val
+                        elif cid == "reasoning_effort":
+                            state["reasoning_effort"] = val
+                        out = {"jsonrpc": "2.0", "id": rid, "result": {
+                            "configOptions": current_config_options(),
+                        }}
                     elif method == "session/prompt":
                         prompt_text = params["prompt"][0]["text"]
                         if "slow-async" in prompt_text:
@@ -444,6 +546,102 @@ class RiptideBridgeTests(unittest.TestCase):
         self.assertEqual(done["backgroundTurn"]["stopReason"], "end_turn")
         self.assertEqual(done["backgroundTurn"]["reply"], "echo:slow-async ask-permission task")
         self.assertEqual(len(done["backgroundTurn"]["declinedPermissionRequests"]), 1)
+
+    def test_riptide_send_message_model_runtime_and_effort_overrides(self):
+        client = mcp_http_bridge.HTTPBridgeClient(
+            url=f"http://127.0.0.1:{self.port}/rpc",
+            token_file=self.token_file,
+        )
+        send_schema = next(t for t in mcp_http_bridge.RIPTIDE_TOOLS if t["name"] == "riptide_send_message")
+        for key in ("runtime", "model", "reasoning_effort"):
+            self.assertEqual(send_schema["inputSchema"]["properties"][key]["type"], "string")
+
+        # 1. Requesting gpt-6.3-astra from an Antigravity default auto-switches execution_runtime -> codex_app_server
+        self._config_calls.clear()
+        sent = client.post_rpc("tools/call", {
+            "name": "riptide_send_message",
+            "arguments": {
+                "profile": "default",
+                "message": "render scene",
+                "new_session": True,
+                "model": "gpt-6.3-astra",
+                "reasoning_effort": "xhigh",
+            },
+        })["result"]
+        self.assertEqual(sent["sessionId"], "sess-created-1")
+        self.assertEqual(sent["appliedConfig"], {
+            "runtime": "codex_app_server",
+            "model": "openai-codex:gpt-6.3-astra",
+            "reasoningEffort": "xhigh",
+        })
+        self.assertEqual(self._config_calls, [
+            ("sess-created-1", "execution_runtime", "codex_app_server"),
+            ("sess-created-1", "model", "openai-codex:gpt-6.3-astra"),
+            ("sess-created-1", "reasoning_effort", "xhigh"),
+        ])
+
+        # 2. Async wait=False also applies model override before dispatching and reports appliedConfig
+        self._config_calls.clear()
+        ack = client.post_rpc("tools/call", {
+            "name": "riptide_send_message",
+            "arguments": {
+                "profile": "default",
+                "message": "async astra job",
+                "new_session": True,
+                "wait": False,
+                "model": "gpt-6.3 astra",
+                "reasoning_effort": "high",
+            },
+        })["result"]
+        self.assertTrue(ack["ok"])
+        self.assertEqual(ack["appliedConfig"], {
+            "runtime": "codex_app_server",
+            "model": "openai-codex:gpt-6.3-astra",
+            "reasoningEffort": "high",
+        })
+        self.service.wait_background_turns(timeout=5.0)
+
+        # 3. Explicit Antigravity override + display name alias
+        self._config_calls.clear()
+        antig = client.post_rpc("tools/call", {
+            "name": "riptide_send_message",
+            "arguments": {
+                "profile": "default",
+                "message": "use carbon",
+                "new_session": True,
+                "runtime": "antigravity",
+                "model": "Gemini Carbon",
+                "reasoning_effort": "extra",
+            },
+        })["result"]
+        self.assertEqual(antig["appliedConfig"], {
+            "runtime": "antigravity_acp",
+            "model": "gemini-4-carbon",
+            "reasoningEffort": "xhigh",
+        })
+
+        # 4. Unknown model restores original runtime and reports available choices
+        self._config_calls.clear()
+        bad = client.post_rpc("tools/call", {
+            "name": "riptide_send_message",
+            "arguments": {
+                "profile": "default",
+                "message": "nope",
+                "new_session": True,
+                "model": "nonexistent-model",
+            },
+        })["result"]
+        self.assertIn("Unknown model 'nonexistent-model'", bad["error"])
+        self.assertIn("gemini-4-neon", bad["error"])
+        self.assertIn("openai-codex:gpt-6.3-astra", bad["error"])
+        self.assertEqual(self._config_calls[-1], ("sess-created-1", "execution_runtime", "antigravity_acp"))
+
+        # 5. Invalid types rejected cleanly
+        bad_type = client.post_rpc("tools/call", {
+            "name": "riptide_send_message",
+            "arguments": {"profile": "default", "message": "hi", "model": 123},
+        })["result"]
+        self.assertIn("model must be a non-empty string", bad_type["error"])
 
 
 class DeployHelpersTests(unittest.TestCase):
