@@ -437,6 +437,7 @@ def hydrate_signet_turn_context(
     home: Path | None = None,
     session_id: str | None = None,
     mandate_id: str | None = None,
+    verified_principal: str | None = None,
     timeout: float = 2.0,
 ) -> bool:
     """Register host-signed human messages for interactive turns; cron runs authenticate via Owner-Sealed Mandates."""
@@ -449,6 +450,12 @@ def hydrate_signet_turn_context(
         # Unattended cron runs must never spoof interactive human prompts; Signet evaluates them
         # strictly against the Owner Passkey-sealed standing mandate identified by SIGNET_MANDATE_ID.
         return False
+    if verified_principal is None:
+        from .human_origin import CURRENT_ACP_STRICT_ORIGIN, CURRENT_TURN_ORIGIN
+
+        if CURRENT_ACP_STRICT_ORIGIN.get() and CURRENT_TURN_ORIGIN.get() is None:
+            # Fail closed for unverified ACP turns (e.g. unattended peer agent bridge).
+            return False
     profile_home = home or active_profile_home()
     if profile_home is None:
         return False

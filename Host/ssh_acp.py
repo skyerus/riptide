@@ -1,11 +1,13 @@
 import argparse
 import asyncio
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import sys
 import tempfile
@@ -96,10 +98,160 @@ REQUESTS = {
 BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
 CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
 SENDER_METADATA_KEY = "riptide.app/sender"
+HUMAN_ORIGIN_GRANT_KEY = "riptide.app/humanOriginGrant"
+HUMAN_ORIGIN_CONTROL_VERB = "riptide-human-origin"
 SENDER_PREFIX = "[Riptide sender: "
 SENDER_SUFFIX = "]"
 SENDER_MAX_LENGTH = 64
 _FORBIDDEN_SENDER_CHARS = frozenset('[]"`\\$')
+
+
+def _canonical_content_digest(text, image_digests=()):
+    h = hashlib.sha256()
+    h.update(b"riptide-human-content-v1\x00")
+    encoded = (text or "").encode("utf-8")
+    h.update(len(encoded).to_bytes(8, "big") + encoded)
+    h.update(len(image_digests).to_bytes(4, "big"))
+    for img_hex in image_digests:
+        b = str(img_hex).encode("ascii")
+        h.update(len(b).to_bytes(4, "big") + b)
+    return h.hexdigest()
+
+
+def _packet_content_digest(packet):
+    method = packet.get("method")
+    params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+    if method == "session/prompt":
+        blocks = params.get("prompt")
+    elif method == "_riptide/session/steer" and isinstance(params.get("prompt"), list):
+        blocks = params.get("prompt")
+    elif method == "_riptide/session/steer" and isinstance(params.get("text"), str):
+        return _canonical_content_digest(params["text"])
+    else:
+        return ""
+    if not isinstance(blocks, list):
+        return ""
+    text_parts = []
+    img_digests = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            txt = block.get("text")
+            if isinstance(txt, str) and txt:
+                text_parts.append(txt)
+        elif btype == "image":
+            raw_b64 = block.get("data")
+            if isinstance(raw_b64, str) and raw_b64:
+                try:
+                    raw_bytes = base64.b64decode(raw_b64, validate=True)
+                except ValueError:
+                    return ""
+                img_digests.append(hashlib.sha256(raw_bytes).hexdigest())
+    return _canonical_content_digest("\n".join(text_parts), img_digests)
+
+
+def _resolve_profile_home(workspace, hermes_screen_home=None):
+    if hermes_screen_home:
+        return Path(hermes_screen_home).expanduser().resolve(strict=False)
+    ws = Path(workspace).expanduser().resolve(strict=False)
+    if ws.name == "workspace" and ws.parent.parent.name == "profiles":
+        return ws.parent
+    return ws
+
+
+def _candidate_gateway_sockets(profile_home):
+    candidates = [profile_home / "gateway.sock"]
+    pointer = profile_home / "gateway.sock.path"
+    try:
+        if pointer.is_file():
+            target = pointer.read_text(encoding="utf-8-sig").strip()
+            if target:
+                candidates.append(Path(target))
+    except OSError:
+        pass
+    if profile_home.parent.name == "profiles":
+        root_home = profile_home.parent.parent
+        candidates.append(root_home / "gateway.sock")
+        root_pointer = root_home / "gateway.sock.path"
+        try:
+            if root_pointer.is_file():
+                target = root_pointer.read_text(encoding="utf-8-sig").strip()
+                if target:
+                    candidates.append(Path(target))
+        except OSError:
+            pass
+    seen = set()
+    out = []
+    for path in candidates:
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    return out
+
+
+def mint_human_origin_grant(workspace, sender, action, *, session_id=None, content_sha256="",
+                            hermes_screen_home=None, timeout=1.0):
+    """Mint a single-use human-origin grant from the owning Hermes gateway's 0600 control socket."""
+    name = validate_sender(sender)
+    if not name or action not in ("create", "prompt", "steer"):
+        return None
+    if action != "create" and (not isinstance(session_id, str) or not session_id or not content_sha256):
+        return None
+    profile_home = _resolve_profile_home(workspace, hermes_screen_home)
+    params = {
+        "profile_id": str(profile_home),
+        "principal": name,
+        "action": action,
+    }
+    if action != "create":
+        params["session_id"] = session_id
+        params["content_sha256"] = content_sha256
+    req_line = (json.dumps({"protocol": 1, "verb": HUMAN_ORIGIN_CONTROL_VERB, "params": params},
+                           separators=(",", ":")) + "\n").encode("utf-8")
+    for sock_path in _candidate_gateway_sockets(profile_home):
+        try:
+            info = sock_path.stat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or (info.st_mode & 0o077):
+                continue
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect(str(sock_path))
+                sock.sendall(req_line)
+                buf = bytearray()
+                while len(buf) < 16384:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+            line = bytes(buf).split(b"\n", 1)[0]
+            if not line:
+                continue
+            resp = json.loads(line.decode("utf-8"))
+            if isinstance(resp, dict) and resp.get("ok") is True:
+                result = resp.get("result")
+                grant = result.get("grant") if isinstance(result, dict) else None
+                if isinstance(grant, str) and grant:
+                    return grant
+        except (OSError, ValueError, TimeoutError):
+            continue
+    return None
+
+
+def attach_human_origin_grant(packet, grant):
+    if not grant or not isinstance(packet, dict):
+        return packet
+    params = packet.get("params")
+    if not isinstance(params, dict):
+        return packet
+    existing_meta = params.get("_meta")
+    meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+    meta[HUMAN_ORIGIN_GRANT_KEY] = grant
+    return {**packet, "params": {**params, "_meta": meta}}
 
 
 def validate_sender(value):
@@ -823,6 +975,25 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                     packet["params"]["mcpServers"] = connectors
                 if sender is not None:
                     packet = stamp_sender_packet(packet, sender)
+                    if method in ("session/new", "session/prompt", "_riptide/session/steer"):
+                        origin_action = {
+                            "session/new": "create",
+                            "session/prompt": "prompt",
+                            "_riptide/session/steer": "steer",
+                        }[method]
+                        origin_sid = packet["params"].get("sessionId") if origin_action != "create" else None
+                        origin_digest = _packet_content_digest(packet) if origin_action != "create" else ""
+                        grant = await asyncio.to_thread(
+                            mint_human_origin_grant,
+                            workspace,
+                            sender,
+                            origin_action,
+                            session_id=origin_sid,
+                            content_sha256=origin_digest,
+                            hermes_screen_home=hermes_screen_home,
+                        )
+                        if grant:
+                            packet = attach_human_origin_grant(packet, grant)
                 agent.stdin.write(json.dumps(packet, allow_nan=False).encode() + b"\n")
                 await agent.stdin.drain()
                 if should_watch_attention:
