@@ -333,13 +333,15 @@ def _paired_browser_mcp(authority, policy):
 @contextlib.contextmanager
 def execution_scope(approval_owner, workspace):
     selection = None
+    policy = None
     if approval_owner is not None:
         from gateway.session_persistence import authority_persistence
         from gateway.session_policy import policy_for_source
         authority, session_id, _ = approval_owner
         store = authority_persistence(authority)
+        live = authority.sessions.get(session_id)
+        policy = policy_for_source(authority.runner, live.source) if live is not None else None
         if _selected(store, session_id) == ACP:
-            policy = policy_for_source(authority.runner, authority.sessions[session_id].source)
             cwd = policy.cwd if policy else None
             config = None
             if policy and (workspace is None or str(workspace) == cwd):
@@ -376,9 +378,12 @@ def execution_scope(approval_owner, workspace):
                     "profile_home": str(authority.profile_id) if authority.profile_id else None,
                 } if config else None,
             )
+    from .human_origin import verified_turn_origin_scope
+
     token = CURRENT.set(selection)
     try:
-        yield
+        with verified_turn_origin_scope(approval_owner, policy):
+            yield
     finally:
         CURRENT.reset(token)
 

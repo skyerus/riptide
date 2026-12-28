@@ -1,0 +1,512 @@
+diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index 4e22701b0e..1e477f7768 100644
+--- a/acp_adapter/gateway_server.py
++++ b/acp_adapter/gateway_server.py
+@@ -226,7 +226,10 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         editor_id, text = params.get("sessionId"), params.get("text")
+         observed = params.get("admissionId")
+         has_prompt = "prompt" in params
+-        if (set(params) - {"sessionId", "text", "prompt", "admissionId"} or not isinstance(editor_id, str)
++        from agent.riptide_execution.human_origin import extract_grant_from_meta
++        human_origin_grant = extract_grant_from_meta(params.get("_meta"))
++        if (set(params) - {"sessionId", "text", "prompt", "admissionId", "_meta"} or not isinstance(editor_id, str)
++                or ("_meta" in params and not isinstance(params.get("_meta"), dict))
+                 or ("admissionId" in params and (not isinstance(observed, str) or not 0 < len(observed) <= 256))):
+             raise acp.RequestError.invalid_params()
+         prompt_blocks = None
+@@ -285,6 +288,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         }
+         if steer_attachments:
+             redirect_params["attachments"] = steer_attachments
++        if human_origin_grant:
++            redirect_params["human_origin_grant"] = human_origin_grant
+         try:
+             # The gateway's redirect preserves the active turn and forwards to
+             # native turn/steer when the execution is backed by Codex.
+@@ -569,10 +574,19 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         flags = env_launch_flags()
+         if flags.get("safe_mode") or flags.get("ignore_user_config"):
+             flags.update(_bypass_route())
++        from agent.riptide_execution.human_origin import extract_grant_from_meta
++        human_origin_grant = (
++            extract_grant_from_meta(kwargs)
++            or extract_grant_from_meta(kwargs.get("field_meta"))
++            or extract_grant_from_meta(kwargs.get("_meta"))
++        )
++        create_kwargs = dict(flags)
++        if human_origin_grant:
++            create_kwargs["human_origin_grant"] = human_origin_grant
+         snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex,
+             source="acp", cwd=_translate_acp_cwd(cwd),
+             editor={"mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers or []],
+-                    "edit_approval_policy": "ask"}, **flags)
++                    "edit_approval_policy": "ask"}, **create_kwargs)
+         session_id = snapshot["session_id"]
+         await self._adopt(session_id, snapshot)
+         if mcp_servers:
+@@ -1103,6 +1117,14 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+         submit = {'text': text}
+         if attachments:
+             submit['attachments'] = attachments
++        from agent.riptide_execution.human_origin import extract_grant_from_meta
++        human_origin_grant = (
++            extract_grant_from_meta(kwargs)
++            or extract_grant_from_meta(kwargs.get("field_meta"))
++            or extract_grant_from_meta(kwargs.get("_meta"))
++        )
++        if human_origin_grant:
++            submit['human_origin_grant'] = human_origin_grant
+         self._submitting.add(session_id)
+         try:
+             # Inside the try: a failed reconnect is as ambiguous for a retained identity as a lost ack.
+diff --git a/agent/codex_runtime.py b/agent/codex_runtime.py
+index 814da16fb1..7746084daf 100644
+--- a/agent/codex_runtime.py
++++ b/agent/codex_runtime.py
+@@ -561,6 +561,7 @@ def _codex_developer_instructions(agent) -> str:
+ # API-server restart (or the per-request agents of /api/sessions/{id}/chat) resumes the model-side thread
+ # instead of starting an empty one while Hermes' own transcript continues (#100531).
+ _CODEX_THREAD_ID_KEY = "codex_thread_id"
++_CODEX_THREAD_ORIGIN_KEY = "codex_thread_origin"
+ _CODEX_THREAD_RESUME_NOTICE = "Codex thread could not be resumed; starting a new one."
+ 
+ 
+@@ -575,6 +576,17 @@ def _stored_codex_thread_id(agent) -> str | None:
+     return thread_id if isinstance(thread_id, str) and thread_id else None
+ 
+ 
++def _stored_codex_thread_origin(agent) -> str | None:
++    db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
++    if db is None or not session_id:
++        return None
++    from agent.agent_init_session import agent_interface
++    store = agent_interface(agent)
++    getter = store.sessions.get_model_config_value if store is not None else db.get_session_model_config_value
++    origin = getter(session_id, _CODEX_THREAD_ORIGIN_KEY)
++    return origin if isinstance(origin, str) and origin else None
++
++
+ def _store_codex_thread_id(agent, thread_id: str | None) -> None:
+     """Merge (``None`` clears) the binding into the session row; a failed write only logs — the turn is done."""
+     db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+@@ -587,6 +599,17 @@ def _store_codex_thread_id(agent, thread_id: str | None) -> None:
+                   args=(session_id, {_CODEX_THREAD_ID_KEY: thread_id}))
+ 
+ 
++def _store_codex_thread_origin(agent, origin: str | None) -> None:
++    db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
++    if db is None or not session_id:
++        return
++    from agent.agent_init_session import agent_interface
++    store = agent_interface(agent)
++    patcher = store.sessions.patch_model_config if store is not None else db.patch_session_model_config
++    _call_guarded(patcher, "codex thread origin could not be stored on the session row",
++                  args=(session_id, {_CODEX_THREAD_ORIGIN_KEY: origin}))
++
++
+ def _start_codex_thread(agent) -> str:
+     """``ensure_started`` with the fail-closed resume policy: a stored thread that codex cannot hand back
+     (unknown id, rollout locked by a killed app-server, different thread) is dropped from the session row,
+@@ -597,6 +620,7 @@ def _start_codex_thread(agent) -> str:
+     except CodexThreadResumeError as exc:
+         logger.warning("%s; starting a new codex thread (session=%s)", exc.message, getattr(agent, "session_id", None))
+         _store_codex_thread_id(agent, None)
++        _store_codex_thread_origin(agent, None)
+         agent._emit_diagnostic_status(_CODEX_THREAD_RESUME_NOTICE)
+         return agent._codex_session.ensure_started()
+ 
+@@ -670,25 +694,60 @@ def _ensure_codex_session(agent, messages: list[dict[str, Any]] | None = None) -
+     developer_instructions = _codex_developer_instructions(agent)
+     model_provider = _codex_model_provider(agent)
+     mcp_args = current_riptide_mcp_args()
++    from agent.riptide_execution.human_origin import (
++        CODEX_HUMAN_THREAD_SOURCE,
++        CURRENT_TURN_ORIGIN,
++        ProvenanceError,
++    )
+     from agent.riptide_execution.profile_mcp import codex_profile_mcp_args
+     mcp_args = codex_profile_mcp_args(agent, mcp_args)
++    turn_origin = CURRENT_TURN_ORIGIN.get()
++    stored_thread_id = _stored_codex_thread_id(agent)
++    stored_thread_origin = _stored_codex_thread_origin(agent)
+     connector_only_change = False
+     if getattr(agent, "_codex_session", None) is not None:
+-        # A session attached without a prompt record is kept unless its Riptide connectors changed.
+-        # The provider is fixed per thread (turn/start can switch the model, not the provider), so an
+-        # in-place switch to or from a named custom provider retires the thread too.
+-        recorded = getattr(agent, "_codex_session_prompt", None)
+-        same_composition = recorded is None or (
+-            recorded == developer_instructions
+-            and getattr(agent, "_codex_session_model_provider", None) == model_provider
+-        )
+-        connectors_changed = getattr(agent, "_codex_session_mcp_args", ()) != mcp_args
+-        if same_composition and not connectors_changed:
+-            return
+-        connector_only_change = same_composition and connectors_changed
+-        _close_codex_session(agent)
++        # Never allow an unverified/non-human turn to reuse a live human-origin Codex thread.
++        live_origin = getattr(agent._codex_session, "thread_source", None)
++        if turn_origin is None and live_origin == CODEX_HUMAN_THREAD_SOURCE:
++            _close_codex_session(agent)
++        else:
++            # A session attached without a prompt record is kept unless its Riptide connectors changed.
++            # The provider is fixed per thread (turn/start can switch the model, not the provider), so an
++            # in-place switch to or from a named custom provider retires the thread too.
++            recorded = getattr(agent, "_codex_session_prompt", None)
++            same_composition = recorded is None or (
++                recorded == developer_instructions
++                and getattr(agent, "_codex_session_model_provider", None) == model_provider
++            )
++            connectors_changed = getattr(agent, "_codex_session_mcp_args", ()) != mcp_args
++            if same_composition and not connectors_changed:
++                return
++            connector_only_change = same_composition and connectors_changed
++            _close_codex_session(agent)
+     first_session = getattr(agent, "_codex_session_prompt", None) is None
+-    resume_thread_id = _stored_codex_thread_id(agent) if first_session or connector_only_change else None
++    resume_thread_id = stored_thread_id if first_session or connector_only_change else None
++    # Fail closed: an unverified turn must NEVER resume a verified human-origin Codex thread.
++    if turn_origin is None and stored_thread_origin == CODEX_HUMAN_THREAD_SOURCE:
++        resume_thread_id = None
++    resumed_thread_source = stored_thread_origin if resume_thread_id else None
++    new_thread_source: str | None = None
++    # Attach verified threadSource ONLY for fresh thread creation on an untainted verified human session
++    # (never on resume, never retroactively upgrading a pre-existing unverified Codex thread).
++    if (
++        resume_thread_id is None
++        and turn_origin is not None
++        and turn_origin.is_new_interactive_human
++        and (stored_thread_id is None or stored_thread_origin == CODEX_HUMAN_THREAD_SOURCE)
++    ):
++        try:
++            new_thread_source = turn_origin.attach_new_thread_source()
++        except ProvenanceError:
++            logger.warning(
++                "Verified human threadSource attachment rejected for session=%s",
++                getattr(agent, "session_id", None),
++                exc_info=True,
++            )
++            new_thread_source = None
+     from agent.runtime_cwd import resolve_agent_cwd
+     from agent.transports.codex_app_server_session import CodexAppServerSession, _ServerRequestRouting
+     from hermes_cli.codex_runtime_switch import get_configured_codex_binary
+@@ -741,6 +800,8 @@ def _ensure_codex_session(agent, messages: list[dict[str, Any]] | None = None) -
+         resume_thread_id=resume_thread_id, history_seed=history_seed, client_factory=client_factory,
+         riptide_form_callback=lambda params: answer_riptide_form(
+             params, getattr(agent, "clarify_callback", None)),
++        thread_source=new_thread_source,
++        resumed_thread_source=resumed_thread_source,
+     )
+ 
+ 
+@@ -880,6 +941,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
+     # retired thread (the next agent would only resume into the same wedge).
+     if _persist_projected_messages(agent, turn, messages) and not getattr(turn, "should_retire", False):
+         _store_codex_thread_id(agent, turn.thread_id)
++        _store_codex_thread_origin(agent, getattr(getattr(agent, "_codex_session", None), "thread_source", None))
+     usage_result = _finish_codex_turn(
+         agent, turn, messages, original_user_message=original_user_message, should_review_memory=should_review_memory,
+         final_response=reply["final_response"],
+diff --git a/agent/transports/codex_app_server_session.py b/agent/transports/codex_app_server_session.py
+index 19fa157cad..6bb37d77d8 100644
+--- a/agent/transports/codex_app_server_session.py
++++ b/agent/transports/codex_app_server_session.py
+@@ -220,6 +220,8 @@ class CodexAppServerSession:
+         developer_instructions: Optional[str] = None, resume_thread_id: Optional[str] = None,
+         history_seed: Optional[str] = None,
+         riptide_form_callback: Optional[Callable[[dict], dict]] = None,
++        thread_source: Optional[str] = None,
++        resumed_thread_source: Optional[str] = None,
+     ) -> None:
+         self._cwd = cwd or os.getcwd()
+         self._codex_bin = codex_bin
+@@ -227,6 +229,14 @@ class CodexAppServerSession:
+         # A codex thread id persisted by an earlier process for this Hermes session: the first
+         # ``ensure_started`` issues ``thread/resume`` for it instead of ``thread/start``.
+         self._resume_thread_id = resume_thread_id
++        # Verified interactive threadSource attached ONLY on fresh thread/start (never thread/resume).
++        self._pending_thread_source = thread_source.strip() if isinstance(thread_source, str) and thread_source.strip() else None
++        self._resumed_thread_source = (
++            resumed_thread_source.strip()
++            if isinstance(resumed_thread_source, str) and resumed_thread_source.strip()
++            else None
++        )
++        self._active_thread_source: Optional[str] = None
+         # ``thread/start.model``: the Hermes-selected slug, for every provider. ``.modelProvider``: a named
+         # custom provider's id in codex's own ``[model_providers.<id>]`` table; only the id travels, codex
+         # reads base_url/env_key itself.
+@@ -261,6 +271,11 @@ class CodexAppServerSession:
+         self._pending_file_changes: dict[str, str] = {}
+         self._closed = False
+ 
++    @property
++    def thread_source(self) -> Optional[str]:
++        """Verified threadSource active on the live Codex thread, or None."""
++        return self._active_thread_source
++
+     def ensure_started(self) -> str:
+         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
+         the codex thread id. A failed resume raises :class:`CodexThreadResumeError` once; the next call
+@@ -283,7 +298,11 @@ class CodexAppServerSession:
+             params["model"] = self._model
+         if self._resume_thread_id:
+             wanted, self._resume_thread_id = self._resume_thread_id, None  # one attempt per stored id
++            # Fail closed if a resumed thread fails and falls back to thread/start.
++            resumed_origin, self._resumed_thread_source = self._resumed_thread_source, None
++            self._pending_thread_source = None
+             thread_id = self._resume_thread(wanted, params)
++            self._active_thread_source = resumed_origin
+             # A resumed thread may carry a tier an earlier process selected (CLI ``/fast`` rebuilds the agent),
+             # so its first turn sends Hermes' tier even when that is a clearing null.
+             self._service_tier_sent = _TIER_UNKNOWN
+@@ -292,12 +311,16 @@ class CodexAppServerSession:
+             if self._history_seed:
+                 params["developerInstructions"] = "\n\n".join(
+                     part for part in (params.get("developerInstructions"), self._history_seed) if part)
++            new_origin, self._pending_thread_source = self._pending_thread_source, None
++            if new_origin:
++                params["threadSource"] = new_origin
+             result = self._client.request("thread/start", params, timeout=15)
+             thread_id = _extract_thread_id(result)
+             if not thread_id:
+                 raise CodexAppServerError(
+                     code=-32603, message=f"codex thread/start returned no thread id (payload keys: {sorted(result.keys())})",
+                 )
++            self._active_thread_source = new_origin
+             self._service_tier_sent = None  # a new thread runs codex's own configured tier
+             logger.info("codex app-server thread started: id=%s profile=%s cwd=%s", thread_id[:8], self._permission_profile, self._cwd)
+         self._thread_id = thread_id
+diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
+index 13d8f106ee..ddeffdba14 100644
+--- a/gateway/run_bootstrap.py
++++ b/gateway/run_bootstrap.py
+@@ -469,6 +469,8 @@ async def _start_gateway_start_control_socket(runner):
+         from gateway.webapp_listener import register_control_verbs
+         from hermes_constants import get_hermes_home
+         register_control_verbs(runner, get_hermes_home(), server=_control_server)
++        from agent.riptide_execution.human_origin import register_human_origin_control_verb
++        register_human_origin_control_verb(runner, _control_server)
+         if not await _control_server.start():
+             _control_server = None
+         else:
+diff --git a/gateway/session_busy_controls.py b/gateway/session_busy_controls.py
+index 6b944ecbce..d0f9595f18 100644
+--- a/gateway/session_busy_controls.py
++++ b/gateway/session_busy_controls.py
+@@ -217,10 +217,13 @@ def _steer_payload_for_attachments(text, attachments):
+ async def correct(connection, ref, params, *, verb):
+     attachments = params.get('attachments')
+     has_attachments = 'attachments' in params and attachments is not None
+-    if (set(params) - {'session_id', 'profile', 'text', 'attachments', 'execution_generation'}
++    human_origin_grant = params.get('human_origin_grant')
++    if (set(params) - {'session_id', 'profile', 'text', 'attachments', 'execution_generation', 'human_origin_grant'}
+             or not isinstance(params.get('text'), str)
+             or (not params['text'].strip() and not has_attachments)
+-            or type(params.get('execution_generation')) is not int):
++            or type(params.get('execution_generation')) is not int
++            or (human_origin_grant is not None and (
++                not isinstance(human_origin_grant, str) or not human_origin_grant or len(human_origin_grant) > 256))):
+         raise AuthorityRefusal('invalid_params')
+     authorize(connection, ref, params, 'session:control')
+     payload = _steer_payload_for_attachments(params['text'], attachments) if has_attachments else params['text']
+@@ -232,6 +235,32 @@ async def correct(connection, ref, params, *, verb):
+         return {'voice_stopped': True}
+     authority = connection.authority
+     generation = params['execution_generation']
++    from gateway.session_policy import policy_for_source
++    live = authority.sessions.get(ref.session_id)
++    policy = policy_for_source(authority.runner, live.source) if live is not None else None
++    is_acp_session = policy is not None and policy.source == 'acp'
++    verified_steer_principal = None
++    if is_acp_session and isinstance(human_origin_grant, str):
++        from agent.riptide_execution.human_origin import (
++            accepted_session_lineage,
++            attachments_content_digest,
++            get_human_origin_store,
++        )
++        digest = await asyncio.to_thread(
++            attachments_content_digest,
++            params['text'],
++            attachments if has_attachments else None,
++        )
++        if digest:
++            verified_steer_principal = get_human_origin_store(authority).consume_ingress_grant(
++                human_origin_grant,
++                profile_id=authority.profile_id,
++                action='steer',
++                session_id=ref.session_id,
++                accepted_session_ids=accepted_session_lineage(authority, ref.session_id),
++                content_sha256=digest,
++            )
++
+     def apply():
+         # Managed workers have a separate control channel, not a cached owner
+         # agent. Refuse explicitly instead of acknowledging undeliverable text.
+@@ -253,6 +282,13 @@ async def correct(connection, ref, params, *, verb):
+         if agent is None:
+             return {'status': 'rejected', 'text': params['text'], 'execution_generation': generation,
+                     'authority_epoch': authority.epoch, 'delivered': False}
++        # Fail closed: never allow unverified ACP steering into a live verified human Codex thread.
++        if is_acp_session and verified_steer_principal is None:
++            from agent.riptide_execution.human_origin import CODEX_HUMAN_THREAD_SOURCE
++            codex_session = getattr(agent, '_codex_session', None)
++            if getattr(codex_session, 'thread_source', None) == CODEX_HUMAN_THREAD_SOURCE:
++                return {'status': 'rejected', 'text': params['text'], 'execution_generation': generation,
++                        'authority_epoch': authority.epoch, 'delivered': False}
+         method = getattr(agent, verb, None)
+         if not callable(method):
+             raise AuthorityRefusal('execution_not_ready')
+@@ -261,6 +297,25 @@ async def correct(connection, ref, params, *, verb):
+             person_input_joined(authority, ref)
+         return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),
+                 'text': params['text'], 'execution_generation': generation,
+-                'authority_epoch': authority.epoch}
++                'authority_epoch': authority.epoch}, agent if accepted else None
+ 
+-    return await authority.with_running_generation_async(ref.session_id, generation, apply)
++    result_or_pair = await authority.with_running_generation_async(ref.session_id, generation, apply)
++    if isinstance(result_or_pair, tuple):
++        result, steered_agent = result_or_pair
++    else:
++        result, steered_agent = result_or_pair, None
++    if verified_steer_principal is not None and steered_agent is not None:
++        # Route verified live mid-turn human input through the protected host Signet hook off-loop.
++        from agent.riptide_execution.profile_mcp import hydrate_signet_turn_context
++        profile_home = Path(str(authority.profile_id)) if authority.profile_id else None
++        if profile_home is not None and profile_home.is_dir():
++            await asyncio.to_thread(
++                hydrate_signet_turn_context,
++                steered_agent,
++                None,
++                payload,
++                home=profile_home,
++                session_id=ref.session_id,
++                verified_principal=verified_steer_principal,
++            )
++    return result
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index fd09ae07c7..eda30d37bc 100644
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -578,6 +578,19 @@ class AuthorityConnection:
+         hidden = params.pop('hidden', False)
+         if type(hidden) is not bool:
+             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
++        human_origin_grant = params.pop('human_origin_grant', None)
++        if human_origin_grant is not None and (
++            not isinstance(human_origin_grant, str) or not human_origin_grant or len(human_origin_grant) > 256
++        ):
++            raise AuthorityRefusal('invalid_params', field='human_origin_grant', detail='must be a non-empty string')
++        verified_create_principal = None
++        if human_origin_grant is not None and params.get('source') == 'acp':
++            from agent.riptide_execution.human_origin import get_human_origin_store
++            verified_create_principal = get_human_origin_store(self.authority).consume_ingress_grant(
++                human_origin_grant,
++                profile_id=self.authority.profile_id,
++                action='create',
++            )
+         ref = title and resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
+         if (not ref and title == 'Bot Chat'
+                 and not any(params.get(name) is True for name in BYPASS_FIELDS)
+@@ -608,6 +621,14 @@ class AuthorityConnection:
+                 await tracked_write(self.authority, partial(
+                     commit_local_session, store, epoch=self.authority.epoch, receipt=receipt))
+                 ref = restore_local_session(self.authority, receipt['session_id'])
++                if verified_create_principal is not None:
++                    from agent.riptide_execution.human_origin import HumanOriginStore
++                    await asyncio.to_thread(
++                        HumanOriginStore.mark_session_human_created,
++                        store,
++                        ref.session_id,
++                        verified_create_principal,
++                    )
+             # `--accept-hooks`: record this launch's consent; ``resume`` below registers the hooks.
+             if params.get('accept_hooks') is True:
+                 from gateway.session_policy import accept_launch_hooks, restore_policy
+@@ -896,6 +917,11 @@ class AuthorityConnection:
+         return {**replay, 'open_requests': open_requests(stream, ref.session_id)}
+ 
+     async def submit(self, ref, params):
++        human_origin_grant = params.pop('human_origin_grant', None) if isinstance(params, dict) else None
++        if human_origin_grant is not None and (
++            not isinstance(human_origin_grant, str) or not human_origin_grant or len(human_origin_grant) > 256
++        ):
++            raise AuthorityRefusal('invalid_params')
+         if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
+             self._record_voice_stop(ref, params)
+             return {'voice_stopped': True}
+@@ -908,12 +934,42 @@ class AuthorityConnection:
+                           and staged_key not in self._admitted_staged)
+         consumed_staged = list(submission.payload.get('attachments') or ()) if records_staged else []
+         self.authority.authorize(self.actor, ref, 'session:submit')
++        verified_prompt_principal = None
++        if human_origin_grant is not None:
++            from gateway.session_policy import policy_for_source
++            live = self.authority.sessions.get(ref.session_id)
++            policy = policy_for_source(self.authority.runner, live.source) if live is not None else None
++            if policy is not None and policy.source == 'acp':
++                from agent.riptide_execution.human_origin import (
++                    accepted_session_lineage,
++                    attachments_content_digest,
++                    get_human_origin_store,
++                )
++                digest = await asyncio.to_thread(
++                    attachments_content_digest,
++                    submission.payload.get('text') or '',
++                    submission.payload.get('attachments'),
++                )
++                if digest:
++                    verified_prompt_principal = get_human_origin_store(self.authority).consume_ingress_grant(
++                        human_origin_grant,
++                        profile_id=self.authority.profile_id,
++                        action='prompt',
++                        session_id=ref.session_id,
++                        accepted_session_ids=accepted_session_lineage(self.authority, ref.session_id),
++                        content_sha256=digest,
++                    )
+         from gateway.session_inbox import continue_if_inbox
+         await continue_if_inbox(self, ref)  # a finished inbox run becomes this client's chat, once
+         # The interactive WS is the one surface a restart's after-turn wait admits (#139041). The
+         # person's new input resumes the queue their Stop held (``session_queue_hold``).
+         receipt = await self.authority.submit(self.actor, submission, queue_while_restarting=self._operator is True,
+                                               resumes_hold=True)
++        if verified_prompt_principal is not None:
++            from agent.riptide_execution.human_origin import get_human_origin_store
++            get_human_origin_store(self.authority).bind_admission(
++                ref.session_id, receipt.admission_id, verified_prompt_principal
++            )
+         if explicit_attachments:
+             self.staged_images.pop(ref.session_id, None)
+         elif records_staged:
+diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
+index 43c414d526..d11bcc1608 100644
+--- a/tui_gateway/contracts/canonical_sessions.py
++++ b/tui_gateway/contracts/canonical_sessions.py
+@@ -58,6 +58,8 @@ class CanonicalCreateParams(ProfileParams):
+     client_env: dict[str, str] | None = None
+     # The creating client's self-declared label, echoed as ``session.info.client``; no policy reads it.
+     client: CanonicalClientIdentity | None = None
++    # Single-use host-minted interactive human-origin grant (ACP ingress only; consumed before policy/store).
++    human_origin_grant: str | None = None
+ 
+ 
+ class CanonicalResumeParams(ProfileParams):
+@@ -312,6 +314,8 @@ class CanonicalSubmitParams(CanonicalSessionParams):
+     # The submitter answers the clarify tool's whole batch in one ``clarify`` server request (main's
+     # batch panel); without it the turn's viewers get one ``clarify.request`` card per question.
+     clarify_batch: bool = False
++    # Single-use host-minted interactive human-origin grant (ACP ingress only; consumed before admission).
++    human_origin_grant: str | None = None
+ 
+ 
+ class CanonicalVoiceStopped(Result):
+@@ -354,6 +358,9 @@ class CanonicalInterruptParams(CanonicalControlParams):
+ 
+ class CanonicalCorrectionParams(CanonicalControlParams):
+     text: str
++    attachments: list[CanonicalAttachment] | None = None
++    # Single-use host-minted interactive human-origin grant (ACP ingress only; consumed before steering).
++    human_origin_grant: str | None = None
+ 
+ 
+ class CanonicalCorrectionAck(Result):
