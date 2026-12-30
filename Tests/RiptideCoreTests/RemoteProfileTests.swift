@@ -27,6 +27,20 @@ struct RemoteProfileTests {
         #expect(!RemoteKind.allCases.contains(.retiredCodex))
     }
 
+    @Test func legacyCodexMetadataKeepsItsIdentityAndWorkspace() throws {
+        let json = """
+        {"id":"6EF319FD-22BF-49A4-9DD9-A9BF3077E774","kind":"codex","name":"Original",
+        "address":"wss://example.net","workspace":"/original","accountFingerprint":"paired"}
+        """
+        let legacy = try JSONDecoder().decode(RemoteProfile.self, from: Data(json.utf8))
+        #expect(legacy.id.uuidString == "6EF319FD-22BF-49A4-9DD9-A9BF3077E774")
+        #expect(legacy.kind == .retiredCodex)
+        #expect(legacy.workspace == "/original")
+        #expect(legacy.accountFingerprint == "paired")
+        #expect(legacy.codexHostID == nil)
+        #expect(legacy.codexProjectID == nil)
+    }
+
     @Test(arguments: [RemoteKind.acp, .devinCLI, .grokBuild])
     func genericACPProfilesDoNotAdmitVendorVoiceEndpoints(backend: RemoteKind) {
         #expect(NativeVoiceProfile(kind: backend, address: "https://example.net") == nil)

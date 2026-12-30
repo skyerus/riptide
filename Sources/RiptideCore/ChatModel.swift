@@ -10,22 +10,19 @@ public struct QueuedChatMessage: Identifiable, Sendable {
     public let id = UUID()
     public let text: String
     public let attachments: [ChatAttachment]
-    public let codexTools: [CodexComposerTool]
     fileprivate var confirmedUndelivered = false
     fileprivate var waitingForConnection = false
 
-    public init(text: String, attachments: [ChatAttachment] = [], codexTools: [CodexComposerTool] = []) {
+    public init(text: String, attachments: [ChatAttachment] = []) {
         self.text = text
         self.attachments = attachments
-        self.codexTools = codexTools
     }
 
     public var displayText: String {
         let baseText = PurchaseApprovalSubmission.parse(text)?.displaySummary
             ?? ActionCardSubmission.parse(text)?.displaySummary
             ?? AssistantCitation.plainTextPreview(for: text)
-        let message = ChatAttachment.messageText(baseText, attachments: attachments)
-        return ([message] + codexTools.map(\.label)).filter { !$0.isEmpty }.joined(separator: "\n")
+        return ChatAttachment.messageText(baseText, attachments: attachments)
     }
 }
 

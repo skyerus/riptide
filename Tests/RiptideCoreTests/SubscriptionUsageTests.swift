@@ -183,25 +183,6 @@ struct SubscriptionUsageTests {
         #expect(snapshot.unavailableReason == .unsupported)
     }
 
-    @Test func codexRateLimitsConvertToSubscriptionUsageSnapshot() throws {
-        let raw: JSON = [
-            "limitName": "Codex",
-            "primary": ["usedPercent": .number(32), "windowDurationMins": .integer(300), "resetsAt": .integer(1_800_000_000)],
-            "secondary": ["usedPercent": .number(12), "windowDurationMins": .integer(10_080), "resetsAt": .integer(1_800_500_000)]
-        ]
-        let primary = try #require(CodexRateLimit(bucketID: "codex", window: "primary", snapshot: raw))
-        let secondary = try #require(CodexRateLimit(bucketID: "codex", window: "secondary", snapshot: raw))
-        let snapshot = SubscriptionUsageSnapshot(codexRateLimits: [primary, secondary], planLabel: "ChatGPT Plus")
-        #expect(snapshot.providerName == "Codex")
-        #expect(snapshot.planLabel == "ChatGPT Plus")
-        #expect(snapshot.windows.count == 2)
-        #expect(snapshot.windows[0].kind == .session)
-        #expect(snapshot.windows[0].remainingPercent == 68)
-        #expect(snapshot.windows[1].kind == .weekly)
-        #expect(snapshot.windows[1].remainingPercent == 88)
-        #expect(snapshot.primaryConstraint()?.id == "codex:primary")
-    }
-
     @Test func windowMatchesDisplayNamesAndIgnoresEpochZeroReset() throws {
         let raw: JSON = [
             "providerName": "Antigravity",

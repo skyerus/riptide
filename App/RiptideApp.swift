@@ -105,7 +105,7 @@ struct RiptideApp: App {
         #else
         remotes = RemoteStore(defaults: preferences, vault: KeychainRemoteVault())
         #endif
-        let state = WorkspaceState(roster: roster, localCodex: nil, remotes: remotes,
+        let state = WorkspaceState(roster: roster, remotes: remotes,
                                    defaults: preferences, avatarNamespace: namespace)
         #if DEBUG
         if environment["RIPTIDE_INITIAL_TAB"] == "jobs" {

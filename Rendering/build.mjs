@@ -12,17 +12,12 @@ const options = {
   define: { "process.env.NODE_ENV": '"production"' },
   legalComments: "linked"
 };
-const results = await Promise.all([
-  build({ ...options, entryPoints: ["diagram.js", "highlight.js"] }),
-  // The viewer probes browser codecs using top-level await. Wrap its module so it
-  // can load as a classic script from the app bundle in WKWebView.
-  build({ ...options, entryPoints: ["hermes-screen.js"], format: "esm",
-    banner: { js: "(async () => {" }, footer: { js: "})();" } })
-]);
+const results = [
+  await build({ ...options, entryPoints: ["diagram.js", "highlight.js"] })
+];
 
 await mkdir(output, { recursive: true });
 await copyFile("diagram.html", join(output, "diagram.html"));
-await copyFile("hermes-screen.html", join(output, "hermes-screen.html"));
 
 const packages = new Set();
 for (const input of results.flatMap(result => Object.keys(result.metafile.inputs))) {

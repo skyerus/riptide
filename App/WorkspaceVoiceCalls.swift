@@ -25,47 +25,40 @@ struct ChatCallRecord: Codable, Identifiable {
 @Observable
 final class WorkspaceVoiceCalls {
     enum Call: Identifiable {
-        case codex(CodexVoiceCallModel)
         case native(NativeAgentCall)
 
         var id: UUID {
             switch self {
-            case .codex(let call): call.id
             case .native(let call): call.id
             }
         }
 
         var chat: WorkspaceChatID? {
             switch self {
-            case .codex(let call): call.locator
             case .native(let call): call.locator
             }
         }
 
         var name: String {
             switch self {
-            case .codex(let call): call.name
             case .native(let call): call.name
             }
         }
 
         @MainActor var connectedAt: Date? {
             switch self {
-            case .codex(let call): call.connectedAt
             case .native(let call): call.connectedAt
             }
         }
 
         @MainActor var finished: Bool {
             switch self {
-            case .codex(let call): call.finished
             case .native(let call): call.finished
             }
         }
 
         @MainActor func end() {
             switch self {
-            case .codex(let call): call.requestEnd()
             case .native(let call): call.requestEnd()
             }
         }
@@ -80,7 +73,6 @@ final class WorkspaceVoiceCalls {
     private var defaultHarnessVoices: [String: String]
     private(set) var active: Call?
     private var expanded = false
-    private var closingCodex = false
     @ObservationIgnored private var forgotten = Set<String>()
     private(set) var saveFailure: WorkspaceChatID?
 
@@ -106,11 +98,10 @@ final class WorkspaceVoiceCalls {
     }
 
     func canOpen(chat: WorkspaceChatID? = nil) -> Bool {
-        !closingCodex && (active == nil || (chat != nil && active?.chat == chat))
+        active == nil || (chat != nil && active?.chat == chat)
     }
 
     func present(_ call: Call) {
-        guard !closingCodex else { return }
         guard active == nil else {
             if active?.chat == call.chat { expanded = true }
             return
@@ -120,15 +111,12 @@ final class WorkspaceVoiceCalls {
         if let chat = call.chat { alerts.beginCall(call.id, chat: chat) }
         Task {
             switch call {
-            case .codex(let model): await model.run()
             case .native(let model): await model.run()
             }
         }
     }
 
     func resume() { if active != nil { expanded = true } }
-
-    func setClosingCodex(_ closing: Bool) { closingCodex = closing }
 
     func finished(_ id: UUID, dismiss: Bool) {
         guard active?.id == id else { return }

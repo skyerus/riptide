@@ -5,7 +5,6 @@ import UIKit
 
 struct TranscriptPhotoStrip: View {
     let photos: [TranscriptPhoto]
-    var photoClient: CodexLiveClient? = nil
     @State private var preview: Preview?
 
     private struct Preview: Identifiable {
@@ -21,7 +20,7 @@ struct TranscriptPhotoStrip: View {
                         Button {
                             preview = Preview(id: index)
                         } label: {
-                            TranscriptPhotoImage(photo: photo, client: photoClient, thumbnail: true)
+                            TranscriptPhotoImage(photo: photo, thumbnail: true)
                                 .frame(width: 86, height: 78)
                                 .background(ChatTheme.raised, in: .rect(cornerRadius: 11))
                                 .clipShape(.rect(cornerRadius: 11))
@@ -36,7 +35,7 @@ struct TranscriptPhotoStrip: View {
             .scrollIndicators(.hidden)
             .accessibilityIdentifier("sent-photos")
             .sheet(item: $preview) { selected in
-                TranscriptPhotoPreview(photos: photos, client: photoClient, selection: selected.id)
+                TranscriptPhotoPreview(photos: photos, selection: selected.id)
             }
         }
     }
@@ -44,7 +43,6 @@ struct TranscriptPhotoStrip: View {
 
 private struct TranscriptPhotoPreview: View {
     let photos: [TranscriptPhoto]
-    let client: CodexLiveClient?
     @State var selection: Int
     var loadedImage: UIImage? = nil
     @Environment(\.dismiss) private var dismiss
@@ -59,7 +57,7 @@ private struct TranscriptPhotoPreview: View {
                                 .accessibilityLabel(photos[index].name)
                                 .accessibilityIdentifier("generated-image-preview")
                         } else {
-                            TranscriptPhotoImage(photo: photos[index], client: client, thumbnail: false)
+                            TranscriptPhotoImage(photo: photos[index], thumbnail: false)
                         }
                     }
                         .padding(.horizontal, 12)
@@ -84,7 +82,6 @@ private struct TranscriptPhotoPreview: View {
 
 private struct TranscriptPhotoImage: View {
     let photo: TranscriptPhoto
-    let client: CodexLiveClient?
     let thumbnail: Bool
     @State private var image: UIImage?
     @State private var loading = true
@@ -135,9 +132,7 @@ private struct TranscriptPhotoImage: View {
             image = nil
             let data: Data? = switch photo.source {
             case .data(let bytes): bytes
-            case .codexPath(let path): try? await client?.readTranscriptPhoto(at: path)
-            case .codexGeneratedPath(let path): try? await client?.readGeneratedImage(at: path)
-            case .agentImage, .unavailable: nil
+            case .codexPath, .codexGeneratedPath, .agentImage, .unavailable: nil
             }
             if let data, !Task.isCancelled {
                 let decoded = await Task.detached(priority: .userInitiated) {
@@ -170,7 +165,6 @@ struct TranscriptAssistantMessage: View {
     let text: String
     let photos: [TranscriptPhoto]
     let streaming: Bool
-    var photoClient: CodexLiveClient?
     var imageLoader: ((UUID) async throws -> Data)?
     var openLink: ((URL) -> Void)?
     var requestBuy: ((ShoppingCardItem) -> Void)?
@@ -187,12 +181,10 @@ struct TranscriptAssistantMessage: View {
     var onCite: ((AssistantCitation) -> Void)? = nil
     var highlightedCitation: AssistantCitation? = nil
     var allowsCopy = true
-    var onLinkedReply: (() -> Void)? = nil
-    var linkedReplyIdentifier: String? = nil
 
     var body: some View {
         let copyableText = (streaming || !allowsCopy) ? "" : AssistantMessageCopyText.copyableText(from: text)
-        let showsActions = !streaming && (!copyableText.isEmpty || onLinkedReply != nil)
+        let showsActions = !streaming && !copyableText.isEmpty
         VStack(alignment: .leading, spacing: 2) {
             VStack(alignment: .leading, spacing: 10) {
                 if !text.isEmpty {
@@ -215,7 +207,7 @@ struct TranscriptAssistantMessage: View {
                     )
                 }
                 ForEach(photos.indices, id: \.self) { index in
-                    AssistantPhoto(photo: photos[index], client: photoClient, imageLoader: imageLoader)
+                    AssistantPhoto(photo: photos[index], imageLoader: imageLoader)
                         .id(photos[index].source)
                 }
             }
@@ -223,18 +215,6 @@ struct TranscriptAssistantMessage: View {
                 HStack(spacing: 4) {
                     if !copyableText.isEmpty {
                         AssistantMessageCopyButton(text: copyableText)
-                    }
-                    if let onLinkedReply {
-                        Button(action: onLinkedReply) {
-                            Image(systemName: "bubble.left.and.text.bubble.right")
-                                .font(.caption)
-                                .foregroundStyle(ChatTheme.muted)
-                                .frame(minWidth: 32, minHeight: 28, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Ask in linked chat")
-                        .accessibilityIdentifier(linkedReplyIdentifier ?? "codex-ask-in-linked-chat")
                     }
                 }
             }
@@ -287,7 +267,6 @@ struct AssistantMessageCopyButton: View {
 
 private struct AssistantPhoto: View {
     let photo: TranscriptPhoto
-    let client: CodexLiveClient?
     let imageLoader: ((UUID) async throws -> Data)?
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -321,7 +300,7 @@ private struct AssistantPhoto: View {
                 .frame(maxHeight: 340, alignment: .leading)
                 .transition(.opacity)
                 .sheet(isPresented: $showingPreview) {
-                    TranscriptPhotoPreview(photos: [photo], client: client, selection: 0, loadedImage: image)
+                    TranscriptPhotoPreview(photos: [photo], selection: 0, loadedImage: image)
                         .presentationDetents([.large])
                 }
             } else if loading {
@@ -352,10 +331,8 @@ private struct AssistantPhoto: View {
             loading = true
             let data: Data? = switch photo.source {
             case .data(let bytes): bytes
-            case .codexPath(let path): try? await client?.readTranscriptPhoto(at: path)
-            case .codexGeneratedPath(let path): try? await client?.readGeneratedImage(at: path)
             case .agentImage(let id): try? await imageLoader?(id)
-            case .unavailable: nil
+            case .codexPath, .codexGeneratedPath, .unavailable: nil
             }
             guard !Task.isCancelled else { return }
             if let data {
@@ -382,7 +359,7 @@ private struct AssistantPhoto: View {
     private var canLoad: Bool {
         switch photo.source {
         case .agentImage: imageLoader != nil
-        case .codexPath, .codexGeneratedPath: client != nil
+        case .codexPath, .codexGeneratedPath: false
         case .data, .unavailable: true
         }
     }

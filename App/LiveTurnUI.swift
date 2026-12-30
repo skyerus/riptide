@@ -27,13 +27,12 @@ struct TranscriptUserMessage: View {
     let text: String
     var photos: [TranscriptPhoto] = []
     var receipt: MessageReceipt? = nil
-    var photoClient: CodexLiveClient? = nil
     var timestamp: Date?
     var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 5) {
-            TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
+            TranscriptPhotoStrip(photos: photos)
             if !text.isEmpty {
                 let bubbleShape = UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22,
                                                           bottomTrailingRadius: 5, topTrailingRadius: 22, style: .continuous)
@@ -85,7 +84,6 @@ struct TranscriptPeerUserMessage: View {
     let sender: String
     let text: String
     var photos: [TranscriptPhoto] = []
-    var photoClient: CodexLiveClient? = nil
     var showsSenderHeader: Bool = true
     var timestamp: Date?
     var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
@@ -117,7 +115,7 @@ struct TranscriptPeerUserMessage: View {
                 }
                 .padding(.leading, 2)
             }
-            TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
+            TranscriptPhotoStrip(photos: photos)
             if !text.isEmpty {
                 if let purchase = PurchaseApprovalSubmission.parse(text) {
                     TranscriptPurchaseApprovalBubble(submission: purchase, outgoing: false)
@@ -382,18 +380,6 @@ struct ContextCompactionLine: View {
         }
         .font(.footnote.weight(.medium))
         .foregroundStyle(ChatTheme.muted)
-    }
-}
-
-extension BidirectionalCollection where Element == CodexTranscriptTurn {
-    func latestUserMessageLocation(activeTurnID: String?) -> (turnID: String, messageID: String)? {
-        for turn in reversed() {
-            let messages = turn.visibleMessages(isActive: turn.id == activeTurnID)
-            if let message = messages.last(where: { $0.role == .user && CronInvocation.parse($0.text) == nil }) {
-                return (turn.id, message.id)
-            }
-        }
-        return nil
     }
 }
 
@@ -688,69 +674,6 @@ private struct TranscriptContact: UIGestureRecognizerRepresentable {
     }
 }
 
-struct WorkingTurnHeader: View {
-    let startedAt: Date
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TimelineView(.periodic(from: startedAt, by: 1)) { timeline in
-                let elapsed = Duration.seconds(max(0, timeline.date.timeIntervalSince(startedAt).rounded(.down)))
-                Text("Working for \(elapsed, format: .units(allowed: [.hours, .minutes, .seconds], width: .narrow))")
-                    .font(.subheadline)
-                    .monospacedDigit()
-                    .foregroundStyle(ChatTheme.muted)
-                    .accessibilityIdentifier("turn-working")
-            }
-            Divider()
-                .overlay(ChatTheme.border)
-                .accessibilityHidden(true)
-        }
-    }
-}
-
-struct LiveTurnActivity<Details: View>: View {
-    let currentTool: String?
-    let hasActivity: Bool
-    @ViewBuilder let details: () -> Details
-    @State private var expanded = false
-
-    var body: some View {
-        let title = currentTool ?? "Thinking"
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                expanded.toggle()
-            } label: {
-                HStack(spacing: 5) {
-                    ActivityShimmer(title: title)
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                }
-                .font(.subheadline)
-                .foregroundStyle(ChatTheme.muted)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(title)
-            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            .accessibilityHint(expanded ? "Hides turn activity" : "Shows turn activity")
-            .accessibilityIdentifier("live-turn-activity")
-            if expanded {
-                if hasActivity {
-                    details()
-                        .padding(.leading, 12)
-                } else {
-                    Text("No tool calls yet")
-                        .font(.caption)
-                        .foregroundStyle(ChatTheme.muted)
-                        .padding(.leading, 12)
-                }
-            }
-        }
-    }
-}
-
 struct ActivityShimmer: View {
     let title: String
     var baseColor: Color? = nil
@@ -842,61 +765,6 @@ struct TurnPlanCard: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-}
-
-struct CodexActivityList: View {
-    let items: [CodexWorkItem]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(items) { item in
-                if item.detail.count > 220 || item.detail.split(separator: "\n").count > 4 {
-                    DisclosureGroup {
-                        detail(item).padding(.top, 4)
-                    } label: {
-                        heading(item)
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        heading(item)
-                        if !item.detail.isEmpty { detail(item) }
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("codex-activity")
-    }
-
-    private func heading(_ item: CodexWorkItem) -> some View {
-        Label(item.title, systemImage: symbol(for: item))
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(item.state == .failed ? ChatTheme.warning : ChatTheme.ink)
-            .accessibilityValue(item.state.rawValue)
-    }
-
-    private func detail(_ item: CodexWorkItem) -> some View {
-        Text(item.detail)
-            .font(item.kind == .command ? .system(.caption, design: .monospaced) : .caption)
-            .foregroundStyle(ChatTheme.muted)
-            .textSelection(.enabled)
-    }
-
-    private func symbol(for item: CodexWorkItem) -> String {
-        switch item.state {
-        case .finished: "checkmark.circle"
-        case .failed: "exclamationmark.circle"
-        case .running:
-            switch item.kind {
-            case .command: "terminal"
-            case .changes: "doc.badge.plus"
-            case .tool: "wrench"
-            case .search: "magnifyingglass"
-            case .planning: "list.bullet"
-            case .summary: "text.alignleft"
-            }
-        }
     }
 }
 

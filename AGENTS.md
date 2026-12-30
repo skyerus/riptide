@@ -5,7 +5,6 @@ Native iOS ACP v1 client (`Sources/RiptideCore`, `App`, `Rendering`, `Host`).
 ## Build and test
 
 - Guidance & invariant checks: `python3 -BS scripts/check-agent-guidance.py --strict`
-- Rendering tests: `node --test Rendering/hermes-screen.test.mjs`
 - Host Python stdlib suites: `(cd Host && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. python3 -BS -m unittest test_acp_setup test_agent_guidance_checks test_ssh_acp test_riptide_ui_mcp ...)` (see [CI workflow](.github/workflows/ci.yml) for the full CI suite list; `test_acp_bridge` and `test_agent_profile` also run with `websockets`/Pillow)
 - Core Swift tests: `swift test`
 - Renderer bundle & Xcode project: `npm run build --prefix Rendering && xcodegen generate`

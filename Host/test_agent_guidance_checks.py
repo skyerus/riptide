@@ -78,8 +78,6 @@ class AgentGuidanceChecksTests(unittest.TestCase):
                 ),
             )
             _write(mini, "App/ChatScreen.swift", "struct ChatScreen { let c = ChatComposer() }\n")
-            _write(mini, "App/CodexChatsScreen.swift", "struct CodexChatsScreen { let c = ChatComposer() }\n")
-            _write(mini, "App/CodexLiveScreen.swift", "struct CodexLiveScreen { let c = ChatComposer() }\n")
             for cli_args in (["--root", str(mini), "--json"], ["--root", str(mini), "--strict", "--json"]):
                 proc = subprocess.run(
                     [sys.executable, "-BS", str(CHECKER_PATH), *cli_args],
@@ -391,8 +389,6 @@ class AgentGuidanceChecksTests(unittest.TestCase):
                 ),
             )
             _write(root, "App/ChatScreen.swift", "struct ChatScreen { var body: some View { Text(\"no composer\") } }\n")
-            _write(root, "App/CodexChatsScreen.swift", "struct CodexChatsScreen { var b = ChatComposer() }\n")
-            _write(root, "App/CodexLiveScreen.swift", "struct CodexLiveScreen { var b = ChatComposer() }\n")
             _write(root, "App/BespokeChatScreen.swift", "struct BespokeChatScreen { var b = MessageComposer() }\n")
 
             res = self.checker.check_chat_composer_and_context_ring(root, strict=False)

@@ -103,22 +103,6 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
         codexProjectID = nil
     }
 
-    public init(id: UUID = UUID(), host: CodexRemoteHost, project: CodexProject) {
-        self.id = id
-        kind = .retiredCodex
-        name = project.name
-        activityTitle = nil
-        address = host.address
-        workspace = project.roots.first ?? ""
-        mainSessionID = nil
-        sshHostFingerprint = host.sshHostFingerprint
-        wsMuxURL = nil
-        senderName = nil
-        accountFingerprint = host.accountFingerprint
-        codexHostID = host.id
-        codexProjectID = project.id
-    }
-
     public mutating func updateDisplayName(_ proposed: String) {
         if let name = Self.validDisplayName(proposed) { self.name = name }
     }
@@ -320,21 +304,6 @@ public struct RemoteProfile: Codable, Identifiable, Equatable, Sendable {
     public func makeHermesScreenTransport(credential: String, hostPool: SSHHostPool = .shared) -> (any JSONMessageTransport)? {
         guard canOpenHermesScreen else { return nil }
         return muxServiceTransport(credential: credential, service: .screen, hostPool: hostPool)
-    }
-
-    public func makeVPSBrowserTunnel(credential: String) -> VPSBrowserTunnel? {
-        guard canOpenHermesScreen,
-              let sshHostFingerprint,
-              let endpoint = RemotePairingFields.sshEndpoint(address),
-              let pin = SSHHostPin(sshHostFingerprint),
-              let identity = SSHDeviceIdentity(privateCredential: credential) else { return nil }
-        return VPSBrowserTunnel(
-            host: endpoint.host,
-            port: endpoint.port,
-            username: endpoint.username,
-            identity: identity,
-            pin: pin
-        )
     }
 
     public var canOpenTerminal: Bool { kind.chatProtocol == .acpV1 && isMuxPaired }

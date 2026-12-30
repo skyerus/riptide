@@ -51,30 +51,6 @@ HOST_RUNTIME_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
     "mcp_config.json",
 })
 
-# Preserved historical/non-staged Hermes compat patches kept on disk (for
-# example, hermes-acp-fast-resume.patch is maintained outside the execution
-# runtime staging script). Any NEW unreferenced Host/compat/hermes-*.patch
-# fails immediately in both default and --strict runs.
-ARCHIVED_HERMES_PATCHES: frozenset[str] = frozenset({
-    "hermes-acp-fast-resume.patch",
-    "hermes-acp-progress-resume.patch",
-    "hermes-acp-reconnected-steering.patch",
-    "hermes-acp-steering.patch",
-    "hermes-acp-turn-status.patch",
-    "hermes-agent-profile-photo.patch",
-    "hermes-codex-assistant-progress.patch",
-    "hermes-codex-chrome-input-approval.patch",
-    "hermes-codex-computer-use-images.patch",
-    "hermes-codex-context-compaction.patch",
-    "hermes-codex-image-generation-transcript.patch",
-    "hermes-codex-image-view-transcript.patch",
-    "hermes-codex-turn-timeout.patch",
-    "hermes-gateway-chat-speed.patch",
-    "hermes-gateway-pairing.patch",
-    "hermes-gateway-retire-safari.patch",
-    "hermes-native-chrome.patch",
-})
-
 EXCLUDED_NON_GUIDANCE_MD: frozenset[str] = frozenset({
     "Packages/RiptideTerminal/THIRD_PARTY_NOTICES.md",
 })
@@ -849,7 +825,7 @@ def check_hermes_compat_and_sha_consistency(root: Path, *, strict: bool = False)
                     )
 
     # Verify every compat patch referenced in stage-hermes-execution-runtime.py exists,
-    # and every Host/compat/hermes-*.patch on disk is referenced by Host/deploy/ or explicitly archived.
+    # and every Host/compat/hermes-*.patch on disk is referenced by Host/deploy/.
     compat_dir = root / "Host" / "compat"
     deploy_dir = root / "Host" / "deploy"
     if compat_dir.is_dir() and deploy_dir.is_dir():
@@ -868,12 +844,6 @@ def check_hermes_compat_and_sha_consistency(root: Path, *, strict: bool = False)
         for patch_path in sorted(compat_dir.glob("hermes-*.patch")):
             name = patch_path.name
             if name in deploy_text:
-                if strict and name in ARCHIVED_HERMES_PATCHES:
-                    errors.append(
-                        f"Host/compat/{name} is referenced in Host/deploy/ and should be removed from ARCHIVED_HERMES_PATCHES."
-                    )
-                continue
-            if name in ARCHIVED_HERMES_PATCHES:
                 continue
             errors.append(
                 f"Host/compat/{name} is not referenced by any script in Host/deploy/."
@@ -1243,7 +1213,7 @@ def check_chat_composer_and_context_ring(root: Path, *, strict: bool = False) ->
                     )
 
     # Verify every chat screen uses ChatComposer(...)
-    for screen_name in ("ChatScreen.swift", "CodexChatsScreen.swift", "CodexLiveScreen.swift"):
+    for screen_name in ("ChatScreen.swift",):
         screen_path = app_dir / screen_name
         if not screen_path.is_file():
             errors.append(f"Expected chat screen App/{screen_name} is missing.")
