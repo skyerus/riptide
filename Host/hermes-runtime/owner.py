@@ -10,7 +10,13 @@ import sqlite3
 import stat
 
 from .antigravity_session import ACP_GEMINI_DIR, SESSION_CONFIG_ID, config_response
-from .profile_mcp import CURRENT_CRON_MANDATE_ID, acp_profile_mcp_servers, active_profile_home, profile_has_signet
+from .profile_mcp import (
+    CURRENT_CRON_ACTIVE,
+    CURRENT_CRON_MANDATE_ID,
+    acp_profile_mcp_servers,
+    active_profile_home,
+    profile_has_signet,
+)
 from .transport import ACPFailure, discover_models
 
 CONFIG_ID = "execution_runtime"
@@ -458,10 +464,18 @@ def cron_execution_scope(job, agent=None, *, profile_home=None):
                             "profile_home": str(home),
                         },
                     )
+    from .human_origin import CURRENT_ACP_STRICT_ORIGIN, CURRENT_TURN_ORIGIN
+
     token = CURRENT.set(selection)
+    cron_active_token = CURRENT_CRON_ACTIVE.set(True)
     mandate_token = CURRENT_CRON_MANDATE_ID.set(cron_job_id or None)
+    strict_token = CURRENT_ACP_STRICT_ORIGIN.set(True)
+    origin_token = CURRENT_TURN_ORIGIN.set(None)
     try:
         yield
     finally:
+        CURRENT_TURN_ORIGIN.reset(origin_token)
+        CURRENT_ACP_STRICT_ORIGIN.reset(strict_token)
         CURRENT_CRON_MANDATE_ID.reset(mandate_token)
+        CURRENT_CRON_ACTIVE.reset(cron_active_token)
         CURRENT.reset(token)

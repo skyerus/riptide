@@ -485,6 +485,8 @@ for line in sys.stdin:
             att_server = await asyncio.start_unix_server(handle_attention, path=str(att_sock))
 
             priv1, pub1 = _make_keypair()
+            default_priv, default_pub = _make_keypair()
+            sender_priv, sender_pub = _make_keypair()
             notif_priv, notif_pub = _make_keypair()
             notif_device_id = str(uuid.uuid4())
             host_dir = Path(__file__).resolve().parent
@@ -495,7 +497,22 @@ for line in sys.stdin:
             acp_line_argv = [
                 sys.executable, str(ssh_acp_path),
                 "--workspace", str(ws1),
+                "--enable-terminal",
                 "--attention-socket", str(att_sock),
+                "--daemon-socket", str(sock_path),
+                "--", *cmd1,
+            ]
+            default_line_argv = [
+                sys.executable, str(ssh_acp_path),
+                "--workspace", str(ws1),
+                "--daemon-socket", str(sock_path),
+                "--", *cmd1,
+            ]
+            sender_line_argv = [
+                sys.executable, str(ssh_acp_path),
+                "--workspace", str(ws1),
+                "--enable-terminal",
+                "--sender", "Eric",
                 "--daemon-socket", str(sock_path),
                 "--", *cmd1,
             ]
@@ -508,6 +525,8 @@ for line in sys.stdin:
             auth_keys = root / "authorized_keys"
             auth_keys.write_text(
                 f'restrict,command="{shlex.join(acp_line_argv).replace(chr(34), chr(92)+chr(34))}" {pub1} main-profile\n'
+                f'restrict,command="{shlex.join(default_line_argv).replace(chr(34), chr(92)+chr(34))}" {default_pub} no-terminal-profile\n'
+                f'restrict,command="{shlex.join(sender_line_argv).replace(chr(34), chr(92)+chr(34))}" {sender_pub} sender-profile\n'
                 f'restrict,command="{shlex.join(notif_line_argv).replace(chr(34), chr(92)+chr(34))}" {notif_pub} notif-device\n',
                 encoding="utf-8",
             )
@@ -603,7 +622,28 @@ for line in sys.stdin:
                             break
                     self.assertEqual(nr_reply, {"ok": True, "text": "Full reply for main:evt-42"})
 
-                    # 5. Terminal service opens over the same WSS connection without SSH
+                    # 5. Non-opted-in key and restricted --sender key MUST NOT open terminal service
+                    for bad_ch, bad_priv, bad_pub in (
+                        ("term-no-opt", default_priv, default_pub),
+                        ("term-sender", sender_priv, sender_pub),
+                    ):
+                        await ws.send(json.dumps({
+                            "mux": "open", "ch": bad_ch, "workspace": str(ws1),
+                            "service": "terminal",
+                            "publicKey": bad_pub,
+                            "signature": sign_svc(bad_priv, challenge, bad_ch, str(ws1), "terminal"),
+                        }))
+                        term_err = None
+                        for _ in range(4):
+                            pkt = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                            if pkt.get("ch") == bad_ch:
+                                term_err = pkt
+                                break
+                        self.assertIsNotNone(term_err)
+                        self.assertEqual(term_err["mux"], "error")
+                        self.assertEqual(term_err["code"], "unauthorized")
+
+                    # 6. Opted-in owner key opens terminal service over the same WSS connection without SSH
                     await ws.send(json.dumps({
                         "mux": "open", "ch": "term1", "workspace": str(ws1),
                         "service": "terminal",

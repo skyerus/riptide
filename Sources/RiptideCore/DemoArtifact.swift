@@ -315,6 +315,125 @@ public struct DemoArtifact: Equatable, Hashable, Identifiable, Sendable {
     public static let svgSandboxCSP =
         "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
 
+    private enum HTMLPrologueInsertion {
+        case afterHeadTag(String.Index)
+        case afterHTMLTag(String.Index)
+        case wrapDocument
+    }
+
+    private static func isASCIIWhitespace(_ char: Character) -> Bool {
+        char == " " || char == "\t" || char == "\n" || char == "\r" || char == "\u{000C}"
+    }
+
+    private static func isTagNameBoundary(_ char: Character) -> Bool {
+        isASCIIWhitespace(char) || char == ">" || char == "/"
+    }
+
+    private static func hasCaseInsensitivePrefix(_ source: String, at index: String.Index, prefix: String) -> Bool {
+        var i = index
+        for expected in prefix {
+            guard i < source.endIndex, source[i].lowercased() == String(expected) else {
+                return false
+            }
+            i = source.index(after: i)
+        }
+        return true
+    }
+
+    /// Scans an HTML start tag starting at `<` using quote-aware parsing so `>` inside
+    /// quoted attribute values cannot terminate the tag early. Returns the index immediately
+    /// after the closing `>`, or `nil` if the tag is malformed or unclosed.
+    private static func scanStartTagEnd(in source: String, from start: String.Index) -> String.Index? {
+        var i = source.index(after: start)
+        var quote: Character?
+        while i < source.endIndex {
+            let ch = source[i]
+            if let activeQuote = quote {
+                if ch == activeQuote {
+                    quote = nil
+                }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch == ">" {
+                return source.index(after: i)
+            }
+            i = source.index(after: i)
+        }
+        return nil
+    }
+
+    /// Locates a safe CSP `<meta>` insertion point strictly outside HTML comments, strictly
+    /// outside quoted attributes, and strictly before any executable or body markup.
+    private static func findSafeHeadInjectionPoint(in rawHTML: String) -> HTMLPrologueInsertion {
+        var index = rawHTML.startIndex
+        if index < rawHTML.endIndex, rawHTML[index] == "\u{FEFF}" {
+            index = rawHTML.index(after: index)
+        }
+
+        var htmlTagEnd: String.Index?
+
+        while index < rawHTML.endIndex {
+            while index < rawHTML.endIndex, isASCIIWhitespace(rawHTML[index]) {
+                index = rawHTML.index(after: index)
+            }
+            guard index < rawHTML.endIndex else { break }
+
+            // Skip complete HTML comments; unclosed comments fail closed before the comment.
+            if rawHTML[index...].hasPrefix("<!--") {
+                let commentBodyStart = rawHTML.index(index, offsetBy: 4)
+                guard let closeRange = rawHTML.range(of: "-->", range: commentBodyStart..<rawHTML.endIndex) else {
+                    return htmlTagEnd.map(HTMLPrologueInsertion.afterHTMLTag) ?? .wrapDocument
+                }
+                index = closeRange.upperBound
+                continue
+            }
+
+            // Allow leading <!doctype ...> before <html>/<head>.
+            if htmlTagEnd == nil, hasCaseInsensitivePrefix(rawHTML, at: index, prefix: "<!doctype") {
+                let afterKeyword = rawHTML.index(index, offsetBy: 9)
+                if afterKeyword < rawHTML.endIndex, isASCIIWhitespace(rawHTML[afterKeyword]) || rawHTML[afterKeyword] == ">" {
+                    guard let doctypeEnd = scanStartTagEnd(in: rawHTML, from: index) else {
+                        return .wrapDocument
+                    }
+                    index = doctypeEnd
+                    continue
+                }
+                return .wrapDocument
+            }
+
+            // Allow one leading <html ...> start tag before <head>.
+            if htmlTagEnd == nil, hasCaseInsensitivePrefix(rawHTML, at: index, prefix: "<html") {
+                let afterTag = rawHTML.index(index, offsetBy: 5)
+                if afterTag < rawHTML.endIndex, isTagNameBoundary(rawHTML[afterTag]) {
+                    guard let tagEnd = scanStartTagEnd(in: rawHTML, from: index) else {
+                        return .wrapDocument
+                    }
+                    htmlTagEnd = tagEnd
+                    index = tagEnd
+                    continue
+                }
+                return .wrapDocument
+            }
+
+            // Allow a real prologue <head ...> start tag only before any other markup.
+            if hasCaseInsensitivePrefix(rawHTML, at: index, prefix: "<head") {
+                let afterTag = rawHTML.index(index, offsetBy: 5)
+                if afterTag < rawHTML.endIndex, isTagNameBoundary(rawHTML[afterTag]) {
+                    guard let tagEnd = scanStartTagEnd(in: rawHTML, from: index) else {
+                        return htmlTagEnd.map(HTMLPrologueInsertion.afterHTMLTag) ?? .wrapDocument
+                    }
+                    return .afterHeadTag(tagEnd)
+                }
+            }
+
+            // Any other token (<script>, <div>, <body>, text, etc.) stops prologue scanning
+            // so CSP is always injected strictly before executable markup.
+            return htmlTagEnd.map(HTMLPrologueInsertion.afterHTMLTag) ?? .wrapDocument
+        }
+
+        return htmlTagEnd.map(HTMLPrologueInsertion.afterHTMLTag) ?? .wrapDocument
+    }
+
     /// Wraps or augments an HTML document with strict offline-sandbox CSP and mobile viewport tags.
     public static func sandboxedHTMLDocument(for rawHTML: String) -> String {
         let cspMeta = #"<meta http-equiv="Content-Security-Policy" content="\#(htmlSandboxCSP)">"#
@@ -324,31 +443,32 @@ public struct DemoArtifact: Equatable, Hashable, Identifiable, Sendable {
         let lower = rawHTML.lowercased()
         let injection = cspMeta + (lower.contains("name=\"viewport\"") || lower.contains("name='viewport'") ? "" : viewportMeta) + baseStyle
 
-        if let headRange = rawHTML.range(of: #"<head\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+        switch findSafeHeadInjectionPoint(in: rawHTML) {
+        case .afterHeadTag(let headEnd):
             var copy = rawHTML
-            copy.insert(contentsOf: "\n" + injection + "\n", at: headRange.upperBound)
+            copy.insert(contentsOf: "\n" + injection + "\n", at: headEnd)
             return copy
-        }
-        if let htmlRange = rawHTML.range(of: #"<html\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+        case .afterHTMLTag(let htmlEnd):
             var copy = rawHTML
-            copy.insert(contentsOf: "\n<head><meta charset=\"utf-8\">\(injection)</head>\n", at: htmlRange.upperBound)
+            copy.insert(contentsOf: "\n<head><meta charset=\"utf-8\">\(injection)</head>\n", at: htmlEnd)
             return copy
+        case .wrapDocument:
+            return """
+            <!doctype html>
+            <html lang="en">
+            <head>
+            <meta charset="utf-8">
+            \(injection)
+            <style>
+              html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f0f12; color: #f2f0f1; overflow: hidden; }
+            </style>
+            </head>
+            <body>
+            \(rawHTML)
+            </body>
+            </html>
+            """
         }
-        return """
-        <!doctype html>
-        <html lang="en">
-        <head>
-        <meta charset="utf-8">
-        \(injection)
-        <style>
-          html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f0f12; color: #f2f0f1; overflow: hidden; }
-        </style>
-        </head>
-        <body>
-        \(rawHTML)
-        </body>
-        </html>
-        """
     }
 
     /// Wraps standalone SVG markup into a clean, responsive vector canvas document.

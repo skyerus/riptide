@@ -24,6 +24,47 @@ CURRENT_CRON_MANDATE_ID: contextvars.ContextVar[str | None] = contextvars.Contex
     "riptide_signet_cron_mandate_id",
     default=None,
 )
+CURRENT_CRON_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "riptide_signet_cron_active",
+    default=False,
+)
+
+_NON_HUMAN_MESSAGE_ORIGINS = frozenset({
+    "cron",
+    "automation",
+    "local_automation",
+    "peer",
+    "a2a",
+    "agent",
+    "hosted_room",
+    "system",
+    "internal",
+    "internal_notification",
+})
+
+
+def _is_non_human_transcript_message(msg: dict[str, Any]) -> bool:
+    """Return True for cron completion notes, summaries, archived rows, or non-human messages."""
+    if msg.get("display_kind"):
+        return True
+    if msg.get("_compressed_summary") or msg.get("archived"):
+        return True
+    if msg.get("automation") is True or "local_automation_v1" in msg:
+        return True
+    for field in ("origin", "source", "role_origin"):
+        raw = msg.get(field)
+        if isinstance(raw, str) and raw.strip().lower() in _NON_HUMAN_MESSAGE_ORIGINS:
+            return True
+    meta = msg.get("display_metadata")
+    if isinstance(meta, dict):
+        if meta.get("completion_note") is not None or meta.get("automation") is True:
+            return True
+        if "local_automation_v1" in meta:
+            return True
+        meta_origin = meta.get("source") or meta.get("origin")
+        if isinstance(meta_origin, str) and meta_origin.strip().lower() in _NON_HUMAN_MESSAGE_ORIGINS:
+            return True
+    return False
 
 
 def _json(value: Any) -> str:
@@ -446,15 +487,27 @@ def hydrate_signet_turn_context(
         if mandate_id is not None
         else (CURRENT_CRON_MANDATE_ID.get() or "").strip()
     )
-    if effective_mandate_id:
+    if effective_mandate_id or CURRENT_CRON_ACTIVE.get():
         # Unattended cron runs must never spoof interactive human prompts; Signet evaluates them
         # strictly against the Owner Passkey-sealed standing mandate identified by SIGNET_MANDATE_ID.
         return False
     if verified_principal is None:
         from .human_origin import CURRENT_ACP_STRICT_ORIGIN, CURRENT_TURN_ORIGIN
 
-        if CURRENT_ACP_STRICT_ORIGIN.get() and CURRENT_TURN_ORIGIN.get() is None:
-            # Fail closed for unverified ACP turns (e.g. unattended peer agent bridge).
+        turn_origin = CURRENT_TURN_ORIGIN.get()
+        if CURRENT_ACP_STRICT_ORIGIN.get():
+            if (
+                turn_origin is None
+                or getattr(turn_origin, "tainted", False) is True
+                or turn_origin.is_new_interactive_human is not True
+            ):
+                # Fail closed for unverified or tainted ACP turns: never sign prior
+                # non-human or tainted session history as "source": "user_explicit".
+                return False
+        elif turn_origin is not None and (
+            getattr(turn_origin, "tainted", False) is True
+            or turn_origin.is_new_interactive_human is not True
+        ):
             return False
     profile_home = home or active_profile_home()
     if profile_home is None:
@@ -477,6 +530,8 @@ def hydrate_signet_turn_context(
     for msg in messages or ():
         if not isinstance(msg, dict):
             continue
+        if _is_non_human_transcript_message(msg):
+            continue
         role = msg.get("role")
         if role == "user":
             txt = _extract_text(msg.get("content"))
@@ -486,7 +541,10 @@ def hydrate_signet_turn_context(
             txt = _extract_text(msg.get("content"))
             if txt:
                 preceding_assistant_proposal = txt[:1600]
-    latest = _extract_text(user_message)
+    if isinstance(user_message, dict) and _is_non_human_transcript_message(user_message):
+        latest = ""
+    else:
+        latest = _extract_text(user_message)
     if latest and (not user_messages or user_messages[-1] != latest):
         user_messages.append(latest)
     if not user_messages:

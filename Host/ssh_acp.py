@@ -1177,6 +1177,8 @@ def build_parser():
     parser.add_argument("--agent-profile-state", type=Path)
     parser.add_argument("--enable-ui-cards", action="store_true",
                         help="Attach the generic Riptide interactive UI card MCP server.")
+    parser.add_argument("--enable-terminal", action="store_true",
+                        help="Explicitly authorize the interactive riptide-terminal shell for this owner key.")
     parser.add_argument("--usage-provider", choices=("antigravity", "codex", "http"))
     parser.add_argument("--usage-source")
     parser.add_argument("--usage-token-file", type=Path)
@@ -1190,6 +1192,11 @@ def build_parser():
     parser.add_argument("--authorized-keys", type=Path, default=None)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser
+
+
+def terminal_authorized(args) -> bool:
+    """Interactive terminal access requires explicit --enable-terminal opt-in and is never granted to --sender keys."""
+    return bool(getattr(args, "enable_terminal", False)) and getattr(args, "sender", None) is None
 
 
 def resolve_channel_kwargs(args, command):
@@ -1451,6 +1458,8 @@ if __name__ == "__main__":
             screen_env["OPENSSL_CONF"] = str(openssl_cnf)
         os.execve(screen_python, [screen_python, "-B", adapter, hermes, target_home], screen_env)
     if requested == "riptide-terminal":
+        if not terminal_authorized(args):
+            parser.exit(1, "This key is not authorized for interactive terminal access.\n")
         if not os.path.isabs(args.workspace) or not os.path.isdir(args.workspace):
             parser.error("An existing absolute workspace is required.")
         adapter = os.path.join(os.path.dirname(os.path.realpath(__file__)), "riptide_terminal.py")

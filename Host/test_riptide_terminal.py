@@ -103,7 +103,7 @@ class RiptideTerminalTests(unittest.TestCase):
         wrapper = Path(__file__).with_name("ssh_acp.py").resolve()
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "SSH_ORIGINAL_COMMAND": "riptide-terminal"}
-            argv = [sys.executable, str(wrapper), "--workspace", tmp, "--", "/missing-agent"]
+            argv = [sys.executable, str(wrapper), "--workspace", tmp, "--enable-terminal", "--", "/missing-agent"]
             result = subprocess.run(
                 argv,
                 env=env,
@@ -118,6 +118,42 @@ class RiptideTerminalTests(unittest.TestCase):
             self.assertEqual(lines[0]["event"], "ready")
             self.assertEqual(lines[0]["workspace"], os.path.realpath(tmp))
             self.assertEqual(lines[1]["event"], "pong")
+
+    def test_ssh_acp_rejects_riptide_terminal_without_opt_in_or_with_sender(self):
+        wrapper = Path(__file__).with_name("ssh_acp.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "SSH_ORIGINAL_COMMAND": "riptide-terminal"}
+            # Default key without --enable-terminal is denied.
+            default_res = subprocess.run(
+                [sys.executable, str(wrapper), "--workspace", tmp, "--", "/missing-agent"],
+                env=env,
+                input='{"op":"ping"}\n',
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            self.assertNotEqual(default_res.returncode, 0)
+            self.assertEqual(default_res.stdout.strip(), "")
+            self.assertIn("not authorized", default_res.stderr.lower())
+
+            # Restricted --sender key is ALWAYS denied even if --enable-terminal is passed.
+            sender_res = subprocess.run(
+                [
+                    sys.executable, str(wrapper),
+                    "--workspace", tmp,
+                    "--enable-terminal",
+                    "--sender", "Eric",
+                    "--", "/missing-agent",
+                ],
+                env=env,
+                input='{"op":"ping"}\n',
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            self.assertNotEqual(sender_res.returncode, 0)
+            self.assertEqual(sender_res.stdout.strip(), "")
+            self.assertIn("not authorized", sender_res.stderr.lower())
 
 
 if __name__ == "__main__":

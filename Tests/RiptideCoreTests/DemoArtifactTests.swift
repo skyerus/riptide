@@ -135,6 +135,68 @@ struct DemoArtifactTests {
         #expect(!svgDoc.contains("script-src"))
     }
 
+    @Test func sandboxedHTMLPreventsCommentAttributeAndPreHeadCSPBypass() throws {
+        let cspMarker = #"<meta http-equiv="Content-Security-Policy""#
+
+        // 1. HTML comment containing fake <head> before <script> must NOT trap CSP inside comment.
+        let commentPayload = "<!--<head>--><script>fetch('http://127.0.0.1')</script>"
+        let commentDoc = DemoArtifact.sandboxedHTMLDocument(for: commentPayload)
+        let commentCSPRange = try #require(commentDoc.range(of: cspMarker))
+        let commentStartRange = try #require(commentDoc.range(of: "<!--<head>-->"))
+        let commentScriptRange = try #require(commentDoc.range(of: "<script>"))
+        #expect(commentCSPRange.upperBound < commentStartRange.lowerBound)
+        #expect(commentCSPRange.upperBound < commentScriptRange.lowerBound)
+
+        // 2. Commented <head> after <html> must inject CSP outside the comment and before <script>.
+        let htmlCommentPayload = "<html><!--<head>--><script>fetch('http://127.0.0.1')</script></html>"
+        let htmlCommentDoc = DemoArtifact.sandboxedHTMLDocument(for: htmlCommentPayload)
+        let htmlCommentCSP = try #require(htmlCommentDoc.range(of: cspMarker))
+        let htmlCommentTag = try #require(htmlCommentDoc.range(of: "<!--<head>-->"))
+        let htmlCommentScript = try #require(htmlCommentDoc.range(of: "<script>"))
+        #expect(htmlCommentCSP.upperBound < htmlCommentTag.lowerBound)
+        #expect(htmlCommentCSP.upperBound < htmlCommentScript.lowerBound)
+
+        // 3. Quoted attribute containing <head> must NOT trigger attribute-context CSP injection.
+        let attrPayload = #"<div data-x="<head>"><script>fetch('http://127.0.0.1')</script></div>"#
+        let attrDoc = DemoArtifact.sandboxedHTMLDocument(for: attrPayload)
+        let attrCSP = try #require(attrDoc.range(of: cspMarker))
+        let divRange = try #require(attrDoc.range(of: "<div"))
+        let attrScript = try #require(attrDoc.range(of: "<script>"))
+        #expect(attrCSP.upperBound < divRange.lowerBound)
+        #expect(attrCSP.upperBound < attrScript.lowerBound)
+
+        // 4. <script> appearing before a real <head> must still receive CSP strictly before <script>.
+        let preHeadScriptPayload = "<script>fetch('http://127.0.0.1')</script><head></head>"
+        let preHeadDoc = DemoArtifact.sandboxedHTMLDocument(for: preHeadScriptPayload)
+        let preHeadCSP = try #require(preHeadDoc.range(of: cspMarker))
+        let preHeadScript = try #require(preHeadDoc.range(of: "<script>"))
+        #expect(preHeadCSP.upperBound < preHeadScript.lowerBound)
+
+        // 5. Quoted `>` inside <head data-x=">"> must not inject CSP inside the attribute value.
+        let quotedGT = #"<head data-x=">"><script>fetch('http://127.0.0.1')</script></head>"#
+        let quotedGTDoc = DemoArtifact.sandboxedHTMLDocument(for: quotedGT)
+        let quotedGTHeadEnd = try #require(quotedGTDoc.range(of: #"<head data-x=">">"#))
+        let quotedGTCSP = try #require(quotedGTDoc.range(of: cspMarker))
+        let quotedGTScript = try #require(quotedGTDoc.range(of: "<script>"))
+        #expect(quotedGTCSP.lowerBound >= quotedGTHeadEnd.upperBound)
+        #expect(quotedGTCSP.upperBound < quotedGTScript.lowerBound)
+
+        // 6. Unclosed leading comment still places CSP outside the comment.
+        let unclosedComment = DemoArtifact.sandboxedHTMLDocument(for: "<!--<head>")
+        let unclosedCSP = try #require(unclosedComment.range(of: cspMarker))
+        let unclosedMarker = try #require(unclosedComment.range(of: "<!--<head>"))
+        #expect(unclosedCSP.upperBound < unclosedMarker.lowerBound)
+
+        // 7. Legitimate document with doctype & prologue comments still injects inside real <head>.
+        let legit = "<!DOCTYPE html><!-- banner --><html lang=\"en\"><!-- note --><head><title>OK</title></head><body>Hi</body></html>"
+        let legitDoc = DemoArtifact.sandboxedHTMLDocument(for: legit)
+        let legitHead = try #require(legitDoc.range(of: "<head>"))
+        let legitCSP = try #require(legitDoc.range(of: cspMarker))
+        let legitTitle = try #require(legitDoc.range(of: "<title>"))
+        #expect(legitCSP.lowerBound >= legitHead.upperBound)
+        #expect(legitCSP.upperBound < legitTitle.lowerBound)
+    }
+
     @Test func readsStagedDemoMediaOverACPFromFixtureTransport() async throws {
         let target = AgentTarget(id: "hermes", name: "Hermes", mainSessionID: "demo-hermes-main", cwd: "/demo")
         let transport = try FixtureTransport(target: target, nativeDemoShowcase: true)

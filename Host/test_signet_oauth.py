@@ -539,6 +539,130 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
             hub.shutdown()
             hub.server_close()
 
+    def test_update_agent_grants_preserves_rbac_rules_and_hidden_peer_grants(self) -> None:
+        posted_payloads: list[dict] = []
+        fail_agents_get = {"enabled": False}
+        stored_grants = [
+            {
+                "integration": "supabase",
+                "instance": "sable-house",
+                "deny": ["execute_sql"],
+                "hard_confirm": ["storage_delete_object"],
+                "allow": ["list_tables"],
+                "plain_english": "Read-only SQL and bounded storage deletes.",
+                "judged_storage_delete_prefixes": ["media/tmp/"],
+            },
+            {
+                "integration": "github",
+                "instance": "personal",
+            },
+            {
+                "integration": "peer",
+                "instance": "codex-vps",
+                "allow": ["ask_peer"],
+            },
+            {
+                "upstream": "peer/mac-helper",
+                "deny": ["run_shell"],
+            },
+        ]
+
+        class RBACFakeHub(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization") != "Bearer tok":
+                    self._reply(401, {"error": "unauthorized"})
+                    return
+                if self.path == "/admin/api/agents":
+                    if fail_agents_get["enabled"]:
+                        self._reply(500, {"error": "database unavailable"})
+                        return
+                    self._reply(200, {
+                        "agents": [
+                            {
+                                "id": "hermes",
+                                "name": "Hermes",
+                                "grants": list(stored_grants),
+                            }
+                        ]
+                    })
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization") != "Bearer tok":
+                    self._reply(401, {"error": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/admin/api/agents/hermes/grants":
+                    posted_payloads.append(payload)
+                    stored_grants[:] = payload["grants"]
+                    self._reply(200, {"agent": {"id": "hermes", "name": "Hermes", "grants": payload["grants"]}})
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def _reply(self, code: int, data: dict) -> None:
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        hub = HTTPServer(("127.0.0.1", 0), RBACFakeHub)
+        port = hub.server_address[1]
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
+
+            # Mobile UI sends stripped {integration, instance} grants removing github/personal and adding slack/work,
+            # while omitting hidden peer/* grants.
+            res = signet_oauth.update_signet_agent_grants_sync(
+                cfg,
+                agent_id="hermes",
+                grants=[
+                    {"integration": "supabase", "instance": "sable-house"},
+                    {"integration": "slack", "instance": "work"},
+                ],
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(posted_payloads), 1)
+            sent = posted_payloads[0]["grants"]
+
+            supa = next(g for g in sent if g.get("integration") == "supabase" and g.get("instance") == "sable-house")
+            self.assertEqual(supa["deny"], ["execute_sql"])
+            self.assertEqual(supa["hard_confirm"], ["storage_delete_object"])
+            self.assertEqual(supa["allow"], ["list_tables"])
+            self.assertEqual(supa["plain_english"], "Read-only SQL and bounded storage deletes.")
+            self.assertEqual(supa["judged_storage_delete_prefixes"], ["media/tmp/"])
+
+            self.assertTrue(any(g.get("integration") == "slack" and g.get("instance") == "work" for g in sent))
+            self.assertFalse(any(g.get("integration") == "github" for g in sent))
+
+            # Both hidden peer/* grant styles must be preserved verbatim.
+            peer_codex = next(g for g in sent if g.get("integration") == "peer" and g.get("instance") == "codex-vps")
+            self.assertEqual(peer_codex["allow"], ["ask_peer"])
+            peer_mac = next(g for g in sent if g.get("upstream") == "peer/mac-helper")
+            self.assertEqual(peer_mac["deny"], ["run_shell"])
+
+            # Fail closed if existing grants cannot be inspected: must NOT blindly overwrite via POST.
+            fail_agents_get["enabled"] = True
+            err_res = signet_oauth.update_signet_agent_grants_sync(
+                cfg,
+                agent_id="hermes",
+                grants=[{"integration": "slack", "instance": "work"}],
+            )
+            self.assertFalse(err_res["ok"])
+            self.assertEqual(len(posted_payloads), 1)
+        finally:
+            hub.shutdown()
+            hub.server_close()
+            thread.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

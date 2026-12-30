@@ -63,7 +63,11 @@ enum SignetOwnerSigning {
     }
 
     private static var isFixtureDemo: Bool {
+        #if DEBUG && targetEnvironment(simulator)
         ProcessInfo.processInfo.environment["RIPTIDE_DEMO"] == "1"
+        #else
+        false
+        #endif
     }
 
     /// Returns this device's permanent 65-byte uncompressed P-256 public key hex without prompting Face ID.

@@ -164,7 +164,7 @@ public struct SignetCronMandateRecord: Equatable, Hashable, Identifiable, Sendab
     }
 
     public func coversProposal(_ proposal: SignetCronMandateBlock) -> Bool {
-        guard isActiveAndValid else { return false }
+        guard isActiveAndValid, matchesProposal(proposal) else { return false }
         let existingSet = Set(allowedTools)
         let neededSet = Set(proposal.allowedTools)
         return neededSet.isSubset(of: existingSet)

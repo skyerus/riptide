@@ -2389,6 +2389,17 @@ class AntigravityGeneratedImageTests(unittest.TestCase):
             source.index("GENERATED_IMAGES_PATCH,\n"),
             source.index("STREAMED_REPLY_RESUME_PATCH,\n"),
         )
+        integrity_patch = stage_mod.FAST_RESUME_INTEGRITY_PATCH
+        self.assertTrue(integrity_patch.is_file(), f"Missing compat patch: {integrity_patch}")
+        self.assertEqual(stage_mod._patch_targets(integrity_patch), ["acp_adapter/gateway_server.py"])
+        self.assertLess(
+            source.index("HUMAN_ORIGIN_PATCH,\n"),
+            source.index("FAST_RESUME_INTEGRITY_PATCH,\n"),
+        )
+        integrity_text = integrity_patch.read_text(encoding="utf-8")
+        self.assertIn('+                    history_update_count = 0', integrity_text)
+        self.assertIn('+                        history_update_count += 1', integrity_text)
+        self.assertIn('"historyUpdateCount": history_update_count', integrity_text)
 
     def test_antigravity_skills_discovers_nested_skills_and_syncs_profile_scoped_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -156,20 +156,41 @@ def _format_account(raw: dict) -> dict:
     }
 
 
+def _normalize_grant_key(grant: object) -> tuple[str, str] | None:
+    if not isinstance(grant, dict):
+        return None
+    if grant.get("integration"):
+        return (str(grant["integration"]), str(grant.get("instance") or "*"))
+    if grant.get("upstream"):
+        up = str(grant["upstream"])
+        if "/" in up:
+            integ, inst = up.split("/", 1)
+            return (integ, inst or "*")
+        return (up, "*")
+    return None
+
+
+def _preserve_grant_dict(grant: dict, *, base: dict | None = None) -> dict | None:
+    key = _normalize_grant_key(grant)
+    if key is None:
+        return None
+    merged: dict = dict(base) if isinstance(base, dict) else {}
+    for k, v in grant.items():
+        if k in ("integration", "instance", "upstream"):
+            continue
+        merged[k] = v
+    merged.pop("upstream", None)
+    merged["integration"] = key[0]
+    merged["instance"] = key[1]
+    return merged
+
+
 def _format_agent(raw: dict) -> dict:
     grants = []
     for g in raw.get("grants") or []:
-        if not isinstance(g, dict):
-            continue
-        if g.get("integration"):
-            grants.append({"integration": str(g.get("integration")), "instance": str(g.get("instance") or "*")})
-        elif g.get("upstream"):
-            up = str(g.get("upstream"))
-            if "/" in up:
-                integ, inst = up.split("/", 1)
-                grants.append({"integration": integ, "instance": inst})
-            else:
-                grants.append({"integration": up, "instance": "*"})
+        normalized = _preserve_grant_dict(g) if isinstance(g, dict) else None
+        if normalized is not None:
+            grants.append(normalized)
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or raw.get("id") or ""),
@@ -478,6 +499,61 @@ def disconnect_signet_sync(config: PurchaseBridgeConfig, *, upstream_id: str, de
     }
 
 
+def _fetch_existing_agent_grants(
+    config: PurchaseBridgeConfig,
+    admin_tok: str,
+    agent_id: str,
+) -> tuple[list[dict] | None, str | None]:
+    """Fetch existing raw grants from Signet so mobile toggles never wipe per-grant RBAC rules or peer/* grants."""
+    status, body = _http_json(f"{config.base_url}/admin/api/agents", admin_tok, None)
+    if status == 404:
+        status, body = _http_json(f"{config.base_url}/admin/api/mobile/overview", admin_tok, None)
+        if status == 404:
+            return [], None
+    if status != 200 or not isinstance(body.get("agents"), list):
+        return None, str(body.get("error") or f"Could not inspect existing agent grants (HTTP {status}).")
+    for agent in body["agents"]:
+        if isinstance(agent, dict) and str(agent.get("id") or "") == agent_id:
+            raw = agent.get("grants")
+            return ([g for g in raw if isinstance(g, dict)] if isinstance(raw, list) else []), None
+    return [], None
+
+
+def _merge_agent_grants(requested_grants: list, existing_grants: list[dict]) -> list[dict]:
+    """Preserve existing per-grant RBAC rules and hidden peer/* grants across mobile grant updates."""
+    existing_by_key: dict[tuple[str, str], dict] = {}
+    existing_peer_grants: list[tuple[tuple[str, str], dict]] = []
+    for eg in existing_grants:
+        key = _normalize_grant_key(eg)
+        if key is None:
+            continue
+        if key not in existing_by_key:
+            existing_by_key[key] = eg
+        if key[0] == "peer":
+            existing_peer_grants.append((key, eg))
+
+    merged: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for g in requested_grants:
+        if not isinstance(g, dict):
+            continue
+        key = _normalize_grant_key(g)
+        if key is None or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        preserved = _preserve_grant_dict(g, base=existing_by_key.get(key))
+        if preserved is not None:
+            merged.append(preserved)
+
+    # Mobile upstreams never list peer/* grants; preserve existing peer/* grants unless explicitly supplied.
+    for peer_key, peer_grant in existing_peer_grants:
+        if peer_key not in seen_keys:
+            seen_keys.add(peer_key)
+            merged.append(dict(peer_grant))
+
+    return merged
+
+
 def update_signet_agent_grants_sync(
     config: PurchaseBridgeConfig,
     *,
@@ -491,15 +567,15 @@ def update_signet_agent_grants_sync(
         return {"ok": False, "error": "Invalid agentId."}
     if not isinstance(grants, list):
         return {"ok": False, "error": "grants must be a list."}
-    clean_grants = []
-    for g in grants:
-        if isinstance(g, dict) and g.get("integration"):
-            clean_grants.append({"integration": str(g["integration"]), "instance": str(g.get("instance") or "*")})
     admin_tok = config.resolve_admin_token()
     if not admin_tok:
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
+    existing_grants, fetch_err = _fetch_existing_agent_grants(config, admin_tok, aid)
+    if existing_grants is None:
+        return {"ok": False, "error": fetch_err or "Could not inspect existing agent grants."}
+    merged_grants = _merge_agent_grants(grants, existing_grants)
     encoded = urllib.parse.quote(aid, safe="")
-    payload: dict = {"grants": clean_grants}
+    payload: dict = {"grants": merged_grants}
     if owner_challenge_id and owner_signature_hex:
         payload["owner_challenge_id"] = str(owner_challenge_id).strip()
         payload["owner_signature_hex"] = str(owner_signature_hex).strip()
@@ -655,9 +731,9 @@ def create_signet_agent_sync(
     if not admin_tok:
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
     clean_grants = [
-        {"integration": str(g["integration"]), "instance": str(g.get("instance") or "*")}
+        preserved
         for g in (grants or [])
-        if isinstance(g, dict) and g.get("integration")
+        if isinstance(g, dict) and (preserved := _preserve_grant_dict(g)) is not None
     ]
     status, body = _http_json(
         f"{config.base_url}/admin/api/agents",

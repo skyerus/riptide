@@ -817,6 +817,17 @@ async def serve_mux(
                         if not closing and record is not None and not record.closed_by_client:
                             send_control({"mux": "closed", "ch": ch})
             else:
+                if service == "terminal":
+                    try:
+                        parsed = parser.parse_args(list(entry.cli_args))
+                    except (SystemExit, ValueError, OSError):
+                        send_control({"mux": "error", "ch": ch, "code": "invalid_configuration",
+                                      "message": "Terminal service configuration is unavailable."})
+                        return
+                    if not ssh_acp.terminal_authorized(parsed):
+                        send_control({"mux": "error", "ch": ch, "code": "unauthorized",
+                                      "message": "This device key is not authorized for interactive terminal access."})
+                        return
                 ssh_command = SUBPROCESS_SERVICE_COMMANDS[service]
 
                 async def run_channel():
