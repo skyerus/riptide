@@ -370,12 +370,18 @@ class TestHumanOriginStoreAndScope(unittest.TestCase):
                         self.assertTrue(ok)
                         unused_grant = origin1.thread_grant
 
-                    # Exiting the turn scope revokes any unused thread_grant immediately.
+                    # Exiting the turn scope revokes any unused thread_grant and closes the Signet turn.
                     self.assertIsNone(origin_store.consume(unused_grant))
 
-                    self.assertEqual([path for path, _ in received], ["/v1/intent/append", "/v1/evaluate"])
+                    self.assertEqual(
+                        [path for path, _ in received],
+                        ["/v1/intent/append", "/v1/evaluate", "/v1/intent/close-turn"],
+                    )
                     self.assertEqual(received[0][1]["prompts"], ["Go ahead and create the draft invoice."])
+                    self.assertEqual(received[0][1]["turn_id"], "adm-1")
                     self.assertEqual(received[1][1]["user_messages"], ["Go ahead and create the draft invoice."])
+                    self.assertEqual(received[2][1]["session_id"], "local-s1")
+                    self.assertEqual(received[2][1]["turn_id"], "adm-1")
                     received.clear()
 
                     # 2. An unverified ACP turn taints the session.
@@ -578,6 +584,243 @@ class TestSSHAcpHumanOriginIngress(unittest.TestCase):
         attached = ssh_acp.attach_human_origin_grant(orig, grant)
         self.assertNotIn("_meta", orig["params"])
         self.assertEqual(attached["params"]["_meta"][ssh_acp.HUMAN_ORIGIN_GRANT_KEY], grant)
+
+    def test_x1_001_close_turn_is_signed_in_finally_even_on_exception_and_strips_unverified_mcp_env(self):
+        import hmac
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        received = []
+        host_key = b"\x55" * 32
+
+        class _CloseTurnHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length)
+                received.append((self.path, self.headers.get("X-Signet-Host") or "", raw, json.loads(raw.decode("utf-8"))))
+                resp = json.dumps({"ok": True, "closed": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        server = HTTPServer(("127.0.0.1", 0), _CloseTurnHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                profile = root / "profiles" / "ops"
+                profile.mkdir(parents=True)
+                cred_dir = root / "creds"
+                cred_dir.mkdir()
+                # X1-008: verify 4-variant systemd credential resolution (`vps-hermes-<slug>`)
+                (cred_dir / "signet-vps-hermes-ops").write_text("signet-tok-ops", encoding="utf-8")
+                (cred_dir / "signet-host-key-vps-hermes-ops").write_text(host_key.hex(), encoding="utf-8")
+                fake_cfg = {
+                    "mcp_servers": {
+                        "agent-signet": {
+                            "command": "/usr/bin/python3",
+                            "args": [],
+                            "env": {
+                                "SIGNET_URL": f"http://127.0.0.1:{server.server_port}",
+                            },
+                        }
+                    }
+                }
+
+                with (
+                    patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(cred_dir)}, clear=False),
+                    patch.object(profile_mcp, "load_profile_config", return_value=fake_cfg),
+                ):
+                    self.assertEqual(profile_mcp.profile_signet_credential_name(profile), "signet-vps-hermes-ops")
+                    self.assertEqual(
+                        profile_mcp.profile_signet_host_key_credential_name(profile),
+                        "signet-host-key-vps-hermes-ops",
+                    )
+
+                    class _Meta:
+                        def __init__(self):
+                            self.values = {}
+
+                        def get(self, key):
+                            return self.values.get(key)
+
+                        def set(self, key, value):
+                            self.values[key] = value
+
+                    class _Admissions:
+                        def __init__(self, rows):
+                            self.rows = rows
+
+                        def get(self, *, admission_id):
+                            return self.rows.get(admission_id)
+
+                    origin_store = human_origin.HumanOriginStore()
+                    runner = SimpleNamespace(_riptide_human_origin_store=origin_store)
+                    meta = _Meta()
+                    admissions = _Admissions({"adm-h1": SimpleNamespace(payload={"text": "deploy"})})
+                    persistence = SimpleNamespace(state_meta=meta, admissions=admissions)
+                    origin_store.mark_session_human_created(persistence, "local-x1", "owner")
+                    origin_store.bind_admission("local-x1", "adm-h1", "owner")
+                    live = SimpleNamespace(
+                        source=SimpleNamespace(platform="local"),
+                        event_stream=SimpleNamespace(execution={"execution_generation": 1, "admission_id": "adm-h1"}),
+                    )
+                    authority = SimpleNamespace(runner=runner, profile_id=str(profile), sessions={"local-x1": live})
+                    fake_persist_mod = SimpleNamespace(authority_persistence=lambda _auth: persistence)
+
+                    with (
+                        patch.dict(sys.modules, {
+                            "gateway": SimpleNamespace(session_persistence=fake_persist_mod),
+                            "gateway.session_persistence": fake_persist_mod,
+                        }),
+                        patch.object(profile_mcp, "_load_signet_trusted_rules", return_value=[]),
+                    ):
+                        # Human turn fails mid-flight after hydrating; finally MUST still call signed /v1/intent/close-turn.
+                        with self.assertRaises(RuntimeError):
+                            with human_origin.verified_turn_origin_scope(
+                                (authority, "local-x1", 1), SimpleNamespace(source="acp")
+                            ):
+                                servers = profile_mcp.enabled_profile_stdio_mcp_servers(profile, session_id="local-x1")
+                                self.assertEqual(servers[0]["env"]["SIGNET_CONVERSATION_ID"], "local-x1")
+                                self.assertEqual(
+                                    servers[0]["env"]["SIGNET_HOST_KEY_CREDENTIAL"],
+                                    "signet-host-key-vps-hermes-ops",
+                                )
+                                ok = profile_mcp.hydrate_signet_turn_context(
+                                    SimpleNamespace(session_id="local-x1"),
+                                    [{"role": "user", "content": "Run deployment"}],
+                                    home=profile,
+                                    session_id="local-x1",
+                                )
+                                self.assertTrue(ok)
+                                raise RuntimeError("simulated turn failure")
+
+                        self.assertEqual([r[0] for r in received], ["/v1/intent/append", "/v1/evaluate", "/v1/intent/close-turn"])
+                        close_path, sig_header, close_raw, close_body = received[2]
+                        self.assertEqual(close_body, {"session_id": "local-x1", "turn_id": "adm-h1"})
+                        parts = sig_header.split(":")
+                        self.assertEqual(len(parts), 4)
+                        self.assertEqual(parts[0], "v1")
+                        expected_prefix = f"signet-host-v1\nPOST\n{close_path}\n{parts[1]}\n{parts[2]}\n".encode("ascii")
+                        expected_mac = hmac.new(host_key, expected_prefix + close_raw, hashlib.sha256).hexdigest()
+                        self.assertTrue(hmac.compare_digest(parts[3], expected_mac))
+
+                        # Subsequent unverified ACP turn MUST strip SIGNET_CONVERSATION_ID and SIGNET_HOST_KEY_CREDENTIAL.
+                        live.event_stream.execution = {"execution_generation": 2, "admission_id": "adm-nonhuman"}
+                        with human_origin.verified_turn_origin_scope(
+                            (authority, "local-x1", 2), SimpleNamespace(source="acp")
+                        ):
+                            unverified_servers = profile_mcp.enabled_profile_stdio_mcp_servers(profile, session_id="local-x1")
+                            self.assertNotIn("SIGNET_CONVERSATION_ID", unverified_servers[0]["env"])
+                            self.assertNotIn("SIGNET_HOST_KEY_CREDENTIAL", unverified_servers[0]["env"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_x1_012_single_owner_ssh_pairing_without_sender_mints_owner_grant_without_stamping(self):
+        import asyncio
+
+        async def _run():
+            with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                home = Path(tmp)
+                sock_path = home / "gateway.sock"
+                minted = []
+
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(str(sock_path))
+                os.chmod(sock_path, 0o600)
+                srv.listen(4)
+                srv.settimeout(2.0)
+
+                def _serve_grants():
+                    for idx in range(2):
+                        try:
+                            conn, _ = srv.accept()
+                        except OSError:
+                            break
+                        with conn:
+                            req = json.loads(conn.recv(4096).decode("utf-8").splitlines()[0])
+                            minted.append(req)
+                            grant = hashlib.sha256(f"owner-grant-{idx}".encode()).hexdigest()
+                            conn.sendall((json.dumps({"ok": True, "result": {"grant": grant}}) + "\n").encode())
+
+                t = threading.Thread(target=_serve_grants, daemon=True)
+                t.start()
+                received_log = home / "agent_received.jsonl"
+                agent_code = (
+                    "import json, sys\n"
+                    f"log_path = {str(received_log)!r}\n"
+                    "for line in sys.stdin:\n"
+                    "    pkt = json.loads(line)\n"
+                    "    with open(log_path, 'a', encoding='utf-8') as fh:\n"
+                    "        fh.write(json.dumps(pkt) + '\\n')\n"
+                    "    if pkt.get('method') == 'initialize':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': pkt['id'], 'result': {'protocolVersion': 1, 'agentCapabilities': {}}}), flush=True)\n"
+                    "    elif 'id' in pkt:\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': pkt['id'], 'result': {'sessionId': 'local-owner'}}), flush=True)\n"
+                )
+                client_lines = [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}).encode() + b"\n",
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(home), "mcpServers": []}}).encode() + b"\n",
+                    json.dumps({
+                        "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                        "params": {"sessionId": "local-owner", "prompt": [{"type": "text", "text": "Check status"}]},
+                    }).encode() + b"\n",
+                    b"",
+                ]
+
+                async def _read_line():
+                    return client_lines.pop(0) if client_lines else b""
+
+                written = []
+                try:
+                    await ssh_acp.serve_channel(
+                        _read_line,
+                        written.append,
+                        str(home),
+                        [sys.executable, "-c", agent_code],
+                        hermes_screen_home=str(home),
+                        sender=None,
+                    )
+                finally:
+                    t.join(timeout=2.0)
+                    srv.close()
+
+                received_by_agent = [
+                    json.loads(line)
+                    for line in received_log.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+
+                # Single-owner pairing without --sender mints grants with unambiguous owner principal
+                self.assertEqual(len(minted), 2)
+                self.assertEqual(minted[0]["params"]["principal"], ssh_acp.DEFAULT_OWNER_PRINCIPAL)
+                self.assertEqual(minted[0]["params"]["action"], "create")
+                self.assertEqual(minted[1]["params"]["principal"], ssh_acp.DEFAULT_OWNER_PRINCIPAL)
+                self.assertEqual(minted[1]["params"]["action"], "prompt")
+                self.assertEqual(
+                    minted[1]["params"]["content_sha256"],
+                    human_origin.content_digest("Check status"),
+                )
+                # Grants attached to packets, and NO [Riptide sender: ...] display prefix injected
+                new_pkt = next(p for p in received_by_agent if p.get("method") == "session/new")
+                prompt_pkt = next(p for p in received_by_agent if p.get("method") == "session/prompt")
+                self.assertIn(ssh_acp.HUMAN_ORIGIN_GRANT_KEY, new_pkt["params"]["_meta"])
+                self.assertIn(ssh_acp.HUMAN_ORIGIN_GRANT_KEY, prompt_pkt["params"]["_meta"])
+                self.assertEqual(prompt_pkt["params"]["prompt"][0]["text"], "Check status")
+
+                # Multi-human --sender boundaries remain distinct
+                self.assertEqual(ssh_acp.human_origin_principal("Alice"), "Alice")
+                self.assertEqual(human_origin.resolve_ingress_principal("Alice"), "Alice")
+                self.assertEqual(human_origin.resolve_ingress_principal(None), human_origin.DEFAULT_OWNER_PRINCIPAL)
+
+        asyncio.run(_run())
 
 
 class TestStageAndCompatPatchContract(unittest.TestCase):

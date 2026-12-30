@@ -267,6 +267,21 @@ def validate_sender(value):
     return name
 
 
+DEFAULT_OWNER_PRINCIPAL = "owner"
+
+
+def human_origin_principal(sender):
+    """Return the verified human-origin principal for an authenticated SSH/WSS channel.
+
+    Multi-human pairings with ``--sender`` keep their restricted sender principal; single-owner
+    pairings without ``--sender`` receive the unambiguous ``DEFAULT_OWNER_PRINCIPAL`` while
+    keeping display-prefix stamping conditional on ``sender is not None``.
+    """
+    if sender is not None:
+        return validate_sender(sender)
+    return DEFAULT_OWNER_PRINCIPAL
+
+
 def format_sender_header(sender):
     name = validate_sender(sender)
     if name is None:
@@ -975,25 +990,26 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                     packet["params"]["mcpServers"] = connectors
                 if sender is not None:
                     packet = stamp_sender_packet(packet, sender)
-                    if method in ("session/new", "session/prompt", "_riptide/session/steer"):
-                        origin_action = {
-                            "session/new": "create",
-                            "session/prompt": "prompt",
-                            "_riptide/session/steer": "steer",
-                        }[method]
-                        origin_sid = packet["params"].get("sessionId") if origin_action != "create" else None
-                        origin_digest = _packet_content_digest(packet) if origin_action != "create" else ""
-                        grant = await asyncio.to_thread(
-                            mint_human_origin_grant,
-                            workspace,
-                            sender,
-                            origin_action,
-                            session_id=origin_sid,
-                            content_sha256=origin_digest,
-                            hermes_screen_home=hermes_screen_home,
-                        )
-                        if grant:
-                            packet = attach_human_origin_grant(packet, grant)
+                if method in ("session/new", "session/prompt", "_riptide/session/steer"):
+                    origin_action = {
+                        "session/new": "create",
+                        "session/prompt": "prompt",
+                        "_riptide/session/steer": "steer",
+                    }[method]
+                    origin_sid = packet["params"].get("sessionId") if origin_action != "create" else None
+                    origin_digest = _packet_content_digest(packet) if origin_action != "create" else ""
+                    origin_principal = human_origin_principal(sender)
+                    grant = await asyncio.to_thread(
+                        mint_human_origin_grant,
+                        workspace,
+                        origin_principal,
+                        origin_action,
+                        session_id=origin_sid,
+                        content_sha256=origin_digest,
+                        hermes_screen_home=hermes_screen_home,
+                    )
+                    if grant:
+                        packet = attach_human_origin_grant(packet, grant)
                 agent.stdin.write(json.dumps(packet, allow_nan=False).encode() + b"\n")
                 await agent.stdin.drain()
                 if should_watch_attention:

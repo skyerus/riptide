@@ -28,6 +28,9 @@ CURRENT_CRON_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "riptide_signet_cron_active",
     default=False,
 )
+_ACTIVE_HYDRATED_SIGNET_TURNS: contextvars.ContextVar[list[tuple[Path, str, str | None]] | None] = (
+    contextvars.ContextVar("riptide_active_hydrated_signet_turns", default=None)
+)
 
 _NON_HUMAN_MESSAGE_ORIGINS = frozenset({
     "cron",
@@ -85,6 +88,43 @@ def default_signet_host_key_credential_name(home: Path) -> str:
     return f"signet-host-key-{_SAFE_CRED_RE.sub('-', profile_slug(home))}"
 
 
+def _credential_slug_variants(prefix: str, raw_slug: str) -> list[str]:
+    clean = _SAFE_CRED_RE.sub("-", (raw_slug or "").strip())
+    if not clean:
+        return []
+    candidates: list[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in candidates:
+            candidates.append(name)
+
+    _add(f"{prefix}{clean}")
+    if not clean.startswith("vps-"):
+        _add(f"{prefix}vps-{clean}")
+    if not clean.startswith(("vps-hermes-", "hermes-")):
+        _add(f"{prefix}vps-hermes-{clean}")
+        _add(f"{prefix}hermes-{clean}")
+    return candidates
+
+
+def _is_safe_cred_name(name: str) -> bool:
+    return bool(name) and "/" not in name and "\\" not in name and ".." not in name
+
+
+def _single_mounted_credential(cred_dir: Path, *, prefix: str, exclude_prefix: str = "") -> str | None:
+    try:
+        mounted = sorted(
+            p.name
+            for p in cred_dir.iterdir()
+            if p.name.startswith(prefix)
+            and (not exclude_prefix or not p.name.startswith(exclude_prefix))
+            and p.is_file()
+        )
+    except OSError:
+        return None
+    return mounted[0] if len(mounted) == 1 else None
+
+
 def load_profile_config(home: Path) -> dict[str, Any]:
     cfg_path = home / "config.yaml"
     if not cfg_path.is_file():
@@ -130,22 +170,30 @@ def profile_signet_credential_name(home: Path) -> str | None:
                 cred = str(env.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
                 if cred:
                     return cred
-    candidate = default_signet_credential_name(home)
-    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
-    if cred_dir and (Path(cred_dir) / candidate).is_file():
-        return candidate
-    if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
-        return candidate
+    candidates = _credential_slug_variants("signet-", profile_slug(home))
+    cred_dir_raw = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir_raw:
+        cred_dir = Path(cred_dir_raw)
+        for candidate in candidates:
+            if (cred_dir / candidate).is_file():
+                return candidate
+        single = _single_mounted_credential(cred_dir, prefix="signet-", exclude_prefix="signet-host-key-")
+        if single:
+            return single
+    for candidate in candidates:
+        if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
+            return candidate
     return None
 
 
 def profile_signet_host_key_credential_name(home: Path, env: dict[str, str] | None = None) -> str | None:
     if isinstance(env, dict):
         explicit = str(env.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
-        if explicit:
+        if explicit and _is_safe_cred_name(explicit):
             return explicit
     cfg = load_profile_config(home)
     servers = cfg.get("mcp_servers")
+    token_cred = str(env.get("SIGNET_TOKEN_CREDENTIAL") or "").strip() if isinstance(env, dict) else ""
     if isinstance(servers, dict):
         for name, spec in servers.items():
             if not isinstance(spec, dict) or spec.get("enabled") is False:
@@ -155,17 +203,43 @@ def profile_signet_host_key_credential_name(home: Path, env: dict[str, str] | No
                 str(name), {str(k): str(v) for k, v in spec_env.items()}
             ):
                 cred = str(spec_env.get("SIGNET_HOST_KEY_CREDENTIAL") or "").strip()
-                if cred:
+                if cred and _is_safe_cred_name(cred):
                     return cred
-    candidate = default_signet_host_key_credential_name(home)
-    cred_dir = (
+                if not token_cred:
+                    token_cred = str(spec_env.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
+    if not token_cred:
+        token_cred = str(os.environ.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
+    candidates: list[str] = []
+
+    def _extend(items: list[str]) -> None:
+        for item in items:
+            if item and item not in candidates:
+                candidates.append(item)
+
+    if token_cred and _is_safe_cred_name(token_cred):
+        if token_cred.startswith("signet-host-key-"):
+            _extend([token_cred])
+        elif token_cred.startswith("signet-"):
+            _extend(_credential_slug_variants("signet-host-key-", token_cred[len("signet-"):]))
+        else:
+            _extend(_credential_slug_variants("signet-host-key-", token_cred))
+    _extend(_credential_slug_variants("signet-host-key-", profile_slug(home)))
+
+    cred_dir_raw = (
         (env.get("CREDENTIALS_DIRECTORY") if isinstance(env, dict) else "")
         or os.environ.get("CREDENTIALS_DIRECTORY", "")
     ).strip()
-    if cred_dir and (Path(cred_dir) / candidate).is_file():
-        return candidate
-    if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
-        return candidate
+    if cred_dir_raw:
+        cred_dir = Path(cred_dir_raw)
+        for candidate in candidates:
+            if (cred_dir / candidate).is_file():
+                return candidate
+        single = _single_mounted_credential(cred_dir, prefix="signet-host-key-")
+        if single:
+            return single
+    for candidate in candidates:
+        if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
+            return candidate
     return None
 
 
@@ -202,11 +276,27 @@ def active_profile_home() -> Path | None:
     return Path(raw) if raw else None
 
 
+def _is_unverified_strict_acp_turn(effective_mandate_id: str) -> bool:
+    if effective_mandate_id or CURRENT_CRON_ACTIVE.get():
+        return False
+    from .human_origin import CURRENT_ACP_STRICT_ORIGIN, CURRENT_TURN_ORIGIN
+
+    if not CURRENT_ACP_STRICT_ORIGIN.get():
+        return False
+    turn_origin = CURRENT_TURN_ORIGIN.get()
+    return (
+        turn_origin is None
+        or getattr(turn_origin, "tainted", False) is True
+        or turn_origin.is_new_interactive_human is not True
+    )
+
+
 def enabled_profile_stdio_mcp_servers(
     home: Path,
     *,
     session_id: str | None = None,
     mandate_id: str | None = None,
+    _allow_unverified_signet_context: bool = False,
 ) -> list[dict[str, Any]]:
     cfg = load_profile_config(home)
     servers = cfg.get("mcp_servers")
@@ -238,19 +328,30 @@ def enabled_profile_stdio_mcp_servers(
                     env[k] = str(v)
         is_signet = _is_signet_server(name, env)
         if is_signet:
-            if cred_dir and "CREDENTIALS_DIRECTORY" not in env:
-                env["CREDENTIALS_DIRECTORY"] = cred_dir
-            if "SIGNET_HOST_KEY_FILE" not in env and "SIGNET_HOST_KEY_CREDENTIAL" not in env:
-                host_cred = profile_signet_host_key_credential_name(home, env)
-                if host_cred:
-                    env["SIGNET_HOST_KEY_CREDENTIAL"] = host_cred
-            if session_id and "SIGNET_CONVERSATION_ID" not in env:
-                env["SIGNET_CONVERSATION_ID"] = str(session_id)
             effective_mandate_id = (
                 str(mandate_id).strip()
                 if mandate_id is not None
                 else (CURRENT_CRON_MANDATE_ID.get() or "").strip()
             )
+            strip_unverified = (
+                not _allow_unverified_signet_context
+                and _is_unverified_strict_acp_turn(effective_mandate_id)
+            )
+            if cred_dir and "CREDENTIALS_DIRECTORY" not in env:
+                env["CREDENTIALS_DIRECTORY"] = cred_dir
+            if strip_unverified:
+                # Fail closed for unverified/tainted ACP turns: omit host-key signing and
+                # conversation binding so non-human turns cannot inherit a prior human's ledger.
+                env.pop("SIGNET_HOST_KEY_CREDENTIAL", None)
+                env.pop("SIGNET_HOST_KEY_FILE", None)
+                env.pop("SIGNET_CONVERSATION_ID", None)
+            else:
+                if "SIGNET_HOST_KEY_FILE" not in env and "SIGNET_HOST_KEY_CREDENTIAL" not in env:
+                    host_cred = profile_signet_host_key_credential_name(home, env)
+                    if host_cred:
+                        env["SIGNET_HOST_KEY_CREDENTIAL"] = host_cred
+                if session_id and "SIGNET_CONVERSATION_ID" not in env:
+                    env["SIGNET_CONVERSATION_ID"] = str(session_id)
             if effective_mandate_id and "SIGNET_MANDATE_ID" not in env:
                 env["SIGNET_MANDATE_ID"] = effective_mandate_id
         timeout = spec.get("timeout")
@@ -390,8 +491,8 @@ def _resolve_signet_token(env: dict[str, str], home: Path) -> str:
     tok = (env.get("SIGNET_TOKEN") or env.get("AGENT_HUB_TOKEN") or "").strip()
     if tok:
         return tok
-    cred_name = (env.get("SIGNET_TOKEN_CREDENTIAL") or "").strip()
-    if cred_name:
+    cred_name = (env.get("SIGNET_TOKEN_CREDENTIAL") or profile_signet_credential_name(home) or "").strip()
+    if cred_name and _is_safe_cred_name(cred_name):
         cred_dir = (env.get("CREDENTIALS_DIRECTORY") or os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
         if cred_dir:
             p = Path(cred_dir) / cred_name
@@ -434,10 +535,23 @@ def _resolve_signet_host_key(env: dict[str, str], home: Path) -> bytes | None:
             or ""
         ).strip()
         cred_dir = (env.get("CREDENTIALS_DIRECTORY") or os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
-        if cred_name and cred_dir and "/" not in cred_name and "\\" not in cred_name and ".." not in cred_name:
+        if cred_name and cred_dir and _is_safe_cred_name(cred_name):
             candidate = Path(cred_dir) / cred_name
             if candidate.is_file():
                 path = candidate
+    if path is None:
+        try:
+            src_dir = "/opt/agent-signet/src"
+            if Path(src_dir).is_dir() and src_dir not in sys.path:
+                sys.path.insert(0, src_dir)
+            from agent_signet.host_auth import _resolve_host_key_path  # type: ignore[import-not-found]
+
+            merged = {**os.environ, **env, "HERMES_HOME": str(home)}
+            resolved = _resolve_host_key_path(merged)
+            if resolved is not None and resolved.is_file():
+                path = resolved
+        except Exception:
+            pass
     if path is None:
         return None
     try:
@@ -470,6 +584,98 @@ def _load_signet_trusted_rules() -> list[str]:
         return []
 
 
+def _record_hydrated_signet_turn(home: Path, conv_id: str, turn_id: str | None) -> None:
+    active = _ACTIVE_HYDRATED_SIGNET_TURNS.get()
+    if active is None:
+        return
+    entry = (home, conv_id, turn_id or None)
+    if entry not in active:
+        active.append(entry)
+
+
+def _clear_hydrated_signet_turn(home: Path, conv_id: str, turn_id: str | None = None) -> None:
+    active = _ACTIVE_HYDRATED_SIGNET_TURNS.get()
+    if active is None:
+        return
+    active[:] = [
+        item
+        for item in active
+        if not (item[0] == home and item[1] == conv_id and (turn_id is None or item[2] == turn_id))
+    ]
+
+
+def close_signet_turn_context(
+    agent: Any = None,
+    *,
+    home: Path | None = None,
+    session_id: str | None = None,
+    turn_id: str | None = None,
+    mandate_id: str | None = None,
+    timeout: float = 2.0,
+) -> bool:
+    """Close the active Signet ledger turn and clear turn:<session_id> context when a human turn ends."""
+    effective_mandate_id = (
+        str(mandate_id).strip()
+        if mandate_id is not None
+        else (CURRENT_CRON_MANDATE_ID.get() or "").strip()
+    )
+    if effective_mandate_id or CURRENT_CRON_ACTIVE.get():
+        return False
+    profile_home = home or active_profile_home()
+    if profile_home is None:
+        return False
+    conv_id = str(session_id or getattr(agent, "session_id", "") or "").strip() or str(profile_home)
+    clean_turn_id = str(turn_id or "").strip()
+    _clear_hydrated_signet_turn(profile_home, conv_id, clean_turn_id or None)
+    signet_srv = next(
+        (
+            s
+            for s in enabled_profile_stdio_mcp_servers(
+                profile_home,
+                session_id=conv_id,
+                _allow_unverified_signet_context=True,
+            )
+            if s["is_signet"]
+        ),
+        None,
+    )
+    if signet_srv is None:
+        return False
+    env = signet_srv["env"]
+    hub_url = (env.get("SIGNET_URL") or env.get("AGENT_HUB_URL") or "http://127.0.0.1:8787").rstrip("/")
+    token = _resolve_signet_token(env, profile_home)
+    host_key = _resolve_signet_host_key(env, profile_home)
+    if not token or host_key is None:
+        return False
+
+    close_path = "/v1/intent/close-turn"
+    close_payload: dict[str, Any] = {"session_id": conv_id}
+    if clean_turn_id:
+        close_payload["turn_id"] = clean_turn_id
+    body = json.dumps(close_payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+        **_sign_host_request(host_key, close_path, body),
+    }
+    req = urllib.request.Request(
+        f"{hub_url}{close_path}",
+        data=body,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if resp.status != 200:
+                return False
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            return not (isinstance(data, dict) and data.get("ok") is False)
+    except Exception:
+        logger.debug("Agent Signet /v1/intent/close-turn skipped", exc_info=True)
+        return False
+
+
 def hydrate_signet_turn_context(
     agent: Any,
     messages: list[dict[str, Any]] | None,
@@ -479,6 +685,7 @@ def hydrate_signet_turn_context(
     session_id: str | None = None,
     mandate_id: str | None = None,
     verified_principal: str | None = None,
+    turn_id: str | None = None,
     timeout: float = 2.0,
 ) -> bool:
     """Register host-signed human messages for interactive turns; cron runs authenticate via Owner-Sealed Mandates."""
@@ -491,10 +698,10 @@ def hydrate_signet_turn_context(
         # Unattended cron runs must never spoof interactive human prompts; Signet evaluates them
         # strictly against the Owner Passkey-sealed standing mandate identified by SIGNET_MANDATE_ID.
         return False
-    if verified_principal is None:
-        from .human_origin import CURRENT_ACP_STRICT_ORIGIN, CURRENT_TURN_ORIGIN
+    from .human_origin import CURRENT_ACP_STRICT_ORIGIN, CURRENT_TURN_ORIGIN
 
-        turn_origin = CURRENT_TURN_ORIGIN.get()
+    turn_origin = CURRENT_TURN_ORIGIN.get()
+    if verified_principal is None:
         if CURRENT_ACP_STRICT_ORIGIN.get():
             if (
                 turn_origin is None
@@ -513,8 +720,19 @@ def hydrate_signet_turn_context(
     if profile_home is None:
         return False
     conv_id = str(session_id or getattr(agent, "session_id", "") or "").strip() or str(profile_home)
+    effective_turn_id = str(turn_id or "").strip()
+    if not effective_turn_id and turn_origin is not None and turn_origin.session == conv_id:
+        effective_turn_id = turn_origin.admission
     signet_srv = next(
-        (s for s in enabled_profile_stdio_mcp_servers(profile_home, session_id=conv_id) if s["is_signet"]),
+        (
+            s
+            for s in enabled_profile_stdio_mcp_servers(
+                profile_home,
+                session_id=conv_id,
+                _allow_unverified_signet_context=True,
+            )
+            if s["is_signet"]
+        ),
         None,
     )
     if signet_srv is None:
@@ -556,14 +774,15 @@ def hydrate_signet_turn_context(
     # 1. Append verified prompts to the Hub's append-only Conversation Ledger when a host key is present.
     if host_key is not None:
         intent_path = "/v1/intent/append"
-        intent_body = json.dumps(
-            {
-                "session_id": conv_id,
-                "prompts": recent_prompts,
-                "source": "user_explicit",
-                "harness": "riptide",
-            }
-        ).encode("utf-8")
+        intent_payload: dict[str, Any] = {
+            "session_id": conv_id,
+            "prompts": recent_prompts,
+            "source": "user_explicit",
+            "harness": "riptide",
+        }
+        if effective_turn_id:
+            intent_payload["turn_id"] = effective_turn_id
+        intent_body = json.dumps(intent_payload).encode("utf-8")
         intent_headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
@@ -577,7 +796,7 @@ def hydrate_signet_turn_context(
                 method="POST",
             )
             with urllib.request.urlopen(intent_req, timeout=timeout):
-                pass
+                _record_hydrated_signet_turn(profile_home, conv_id, effective_turn_id or None)
         except Exception:
             logger.debug("Agent Signet /v1/intent/append skipped", exc_info=True)
 
@@ -621,6 +840,7 @@ def hydrate_signet_turn_context(
             if isinstance(data, dict) and data.get("decision") == "deny":
                 logger.warning("Agent Signet turn-context hydration denied: %s", data.get("reason"))
                 return False
+            _record_hydrated_signet_turn(profile_home, conv_id, effective_turn_id or None)
             return True
     except Exception:
         logger.warning("Agent Signet turn-context hydration failed", exc_info=True)

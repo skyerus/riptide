@@ -62,20 +62,26 @@ final class RemoteStore {
             : Set(loadedFavorites.compactMap(UUID.init(uuidString:)))
         pinnedIDs = effectivePinned
 
-        // Backfill or upgrade durable Keychain records & credentials for all active profiles.
-        for record in reconciled.recordsToPersist {
-            try? resolvedVault.saveRecord(record)
-        }
-        for profile in profiles {
-            if let existingCredential = resolvedVault.readCredential(id: profile.id, purpose: nil) {
-                try? resolvedVault.saveCredential(existingCredential, id: profile.id, purpose: nil)
+        // Backfill missing/changed Keychain records and migrate legacy local-only credentials
+        // off the main actor without rewriting already-synchronizable credentials on every launch.
+        let recordsToPersist = reconciled.recordsToPersist
+        let profileIDs = profiles.map(\.id)
+        let voiceProfileIDs = Set(voices.keys)
+        if let keychainVault = resolvedVault as? KeychainRemoteVault {
+            if !recordsToPersist.isEmpty || !profileIDs.isEmpty {
+                Task.detached(priority: .utility) {
+                    for record in recordsToPersist {
+                        try? keychainVault.saveRecord(record)
+                    }
+                    keychainVault.migrateLegacyCredentialsIfNeeded(
+                        profileIDs: profileIDs,
+                        voiceProfileIDs: voiceProfileIDs
+                    )
+                }
             }
-            if voices[profile.id] != nil,
-               let voiceCred = resolvedVault.readCredential(id: profile.id, purpose: "voice") {
-                try? resolvedVault.saveCredential(voiceCred, id: profile.id, purpose: "voice")
-            }
-            if let talkCred = resolvedVault.readCredential(id: profile.id, purpose: "hermes-talk") {
-                try? resolvedVault.saveCredential(talkCred, id: profile.id, purpose: "hermes-talk")
+        } else {
+            for record in recordsToPersist {
+                try? resolvedVault.saveRecord(record)
             }
         }
 
@@ -535,6 +541,28 @@ final class KeychainRemoteVault: RemoteConnectionVaultStore, @unchecked Sendable
             return (id, credential)
         }
     }
+
+    /// Promotes legacy non-synchronizable local credentials to iCloud Keychain only when a
+    /// credential actually lives solely in local Keychain (zero writes for unchanged synced items).
+    func migrateLegacyCredentialsIfNeeded(profileIDs: [UUID], voiceProfileIDs: Set<UUID>) {
+        guard stateLock.withLock({ syncedWritesAvailable }) else { return }
+        for id in profileIDs {
+            var purposes: [String?] = [nil, "hermes-talk"]
+            if voiceProfileIDs.contains(id) {
+                purposes.append("voice")
+            }
+            for purpose in purposes {
+                let outcome = KeychainToken.migrateLegacyItemIfNeeded(
+                    service: credentialService(for: purpose),
+                    account: id.uuidString
+                )
+                if outcome == false {
+                    stateLock.withLock { syncedWritesAvailable = false }
+                    return
+                }
+            }
+        }
+    }
 }
 
 #if DEBUG
@@ -679,7 +707,7 @@ enum KeychainToken {
         return status
     }
 
-    static func readData(service: String, account: String) -> (data: Data?, status: OSStatus) {
+    static func readDataWithSyncState(service: String, account: String) -> (data: Data?, status: OSStatus, isSynchronizable: Bool) {
         // Check synchronizable (iCloud Keychain) first, then legacy local Keychain.
         for sync in [true, false] {
             var attributes = baseQuery(service: service, account: account, synchronizable: sync)
@@ -688,13 +716,29 @@ enum KeychainToken {
             var result: CFTypeRef?
             let status = SecItemCopyMatching(attributes as CFDictionary, &result)
             if status == errSecSuccess, let data = result as? Data {
-                return (data, status)
+                return (data, status, sync)
             }
             if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecUnimplemented {
-                return (nil, status)
+                return (nil, status, false)
             }
         }
-        return (nil, errSecItemNotFound)
+        return (nil, errSecItemNotFound, false)
+    }
+
+    static func readData(service: String, account: String) -> (data: Data?, status: OSStatus) {
+        let result = readDataWithSyncState(service: service, account: account)
+        return (result.data, result.status)
+    }
+
+    /// Migrates a Keychain item from legacy local-only storage to synchronizable iCloud Keychain
+    /// only when it is not already stored in synchronizable Keychain.
+    /// Returns `nil` when no migration write was needed, `true` if migrated, or `false` if iCloud sync is unavailable.
+    static func migrateLegacyItemIfNeeded(service: String, account: String) -> Bool? {
+        let existing = readDataWithSyncState(service: service, account: account)
+        guard existing.status == errSecSuccess, let data = existing.data, !existing.isSynchronizable else {
+            return nil
+        }
+        return (try? saveData(data, service: service, account: account, preferSynchronizable: true)) ?? false
     }
 
     static func removeData(service: String, account: String) throws {

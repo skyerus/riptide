@@ -1120,3 +1120,171 @@ class ChromeComputerUseTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+    def test_x1_004_and_x1_005_purchase_recapture_uses_live_browser_state_with_url_and_fresh_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "bot-desktop").mkdir()
+
+            observed_calls = []
+            consumed_calls = []
+
+            class _SignetTracking:
+                def __init__(self, shas):
+                    self._shas = list(shas)
+
+                def observe_capture(self, result, *, page_id="default"):
+                    observed_calls.append((page_id, result))
+                    return self._shas.pop(0)
+
+                def create_purchase_mandate(self, payload):
+                    return {
+                        "mandate_id": "pm_browsercap00001",
+                        "mandate_sha256": "a" * 64,
+                        "verification_code": "AAAA-BBBB",
+                        "merchant": payload["merchant"],
+                        "total_display": payload["total_display"],
+                        "grounded_url": "https://shop.example/checkout",
+                        "grounded_origin": "https://shop.example",
+                    }, None
+
+                def consume_purchase_mandate(self, mandate_id, *, capture_sha256, action_tool=None, action_args=None):
+                    consumed_calls.append((mandate_id, capture_sha256, action_tool, action_args))
+                    return True, "ok", {
+                        "mandate_id": mandate_id,
+                        "mandate_sha256": "a" * 64,
+                        "capture_sha256": capture_sha256,
+                        "verification_code": "AAAA-BBBB",
+                        "merchant": "Shop",
+                        "total_display": "£42.00",
+                        "grounded_url": "https://shop.example/checkout",
+                        "grounded_origin": "https://shop.example",
+                        "action": {
+                            "tool_name": "cua_browser",
+                            "tool_args": {
+                                "action": "click",
+                                "target_id": "bt-1",
+                                "tab_id": "tab-1",
+                                "ref": "r-order",
+                            },
+                        },
+                    }
+
+            # 1) X1-004: wait_for_approval=True MUST recapture live browser viewport + URL before consume
+            cua_blocking = Mock()
+            cua_blocking.call_tool.side_effect = [
+                {
+                    "target_id": "bt-1",
+                    "tab_id": "tab-1",
+                    "url": "https://shop.example/checkout",
+                    "screenshot": {"data": "dHVybjE="},
+                    "refs": [{"ref": "r-order", "role": "button", "name": "Place order", "actions": ["click"]}],
+                },
+                {
+                    "target_id": "bt-1",
+                    "tab_id": "tab-1",
+                    "url": "https://shop.example/checkout",
+                    "screenshot": {"data": "dHVybjItbGl2ZQ=="},
+                },
+                {"ok": True, "clicked": "r-order"},
+            ]
+            signet_blocking = _SignetTracking(["sha-turn1-stale", "sha-turn2-fresh"])
+            chrome_blocking = Chrome(
+                home, self.lease, Mock(), None, self.native,
+                signet_reviewed_input=True, signet_client=signet_blocking, cua_driver=cua_blocking,
+            )
+            chrome_blocking.window = Mock(return_value=(":20", 33, 123))
+            chrome_blocking._last_desktop_env = {"DISPLAY": ":20"}
+
+            chrome_blocking.perform(
+                "cua_observe",
+                {"target": "browser", "target_id": "bt-1", "tab_id": "tab-1", "include_screenshot": True},
+                None,
+            )
+            res_block = chrome_blocking.perform(
+                "request_purchase_approval",
+                {
+                    "merchant": "Shop",
+                    "items": [{"title": "Kettle", "quantity": 1}],
+                    "total_minor": 4200,
+                    "currency": "GBP",
+                    "total_display": "£42.00",
+                    "wait_for_approval": True,
+                    "checkout_action": {
+                        "tool": "cua_browser",
+                        "args": {"action": "click", "target_id": "bt-1", "tab_id": "tab-1", "ref": "r-order"},
+                    },
+                },
+                lambda _form: {"action": "accept", "content": {"purchase": "Approve purchase: pm_browsercap00001"}},
+            )
+            self.assertEqual(res_block["status"], "approved_and_executed", res_block)
+            self.assertEqual(cua_blocking.call_tool.call_args_list[1].args[0], "get_browser_state")
+            self.assertTrue(cua_blocking.call_tool.call_args_list[1].args[1]["include_screenshot"])
+            self.assertEqual(observed_calls[-1][0], "tab:bt-1:tab-1")
+            self.assertEqual(observed_calls[-1][1]["url"], "https://shop.example/checkout")
+            # Consume MUST receive fresh recaptured SHA, NOT stale Turn-1 SHA
+            self.assertEqual(consumed_calls[-1][1], "sha-turn2-fresh")
+            self.assertNotEqual(consumed_calls[-1][1], "sha-turn1-stale")
+
+            # 2) X1-005: Turn-2 execute_approved_purchase recaptures via get_browser_state (preserving url)
+            observed_calls.clear()
+            consumed_calls.clear()
+            cua_turn1 = Mock()
+            cua_turn1.call_tool.return_value = {
+                "target_id": "bt-1",
+                "tab_id": "tab-1",
+                "url": "https://shop.example/checkout",
+                "screenshot": {"data": "dHVybjE="},
+                "refs": [{"ref": "r-order", "role": "button", "name": "Place order", "actions": ["click"]}],
+            }
+            signet_async = _SignetTracking(["sha-async-turn1", "sha-async-turn2-live"])
+            chrome_t1 = Chrome(
+                home, self.lease, Mock(), None, self.native,
+                signet_reviewed_input=True, signet_client=signet_async, cua_driver=cua_turn1,
+            )
+            chrome_t1.window = Mock(return_value=(":20", 33, 123))
+            chrome_t1._last_desktop_env = {"DISPLAY": ":20"}
+            chrome_t1.perform(
+                "cua_observe",
+                {"target": "browser", "target_id": "bt-1", "tab_id": "tab-1", "include_screenshot": True},
+                None,
+            )
+            res_req = chrome_t1.perform(
+                "request_purchase_approval",
+                {
+                    "merchant": "Shop",
+                    "items": [{"title": "Kettle", "quantity": 1}],
+                    "total_minor": 4200,
+                    "currency": "GBP",
+                    "total_display": "£42.00",
+                    "checkout_action": {
+                        "tool": "cua_browser",
+                        "args": {"action": "click", "target_id": "bt-1", "tab_id": "tab-1", "ref": "r-order"},
+                    },
+                },
+                None,
+            )
+            self.assertEqual(res_req["status"], "awaiting_approval")
+
+            cua_turn2 = Mock()
+            cua_turn2.call_tool.side_effect = [
+                {
+                    "target_id": "bt-1",
+                    "tab_id": "tab-1",
+                    "url": "https://shop.example/checkout",
+                    "screenshot": {"data": "bGl2ZS12aWV3cG9ydA=="},
+                },
+                {"ok": True, "clicked": "r-order"},
+            ]
+            chrome_t2 = Chrome(
+                home, self.lease, Mock(), None, self.native,
+                signet_reviewed_input=True, signet_client=signet_async, cua_driver=cua_turn2,
+            )
+            chrome_t2.window = Mock(return_value=(":20", 33, 123))
+            chrome_t2._last_desktop_env = {"DISPLAY": ":20"}
+            res_exec = chrome_t2.perform("execute_approved_purchase", {"mandate_id": "pm_browsercap00001"}, None)
+            self.assertEqual(res_exec["status"], "approved_and_executed", res_exec)
+            self.assertEqual(cua_turn2.call_tool.call_args_list[0].args[0], "get_browser_state")
+            self.assertEqual(observed_calls[-1][0], "tab:bt-1:tab-1")
+            self.assertEqual(observed_calls[-1][1]["url"], "https://shop.example/checkout")
+            self.assertEqual(consumed_calls[-1][1], "sha-async-turn2-live")

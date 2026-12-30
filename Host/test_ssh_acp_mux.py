@@ -1083,6 +1083,149 @@ for line in sys.stdin:
                     except asyncio.CancelledError:
                         pass
 
+    async def test_h2_010_stalled_channel_overflow_never_deadlocks_mux_or_healthy_channels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_stalled = root / "stalled"
+            ws_healthy = root / "healthy"
+            ws_stalled.mkdir()
+            ws_healthy.mkdir()
+            priv_s, pub_s = _make_keypair()
+            priv_h, pub_h = _make_keypair()
+            keys_path = root / "authorized_keys"
+
+            # Stalled agent never drains stdin after spawning.
+            stalled_script = root / "stalled_agent.py"
+            stalled_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            healthy_script = root / "healthy_agent.py"
+            healthy_script.write_text(FAKE_AGENT, encoding="utf-8")
+
+            wrapper = Path(__file__).resolve().with_name("ssh_acp.py")
+
+            def _line(ws, script, pub, label, *extra_args):
+                cmd = shlex.join([
+                    sys.executable, str(wrapper),
+                    "--workspace", str(ws),
+                    "--", sys.executable, str(script), *extra_args,
+                ]).replace('"', r'\"')
+                return f'restrict,command="{cmd}" {pub} {label}\n'
+
+            keys_path.write_text(
+                _line(ws_stalled, stalled_script, pub_s, "stalled")
+                + _line(ws_healthy, healthy_script, pub_h, "healthy", "healthy-agent"),
+                encoding="utf-8",
+            )
+            os.chmod(keys_path, 0o600)
+
+            class _QueueWS:
+                def __init__(self):
+                    self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+                    self.sent: list[dict] = []
+                    self.close_codes: list[int] = []
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    item = await self.inbound.get()
+                    if item is None:
+                        raise StopAsyncIteration
+                    return item
+
+                async def send(self, payload: str):
+                    self.sent.append(json.loads(payload))
+
+                async def close(self, code: int = 1000):
+                    self.close_codes.append(code)
+                    await self.inbound.put(None)
+
+            ws = _QueueWS()
+            server_task = asyncio.create_task(
+                ssh_acp_mux.serve_mux_websocket(ws, keys_path, require_auth_timeout=5.0)
+            )
+            try:
+                for _ in range(50):
+                    if ws.sent:
+                        break
+                    await asyncio.sleep(0.02)
+                challenge = ws.sent[0]["challenge"]
+
+                # Open both channels
+                await ws.inbound.put(json.dumps({
+                    "mux": "open", "ch": "s1", "workspace": str(ws_stalled),
+                    "publicKey": pub_s, "signature": _sign(priv_s, challenge, "s1", str(ws_stalled)),
+                }))
+                await ws.inbound.put(json.dumps({
+                    "mux": "open", "ch": "h1", "workspace": str(ws_healthy),
+                    "publicKey": pub_h, "signature": _sign(priv_h, challenge, "h1", str(ws_healthy)),
+                }))
+                for _ in range(100):
+                    opened = {m.get("ch") for m in ws.sent if m.get("mux") == "opened"}
+                    if {"s1", "h1"} <= opened:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue({"s1", "h1"} <= {m.get("ch") for m in ws.sent if m.get("mux") == "opened"})
+
+                # Flood stalled channel well past maxsize=256 with valid admitted packets so
+                # agent.stdin pipe fills, to_agent() blocks on drain(), and target_queue overflows.
+                big_text = "x" * 32768
+                for idx in range(300):
+                    await ws.inbound.put(json.dumps({
+                        "mux": "data",
+                        "ch": "s1",
+                        "msg": {
+                            "jsonrpc": "2.0",
+                            "id": idx + 1,
+                            "method": "session/prompt",
+                            "params": {
+                                "sessionId": "main",
+                                "prompt": [{"type": "text", "text": big_text}],
+                            },
+                        },
+                    }))
+
+                # Send a ping AND a healthy channel initialize right after the flood.
+                await ws.inbound.put(json.dumps({"mux": "ping", "id": "alive-check"}))
+                await ws.inbound.put(json.dumps({
+                    "mux": "data", "ch": "h1",
+                    "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}},
+                }))
+
+                # Mux must stay responsive: pong + healthy reply + overflow error on s1 ONLY.
+                deadline = asyncio.get_running_loop().time() + 5.0
+                while asyncio.get_running_loop().time() < deadline:
+                    has_pong = any(m.get("mux") == "pong" and m.get("id") == "alive-check" for m in ws.sent)
+                    has_healthy = any(
+                        m.get("mux") == "data" and m.get("ch") == "h1" and m.get("msg", {}).get("id") == 1
+                        for m in ws.sent
+                    )
+                    has_overflow = any(
+                        m.get("mux") == "error" and m.get("ch") == "s1" and m.get("code") == "channel_overflow"
+                        for m in ws.sent
+                    )
+                    if has_pong and has_healthy and has_overflow:
+                        break
+                    await asyncio.sleep(0.02)
+
+                self.assertTrue(
+                    any(m.get("mux") == "error" and m.get("ch") == "s1" and m.get("code") == "channel_overflow" for m in ws.sent)
+                )
+                self.assertTrue(any(m.get("mux") == "closed" and m.get("ch") == "s1" for m in ws.sent))
+                self.assertTrue(any(m.get("mux") == "pong" and m.get("id") == "alive-check" for m in ws.sent))
+                self.assertTrue(
+                    any(m.get("mux") == "data" and m.get("ch") == "h1" and m.get("msg", {}).get("id") == 1 for m in ws.sent)
+                )
+
+                await ws.inbound.put(None)
+                await asyncio.wait_for(server_task, timeout=3.0)
+            finally:
+                if not server_task.done():
+                    server_task.cancel()
+                    try:
+                        await server_task
+                    except asyncio.CancelledError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

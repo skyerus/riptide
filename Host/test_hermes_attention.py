@@ -614,3 +614,114 @@ class HermesAttentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, [("main", "adm-late", "Delayed result arrived.")])
         self.assertEqual(relay.live_rows["main"]["phase"], "completed")
         self.assertEqual(live_sent, [("end", 0)])
+
+    async def test_h1_006_watch_exits_on_message_complete_and_evicts_completed_watches_at_capacity(self):
+        from hermes_attention import MAX_WATCHES
+
+        # 1) With complete_grace=0, watch() exits cleanly immediately after message.complete
+        closed_gateways = []
+        gateways = {}
+
+        @asynccontextmanager
+        async def connect():
+            gw = Gateway()
+            gateways[len(gateways)] = gw
+            try:
+                yield gw
+            finally:
+                closed_gateways.append(gw)
+
+        sent = []
+        state = AttentionState(send=lambda device, event: sent.append(event.event_id) or "sent")
+        state.register({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "workspace": "phone-workspace",
+            "token": "a" * 64,
+            "environment": "production",
+            "policy": {"delivery": "always", "approvals": True, "replies": True},
+        })
+        relay = HermesAttention(state, connect, lambda chat: chat, "/paired", complete_grace=0.0)
+        self.assertTrue(await relay.request({"operation": "watch", "chat": "chat-1"}))
+        _, task = relay.watches["chat-1"]
+        await gateways[0].publish(
+            "message.complete",
+            {"status": "complete", "admission_id": "done-1", "text": "Finished."},
+            seq=5,
+            session="chat-1",
+        )
+        await asyncio.wait_for(task, timeout=2.0)
+        self.assertNotIn("chat-1", relay.watches)
+        self.assertEqual(len(closed_gateways), 1)
+        await relay.flush()
+        self.assertEqual(sent, ["done-1"])
+
+        # 2) Under default grace period, messaging > MAX_WATCHES chats evicts idle completed watches
+        gateways_by_idx = []
+
+        @asynccontextmanager
+        async def connect_many():
+            gw = Gateway()
+            gateways_by_idx.append(gw)
+            yield gw
+
+        relay_many = HermesAttention(state, connect_many, lambda chat: chat, "/paired", complete_grace=60.0)
+        try:
+            for idx in range(MAX_WATCHES):
+                cid = f"chat-{idx}"
+                self.assertTrue(await relay_many.request({"operation": "watch", "chat": cid}))
+                await gateways_by_idx[-1].publish(
+                    "message.complete",
+                    {"status": "complete", "admission_id": f"done-{idx}", "text": f"Reply {idx}"},
+                    seq=5,
+                    session=cid,
+                )
+            # Wait briefly for all completion handlers to mark watches completed
+            await asyncio.sleep(0.02)
+            # 33rd chat MUST succeed by evicting the oldest completed watch instead of returning False
+            self.assertTrue(await relay_many.request({"operation": "watch", "chat": "chat-overflow"}))
+            self.assertIn("chat-overflow", relay_many.watches)
+            self.assertNotIn("chat-0", relay_many.watches)
+        finally:
+            tasks = [t for _, t in list(relay_many.watches.values())]
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_h1_004_hermes_attention_flush_releases_state_lock_during_apns_io(self):
+        import threading
+
+        in_send = threading.Event()
+        release_send = threading.Event()
+
+        def slow_send(_device, _event):
+            in_send.set()
+            release_send.wait(timeout=5.0)
+            return "sent"
+
+        state = AttentionState(send=slow_send)
+        device_id = "00000000-0000-0000-0000-000000000001"
+        body = {
+            "id": device_id,
+            "workspace": device_id,
+            "token": "a" * 64,
+            "environment": "production",
+            "policy": {"delivery": "always", "approvals": True, "replies": True},
+        }
+        state.register(body)
+        state.publish({"workspace": device_id, "chat": "main", "eventID": "ev-1", "reason": "reply", "state": "active", "preview": "Hi"})
+        relay = HermesAttention(state, None, lambda chat: chat, "/paired")
+
+        flush_task = asyncio.create_task(relay.flush())
+        await asyncio.to_thread(in_send.wait, 2.0)
+        self.assertTrue(in_send.is_set())
+        try:
+            # Must acquire state_lock and return immediately while APNs I/O is blocked
+            registered = await asyncio.wait_for(
+                relay.request({"operation": "register", "body": body}),
+                timeout=1.0,
+            )
+            self.assertTrue(registered)
+        finally:
+            release_send.set()
+        await asyncio.wait_for(flush_task, timeout=2.0)
+        self.assertEqual(state.pending, {})

@@ -148,6 +148,7 @@ final class WorkspaceState {
     private var initialConnectGraceElapsed = false
     private(set) var sceneIsActive = true
     private(set) var observedApprovals = Set<WorkspaceAttention.ID>()
+    private(set) var hasWorkingThreads = false
 
     init(roster: [AgentChatModel], remotes: RemoteStore,
          defaults: UserDefaults, avatarNamespace: UUID?) {
@@ -195,6 +196,7 @@ final class WorkspaceState {
         for model in roster {
             model.alwaysSteer = alwaysSteer
         }
+        refreshHasWorkingThreads()
     }
 
     deinit {
@@ -1059,12 +1061,42 @@ final class WorkspaceState {
         return false
     }
 
+    func refreshHasWorkingThreads() {
+        let visibleIDs = Set(rosterAgents().map(\.id))
+        var candidates: [WorkspaceChatID] = []
+        for model in models where visibleIDs.contains(model.target.id) && !model.workingChats.isEmpty {
+            for sessionID in model.workingChats where model.pendingApprovalSince[sessionID] == nil {
+                candidates.append(WorkspaceChatID(workspace: model.target.id, chat: sessionID))
+            }
+        }
+        var working = false
+        if !candidates.isEmpty {
+            let attentionByChat = Dictionary(uniqueKeysWithValues: inboxRows.map { ($0.chat, $0) })
+            for chatID in candidates {
+                let attention = attentionByChat[chatID]
+                let isSettled = isSettledThread(chatID)
+                let hasApproval = attention?.reason == .approval
+                let needsInput = attention?.reason == .input
+                let hasFollowUpOrUnread = (attention?.reason == .followUp || attention?.reason == .reply) && !isSettled
+                if !hasApproval && !needsInput && !hasFollowUpOrUnread {
+                    working = true
+                    break
+                }
+            }
+        }
+        if hasWorkingThreads != working {
+            hasWorkingThreads = working
+        }
+    }
+
     func syncLiveActivity() {
+        refreshHasWorkingThreads()
         liveActivities.activate(alerts: alerts)
         liveActivities.sync(workspace: self)
     }
 
     func handleLiveActivityForeground() {
+        refreshHasWorkingThreads()
         liveActivities.activate(alerts: alerts)
         liveActivities.handleForeground(workspace: self)
     }
@@ -1249,6 +1281,7 @@ final class WorkspaceState {
         if nextCleared != clearedRelayEvents {
             clearedRelayEvents = nextCleared
         }
+        defer { refreshHasWorkingThreads() }
         guard !entries.isEmpty else { return }
         if sceneIsActive, let visibleChat { acknowledgeRelayReply(visibleChat) }
         for entry in entries where agent(entry.workspace) != nil
@@ -1263,6 +1296,7 @@ final class WorkspaceState {
 
     func expireRelayInbox(now: Date = .now) {
         relayedInbox.removeAll { now.timeIntervalSince1970 - $0.observedAt > 3_600 }
+        refreshHasWorkingThreads()
     }
 
     func senderName(for workspaceID: String) -> String? {
@@ -1371,6 +1405,7 @@ final class WorkspaceState {
     func setShowDemoAgents(_ value: Bool) {
         showDemoAgents = value
         defaults.set(value, forKey: "roster.show-demos")
+        refreshHasWorkingThreads()
     }
 
     func setAlwaysSteer(_ value: Bool) {
@@ -1596,6 +1631,7 @@ final class WorkspaceState {
 
     private func persistAttention() {
         if let data = try? JSONEncoder().encode(savedAttention) { defaults.set(data, forKey: "workspace.attention") }
+        refreshHasWorkingThreads()
     }
 
     private func persistPinnedThreads() {
@@ -1604,6 +1640,7 @@ final class WorkspaceState {
 
     private func persistSettledThreads() {
         if let data = try? JSONEncoder().encode(Array(settledThreads)) { defaults.set(data, forKey: "workspace.settled-threads") }
+        refreshHasWorkingThreads()
     }
 
     private func persistSettledAt() {
@@ -1622,6 +1659,7 @@ final class WorkspaceState {
         guard !new.isEmpty else { return }
         readRelayReplies = Array((new + readRelayReplies).prefix(250))
         defaults.set(readRelayReplies, forKey: "workspace.relay-read")
+        refreshHasWorkingThreads()
     }
 }
 

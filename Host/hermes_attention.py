@@ -32,6 +32,7 @@ MAX_REPLY_FRAME = 2 * 1024 * 1024
 EVENT_ID = r"[A-Za-z0-9._:-]{1,160}"
 REPLY_LIFETIME = 15 * 60
 LEASE = 8 * 60 * 60
+COMPLETE_GRACE = 60.0
 MAX_WATCHES = 32
 REPLY_POLL_INTERVAL = 3
 LOG = logging.getLogger(__name__)
@@ -187,14 +188,17 @@ def attention(event):
 
 
 class HermesAttention:
-    def __init__(self, state, connect, logical_id, workspace_path, reply_feed=None):
+    def __init__(self, state, connect, logical_id, workspace_path, reply_feed=None, *,
+                 complete_grace=COMPLETE_GRACE):
         self.state = state
         self.connect = connect
         self.logical_id = logical_id
         self.workspace_path = workspace_path
         self.reply_feed = reply_feed
+        self.complete_grace = max(0.0, float(complete_grace))
         self.state_lock = asyncio.Lock()
         self.watches = {}
+        self.completed_watches = {}
         self.live_rows = {}
 
     async def request(self, request):
@@ -229,11 +233,25 @@ class HermesAttention:
             ready, _ = existing
         else:
             if len(self.watches) >= MAX_WATCHES:
+                self._evict_completed_watch()
+            if len(self.watches) >= MAX_WATCHES:
                 return False
             ready = asyncio.get_running_loop().create_future()
             task = asyncio.create_task(self.watch(chat, ready))
             self.watches[chat] = (ready, task)
         return await asyncio.shield(ready)
+
+    def _evict_completed_watch(self):
+        while self.completed_watches:
+            oldest = min(self.completed_watches, key=self.completed_watches.get)
+            self.completed_watches.pop(oldest, None)
+            entry = self.watches.pop(oldest, None)
+            if entry is not None:
+                _, task = entry
+                if not task.done():
+                    task.cancel()
+                return True
+        return False
 
     async def watch(self, chat, ready):
         try:
@@ -251,10 +269,21 @@ class HermesAttention:
                     await self.record_live_phase(chat, "running", thread_title=title)
                     epoch = snapshot.get("replay_epoch")
                     sequence = snapshot.get("last_sequence", 0)
+                    grace_deadline = None
+                    loop = asyncio.get_running_loop()
                     while True:
                         # Once attached, the gateway owns the turn and this subscription
-                        # stays alive independently of the iPhone's SSH connection.
-                        frame = await gateway.events.get()
+                        # stays alive until turn completion + short grace (not the 8h lease).
+                        if grace_deadline is None:
+                            frame = await gateway.events.get()
+                        else:
+                            remaining = grace_deadline - loop.time()
+                            if remaining <= 0:
+                                break
+                            try:
+                                frame = await asyncio.wait_for(gateway.events.get(), timeout=remaining)
+                            except TimeoutError:
+                                break
                         if isinstance(frame, Exception):
                             raise frame
                         event = frame.get("params", {})
@@ -267,6 +296,16 @@ class HermesAttention:
                             epoch, sequence = event_epoch, event_sequence
                         await self.update_live_from_event(chat, event, thread_title=title)
                         await self.publish(chat, event, gateway, reply_chat=logical if self.reply_feed else chat)
+                        kind = event.get("type")
+                        if kind == "message.complete":
+                            if self.complete_grace <= 0:
+                                break
+                            now_loop = loop.time()
+                            self.completed_watches[chat] = now_loop
+                            grace_deadline = now_loop + self.complete_grace
+                        elif kind in ("approval.request", "clarify.request", "turn.started", "message.delta"):
+                            self.completed_watches.pop(chat, None)
+                            grace_deadline = None
         except TimeoutError:
             pass
         except Exception as error:
@@ -275,7 +314,10 @@ class HermesAttention:
         finally:
             if not ready.done():
                 ready.set_result(False)
-            self.watches.pop(chat, None)
+            self.completed_watches.pop(chat, None)
+            current = self.watches.get(chat)
+            if current is not None and current[0] is ready:
+                self.watches.pop(chat, None)
 
     async def publish(self, chat, event, gateway, *, reply_chat=None):
         notification = attention(event)
@@ -311,6 +353,7 @@ class HermesAttention:
         await self.record_live_phase(chat, phase, thread_title=thread_title)
 
     async def record_live_phase(self, chat, phase, *, thread_title="Main Chat"):
+        plans = []
         async with self.state_lock:
             previous = self.live_rows.get(chat)
             if previous and previous.get("phase") == phase:
@@ -333,7 +376,19 @@ class HermesAttention:
                 return
             rows = list(self.live_rows.values())
             for workspace in workspaces:
-                await asyncio.to_thread(self.state.push_live_activity, workspace, rows)
+                plan = self.state.snapshot_live_activity(workspace, rows)
+                if plan is not None:
+                    plans.append(plan)
+        for event_kind, aggregate, targets in plans:
+            results = []
+            for device in targets:
+                try:
+                    outcome = await asyncio.to_thread(self.state.send_live_activity, device, event_kind, aggregate)
+                except Exception:
+                    outcome = "retry"
+                results.append((device["id"], device.get("liveActivityToken"), outcome))
+            async with self.state_lock:
+                self.state.record_live_activity_outcomes(event_kind, results)
 
     def publish_to_devices(self, chat, event_id, reason, disposition, preview, row):
         workspaces = {device["workspace"] for device in self.state.devices.values()}
@@ -416,8 +471,23 @@ class HermesAttention:
 
     async def flush(self):
         async with self.state_lock:
-            if self.state.pending:
-                await asyncio.to_thread(self.state.flush)
+            batch = self.state.take_flush_batch()
+        if not batch:
+            return
+        invalidated = set()
+        for key, device, event, created, retries in batch:
+            device_id, _ = key
+            if device_id in invalidated:
+                outcome = None
+            else:
+                try:
+                    outcome = await asyncio.to_thread(self.state.send, device, event)
+                except Exception:
+                    outcome = "retry"
+            async with self.state_lock:
+                self.state.record_flush_outcome(key, event, created, retries, outcome)
+            if outcome == "invalid":
+                invalidated.add(device_id)
 
 
 def paired_scopes(keys, socket):

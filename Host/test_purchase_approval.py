@@ -278,7 +278,7 @@ class TestPurchaseApprovalHost(unittest.TestCase):
         self.assertEqual(res_unapp["status"], "not_executed")
         self.assertEqual(len(chrome_unapproved.cua_driver.calls), 1)  # only get_window_state, no click
 
-        # 3. Blocking mode (wait_for_approval=True) fail-closed when Signet rejects
+        # 3. Blocking mode (wait_for_approval=True) recaptures live state and fails closed when Signet rejects
         blocking_args = {**order_args, "wait_for_approval": True}
         chrome_declined = make_chrome(_FakeSignetClient(consume_ok=False))
         chrome_declined.captured = (1, (":1", 42, 999), None)
@@ -289,9 +289,9 @@ class TestPurchaseApprovalHost(unittest.TestCase):
             lambda form: {"action": "accept", "content": {"purchase": "Approve purchase: pm_testmandate123456"}},
         )
         self.assertEqual(res_declined["status"], "declined")
-        self.assertEqual(chrome_declined.cua_driver.calls, [])
+        self.assertEqual([name for name, _ in chrome_declined.cua_driver.calls], ["get_window_state"])
 
-        # 4. Blocking mode approved + consumed by Signet -> executes exact checkout click once
+        # 4. Blocking mode recaptures live state, consumes via Signet -> executes exact checkout click once
         signet_ok = _FakeSignetClient(consume_ok=True)
         chrome_ok = make_chrome(signet_ok)
         chrome_ok.captured = (1, (":1", 42, 999), None)
@@ -310,9 +310,8 @@ class TestPurchaseApprovalHost(unittest.TestCase):
             elicited[0]["requestedSchema"]["properties"]["purchase"]["enum"],
             ["Approve purchase: pm_testmandate123456"],
         )
-        self.assertEqual(len(chrome_ok.cua_driver.calls), 1)
-        self.assertEqual(chrome_ok.cua_driver.calls[0][0], "browser_click")
-        self.assertEqual(chrome_ok.cua_driver.calls[0][1]["ref"], "place-order-btn")
+        self.assertEqual([name for name, _ in chrome_ok.cua_driver.calls], ["get_window_state", "browser_click"])
+        self.assertEqual(chrome_ok.cua_driver.calls[1][1]["ref"], "place-order-btn")
 
     def test_prefers_handoff_socket_over_elicit_when_both_available(self) -> None:
         import os
@@ -547,7 +546,12 @@ class TestPurchaseApprovalHost(unittest.TestCase):
 
             # Turn 2: brand-new Chrome instance and fresh cua-driver process
             driver2 = _ScriptedDriver([
-                {"window_id": 42, "pid": 999, "screenshot": {"data": "iVBORw0KGgo="}},
+                {
+                    "target_id": "bt-turn1",
+                    "tab_id": "tab-turn1",
+                    "url": "https://www.amazon.co.uk/gp/buy/spc",
+                    "screenshot": {"data": "iVBORw0KGgo="},
+                },
                 {
                     "effect": "refused",
                     "error": {"code": "invalid_target", "message": "target bt-turn1 is not a live binding in this session"},
@@ -588,11 +592,11 @@ class TestPurchaseApprovalHost(unittest.TestCase):
             self.assertEqual(exec_res["action_result"], {"ok": True, "clicked": "p1:9"})
             # Single-use binding file unlinked on consume
             self.assertFalse(sidecar.exists())
-            # Exact call sequence: get_window_state -> direct click -> bind -> prepare -> re-bind -> snapshot -> click
+            # Exact call sequence: browser viewport recapture -> direct click -> bind -> prepare -> re-bind -> snapshot -> click
             self.assertEqual(
                 [name for name, _ in driver2.calls],
                 [
-                    "get_window_state",
+                    "get_browser_state",
                     "browser_click",
                     "get_browser_state",
                     "browser_prepare",
@@ -601,6 +605,9 @@ class TestPurchaseApprovalHost(unittest.TestCase):
                     "browser_click",
                 ],
             )
+            self.assertTrue(driver2.calls[0][1]["include_screenshot"])
+            self.assertEqual(driver2.calls[0][1]["target_id"], "bt-turn1")
+            self.assertEqual(driver2.calls[0][1]["tab_id"], "tab-turn1")
             self.assertEqual(driver2.calls[3][1]["strategy"], {"kind": "existing_profile"})
             self.assertEqual(driver2.calls[3][1]["delivery_mode"], "foreground")
             self.assertEqual(driver2.calls[5][1]["snapshot_format"], "semantic_v2")

@@ -37,7 +37,7 @@ struct SignetCronMandateCard: View {
 
     private var liveMandate: SignetCronMandateRecord? {
         if let sealedRecord { return sealedRecord }
-        return overview?.cronMandate(forJobID: block.jobID, agentID: block.agentID)
+        return overview?.cronMandate(forJobID: block.jobID, agentID: resolvedAgentID)
     }
 
     private var isAlreadySealedAndCurrent: Bool {
@@ -142,6 +142,7 @@ struct SignetCronMandateCard: View {
                 initialAllowedTools: activeTools,
                 initialMaxWritesPerRun: activeMaxWrites,
                 initialInstruction: activeInstruction,
+                initialExpiresAt: SignetCronMandateRecord.resolvedExpiresAt(existing: liveMandate),
                 onSaved: { saved in
                     sealedRecord = saved
                     dismissed = false
@@ -445,6 +446,7 @@ struct SignetCronMandateCard: View {
                     instruction: block.instruction,
                     allowedTools: block.allowedTools,
                     maxWritesPerRun: block.maxWritesPerRun,
+                    expiresAt: SignetCronMandateRecord.resolvedExpiresAt(existing: liveMandate),
                     enabled: true,
                     ownerChallengeID: challengeID,
                     ownerSignatureHex: sigHex

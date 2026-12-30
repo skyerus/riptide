@@ -36,6 +36,10 @@ enum SignetOAuthSessionRunner {
         }
         #endif
 
+        guard SignetAuthURLValidator.isValidHTTPS(started.authorizeURL) else {
+            throw SignetOAuthError.rejected("Agent Signet returned an invalid OAuth authorization URL (HTTPS with a host is required).")
+        }
+
         let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
                 url: started.authorizeURL,

@@ -25,7 +25,7 @@ struct WorkspaceSidebar: View {
             let height = compact ? CGFloat(0) : min(proxy.size.height * 0.37, proxy.size.width * 0.84 - proxy.safeAreaInsets.top)
             ZStack(alignment: .top) {
                 if height > 0 {
-                    MoonpoolScene(layout: .inbox, working: workspace.threadItems.contains { $0.shelf == .working },
+                    MoonpoolScene(layout: .inbox, working: workspace.hasWorkingThreads,
                                   visible: workspace.path.isEmpty && workspace.calls.presentation == nil &&
                                     !workspace.showingSettings && !workspace.showingNewThread && !editing && !pairing)
                         .frame(height: height + proxy.safeAreaInsets.top)

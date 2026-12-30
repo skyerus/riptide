@@ -347,6 +347,159 @@ struct HistoryIntegrityTests {
             try await Task.sleep(for: .milliseconds(10))
         }
     }
+    @Test func disconnectClearsCancelledOpeningsAndPreventsStaleDeferFromClobberingReplacement() async throws {
+        let chat = target.mainSessionID
+        let firstTransport = GatedLoadTransport(sessionID: chat, replyText: "Stale connection reply", listedTitle: "Stale")
+        let secondTransport = GatedLoadTransport(sessionID: chat, replyText: "Fresh connection reply", listedTitle: "Fresh")
+        let transports = Mutex<[GatedLoadTransport]>([firstTransport, secondTransport])
+
+        let model = AgentChatModel(target: target) {
+            let next = transports.withLock { list -> GatedLoadTransport in
+                precondition(!list.isEmpty)
+                return list.removeFirst()
+            }
+            return ACPClient(transport: next, restrictedSSH: true, requestsFastResume: false)
+        }
+
+        // 1. Start opening on connection 1 and wait until session/load is parked in flight.
+        let firstOpen = Task { await model.showMain() }
+        for _ in 0..<200 where !(await firstTransport.loadStarted) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await firstTransport.loadStarted)
+
+        // 2. Disconnect and immediately start a replacement open before task 1 unwinds.
+        model.disconnect()
+        let secondOpen = Task { await model.showMain() }
+        for _ in 0..<200 where !(await secondTransport.loadStarted) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await secondTransport.loadStarted)
+
+        // 3. Let cancelled task 1 finish unwinding — its defer MUST NOT erase task 2 from `openings`.
+        await firstOpen.value
+        let joinedOpen = Task { await model.showMain() }
+        try await Task.sleep(for: .milliseconds(20))
+        // Because task 2 stayed registered in `openings`, joinedOpen coalesced onto task 2 (1 load total).
+        #expect(await secondTransport.loadCount == 1)
+
+        // 4. Release connection 2's load and verify the fresh transcript loaded cleanly.
+        try await secondTransport.releaseLoad()
+        await secondOpen.value
+        await joinedOpen.value
+
+        #expect(model.selected.loaded)
+        #expect(await secondTransport.loadCount == 1)
+        #expect(model.selected.transcript.entries.map(\.content) == [
+            .message(.assistant, "Fresh connection reply"),
+        ])
+
+        // 5. Verify catalogRefresh token safety across disconnect + immediate replacement refresh.
+        let refresh1Transport = GatedLoadTransport(sessionID: chat, replyText: "", listedTitle: "Old Side Chat")
+        let refresh2Transport = GatedLoadTransport(sessionID: chat, replyText: "", listedTitle: "New Side Chat")
+        transports.withLock { $0 = [refresh1Transport, refresh2Transport] }
+        model.disconnect()
+
+        let refresh1 = Task { await model.refreshSessions() }
+        for _ in 0..<200 where !(await refresh1Transport.listStarted) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await refresh1Transport.listStarted)
+
+        model.disconnect()
+        let refresh2 = Task { await model.refreshSessions() }
+        for _ in 0..<200 where !(await refresh2Transport.listStarted) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await refresh1.value
+        // Stale refresh1 unwinding must NOT prematurely flip refreshingList to false while refresh2 is active.
+        #expect(model.refreshingList)
+
+        try await refresh2Transport.releaseList()
+        await refresh2.value
+        #expect(!model.refreshingList)
+        #expect(model.sessions.contains(where: { $0.title == "New Side Chat" }))
+    }
+}
+
+private actor GatedLoadTransport: ACPTransport {
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private let sessionID: String
+    private let replyText: String
+    private let listedTitle: String
+    private var pendingLoadID: JSON?
+    private var pendingListID: JSON?
+    private(set) var loadStarted = false
+    private(set) var loadCount = 0
+    private(set) var listStarted = false
+
+    init(sessionID: String, replyText: String, listedTitle: String) {
+        self.sessionID = sessionID
+        self.replyText = replyText
+        self.listedTitle = listedTitle
+        (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    func close() async {
+        output.finish()
+    }
+
+    func releaseLoad() throws {
+        guard let id = pendingLoadID else { return }
+        pendingLoadID = nil
+        try emit(.notification("session/update", params: [
+            "sessionId": .string(sessionID),
+            "update": [
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-1",
+                "content": ["type": "text", "text": .string(replyText)],
+            ],
+        ]))
+        try emit(.reply(id, result: [:]))
+    }
+
+    func releaseList() throws {
+        guard let id = pendingListID else { return }
+        pendingListID = nil
+        try emit(.reply(id, result: [
+            "sessions": .array([
+                [
+                    "sessionId": "side-1",
+                    "cwd": .string(AgentTarget.demos[0].cwd),
+                    "title": .string(listedTitle),
+                ],
+            ]),
+        ]))
+    }
+
+    func send(_ data: Data) throws {
+        let request = try JSONDecoder().decode(JSON.self, from: data)
+        let id = try #require(request["id"])
+        switch request["method"]?.string {
+        case "initialize":
+            try emit(.reply(id, result: [
+                "protocolVersion": .integer(1),
+                "agentCapabilities": [
+                    "loadSession": .boolean(true),
+                    "sessionCapabilities": ["list": [:]],
+                ],
+            ]))
+        case "session/load":
+            loadCount += 1
+            loadStarted = true
+            pendingLoadID = id
+        case "session/list":
+            listStarted = true
+            pendingListID = id
+        default:
+            try emit(.failure(id, code: -32601, message: "Unsupported"))
+        }
+    }
+
+    private func emit(_ packet: JSON) throws {
+        output.yield(try JSONEncoder().encode(packet))
+    }
 }
 
 private actor ScriptedResumeTransport: ACPTransport {

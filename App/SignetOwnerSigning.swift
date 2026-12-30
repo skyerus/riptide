@@ -141,6 +141,9 @@ enum SignetOwnerSigning {
         guard let approveURL = started.approveURL else {
             throw SigningError.enrollmentIncomplete("Agent Signet did not return an authorization URL for this device.")
         }
+        guard SignetAuthURLValidator.isValidHTTPS(approveURL) else {
+            throw SigningError.enrollmentIncomplete("Agent Signet returned an invalid authorization URL (HTTPS with a host is required).")
+        }
 
         let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(

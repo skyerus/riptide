@@ -2,6 +2,7 @@ import RiptideCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
+import UniformTypeIdentifiers
 #endif
 
 /// Native iOS sheet for setting up ANY Agent Signet integration (OAuth app credentials + PKCE sign-in,
@@ -866,7 +867,13 @@ struct SignetNewAgentSheet: View {
 
                         Button {
                             #if canImport(UIKit)
-                            UIPasteboard.general.string = createdToken
+                            UIPasteboard.general.setItems(
+                                [[UTType.utf8PlainText.identifier: createdToken]],
+                                options: [
+                                    .localOnly: true,
+                                    .expirationDate: Date().addingTimeInterval(120),
+                                ]
+                            )
                             #endif
                             copied = true
                         } label: {

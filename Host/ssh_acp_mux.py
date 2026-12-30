@@ -1012,11 +1012,33 @@ async def serve_mux(
                     if target_queue is not None:
                         encoded = json.dumps(msg, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
                         if len(encoded) <= ssh_acp.MAX_FRAME:
-                            if record is not None:
-                                await target_queue.put(encoded)
-                            else:
-                                with suppress(asyncio.QueueFull):
-                                    target_queue.put_nowait(encoded)
+                            try:
+                                target_queue.put_nowait(encoded)
+                            except asyncio.QueueFull:
+                                if record is not None:
+                                    channels.pop(ch, None)
+                                    record.closed_by_client = True
+                                    record.task.cancel()
+
+                                    async def _drain_cancelled(task):
+                                        with suppress(asyncio.CancelledError, Exception):
+                                            await task
+
+                                    cleanup = asyncio.create_task(_drain_cancelled(record.task))
+                                    open_tasks.add(cleanup)
+                                    cleanup.add_done_callback(open_tasks.discard)
+                                else:
+                                    pending_queues.pop(ch, None)
+                                    pending_task = pending_open_tasks.pop(ch, None)
+                                    if pending_task is not None:
+                                        pending_task.cancel()
+                                send_control({
+                                    "mux": "error",
+                                    "ch": ch,
+                                    "code": "channel_overflow",
+                                    "message": "Channel inbound queue overflowed; closing stalled channel.",
+                                })
+                                send_control({"mux": "closed", "ch": ch})
             elif op == "close":
                 ch = frame.get("ch")
                 if isinstance(ch, str):

@@ -104,6 +104,71 @@ class VPSBrowserProxyTests(unittest.IsolatedAsyncioTestCase):
             server.close()
             await server.wait_closed()
 
+    async def test_h2_011_remote_eof_closes_tcp_writer_cleanly_without_leaking_fd(self):
+        from unittest.mock import patch
+        import vps_browser_proxy
+
+        async def handle_one_shot(_reader, writer):
+            writer.write(b"bye")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_one_shot, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        captured_writers = []
+        orig_resolve = vps_browser_proxy.resolve_and_connect
+
+        async def tracking_resolve(host, p, *, allow_private=False):
+            conn, err = await orig_resolve(host, p, allow_private=allow_private)
+            if conn is not None:
+                captured_writers.append(conn[1])
+            return conn, err
+
+        async def read_frame(reader):
+            hdr = await asyncio.wait_for(reader.readexactly(HEADER.size), timeout=3)
+            mtype, sid, length = HEADER.unpack(hdr)
+            body = await asyncio.wait_for(reader.readexactly(length), timeout=3) if length else b""
+            return mtype, sid, body
+
+        def pack(mtype, sid, body=b""):
+            return HEADER.pack(mtype, sid, len(body)) + body
+
+        try:
+            with patch.object(vps_browser_proxy, "resolve_and_connect", side_effect=tracking_resolve):
+                c2s = asyncio.StreamReader()
+                s2c = asyncio.StreamReader()
+                session = ProxySession(c2s, _BufferWriter(s2c), allow_private=True)
+                task = asyncio.create_task(session.run())
+
+                c2s.feed_data(pack(MSG_OPEN, 11, json.dumps({"host": "127.0.0.1", "port": port}).encode()))
+                self.assertEqual(await read_frame(s2c), (MSG_OPEN_OK, 11, b""))
+                self.assertEqual(await read_frame(s2c), (MSG_DATA, 11, b"bye"))
+                self.assertEqual(await read_frame(s2c), (MSG_EOF, 11, b""))
+
+                # Even WITHOUT client sending MSG_RESET, remote EOF must drop the stream AND close the TCP writer.
+                for _ in range(50):
+                    if 11 not in session.streams and captured_writers and captured_writers[0].is_closing():
+                        break
+                    await asyncio.sleep(0.01)
+
+                self.assertEqual(len(captured_writers), 1)
+                self.assertNotIn(11, session.streams)
+                self.assertTrue(captured_writers[0].is_closing())
+
+                # Verify MAX_STREAMS enforces exact capacity before spawning open_tasks (no off-by-one)
+                with patch.object(vps_browser_proxy, "MAX_STREAMS", 1):
+                    session.streams[99] = (None, None, None, None)
+                    c2s.feed_data(pack(MSG_OPEN, 12, json.dumps({"host": "127.0.0.1", "port": port}).encode()))
+                    self.assertEqual(await read_frame(s2c), (MSG_OPEN_ERR, 12, b"limit"))
+                    session.streams.pop(99, None)
+
+                c2s.feed_eof()
+                await task
+        finally:
+            server.close()
+            await server.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()

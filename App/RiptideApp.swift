@@ -143,7 +143,6 @@ struct RiptideApp: App {
             .defaultAppStorage(preferences)
             .task {
                 workspace.warmAllWorkspaces()
-                OnDeviceSpeechTranscriber.prewarm()
                 await seedBusyInbox()
             }
             #if DEBUG && targetEnvironment(simulator)

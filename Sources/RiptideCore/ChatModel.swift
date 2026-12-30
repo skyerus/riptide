@@ -714,11 +714,12 @@ public final class AgentChatModel {
     private var cachedSessionMetadata: [String: CachedSessionSummary] = [:]
     @ObservationIgnored private var recentSideChats: @MainActor () -> [(id: String, title: String)] = { [] }
     @ObservationIgnored private var liveEventsDuringLoad: [String: [ACPEvent]] = [:]
-    @ObservationIgnored private var openings: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var observedReconciliations: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var liveReconciliations: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var nextTaskToken: UInt64 = 0
+    @ObservationIgnored private var openings: [String: (token: UInt64, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var observedReconciliations: [String: (token: UInt64, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var liveReconciliations: [String: (token: UInt64, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var reconciledOrphanedPrompts = Set<String>()
-    @ObservationIgnored private var catalogRefresh: (maximumPages: Int?, client: ACPClient, task: Task<Void, Never>)?
+    @ObservationIgnored private var catalogRefresh: (token: UInt64, maximumPages: Int?, client: ACPClient, task: Task<Void, Never>)?
     private var photoStore: SentPhotoStore { SentPhotoStore(workspace: target.id) }
     @ObservationIgnored private var attachmentDeliveries: [String: @MainActor () -> Void] = [:]
     @ObservationIgnored private var prompts: [String: Task<Void, Never>] = [:]
@@ -1236,13 +1237,25 @@ public final class AgentChatModel {
         await warmUp()
     }
 
+    private func takeTaskToken() -> UInt64 {
+        nextTaskToken &+= 1
+        return nextTaskToken
+    }
+
     public func disconnect() {
         autoReconnectActive = false
         reconnectAttempt = 0
         reconnectTask?.cancel()
         reconnectTask = nil
-        for task in openings.values { task.cancel() }
+        for entry in openings.values { entry.task.cancel() }
+        openings.removeAll()
         catalogRefresh?.task.cancel()
+        catalogRefresh = nil
+        refreshingList = false
+        for entry in observedReconciliations.values { entry.task.cancel() }
+        observedReconciliations.removeAll()
+        for entry in liveReconciliations.values { entry.task.cancel() }
+        liveReconciliations.removeAll()
         observer?.cancel()
         let previous = client
         clearConnection(expired: true)
@@ -1596,11 +1609,15 @@ public final class AgentChatModel {
     }
 
     private func detachForRecycle() -> ACPClient? {
-        for task in openings.values { task.cancel() }
+        for entry in openings.values { entry.task.cancel() }
         openings.removeAll()
         catalogRefresh?.task.cancel()
         catalogRefresh = nil
         refreshingList = false
+        for entry in observedReconciliations.values { entry.task.cancel() }
+        observedReconciliations.removeAll()
+        for entry in liveReconciliations.values { entry.task.cancel() }
+        liveReconciliations.removeAll()
         observer?.cancel()
         let stale = client
         clearConnection(expired: false, suppressError: true)
@@ -1651,14 +1668,19 @@ public final class AgentChatModel {
 
     private func beginOpening(_ sessionID: String) -> Task<Void, Never>? {
         guard !Task.isCancelled else { return nil }
-        if let opening = openings[sessionID] { return opening }
+        if let entry = openings[sessionID] { return entry.task }
         expireIdleConnection()
         guard chats[sessionID]?.loaded != true else { return nil }
+        let token = takeTaskToken()
         let opening = Task {
-            defer { openings[sessionID] = nil }
+            defer {
+                if openings[sessionID]?.token == token {
+                    openings[sessionID] = nil
+                }
+            }
             await load(sessionID)
         }
-        openings[sessionID] = opening
+        openings[sessionID] = (token, opening)
         return opening
     }
 
@@ -1669,8 +1691,8 @@ public final class AgentChatModel {
         guard let client = connectIfNeeded() else { return }
         chats[sessionID, default: ChatState()].loading = true
         chats[sessionID]?.error = nil
-        observedReconciliations.removeValue(forKey: sessionID)?.cancel()
-        liveReconciliations.removeValue(forKey: sessionID)?.cancel()
+        observedReconciliations.removeValue(forKey: sessionID)?.task.cancel()
+        liveReconciliations.removeValue(forKey: sessionID)?.task.cancel()
         liveEventsDuringLoad[sessionID] = []
         defer {
             if self.client === client {
@@ -1817,10 +1839,15 @@ public final class AgentChatModel {
         }
         guard let lookup = client ?? makeClient?() else { listError = selected.error; return }
         refreshingList = true
+        let token = takeTaskToken()
         let task = Task {
+            defer {
+                if catalogRefresh?.token == token {
+                    catalogRefresh = nil
+                    refreshingList = false
+                }
+            }
             let listed = await readSessions(using: lookup, maximumPages: maximumPages)
-            catalogRefresh = nil
-            refreshingList = false
             if client !== lookup {
                 await lookup.close()
             } else if !listed, makeClient != nil, !creatingChat, !chats.values.contains(where: { $0.loaded || $0.loading }) {
@@ -1829,7 +1856,7 @@ public final class AgentChatModel {
                 await lookup.close()
             }
         }
-        catalogRefresh = (maximumPages, lookup, task)
+        catalogRefresh = (token, maximumPages, lookup, task)
         await task.value
     }
 
@@ -1975,13 +2002,13 @@ public final class AgentChatModel {
         let text = AssistantCitation.expandForProvider(rawText)
         let message = SentPhotoMessage(text: text, attachments: attachments)
         guard let client = preparePrompt(message.text, photos: message.photos, for: sessionID) else { return false }
-        observedReconciliations.removeValue(forKey: sessionID)?.cancel()
+        observedReconciliations.removeValue(forKey: sessionID)?.task.cancel()
         let entryID = chats[sessionID]?.transcript.activePromptID
         let photoID = message.photos.isEmpty ? nil : entryID
         attachmentDeliveries[sessionID] = onSent
         chats[sessionID]?.preparingPrompt = beforePrompt != nil
         chats[sessionID]?.sendingAttachmentDraft = onWritten != nil
-        liveReconciliations.removeValue(forKey: sessionID)?.cancel()
+        liveReconciliations.removeValue(forKey: sessionID)?.task.cancel()
         reconciledOrphanedPrompts.remove(sessionID)
         prompts[sessionID] = Task {
             var completed = false
@@ -2739,9 +2766,9 @@ public final class AgentChatModel {
         pendingApprovalSince.removeAll()
         workingChats.removeAll()
         prompts.removeAll()
-        for task in observedReconciliations.values { task.cancel() }
+        for entry in observedReconciliations.values { entry.task.cancel() }
         observedReconciliations.removeAll()
-        for task in liveReconciliations.values { task.cancel() }
+        for entry in liveReconciliations.values { entry.task.cancel() }
         liveReconciliations.removeAll()
         reconciledOrphanedPrompts.removeAll()
         attachmentDeliveries.removeAll()
@@ -2840,7 +2867,7 @@ public final class AgentChatModel {
         case .turnActivity(_, let working, _, _):
             recordWorkingState(sessionID)
             if working {
-                observedReconciliations.removeValue(forKey: sessionID)?.cancel()
+                observedReconciliations.removeValue(forKey: sessionID)?.task.cancel()
             } else {
                 if prompts[sessionID] == nil,
                    let reply = chats[sessionID]?.transcript.latestAssistantReply {
@@ -2869,12 +2896,13 @@ public final class AgentChatModel {
               let chat = chats[sessionID],
               chat.loaded, !chat.loading, !chat.working, !chat.submittingPrompt, !chat.preparingPrompt,
               prompts[sessionID] == nil else { return }
-        observedReconciliations.removeValue(forKey: sessionID)?.cancel()
+        observedReconciliations.removeValue(forKey: sessionID)?.task.cancel()
         let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
         let cached = readCachedHistory(sessionID)
-        observedReconciliations[sessionID] = Task { [weak self] in
+        let token = takeTaskToken()
+        let task = Task { [weak self] in
             defer {
-                if let self, self.client === client {
+                if let self, self.observedReconciliations[sessionID]?.token == token {
                     self.observedReconciliations.removeValue(forKey: sessionID)
                 }
             }
@@ -2896,6 +2924,7 @@ public final class AgentChatModel {
             guard let self, let opened, self.client === client, !Task.isCancelled else { return }
             self.applyObservedTurnReconciliation(opened, previousCachedCheckpoint: cached?.checkpoint)
         }
+        observedReconciliations[sessionID] = (token, task)
     }
 
     private func applyObservedTurnReconciliation(
@@ -2960,19 +2989,20 @@ public final class AgentChatModel {
            Date.now.timeIntervalSince(started) < 2 {
             return
         }
-        if let existing = liveReconciliations[sessionID] {
+        if let existing = liveReconciliations[sessionID]?.task {
             await existing.value
             if !expectCompletedReply { return }
             guard !Task.isCancelled, self.client === client,
                   let current = chats[sessionID], current.loaded, !current.loading,
                   current.working else { return }
         }
-        observedReconciliations.removeValue(forKey: sessionID)?.cancel()
+        observedReconciliations.removeValue(forKey: sessionID)?.task.cancel()
         let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
         let cached = readCachedHistory(sessionID)
+        let token = takeTaskToken()
         let task = Task { [weak self] in
             defer {
-                if let self, self.client === client {
+                if let self, self.liveReconciliations[sessionID]?.token == token {
                     self.liveReconciliations.removeValue(forKey: sessionID)
                 }
             }
@@ -3013,7 +3043,7 @@ public final class AgentChatModel {
                 expectCompletedReply: expectCompletedReply
             )
         }
-        liveReconciliations[sessionID] = task
+        liveReconciliations[sessionID] = (token, task)
         await task.value
     }
 

@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 HUMAN_ORIGIN_GRANT_KEY = "riptide.app/humanOriginGrant"
 HUMAN_ORIGIN_CONTROL_VERB = "riptide-human-origin"
 CODEX_HUMAN_THREAD_SOURCE = "user"
+DEFAULT_OWNER_PRINCIPAL = "owner"
 SESSION_META_KEY_PREFIX = "riptide.human_origin_session.v1:"
 
 _DEFAULT_INGRESS_TTL_SECONDS = 60.0
@@ -147,6 +148,17 @@ def validate_principal(value: Any) -> str:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _FORBIDDEN_PRINCIPAL_CHARS for ch in cleaned):
         raise ValueError("principal contains unsupported characters")
     return cleaned
+
+
+def resolve_ingress_principal(sender: str | None) -> str:
+    """Resolve the verified human-origin principal for authenticated SSH/WSS ingress.
+
+    Multi-human restricted pairings carry their explicit ``--sender`` principal; single-owner
+    pairings without ``--sender`` carry the unambiguous ``DEFAULT_OWNER_PRINCIPAL``.
+    """
+    if sender is None:
+        return DEFAULT_OWNER_PRINCIPAL
+    return validate_principal(sender)
 
 
 def content_digest(text: str, image_digests: Sequence[str] = ()) -> str:
@@ -640,12 +652,18 @@ def _is_non_human_admission(authority: Any, admission_id: str | None) -> bool:
 @contextlib.contextmanager
 def verified_turn_origin_scope(approval_owner: Any, policy: Any):
     """Bind turn-scoped verified human-origin provenance for ACP turns (fail-closed)."""
-    from .profile_mcp import CURRENT_CRON_ACTIVE, CURRENT_CRON_MANDATE_ID
+    from .profile_mcp import (
+        _ACTIVE_HYDRATED_SIGNET_TURNS,
+        CURRENT_CRON_ACTIVE,
+        CURRENT_CRON_MANDATE_ID,
+        close_signet_turn_context,
+    )
 
     turn_origin: TurnOriginContext | None = None
     strict_acp = False
     origin_store: HumanOriginStore | None = None
     thread_grant: str | None = None
+    hydrated_turns: list[tuple[Path, str, str | None]] = []
 
     in_cron = CURRENT_CRON_ACTIVE.get() or bool((CURRENT_CRON_MANDATE_ID.get() or "").strip())
     if in_cron:
@@ -711,10 +729,17 @@ def verified_turn_origin_scope(approval_owner: Any, policy: Any):
 
     origin_token = CURRENT_TURN_ORIGIN.set(turn_origin)
     strict_token = CURRENT_ACP_STRICT_ORIGIN.set(strict_acp)
+    hydrated_token = _ACTIVE_HYDRATED_SIGNET_TURNS.set(hydrated_turns)
     try:
         yield turn_origin
     finally:
+        pending_close = list(hydrated_turns)
+        hydrated_turns.clear()
+        for p_home, conv_id, t_id in pending_close:
+            with contextlib.suppress(Exception):
+                close_signet_turn_context(home=p_home, session_id=conv_id, turn_id=t_id)
         if origin_store is not None and thread_grant is not None:
             origin_store.revoke_thread_grant(thread_grant)
+        _ACTIVE_HYDRATED_SIGNET_TURNS.reset(hydrated_token)
         CURRENT_ACP_STRICT_ORIGIN.reset(strict_token)
         CURRENT_TURN_ORIGIN.reset(origin_token)
