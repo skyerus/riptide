@@ -86,12 +86,13 @@ class T3BridgeTests(unittest.TestCase):
             t3_bridge_server.make_handler(service, self.token, peer_id="skye-laptop", peer_name="Skye's Laptop"),
         )
         self.port = self.httpd.server_address[1]
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
 
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.thread.join(timeout=2.0)
         self.tmp.cleanup()
 
     def test_health_and_auth_enforcement(self):
@@ -279,7 +280,7 @@ class RiptideBridgeTests(unittest.TestCase):
         self.service = riptide_bridge_server.RiptideBridgeService(self.sock_path, self.daemon_cfg, self.manifest)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), riptide_bridge_server.make_handler(self.service, self.token))
         self.port = self.httpd.server_address[1]
-        self.http_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.http_thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.http_thread.start()
 
     def tearDown(self):
@@ -287,6 +288,7 @@ class RiptideBridgeTests(unittest.TestCase):
         self.service.wait_background_turns(timeout=5.0)
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.http_thread.join(timeout=2.0)
         if self._stop_event is not None:
             self._loop.call_soon_threadsafe(self._stop_event.set)
         self._server_thread.join(timeout=5)

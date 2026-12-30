@@ -1044,7 +1044,7 @@ while True:
 
             srv = HTTPServer(("127.0.0.1", 0), MockSignet)
             port = srv.server_address[1]
-            t = Thread(target=srv.serve_forever, daemon=True)
+            t = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 (profile / "config.yaml").write_text(
@@ -1119,6 +1119,7 @@ while True:
             finally:
                 srv.shutdown()
                 srv.server_close()
+                t.join(timeout=2.0)
 
     def test_cron_execution_scope_follows_origin_chat_backend_switch(self):
         import contextvars

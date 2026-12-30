@@ -106,7 +106,7 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
 
         hub = HTTPServer(("127.0.0.1", 0), FakeSignetHub)
         port = hub.server_address[1]
-        thread = threading.Thread(target=hub.serve_forever, daemon=True)
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         try:
             cfg = purchase_approval.PurchaseBridgeConfig(
@@ -158,6 +158,7 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         finally:
             hub.shutdown()
             hub.server_close()
+            thread.join(timeout=2.0)
 
     def test_advertise_host_capabilities_sets_signet_oauth(self) -> None:
         packet = {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {}}}
@@ -225,7 +226,8 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
 
         hub = HTTPServer(("127.0.0.1", 0), FullFakeHub)
         port = hub.server_address[1]
-        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
         try:
             cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
 
@@ -260,6 +262,7 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         finally:
             hub.shutdown()
             hub.server_close()
+            thread.join(timeout=2.0)
 
     def test_resolve_default_redirect_uri_from_ws_mux_config_and_caddy_block(self) -> None:
         import importlib.util
@@ -450,7 +453,8 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
 
         hub = HTTPServer(("127.0.0.1", 0), CronFakeHub)
         port = hub.server_address[1]
-        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
         try:
             cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
 
@@ -538,6 +542,7 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         finally:
             hub.shutdown()
             hub.server_close()
+            thread.join(timeout=2.0)
 
     def test_update_agent_grants_preserves_rbac_rules_and_hidden_peer_grants(self) -> None:
         posted_payloads: list[dict] = []

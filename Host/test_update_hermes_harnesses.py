@@ -117,7 +117,7 @@ class TestHarnessUpdater(unittest.TestCase):
                     pass
 
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             thread.start()
             local_url = f"http://127.0.0.1:{srv.server_address[1]}/cli.tar.gz"
             try:
@@ -152,6 +152,7 @@ class TestHarnessUpdater(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+                thread.join(timeout=2.0)
 
     def test_update_codex_runs_update_and_reports_version_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

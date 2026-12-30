@@ -1104,7 +1104,7 @@ class ChromeComputerUseTests(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = srv.server_address[1]
-        t = Thread(target=srv.serve_forever, daemon=True)
+        t = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         try:
             with patch.dict(os.environ, {"SIGNET_TOKEN": "tok-test"}):
@@ -1119,3 +1119,4 @@ class ChromeComputerUseTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            t.join(timeout=2.0)

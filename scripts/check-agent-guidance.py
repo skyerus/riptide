@@ -946,7 +946,18 @@ def _extract_swift_enum_cases(text: str, enum_name: str) -> list[str]:
     return cases
 
 
+_PYTHON_CONSTANTS_CACHE: dict[tuple[str, int, int], dict[str, object]] = {}
+
+
 def _eval_python_constant(path: Path, name: str):
+    try:
+        st = path.stat()
+        cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _PYTHON_CONSTANTS_CACHE:
+        return _PYTHON_CONSTANTS_CACHE[cache_key].get(name)
+
     tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
     env: dict[str, object] = {}
 
@@ -991,6 +1002,8 @@ def _eval_python_constant(path: Path, name: str):
                 env[target] = _eval_node(stmt.value)
             except ValueError:
                 continue
+    if cache_key is not None:
+        _PYTHON_CONSTANTS_CACHE[cache_key] = env
     return env.get(name)
 
 
@@ -1452,13 +1465,15 @@ def _discover_stdlib_host_suites(host_dir: Path) -> tuple[set[str], set[str], st
     return stdlib_suites, all_suites, None
 
 
-# Suites that import only stdlib locally but require privileged `/root/.hermes`
-# or host-local SSH pairing state unavailable on the unprivileged Linux CI runner.
+# Suites whose top-level imports succeed under `python3 -BS`, but whose test
+# bodies still depend on host-only `/root/.hermes/hermes-agent` checkouts or
+# third-party runtime packages (`PyYAML`, `websockets`) not installed on the
+# zero-dependency Linux CI runner.
 CI_EXCLUDED_HOST_ENV_SUITES = frozenset({
-    "test_agent_pairing_mcp",
     "test_hermes_config_contract",
     "test_hermes_cron_completion_notes",
-    "test_ssh_acp",
+    "test_hermes_execution_runtime",
+    "test_hermes_screen",
 })
 
 

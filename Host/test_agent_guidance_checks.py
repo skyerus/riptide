@@ -49,27 +49,50 @@ class AgentGuidanceChecksTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_real_repo_passes_all_checks_via_api_and_cli(self):
-        for strict in (False, True):
-            results = self.checker.run_all_checks(REPO_ROOT, strict=strict)
-            self.assertEqual(len(results), 9)
-            for r in results:
-                self.assertTrue(
-                    r.passed,
-                    f"{r.check_id} ({r.name}, strict={strict}) failed: {r.errors}",
-                )
-
-        for cli_args in (["--json"], ["--strict", "--json"]):
-            proc = subprocess.run(
-                [sys.executable, "-BS", str(CHECKER_PATH), *cli_args],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                timeout=30,
+        # Single full-repo scan in strict mode (strict is a superset of non-strict across CHK-01..CHK-09).
+        results = self.checker.run_all_checks(REPO_ROOT, strict=True)
+        self.assertEqual(len(results), 9)
+        for r in results:
+            self.assertTrue(
+                r.passed,
+                f"{r.check_id} ({r.name}, strict=True) failed: {r.errors}",
             )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["failed"], 0)
-            self.assertEqual(payload["passed"], payload["total"])
+
+        # Verify CLI entrypoint, --root, --strict, and --json contract without duplicating full-repo scans.
+        with tempfile.TemporaryDirectory() as tmp:
+            mini = Path(tmp)
+            _write(mini, "AGENTS.md", "# Minimal Repo\n")
+            _write(
+                mini,
+                "App/ChatComposer.swift",
+                (
+                    "struct ChatComposer {\n"
+                    "  var body: some View {\n"
+                    "    MessageComposer(draft: $draft) {\n"
+                    "      contextButton\n"
+                    "    } actions: { _ in }\n"
+                    "  }\n"
+                    '  let a = accessibilityIdentifier("context-usage")\n'
+                    '  let b = accessibilityIdentifier("context-unavailable")\n'
+                    "}\n"
+                ),
+            )
+            _write(mini, "App/ChatScreen.swift", "struct ChatScreen { let c = ChatComposer() }\n")
+            _write(mini, "App/CodexChatsScreen.swift", "struct CodexChatsScreen { let c = ChatComposer() }\n")
+            _write(mini, "App/CodexLiveScreen.swift", "struct CodexLiveScreen { let c = ChatComposer() }\n")
+            for cli_args in (["--root", str(mini), "--json"], ["--root", str(mini), "--strict", "--json"]):
+                proc = subprocess.run(
+                    [sys.executable, "-BS", str(CHECKER_PATH), *cli_args],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["failed"], 0)
+                self.assertEqual(payload["passed"], payload["total"])
+                self.assertEqual(payload["total"], 9)
 
     def test_dynamic_sync_profile_ui_cards_matches_riptide_ui_mcp_tools(self):
         import riptide_ui_mcp

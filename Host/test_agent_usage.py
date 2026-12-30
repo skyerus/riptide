@@ -235,7 +235,7 @@ class AgentUsageTests(unittest.TestCase):
 
         server = HTTPServer(("127.0.0.1", 0), Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -255,6 +255,7 @@ class AgentUsageTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+            thread.join(timeout=2.0)
 
     def test_ssh_acp_admits_usage_read_with_runtime_and_advertises_capability(self):
         packet = {"jsonrpc": "2.0", "id": 7, "method": agent_usage.USAGE_READ,

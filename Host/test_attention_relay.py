@@ -182,7 +182,7 @@ class AttentionRelayTests(unittest.TestCase):
 
     def test_read_and_publish_credentials_cannot_impersonate_each_other(self):
         with Relay(0, self.state, CLIENT, PUBLISHER) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             thread.start()
             base = f"http://127.0.0.1:{server.server_port}"
             try:
@@ -212,7 +212,7 @@ class AttentionRelayTests(unittest.TestCase):
                 self.assertEqual(self.state.devices[DEVICE]["callReplyMute"]["call"], CALL)
             finally:
                 server.shutdown()
-                thread.join(3)
+                thread.join(timeout=2.0)
 
     def test_apns_signs_the_request_and_only_previews_reply_events(self):
         try:

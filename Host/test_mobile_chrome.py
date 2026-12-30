@@ -924,7 +924,8 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
 
         srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        srv_thread.start()
         proc = await asyncio.create_subprocess_exec(
             os.environ["RIPTIDE_TEST_CHROME"], "--headless", "--no-first-run", "--no-default-browser-check",
             f"--user-data-dir={self.profile}", "--remote-debugging-port=0", f"http://127.0.0.1:{port}/",
@@ -983,4 +984,5 @@ class MobileChromeTests(unittest.IsolatedAsyncioTestCase):
             await proc.wait()
             srv.shutdown()
             srv.server_close()
+            srv_thread.join(timeout=2.0)
             await asyncio.sleep(0.15)
