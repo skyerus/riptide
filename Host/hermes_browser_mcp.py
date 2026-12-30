@@ -948,8 +948,11 @@ def _profile_signet_credential_name(home):
     if cred_dir_raw:
         cred_dir = Path(cred_dir_raw)
         for cand in candidates:
-            if (cred_dir / cand).is_file():
-                return cand
+            try:
+                if (cred_dir / cand).is_file():
+                    return cand
+            except OSError:
+                continue
         try:
             mounted = sorted(
                 p.name
@@ -961,8 +964,11 @@ def _profile_signet_credential_name(home):
         if len(mounted) == 1:
             return mounted[0]
     for cand in candidates:
-        if (Path("/etc/credstore.encrypted") / f"{cand}.cred").is_file():
-            return cand
+        try:
+            if (Path("/etc/credstore.encrypted") / f"{cand}.cred").is_file():
+                return cand
+        except OSError:
+            continue
     return None
 
 

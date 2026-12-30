@@ -175,14 +175,20 @@ def profile_signet_credential_name(home: Path) -> str | None:
     if cred_dir_raw:
         cred_dir = Path(cred_dir_raw)
         for candidate in candidates:
-            if (cred_dir / candidate).is_file():
-                return candidate
+            try:
+                if (cred_dir / candidate).is_file():
+                    return candidate
+            except OSError:
+                continue
         single = _single_mounted_credential(cred_dir, prefix="signet-", exclude_prefix="signet-host-key-")
         if single:
             return single
     for candidate in candidates:
-        if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
-            return candidate
+        try:
+            if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
+                return candidate
+        except OSError:
+            continue
     return None
 
 
@@ -232,14 +238,20 @@ def profile_signet_host_key_credential_name(home: Path, env: dict[str, str] | No
     if cred_dir_raw:
         cred_dir = Path(cred_dir_raw)
         for candidate in candidates:
-            if (cred_dir / candidate).is_file():
-                return candidate
+            try:
+                if (cred_dir / candidate).is_file():
+                    return candidate
+            except OSError:
+                continue
         single = _single_mounted_credential(cred_dir, prefix="signet-host-key-")
         if single:
             return single
     for candidate in candidates:
-        if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
-            return candidate
+        try:
+            if (_CREDSTORE_DIR / f"{candidate}.cred").is_file():
+                return candidate
+        except OSError:
+            continue
     return None
 
 
