@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -75,14 +76,14 @@ REQUESTS = {
         "publicKeyBase64", "deviceId", "authMethod", "note",
     },
     SIGNET_OAUTH_STATUS: set(),
-    SIGNET_OAUTH_START: {"integrationId", "instanceId", "label", "scopes", "redirectUri", "grantAgentId"},
+    SIGNET_OAUTH_START: {"integrationId", "instanceId", "label", "scopes", "redirectUri", "grantAgentId", "oauthClientKey"},
     SIGNET_OAUTH_COMPLETE: {"state", "code", "grantAgentId"},
     SIGNET_OVERVIEW: set(),
     SIGNET_OAUTH_CLIENT_SAVE: {"integrationId", "clientId", "clientSecret"},
     SIGNET_CONNECT: {"integrationId", "instanceId", "label", "authType", "token", "url", "transport", "grantAgentId"},
     SIGNET_DISCONNECT: {"upstreamId", "deleteAccount"},
     SIGNET_AGENT_GRANTS: {"agentId", "grants", "ownerChallengeId", "ownerSignatureHex"},
-    SIGNET_AGENT_CREATE: {"id", "name", "description", "grants", "escalationMode"},
+    SIGNET_AGENT_CREATE: {"id", "name", "description", "grants", "escalationMode", "ownerChallengeId", "ownerSignatureHex"},
     SIGNET_JUDGE_UPDATE: {"provider", "model", "baseUrl", "timeoutSeconds"},
     SIGNET_JUDGE_TEST: set(),
     SIGNET_ESCALATION_RESOLVE: {"escalationId", "approve", "note"},
@@ -95,6 +96,14 @@ REQUESTS = {
     SIGNET_OWNER_KEY_ENROLL: {"pubkeyHex", "label", "keyType", "publicBaseUrl"},
     SIGNET_OWNER_KEY_STATUS: {"requestId"},
 }
+HOST_HANDLED_METHODS = frozenset({
+    USAGE_READ,
+    JOBS_LIST,
+    JOBS_MUTATE,
+    PURCHASE_READ,
+    PURCHASE_DECIDE,
+    *SIGNET_METHODS,
+})
 BOOLEAN_CONFIG_CAPABILITY = {"configOptions": {"boolean": {}}}
 CHAT_SETTING_CATEGORIES = {"model", "model_config", "speed", "thought_level", "service_tier"}
 SENDER_METADATA_KEY = "riptide.app/sender"
@@ -569,6 +578,104 @@ def advertised_settings(options):
     return settings
 
 
+def _opt_str(params, *keys, allow_none=False):
+    for key in keys:
+        if key not in params:
+            continue
+        value = params[key]
+        if value is None and allow_none:
+            continue
+        if not isinstance(value, str):
+            return False
+    return True
+
+
+def _req_nonempty_str(params, *keys):
+    return all(isinstance(params.get(key), str) and bool(params[key].strip()) for key in keys)
+
+
+def _valid_signet_params(method, params):
+    if method in (SIGNET_OAUTH_STATUS, SIGNET_OVERVIEW, SIGNET_JUDGE_TEST):
+        return params == {}
+    if method == SIGNET_OAUTH_START:
+        return (
+            _req_nonempty_str(params, "integrationId")
+            and _opt_str(params, "instanceId", "label", "scopes", "redirectUri", "grantAgentId", "oauthClientKey", allow_none=True)
+        )
+    if method == SIGNET_OAUTH_COMPLETE:
+        return _req_nonempty_str(params, "state", "code") and _opt_str(params, "grantAgentId")
+    if method == SIGNET_OAUTH_CLIENT_SAVE:
+        return _req_nonempty_str(params, "integrationId", "clientId") and _opt_str(params, "clientSecret")
+    if method == SIGNET_CONNECT:
+        return (
+            _req_nonempty_str(params, "integrationId")
+            and _opt_str(params, "instanceId", "label", "authType", "token", "url", "transport", "grantAgentId")
+        )
+    if method == SIGNET_DISCONNECT:
+        return (
+            _req_nonempty_str(params, "upstreamId")
+            and ("deleteAccount" not in params or type(params["deleteAccount"]) is bool)
+        )
+    if method == SIGNET_AGENT_GRANTS:
+        grants = params.get("grants")
+        return (
+            _req_nonempty_str(params, "agentId")
+            and isinstance(grants, list)
+            and all(isinstance(item, dict) for item in grants)
+            and _opt_str(params, "ownerChallengeId", "ownerSignatureHex")
+        )
+    if method == SIGNET_AGENT_CREATE:
+        grants = params.get("grants")
+        return (
+            _req_nonempty_str(params, "id")
+            and ("grants" not in params or (isinstance(grants, list) and all(isinstance(item, dict) for item in grants)))
+            and _opt_str(params, "name", "description", "escalationMode", "ownerChallengeId", "ownerSignatureHex")
+        )
+    if method == SIGNET_JUDGE_UPDATE:
+        if not _req_nonempty_str(params, "provider") or not _opt_str(params, "model", "baseUrl"):
+            return False
+        if "timeoutSeconds" in params and params["timeoutSeconds"] is not None:
+            raw_timeout = params["timeoutSeconds"]
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                return False
+            if not math.isfinite(raw_timeout) or not (0 < float(raw_timeout) <= 300):
+                return False
+        return True
+    if method == SIGNET_ESCALATION_RESOLVE:
+        return (
+            _req_nonempty_str(params, "escalationId")
+            and type(params.get("approve")) is bool
+            and _opt_str(params, "note")
+        )
+    if method == SIGNET_CRON_MANDATE_UPSERT:
+        if not _req_nonempty_str(params, "agentId", "jobId", "instruction"):
+            return False
+        if not _opt_str(params, "name", "ownerChallengeId", "ownerSignatureHex"):
+            return False
+        allowed_tools = params.get("allowedTools")
+        if not (isinstance(allowed_tools, list) and bool(allowed_tools)
+                and all(isinstance(item, str) and bool(item.strip()) for item in allowed_tools)):
+            return False
+        if "maxWritesPerRun" in params and params["maxWritesPerRun"] is not None:
+            max_writes = params["maxWritesPerRun"]
+            if type(max_writes) is not int or not (1 <= max_writes <= 500):
+                return False
+        if "expiresAt" in params and params["expiresAt"] is not None:
+            expires_at = params["expiresAt"]
+            if type(expires_at) is not int or expires_at < 0:
+                return False
+        if "enabled" in params and type(params["enabled"]) is not bool:
+            return False
+        return True
+    if method == SIGNET_CRON_MANDATE_DELETE:
+        return _req_nonempty_str(params, "mandateId") and _opt_str(params, "ownerChallengeId", "ownerSignatureHex")
+    if method == SIGNET_OWNER_KEY_ENROLL:
+        return _req_nonempty_str(params, "pubkeyHex") and _opt_str(params, "label", "keyType", "publicBaseUrl")
+    if method == SIGNET_OWNER_KEY_STATUS:
+        return _req_nonempty_str(params, "requestId")
+    return False
+
+
 def admitted(packet, workspace, pending, session_settings=None):
     if not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0":
         return False
@@ -613,6 +720,17 @@ def admitted(packet, workspace, pending, session_settings=None):
     if method == USAGE_READ:
         return (("sessionId" not in params or isinstance(params.get("sessionId"), str))
                 and ("runtime" not in params or isinstance(params.get("runtime"), str)))
+    if method == JOBS_LIST:
+        return params == {}
+    if method == JOBS_MUTATE:
+        job_id = params.get("jobId")
+        action = params.get("action")
+        return (
+            isinstance(job_id, str)
+            and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", job_id.strip()))
+            and isinstance(action, str)
+            and action in {"pause", "resume", "delete", "run"}
+        )
     if method == PURCHASE_READ:
         mandate_id = params.get("mandateId")
         return isinstance(mandate_id, str) and bool(re.fullmatch(r"pm_[A-Za-z0-9_-]{8,64}", mandate_id))
@@ -627,6 +745,8 @@ def admitted(packet, workspace, pending, session_settings=None):
             if key in params and not isinstance(params[key], str):
                 return False
         return True
+    if method in SIGNET_METHODS:
+        return _valid_signet_params(method, params)
     if method in SESSION_OPENINGS:
         if params.get("cwd") != workspace or params.get("mcpServers") != []:
             return False
@@ -791,10 +911,13 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                         antigravity_dictation_enabled=False, antigravity_call_enabled=False,
                         antigravity_audio_probe=None, usage_config=None, jobs_config=None, purchase_config=None,
                         daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None,
-                        ui_cards=False, owner_key=None, python_executable=None, on_ready=None,
-                        drain_outbound=None):
+                        ui_cards=False, enable_signet_admin=False, owner_key=None, python_executable=None,
+                        on_ready=None, drain_outbound=None):
     sender = validate_sender(sender)
-    if purchase_config is None:
+    if sender is not None:
+        # Restricted --sender keys must never gain Signet Admin or purchase-approval access.
+        purchase_config = None
+    elif purchase_config is None and enable_signet_admin:
         try:
             from purchase_approval import default_config as default_purchase_config
             purchase_config = default_purchase_config()
@@ -841,11 +964,16 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
     from riptide_demo_media import default_media_dir, read_media_chunk
     demo_media_dir = default_media_dir(workspace)
 
-    def write(message):
+    async def write_paced(message):
+        if drain_outbound is not None:
+            await drain_outbound()
         write_line(message)
 
+    async def write_json(obj):
+        await write_paced(json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n")
+
     async def send_profile(packet):
-        write(json.dumps(packet).encode() + b"\n")
+        await write_json(packet)
 
     side_tasks = set()
 
@@ -857,7 +985,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
 
     async def handle_stage_attachments(packet):
         reply = await asyncio.to_thread(stage_attachments, packet)
-        write(json.dumps(reply).encode() + b"\n")
+        await write_json(reply)
 
     async def handle_read_media(packet):
         params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
@@ -867,63 +995,117 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
             result = await asyncio.to_thread(
                 read_media_chunk, demo_media_dir, params["assetId"], params["offset"]
             )
-            write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+            await write_json({"jsonrpc": "2.0", "id": packet["id"], "result": result})
         except (ValueError, OSError) as error:
-            write(json.dumps({
+            await write_json({
                 "jsonrpc": "2.0",
                 "id": packet["id"],
                 "error": {"code": -32602, "message": str(error)},
-            }).encode() + b"\n")
+            })
 
     async def handle_usage_read(packet):
-        from agent_usage import read_usage
-        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-        runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
-        result = await read_usage(usage_config, runtime=runtime)
-        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+        try:
+            from agent_usage import read_usage
+            params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+            runtime = params.get("runtime") if isinstance(params.get("runtime"), str) else None
+            result = await read_usage(usage_config, runtime=runtime)
+            await write_json({"jsonrpc": "2.0", "id": packet["id"], "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await write_json({
+                "jsonrpc": "2.0",
+                "id": packet["id"],
+                "error": {"code": -32603, "message": "Usage read failed."},
+            })
 
     async def handle_jobs_list(packet):
-        from agent_jobs import list_jobs
-        result = await asyncio.to_thread(list_jobs, jobs_config)
-        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+        try:
+            from agent_jobs import list_jobs
+            result = await asyncio.to_thread(list_jobs, jobs_config)
+            await write_json({"jsonrpc": "2.0", "id": packet["id"], "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await write_json({
+                "jsonrpc": "2.0",
+                "id": packet["id"],
+                "error": {"code": -32603, "message": "Jobs list failed."},
+            })
 
     async def handle_jobs_mutate(packet):
-        from agent_jobs import mutate_job
-        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-        result = await mutate_job(
-            jobs_config,
-            job_id=params.get("jobId", ""),
-            action=params.get("action", ""),
-        )
-        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+        try:
+            from agent_jobs import mutate_job
+            params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+            result = await mutate_job(
+                jobs_config,
+                job_id=params.get("jobId", ""),
+                action=params.get("action", ""),
+            )
+            await write_json({"jsonrpc": "2.0", "id": packet["id"], "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await write_json({
+                "jsonrpc": "2.0",
+                "id": packet["id"],
+                "error": {"code": -32603, "message": "Jobs mutation failed."},
+            })
 
     async def handle_purchase_read(packet):
-        from purchase_approval import read_purchase
-        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-        result = await read_purchase(purchase_config, params.get("mandateId", ""))
-        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+        try:
+            from purchase_approval import read_purchase
+            params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+            result = await read_purchase(purchase_config, params.get("mandateId", ""))
+            await write_json({"jsonrpc": "2.0", "id": packet["id"], "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await write_json({
+                "jsonrpc": "2.0",
+                "id": packet["id"],
+                "error": {"code": -32603, "message": "Purchase read failed."},
+            })
 
     async def handle_purchase_decide(packet):
-        from purchase_approval import decide_purchase
-        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-        result = await decide_purchase(
-            purchase_config,
-            mandate_id=params.get("mandateId", ""),
-            decision=params.get("decision", ""),
-            mandate_sha256=params.get("mandateSha256", ""),
-            signature_b64=params.get("signatureBase64", ""),
-            public_key_b64=params.get("publicKeyBase64", ""),
-            device_id=params.get("deviceId", ""),
-            auth_method=params.get("authMethod", "face_id_secure_enclave"),
-            note=params.get("note", ""),
-        )
-        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+        try:
+            from purchase_approval import decide_purchase
+            params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+            result = await decide_purchase(
+                purchase_config,
+                mandate_id=params.get("mandateId", ""),
+                decision=params.get("decision", ""),
+                mandate_sha256=params.get("mandateSha256", ""),
+                signature_b64=params.get("signatureBase64", ""),
+                public_key_b64=params.get("publicKeyBase64", ""),
+                device_id=params.get("deviceId", ""),
+                auth_method=params.get("authMethod", "face_id_secure_enclave"),
+                note=params.get("note", ""),
+            )
+            await write_json({"jsonrpc": "2.0", "id": packet["id"], "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await write_json({
+                "jsonrpc": "2.0",
+                "id": packet["id"],
+                "error": {"code": -32603, "message": "Purchase decision failed."},
+            })
 
     async def handle_signet_rpc_packet(method, packet):
-        from signet_oauth import handle_signet_rpc
-        params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
-        result = await handle_signet_rpc(method, params, purchase_config)
-        write(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}).encode() + b"\n")
+        try:
+            from signet_oauth import handle_signet_rpc
+            params = packet.get("params") if isinstance(packet.get("params"), dict) else {}
+            result = await handle_signet_rpc(method, params, purchase_config)
+            await write_json({"jsonrpc": "2.0", "id": packet["id"], "result": result})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await write_json({
+                "jsonrpc": "2.0",
+                "id": packet["id"],
+                "error": {"code": -32603, "message": "Signet RPC failed."},
+            })
 
     async def notify_attention_watch(session_id):
         from hermes_attention import exchange
@@ -947,24 +1129,31 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
             elif (method == READ_MEDIA and initialized.is_set()
                   and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
                 spawn_side_task(handle_read_media(packet))
-            elif (method == USAGE_READ and usage_config is not None and usage_config.enabled
-                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                spawn_side_task(handle_usage_read(packet))
-            elif (method == JOBS_LIST and jobs_config is not None and jobs_config.enabled
-                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                spawn_side_task(handle_jobs_list(packet))
-            elif (method == JOBS_MUTATE and jobs_config is not None and jobs_config.enabled
-                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                spawn_side_task(handle_jobs_mutate(packet))
-            elif (method == PURCHASE_READ and purchase_config is not None and purchase_config.enabled
-                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                spawn_side_task(handle_purchase_read(packet))
-            elif (method == PURCHASE_DECIDE and purchase_config is not None and purchase_config.enabled
-                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                spawn_side_task(handle_purchase_decide(packet))
-            elif (method in SIGNET_METHODS and purchase_config is not None and purchase_config.enabled
-                  and initialized.is_set() and packet.get("jsonrpc") == "2.0" and rpc_id(packet.get("id"))):
-                spawn_side_task(handle_signet_rpc_packet(method, packet))
+            elif method in HOST_HANDLED_METHODS:
+                feature_enabled = (
+                    (method == USAGE_READ and usage_config is not None and usage_config.enabled)
+                    or (method in (JOBS_LIST, JOBS_MUTATE) and jobs_config is not None and jobs_config.enabled)
+                    or (method in (PURCHASE_READ, PURCHASE_DECIDE, *SIGNET_METHODS)
+                        and purchase_config is not None and purchase_config.enabled)
+                )
+                if feature_enabled and initialized.is_set() and admitted(packet, workspace, pending, session_settings):
+                    if method == USAGE_READ:
+                        spawn_side_task(handle_usage_read(packet))
+                    elif method == JOBS_LIST:
+                        spawn_side_task(handle_jobs_list(packet))
+                    elif method == JOBS_MUTATE:
+                        spawn_side_task(handle_jobs_mutate(packet))
+                    elif method == PURCHASE_READ:
+                        spawn_side_task(handle_purchase_read(packet))
+                    elif method == PURCHASE_DECIDE:
+                        spawn_side_task(handle_purchase_decide(packet))
+                    else:
+                        spawn_side_task(handle_signet_rpc_packet(method, packet))
+                elif isinstance(packet, dict) and rpc_id(packet.get("id")):
+                    await write_json({
+                        "jsonrpc": "2.0", "id": packet["id"],
+                        "error": {"code": -32602, "message": "Request is outside this SSH ACP pairing’s allowed scope."},
+                    })
             elif admitted(packet, workspace, pending, session_settings):
                 if method == "initialize":
                     initialize_id = packet["id"]
@@ -1016,10 +1205,10 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                     # Never delay prompt dispatch waiting for the attention daemon socket RTT.
                     spawn_side_task(notify_attention_watch(packet["params"]["sessionId"]))
             elif isinstance(packet, dict) and rpc_id(packet.get("id")):
-                write(json.dumps({
+                await write_json({
                     "jsonrpc": "2.0", "id": packet["id"],
                     "error": {"code": -32602, "message": "Request is outside this SSH ACP pairing’s allowed scope."},
-                }).encode() + b"\n")
+                })
 
     async def from_agent():
         nonlocal antigravity_dictation_enabled, antigravity_call_enabled, audio_probe_task
@@ -1106,9 +1295,7 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
                 if len(pending) >= 128:
                     raise ValueError("Too many pending ACP requests.")
                 pending.add(request_id)
-            if drain_outbound is not None:
-                await drain_outbound()
-            write(line)
+            await write_paced(line)
 
     if callable(on_ready):
         on_ready()
@@ -1151,7 +1338,8 @@ async def serve_channel(read_line, write_line, workspace, command, browser_mcp=N
 async def serve(workspace, command, browser_mcp=None, attention_socket=None, pairing_config=None,
                 profile_state=None, attention_scope=None, *, dictation_enabled=False, antigravity_dictation_enabled=False,
                 antigravity_call_enabled=False, antigravity_audio_probe=None, usage_config=None, jobs_config=None,
-                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False):
+                daemon_socket=None, hermes_talk_config=None, hermes_screen_home=None, sender=None, ui_cards=False,
+                enable_signet_admin=False):
     loop = asyncio.get_running_loop()
     source = asyncio.StreamReader(limit=MAX_FRAME)
     stdin, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
@@ -1171,7 +1359,7 @@ async def serve(workspace, command, browser_mcp=None, attention_socket=None, pai
             antigravity_audio_probe=antigravity_audio_probe,
             usage_config=usage_config, jobs_config=jobs_config, daemon_socket=daemon_socket,
             hermes_talk_config=hermes_talk_config, hermes_screen_home=hermes_screen_home,
-            sender=sender, ui_cards=ui_cards,
+            sender=sender, ui_cards=ui_cards, enable_signet_admin=enable_signet_admin,
         )
     finally:
         stdin.close()
@@ -1195,6 +1383,8 @@ def build_parser():
                         help="Attach the generic Riptide interactive UI card MCP server.")
     parser.add_argument("--enable-terminal", action="store_true",
                         help="Explicitly authorize the interactive riptide-terminal shell for this owner key.")
+    parser.add_argument("--enable-signet-admin", action="store_true",
+                        help="Explicitly authorize Signet Admin and purchase approval RPCs for this owner key.")
     parser.add_argument("--usage-provider", choices=("antigravity", "codex", "http"))
     parser.add_argument("--usage-source")
     parser.add_argument("--usage-token-file", type=Path)
@@ -1213,6 +1403,11 @@ def build_parser():
 def terminal_authorized(args) -> bool:
     """Interactive terminal access requires explicit --enable-terminal opt-in and is never granted to --sender keys."""
     return bool(getattr(args, "enable_terminal", False)) and getattr(args, "sender", None) is None
+
+
+def signet_admin_authorized(args) -> bool:
+    """Signet Admin / purchase RPC access requires explicit --enable-signet-admin opt-in and is never granted to --sender keys."""
+    return bool(getattr(args, "enable_signet_admin", False)) and getattr(args, "sender", None) is None
 
 
 def resolve_channel_kwargs(args, command):
@@ -1286,6 +1481,7 @@ def resolve_channel_kwargs(args, command):
         "hermes_screen_home": args.hermes_screen[0] if args.hermes_screen else None,
         "sender": sender,
         "ui_cards": args.enable_ui_cards,
+        "enable_signet_admin": signet_admin_authorized(args),
     }
 
 
@@ -1537,6 +1733,7 @@ if __name__ == "__main__":
                           hermes_talk_config=args.hermes_talk_config,
                           hermes_screen_home=args.hermes_screen[0] if args.hermes_screen else None,
                           sender=sender,
-                          ui_cards=args.enable_ui_cards))
+                          ui_cards=args.enable_ui_cards,
+                          enable_signet_admin=signet_admin_authorized(args)))
     except (OSError, ValueError):
         parser.exit(1, "The ACP transport closed.\n")

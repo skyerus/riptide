@@ -41,8 +41,8 @@ def _make_keypair():
     return priv, pub
 
 
-def _sign(priv, challenge, ch, workspace):
-    sig = priv.sign(ssh_acp_mux.mux_challenge_message(challenge, ch, workspace))
+def _sign(priv, challenge, ch, workspace, *, service=None):
+    sig = priv.sign(ssh_acp_mux.mux_challenge_message(challenge, ch, workspace, service=service))
     return base64.b64encode(sig).decode("ascii")
 
 
@@ -1223,6 +1223,334 @@ for line in sys.stdin:
                     server_task.cancel()
                     try:
                         await server_task
+                    except asyncio.CancelledError:
+                        pass
+
+    async def test_h2_008_discover_lookup_before_verify_concurrency_cap_and_anchored_keys(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            priv_ok, pub_ok = _make_keypair()
+            wrapper = Path(__file__).resolve().with_name("ssh_acp.py")
+            cmd_ok = shlex.join([
+                sys.executable, str(wrapper),
+                "--workspace", str(ws_dir),
+                "--", sys.executable, "-c", "pass",
+            ]).replace('"', r'\"')
+
+            # 1. Anchored authorized_keys parser rejects comment-injected command/key & missing restrict
+            _, pub_bad1 = _make_keypair()
+            _, pub_bad2 = _make_keypair()
+            _, pub_bad3 = _make_keypair()
+            sample_keys = "\n".join([
+                f'restrict,command="{cmd_ok}" {pub_ok} legit',
+                # Missing restrict
+                f'command="{cmd_ok}" {pub_bad1} missing-restrict',
+                # Forbidden agent-forwarding option
+                f'restrict,agent-forwarding,command="{cmd_ok}" {pub_bad2} forbidden-opt',
+                # Key first, command="..." smuggled inside trailing comment
+                f'{pub_bad3} comment command="{cmd_ok}"',
+            ]) + "\n"
+            parsed_entries = ssh_acp_mux.parse_authorized_mux_entries(sample_keys)
+            self.assertEqual(set(parsed_entries.keys()), {pub_ok})
+
+            # 2. open_channel rejects relative --attention-socket and invalid --attention-profile
+            priv_rel, pub_rel = _make_keypair()
+            priv_badp, pub_badp = _make_keypair()
+            cmd_rel = shlex.join([
+                sys.executable, str(wrapper),
+                "--workspace", str(ws_dir),
+                "--attention-socket", "relative/att.sock",
+                "--", sys.executable, "-c", "pass",
+            ]).replace('"', r'\"')
+            cmd_badp = shlex.join([
+                sys.executable, str(wrapper),
+                "--workspace", str(ws_dir),
+                "--attention-socket", str(root / "att.sock"),
+                "--attention-profile", "../escape",
+                "--", sys.executable, "-c", "pass",
+            ]).replace('"', r'\"')
+            keys_path = root / "authorized_keys"
+            keys_path.write_text(
+                f'restrict,command="{cmd_ok}" {pub_ok} ok\n'
+                f'restrict,command="{cmd_rel}" {pub_rel} rel\n'
+                f'restrict,command="{cmd_badp}" {pub_badp} badp\n',
+                encoding="utf-8",
+            )
+            os.chmod(keys_path, 0o600)
+
+            class _FakeWS:
+                def __init__(self):
+                    self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+                    self.sent: list[dict] = []
+                    self.close_codes: list[int] = []
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    item = await self.inbound.get()
+                    if item is None:
+                        raise StopAsyncIteration
+                    return item
+
+                async def send(self, payload: str):
+                    self.sent.append(json.loads(payload))
+
+                async def close(self, code: int = 1000):
+                    self.close_codes.append(code)
+                    await self.inbound.put(None)
+
+            # 3. Unknown keys in discover NEVER invoke verify_discover_signature (0 Ed25519 verifications)
+            ws = _FakeWS()
+            unknown_keys = []
+            for _ in range(16):
+                p_u, pub_u = _make_keypair()
+                unknown_keys.append((p_u, pub_u))
+
+            verify_calls = 0
+            real_verify = ssh_acp_mux.verify_discover_signature
+
+            def counting_verify(*args, **kwargs):
+                nonlocal verify_calls
+                verify_calls += 1
+                return real_verify(*args, **kwargs)
+
+            with patch.object(ssh_acp_mux, "verify_discover_signature", side_effect=counting_verify):
+                srv = asyncio.create_task(
+                    ssh_acp_mux.serve_mux_websocket(ws, keys_path, require_auth_timeout=5.0, max_auth_failures=10)
+                )
+                try:
+                    for _ in range(50):
+                        if ws.sent:
+                            break
+                        await asyncio.sleep(0.02)
+                    challenge = ws.sent[0]["challenge"]
+
+                    await ws.inbound.put(json.dumps({
+                        "mux": "discover",
+                        "id": "unknown-burst",
+                        "keys": [
+                            {
+                                "publicKey": pub_u,
+                                "signature": base64.b64encode(
+                                    p_u.sign(ssh_acp_mux.mux_discover_message(challenge, pub_u))
+                                ).decode("ascii"),
+                            }
+                            for p_u, pub_u in unknown_keys
+                        ],
+                    }))
+                    for _ in range(100):
+                        if any(m.get("mux") == "discovered" and m.get("id") == "unknown-burst" for m in ws.sent):
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(any(m.get("id") == "unknown-burst" and m.get("profiles") == [] for m in ws.sent))
+                    self.assertEqual(verify_calls, 0, "Unknown keys must be rejected before Ed25519 verification")
+
+                    # Invalid attention_socket / attention_profile rejected with invalid_configuration
+                    await ws.inbound.put(json.dumps({
+                        "mux": "open", "ch": "att-rel", "service": "attention",
+                        "workspace": str(ws_dir), "publicKey": pub_rel,
+                        "signature": _sign(priv_rel, challenge, "att-rel", str(ws_dir), service="attention"),
+                    }))
+                    await ws.inbound.put(json.dumps({
+                        "mux": "open", "ch": "att-badp", "service": "attention",
+                        "workspace": str(ws_dir), "publicKey": pub_badp,
+                        "signature": _sign(priv_badp, challenge, "att-badp", str(ws_dir), service="attention"),
+                    }))
+                    for _ in range(100):
+                        errs = {m.get("ch"): m.get("code") for m in ws.sent if m.get("mux") == "error"}
+                        if "att-rel" in errs and "att-badp" in errs:
+                            break
+                        await asyncio.sleep(0.02)
+                    errs = {m.get("ch"): m.get("code") for m in ws.sent if m.get("mux") == "error"}
+                    self.assertEqual(errs.get("att-rel"), "invalid_configuration")
+                    self.assertEqual(errs.get("att-badp"), "invalid_configuration")
+
+                    await ws.inbound.put(None)
+                    await asyncio.wait_for(srv, timeout=3.0)
+                finally:
+                    if not srv.done():
+                        srv.cancel()
+                        try:
+                            await srv
+                        except asyncio.CancelledError:
+                            pass
+
+            # 4. Concurrent discover cap rejects overflow cleanly
+            ws2 = _FakeWS()
+            gate = asyncio.Event()
+
+            async def slow_resolve(*_args, **_kwargs):
+                await gate.wait()
+                return None
+
+            with patch.object(ssh_acp_mux, "resolve_discovered_profile", side_effect=slow_resolve):
+                srv2 = asyncio.create_task(
+                    ssh_acp_mux.serve_mux_websocket(ws2, keys_path, require_auth_timeout=5.0, max_auth_failures=10)
+                )
+                try:
+                    for _ in range(50):
+                        if ws2.sent:
+                            break
+                        await asyncio.sleep(0.02)
+                    ch2 = ws2.sent[0]["challenge"]
+                    valid_sig = base64.b64encode(
+                        priv_ok.sign(ssh_acp_mux.mux_discover_message(ch2, pub_ok))
+                    ).decode("ascii")
+                    for idx in range(ssh_acp_mux.MAX_CONCURRENT_DISCOVER + 2):
+                        await ws2.inbound.put(json.dumps({
+                            "mux": "discover",
+                            "id": f"d-{idx}",
+                            "keys": [{"publicKey": pub_ok, "signature": valid_sig}],
+                        }))
+                    for _ in range(100):
+                        if any(m.get("code") == "too_many_requests" for m in ws2.sent):
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(any(m.get("code") == "too_many_requests" for m in ws2.sent))
+                    gate.set()
+                    await ws2.inbound.put(None)
+                    await asyncio.wait_for(srv2, timeout=3.0)
+                finally:
+                    gate.set()
+                    if not srv2.done():
+                        srv2.cancel()
+                        try:
+                            await srv2
+                        except asyncio.CancelledError:
+                            pass
+
+    async def test_h2_013_ch_write_line_sanitizes_non_json_and_pump_outbound_error_closes_1008(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            priv, pub = _make_keypair()
+            noisy_agent = root / "noisy_agent.py"
+            noisy_agent.write_text(
+                "import json, sys\n"
+                "for raw in sys.stdin:\n"
+                "    pkt = json.loads(raw)\n"
+                "    if pkt.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':pkt['id'],'result':{'protocolVersion':1,'agentCapabilities':{}}}), flush=True)\n"
+                "    else:\n"
+                "        print('NOT JSON NOISE }{', flush=True)\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':pkt['id'],'result':{'ok':True}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            wrapper = Path(__file__).resolve().with_name("ssh_acp.py")
+            cmd = shlex.join([
+                sys.executable, str(wrapper),
+                "--workspace", str(ws_dir),
+                "--", sys.executable, str(noisy_agent),
+            ]).replace('"', r'\"')
+            keys_path = root / "authorized_keys"
+            keys_path.write_text(f'restrict,command="{cmd}" {pub} noisy\n', encoding="utf-8")
+            os.chmod(keys_path, 0o600)
+
+            # 1. Subprocess writing non-JSON noise on stdout must not corrupt mux framing
+            fake_wrapper = root / "ssh_acp.py"
+            fake_wrapper.write_text(
+                "import sys\n"
+                "sys.stdout.write('Traceback (most recent call last):\\n')\n"
+                "sys.stdout.write('{\"event\":\"ready\",\"ok\":true}\\n')\n"
+                "sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            sub_cmd = shlex.join([
+                sys.executable, str(fake_wrapper),
+                "--workspace", str(ws_dir),
+                "--enable-terminal",
+                "--", sys.executable, str(noisy_agent),
+            ]).replace('"', r'\"')
+            keys_sub = root / "authorized_keys_sub"
+            keys_sub.write_text(f'restrict,command="{sub_cmd}" {pub} noisy-sub\n', encoding="utf-8")
+            os.chmod(keys_sub, 0o600)
+
+            class _RecordingWS:
+                def __init__(self, *, fail_after=None):
+                    self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+                    self.raw_sent: list[str] = []
+                    self.sent: list[dict] = []
+                    self.close_codes: list[int] = []
+                    self.closed = asyncio.Event()
+                    self.fail_after = fail_after
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    item = await self.inbound.get()
+                    if item is None:
+                        raise StopAsyncIteration
+                    return item
+
+                async def send(self, payload: str):
+                    if self.fail_after is not None and len(self.raw_sent) >= self.fail_after:
+                        raise ConnectionResetError("socket send failed")
+                    self.raw_sent.append(payload)
+                    self.sent.append(json.loads(payload))
+
+                async def close(self, code: int = 1000):
+                    self.close_codes.append(code)
+                    self.closed.set()
+                    await self.inbound.put(None)
+
+            ws_sub = _RecordingWS()
+            t_sub = asyncio.create_task(ssh_acp_mux.serve_mux_websocket(ws_sub, keys_sub, require_auth_timeout=5.0))
+            try:
+                for _ in range(50):
+                    if ws_sub.sent:
+                        break
+                    await asyncio.sleep(0.02)
+                ch_sub = ws_sub.sent[0]["challenge"]
+                await ws_sub.inbound.put(json.dumps({
+                    "mux": "open", "ch": "term1", "service": "terminal",
+                    "workspace": str(ws_dir), "publicKey": pub,
+                    "signature": _sign(priv, ch_sub, "term1", str(ws_dir), service="terminal"),
+                }))
+                for _ in range(100):
+                    if any(m.get("mux") == "data" and m.get("ch") == "term1" for m in ws_sub.sent):
+                        break
+                    await asyncio.sleep(0.02)
+                # Every emitted WebSocket frame parsed cleanly as valid JSON; stray non-JSON line dropped.
+                data_msgs = [m["msg"] for m in ws_sub.sent if m.get("mux") == "data" and m.get("ch") == "term1"]
+                self.assertEqual(data_msgs, [{"event": "ready", "ok": True}])
+                await ws_sub.inbound.put(None)
+                await asyncio.wait_for(t_sub, timeout=3.0)
+            finally:
+                if not t_sub.done():
+                    t_sub.cancel()
+                    try:
+                        await t_sub
+                    except asyncio.CancelledError:
+                        pass
+
+            # 2. pump_outbound exception calls on_abort("outbound_error") and closes with code 1008 (not 1000)
+            ws_fail = _RecordingWS(fail_after=1)  # allow hello, fail on next send
+            t_fail = asyncio.create_task(ssh_acp_mux.serve_mux_websocket(ws_fail, keys_path, require_auth_timeout=5.0))
+            try:
+                for _ in range(50):
+                    if ws_fail.sent:
+                        break
+                    await asyncio.sleep(0.02)
+                ch_fail = ws_fail.sent[0]["challenge"]
+                await ws_fail.inbound.put(json.dumps({
+                    "mux": "open", "ch": "c1", "workspace": str(ws_dir),
+                    "publicKey": pub, "signature": _sign(priv, ch_fail, "c1", str(ws_dir)),
+                }))
+                await asyncio.wait_for(ws_fail.closed.wait(), timeout=3.0)
+                await asyncio.wait_for(t_fail, timeout=3.0)
+                self.assertEqual(ws_fail.close_codes, [1008])
+            finally:
+                if not t_fail.done():
+                    t_fail.cancel()
+                    try:
+                        await t_fail
                     except asyncio.CancelledError:
                         pass
 

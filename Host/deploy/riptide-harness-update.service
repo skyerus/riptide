@@ -12,5 +12,12 @@ Environment=HOME=/root
 ExecStart=/usr/bin/python3 /usr/local/libexec/riptide/harness-updater/update-hermes-harnesses.py
 Nice=10
 IOSchedulingClass=idle
+UMask=0077
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 StandardOutput=journal
 StandardError=journal

@@ -207,6 +207,125 @@ class BrowserWebRTCHelperTests(unittest.TestCase):
         self.assertIn('"url": "https://github.com/login"', result["card_block"])
         self.assertIn('"id": "open_browser"', result["card_block"])
 
+    def test_h1_012_webrtc_input_queue_serializes_events_in_order_and_bounds_backlog(self):
+        import asyncio
+        from hermes_browser_webrtc import X11WebRTCSession
+
+        async def scenario():
+            order = []
+            in_flight = 0
+            max_in_flight = 0
+
+            async def on_input(payload):
+                nonlocal in_flight, max_in_flight
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    # Earlier events sleep LONGER than later events; unserialized create_task would reorder them.
+                    await asyncio.sleep(0.02 if payload["seq"] == 0 else 0.002)
+                    order.append(payload["seq"])
+                finally:
+                    in_flight -= 1
+
+            session = X11WebRTCSession({"DISPLAY": ":20"}, 520, 960, on_input=on_input, input_queue_maxsize=4)
+            try:
+                for idx in range(4):
+                    self.assertTrue(session._enqueue_input({"command": "scroll", "seq": idx}))
+                # Overflowing bounded queue with a coalescable pointer_move drops the move without blocking
+                self.assertFalse(session._enqueue_input({"command": "pointer_move", "seq": 99}))
+                await asyncio.wait_for(session._input_queue.join(), timeout=3.0)
+                self.assertEqual(order, [0, 1, 2, 3])
+                self.assertEqual(max_in_flight, 1)
+            finally:
+                await session.close()
+
+        asyncio.run(scenario())
+
+    def test_h1_013_x11_controller_caches_geometry_reuses_display_and_avoids_os_environ_race(self):
+        import os
+        import struct
+        import tempfile
+        from pathlib import Path
+        import hermes_browser_webrtc as webrtc
+
+        def _pack_xauth_record(display_num: str, name: bytes, cookie: bytes) -> bytes:
+            def _field(b: bytes) -> bytes:
+                return struct.pack(">H", len(b)) + b
+
+            return struct.pack(">H", 256) + _field(b"host") + _field(display_num.encode()) + _field(name) + _field(cookie)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xauth = Path(tmp) / "Xauthority"
+            xauth.write_bytes(_pack_xauth_record("20", b"MIT-MAGIC-COOKIE-1", b"\x11" * 16))
+
+            class _FakeX11:
+                def __init__(self):
+                    self.open_calls = 0
+                    self.close_calls = 0
+                    self.auth_calls = []
+                    self.width_calls = 0
+
+                def XSetAuthorization(self, name, nlen, data, dlen):
+                    self.auth_calls.append((name, nlen, data, dlen))
+
+                def XOpenDisplay(self, disp):
+                    self.open_calls += 1
+                    return 0xCAFE
+
+                def XCloseDisplay(self, disp):
+                    self.close_calls += 1
+
+                def XFlush(self, disp):
+                    pass
+
+                def XSync(self, disp, discard):
+                    pass
+
+                def XDefaultScreen(self, disp):
+                    return 0
+
+                def XDisplayWidth(self, disp, screen):
+                    self.width_calls += 1
+                    return 640
+
+                def XDisplayHeight(self, disp, screen):
+                    return 1200
+
+            class _FakeXtst:
+                def __init__(self):
+                    self.moves = []
+                    self.buttons = []
+
+                def XTestFakeMotionEvent(self, disp, screen, x, y, delay):
+                    self.moves.append((x, y))
+
+                def XTestFakeButtonEvent(self, disp, btn, is_press, delay):
+                    self.buttons.append((btn, is_press))
+
+            fake_x11 = _FakeX11()
+            fake_xtst = _FakeXtst()
+            ctrl = X11InputController({"DISPLAY": ":20", "XAUTHORITY": str(xauth)}, geometry_ttl=60.0)
+            ctrl._loaded = True
+            ctrl._x11 = fake_x11
+            ctrl._xtst = fake_xtst
+
+            original_env_xauth = os.environ.get("XAUTHORITY")
+            with patch.object(webrtc, "root_geometry", side_effect=AssertionError("xwininfo fork must not be called")):
+                for i in range(20):
+                    self.assertTrue(ctrl.pointer_move(0.5, 0.5))
+                    # Process-global os.environ["XAUTHORITY"] must stay untouched
+                    self.assertEqual(os.environ.get("XAUTHORITY"), original_env_xauth)
+
+            self.assertEqual(fake_x11.open_calls, 1, "Persistent Display* must be opened once and reused")
+            self.assertEqual(fake_x11.close_calls, 0, "Persistent Display* must stay open across events")
+            self.assertEqual(fake_x11.width_calls, 1, "Root geometry must be cached across events")
+            self.assertEqual(len(fake_x11.auth_calls), 1, "Xauthority cookie passed explicitly via XSetAuthorization")
+            self.assertEqual(len(fake_xtst.moves), 20)
+            self.assertEqual(fake_xtst.moves[0], (320, 600))
+
+            ctrl.close()
+            self.assertEqual(fake_x11.close_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

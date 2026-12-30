@@ -45,9 +45,55 @@ _ALLOWED_DOWNLOAD_HOSTS = frozenset({
 })
 
 
-def _version_sort_key(version: str) -> tuple[int, ...]:
-    nums = [int(part) for part in re.findall(r"\d+", version)]
-    return tuple(nums) if nums else (0,)
+def _version_sort_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    """Return a SemVer-aware sort key where stable releases sort above prereleases."""
+    main, sep, pre = version.strip().partition("-")
+    nums = [int(part) for part in re.findall(r"\d+", main)]
+    while len(nums) < 3:
+        nums.append(0)
+    major, minor, patch = nums[0], nums[1], nums[2]
+    if not sep or not pre:
+        return (major, minor, patch, 1, ())
+    pre_tokens: list[tuple[int, int | str]] = []
+    for token in re.split(r"[._-]+", pre):
+        if not token:
+            continue
+        if token.isdigit():
+            pre_tokens.append((0, int(token)))
+        else:
+            pre_tokens.append((1, token.lower()))
+    return (major, minor, patch, 0, tuple(pre_tokens))
+
+
+class _AllowlistedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTP 3xx redirects ONLY to HTTPS URLs on allowlisted Antigravity download hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlparse(target)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in _ALLOWED_DOWNLOAD_HOSTS
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError(f"Disallowed redirect target: {target!r}")
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _validate_request_url(url: str, *, allow_loopback: bool = False) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Disallowed URL credentials: {url!r}")
+    if parsed.scheme == "https" and parsed.hostname in _ALLOWED_DOWNLOAD_HOSTS:
+        return url
+    if allow_loopback and parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"}:
+        return url
+    raise ValueError(f"Disallowed Antigravity download URL: {url!r}")
+
+
+def _build_safe_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_AllowlistedHTTPSRedirectHandler())
 
 
 def read_cli_version(binary: Path, *, env_extra: dict[str, str] | None = None, timeout: float = 15.0) -> str | None:
@@ -87,15 +133,21 @@ def parse_antigravity_manifest(raw: bytes | str) -> dict[str, str]:
 
 
 def fetch_antigravity_manifest(manifest_url: str = ANTIGRAVITY_MANIFEST_URL, timeout: float = 15.0) -> dict[str, str]:
+    _validate_request_url(manifest_url, allow_loopback=True)
     req = urllib.request.Request(manifest_url, headers={"User-Agent": "riptide-harness-updater/1"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = _build_safe_opener()
+    with opener.open(req, timeout=timeout) as resp:
         return parse_antigravity_manifest(resp.read())
 
 
 def _download_and_verify(url: str, expected_sha512: str, dest: Path, timeout: float = 180.0) -> None:
+    _validate_request_url(url, allow_loopback=True)
     req = urllib.request.Request(url, headers={"User-Agent": "riptide-harness-updater/1"})
     digest = hashlib.sha512()
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
+    opener = _build_safe_opener()
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with opener.open(req, timeout=timeout) as resp, os.fdopen(fd, "wb") as out:
+        os.fchmod(out.fileno(), 0o600)
         while chunk := resp.read(1024 * 1024):
             digest.update(chunk)
             out.write(chunk)
@@ -105,22 +157,31 @@ def _download_and_verify(url: str, expected_sha512: str, dest: Path, timeout: fl
 
 
 def _extract_antigravity_binary(archive_path: Path, dest_binary: Path) -> None:
+    fd = os.open(dest_binary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
     if archive_path.name.endswith(".tar.gz"):
-        with tarfile.open(archive_path, "r:gz") as tf:
-            member = None
-            for cand in tf.getmembers():
-                if cand.isfile() and Path(cand.name).name == "antigravity":
-                    member = cand
-                    break
-            if member is None:
-                raise ValueError("Archive does not contain 'antigravity' binary.")
-            src = tf.extractfile(member)
-            if src is None:
-                raise ValueError("Could not read 'antigravity' binary from archive.")
-            with src, dest_binary.open("wb") as out:
-                shutil.copyfileobj(src, out)
+        try:
+            with tarfile.open(archive_path, "r:gz") as tf:
+                member = None
+                for cand in tf.getmembers():
+                    if cand.isfile() and Path(cand.name).name == "antigravity":
+                        member = cand
+                        break
+                if member is None:
+                    raise ValueError("Archive does not contain 'antigravity' binary.")
+                src = tf.extractfile(member)
+                if src is None:
+                    raise ValueError("Could not read 'antigravity' binary from archive.")
+                with src, os.fdopen(fd, "wb") as out:
+                    fd = -1
+                    os.fchmod(out.fileno(), 0o700)
+                    shutil.copyfileobj(src, out)
+        finally:
+            if fd != -1:
+                os.close(fd)
     else:
-        shutil.copyfile(archive_path, dest_binary)
+        with archive_path.open("rb") as src, os.fdopen(fd, "wb") as out:
+            os.fchmod(out.fileno(), 0o700)
+            shutil.copyfileobj(src, out)
     os.chmod(dest_binary, 0o700)
     if dest_binary.stat().st_size == 0:
         raise ValueError("Extracted Antigravity binary is empty.")
@@ -128,12 +189,15 @@ def _extract_antigravity_binary(archive_path: Path, dest_binary: Path) -> None:
 
 def _atomic_copy(src: Path, dst: Path, *, mode: int, uid: int | None = None, gid: int | None = None) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{os.urandom(4).hex()}")
     try:
-        shutil.copyfile(src, tmp)
-        os.chmod(tmp, mode)
-        if uid is not None and gid is not None:
-            os.chown(tmp, uid, gid)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with src.open("rb") as reader, os.fdopen(fd, "wb") as writer:
+            shutil.copyfileobj(reader, writer)
+            writer.flush()
+            os.fchmod(writer.fileno(), mode)
+            if uid is not None and gid is not None:
+                os.fchown(writer.fileno(), uid, gid)
         os.replace(tmp, dst)
     finally:
         if tmp.exists():
@@ -238,7 +302,11 @@ def update_antigravity(
         }
 
     release_bin = root / latest / "agy"
-    with tempfile.TemporaryDirectory(prefix="riptide-agy-update-") as tmp:
+    root.mkdir(parents=True, exist_ok=True)
+    staging_parent = root / ".staging"
+    staging_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(staging_parent, 0o700)
+    with tempfile.TemporaryDirectory(prefix="riptide-agy-update-", dir=staging_parent) as tmp:
         scratch = Path(tmp)
         os.chmod(scratch, 0o700)
         if needs_release:

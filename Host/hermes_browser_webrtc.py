@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
+import threading
 import time
 from urllib.parse import urlparse
 import urllib.request
@@ -23,6 +25,52 @@ DEFAULT_FPS = 30
 FALLBACK_FPS = 15
 MAX_URL_LENGTH = 2048
 MAX_TEXT_LENGTH = 4096
+MAX_INPUT_QUEUE = 128
+DEFAULT_GEOMETRY_TTL_SECONDS = 5.0
+
+_X11_ENV_LOCK = threading.Lock()
+
+
+def _read_xauthority_cookie(xauth_path, display_str):
+    """Parse the MIT-MAGIC-COOKIE-1 (or matching display) entry from an Xauthority file."""
+    if not xauth_path or not isinstance(xauth_path, str):
+        return None
+    disp_num = ""
+    if isinstance(display_str, str) and ":" in display_str:
+        disp_num = display_str.rsplit(":", 1)[1].split(".", 1)[0].strip()
+    try:
+        raw = Path(xauth_path).read_bytes()
+    except OSError:
+        return None
+    pos = 0
+    total = len(raw)
+    fallback = None
+    while pos + 2 <= total:
+        _family = struct.unpack_from(">H", raw, pos)[0]
+        pos += 2
+        fields = []
+        ok = True
+        for _ in range(4):
+            if pos + 2 > total:
+                ok = False
+                break
+            n = struct.unpack_from(">H", raw, pos)[0]
+            pos += 2
+            if pos + n > total:
+                ok = False
+                break
+            fields.append(raw[pos:pos + n])
+            pos += n
+        if not ok:
+            break
+        _addr, num_bytes, name_bytes, data_bytes = fields
+        if not name_bytes or not data_bytes:
+            continue
+        if disp_num and num_bytes.decode("latin1", errors="ignore") == disp_num:
+            return name_bytes, data_bytes
+        if fallback is None:
+            fallback = (name_bytes, data_bytes)
+    return fallback
 
 # Common X11 KeySyms for special keys and modifiers.
 KEYSYMS = {
@@ -222,11 +270,16 @@ def xrandr_resize(env, width, height):
 class X11InputController:
     """Direct libX11 + libXtst input injection scoped to bot-desktop's DISPLAY/XAUTHORITY."""
 
-    def __init__(self, env):
+    def __init__(self, env, *, geometry_ttl=DEFAULT_GEOMETRY_TTL_SECONDS):
         self.env = dict(env) if env else None
         self._x11 = None
         self._xtst = None
         self._loaded = False
+        self._lock = threading.RLock()
+        self._display = None
+        self._geometry = None
+        self._geometry_at = 0.0
+        self._geometry_ttl = max(0.0, float(geometry_ttl))
         self._scroll_rem_x = 0.0
         self._scroll_rem_y = 0.0
         self._last_scroll_at = 0.0
@@ -246,6 +299,16 @@ class X11InputController:
             x11.XSync.argtypes = [c_void_p, c_int]
             x11.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
             x11.XKeysymToKeycode.restype = c_int
+            with suppress(AttributeError):
+                x11.XDefaultScreen.argtypes = [c_void_p]
+                x11.XDefaultScreen.restype = c_int
+                x11.XDisplayWidth.argtypes = [c_void_p, c_int]
+                x11.XDisplayWidth.restype = c_int
+                x11.XDisplayHeight.argtypes = [c_void_p, c_int]
+                x11.XDisplayHeight.restype = c_int
+            with suppress(AttributeError):
+                x11.XSetAuthorization.argtypes = [c_char_p, c_int, c_char_p, c_int]
+                x11.XSetAuthorization.restype = None
             xtst.XTestFakeMotionEvent.argtypes = [c_void_p, c_int, c_int, c_int, c_ulong]
             xtst.XTestFakeButtonEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
             xtst.XTestFakeKeyEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
@@ -255,30 +318,102 @@ class X11InputController:
         except OSError:
             return False
 
+    def close(self):
+        with self._lock:
+            display, self._display = self._display, None
+            self._geometry = None
+            self._geometry_at = 0.0
+            if display and self._x11 is not None:
+                with suppress(Exception):
+                    self._x11.XCloseDisplay(display)
+
+    def invalidate_geometry(self):
+        with self._lock:
+            self._geometry = None
+            self._geometry_at = 0.0
+
+    def _open_display_locked(self):
+        display_name = self.env.get("DISPLAY") if isinstance(self.env, dict) else None
+        if not display_name:
+            return None
+        target_auth = self.env.get("XAUTHORITY")
+        # Pass Xauthority explicitly via XSetAuthorization when available so we never
+        # mutate process-global os.environ["XAUTHORITY"].
+        set_auth = getattr(self._x11, "XSetAuthorization", None)
+        if target_auth and callable(set_auth):
+            cookie = _read_xauthority_cookie(target_auth, display_name)
+            if cookie is not None:
+                auth_name, auth_data = cookie
+                with _X11_ENV_LOCK:
+                    set_auth(auth_name, len(auth_name), auth_data, len(auth_data))
+                    return self._x11.XOpenDisplay(display_name.encode())
+        # Avoid touching os.environ whenever XAUTHORITY is already unset/matching.
+        if not target_auth or os.environ.get("XAUTHORITY") == target_auth:
+            return self._x11.XOpenDisplay(display_name.encode())
+        with _X11_ENV_LOCK:
+            old_auth = os.environ.get("XAUTHORITY")
+            os.environ["XAUTHORITY"] = target_auth
+            try:
+                return self._x11.XOpenDisplay(display_name.encode())
+            finally:
+                if old_auth is None:
+                    os.environ.pop("XAUTHORITY", None)
+                else:
+                    os.environ["XAUTHORITY"] = old_auth
+
+    def _ensure_display_locked(self):
+        if self._display:
+            return self._display
+        display = self._open_display_locked()
+        if display:
+            self._display = display
+        return display
+
     def _with_display(self, fn):
-        if not self.env or not self._load():
-            return False
-        old_auth = os.environ.get("XAUTHORITY")
-        os.environ["XAUTHORITY"] = self.env["XAUTHORITY"]
-        try:
-            display = self._x11.XOpenDisplay(self.env["DISPLAY"].encode())
-        finally:
-            if old_auth is None:
-                os.environ.pop("XAUTHORITY", None)
-            else:
-                os.environ["XAUTHORITY"] = old_auth
-        if not display:
-            return False
-        try:
-            fn(display)
-            self._x11.XFlush(display)
-            self._x11.XSync(display, 0)
-            return True
-        finally:
-            self._x11.XCloseDisplay(display)
+        with self._lock:
+            if not self.env or not self._load():
+                return False
+            display = self._ensure_display_locked()
+            if not display:
+                return False
+            try:
+                fn(display)
+                self._x11.XFlush(display)
+                self._x11.XSync(display, 0)
+                return True
+            except Exception:
+                self.close()
+                raise
+
+    def _root_geometry_locked(self):
+        now = time.monotonic()
+        if self._geometry is not None and (now - self._geometry_at) < self._geometry_ttl:
+            return self._geometry
+        if self.env and self._load():
+            display = self._ensure_display_locked()
+            if display:
+                default_screen = getattr(self._x11, "XDefaultScreen", None)
+                display_width = getattr(self._x11, "XDisplayWidth", None)
+                display_height = getattr(self._x11, "XDisplayHeight", None)
+                if callable(default_screen) and callable(display_width) and callable(display_height):
+                    try:
+                        screen = default_screen(display)
+                        w = int(display_width(display, screen))
+                        h = int(display_height(display, screen))
+                        if w > 0 and h > 0:
+                            self._geometry = (max(320, w), max(320, h))
+                            self._geometry_at = now
+                            return self._geometry
+                    except Exception:
+                        pass
+        geom = root_geometry(self.env)
+        self._geometry = geom
+        self._geometry_at = now
+        return geom
 
     def _pixel_coords(self, nx, ny):
-        width, height = root_geometry(self.env)
+        with self._lock:
+            width, height = self._root_geometry_locked()
         x = max(0, min(width - 1, int(round(float(nx) * width))))
         y = max(0, min(height - 1, int(round(float(ny) * height))))
         return x, y
@@ -327,40 +462,41 @@ class X11InputController:
         return self._with_display(run)
 
     def scroll(self, nx, ny, delta_x=0.0, delta_y=0.0):
-        x, y = self._pixel_coords(nx, ny)
-        now = time.monotonic()
-        if now - self._last_scroll_at > 0.25:
-            self._scroll_rem_x = 0.0
-            self._scroll_rem_y = 0.0
-        self._last_scroll_at = now
-        # Accumulate sub-tick deltas across gesture frames for smooth, continuous X11 scrolling.
-        total_y = self._scroll_rem_y + float(delta_y)
-        total_x = self._scroll_rem_x + float(delta_x)
-        step_px_y = 28.0
-        step_px_x = 40.0
-        v_steps = int(total_y / step_px_y)
-        h_steps = int(total_x / step_px_x)
-        self._scroll_rem_y = total_y - v_steps * step_px_y
-        self._scroll_rem_x = total_x - h_steps * step_px_x
-        v_steps = max(-12, min(12, v_steps))
-        h_steps = max(-8, min(8, h_steps))
-        if v_steps == 0 and h_steps == 0:
-            return True
+        with self._lock:
+            x, y = self._pixel_coords(nx, ny)
+            now = time.monotonic()
+            if now - self._last_scroll_at > 0.25:
+                self._scroll_rem_x = 0.0
+                self._scroll_rem_y = 0.0
+            self._last_scroll_at = now
+            # Accumulate sub-tick deltas across gesture frames for smooth, continuous X11 scrolling.
+            total_y = self._scroll_rem_y + float(delta_y)
+            total_x = self._scroll_rem_x + float(delta_x)
+            step_px_y = 28.0
+            step_px_x = 40.0
+            v_steps = int(total_y / step_px_y)
+            h_steps = int(total_x / step_px_x)
+            self._scroll_rem_y = total_y - v_steps * step_px_y
+            self._scroll_rem_x = total_x - h_steps * step_px_x
+            v_steps = max(-12, min(12, v_steps))
+            h_steps = max(-8, min(8, h_steps))
+            if v_steps == 0 and h_steps == 0:
+                return True
 
-        def run(display):
-            self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
-            if v_steps != 0:
-                button = 5 if v_steps > 0 else 4
-                for _ in range(abs(v_steps)):
-                    self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
-                    self._xtst.XTestFakeButtonEvent(display, button, 0, 0)
-            if h_steps != 0:
-                button = 7 if h_steps > 0 else 6
-                for _ in range(abs(h_steps)):
-                    self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
-                    self._xtst.XTestFakeButtonEvent(display, button, 0, 0)
+            def run(display):
+                self._xtst.XTestFakeMotionEvent(display, -1, x, y, 0)
+                if v_steps != 0:
+                    button = 5 if v_steps > 0 else 4
+                    for _ in range(abs(v_steps)):
+                        self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
+                        self._xtst.XTestFakeButtonEvent(display, button, 0, 0)
+                if h_steps != 0:
+                    button = 7 if h_steps > 0 else 6
+                    for _ in range(abs(h_steps)):
+                        self._xtst.XTestFakeButtonEvent(display, button, 1, 0)
+                        self._xtst.XTestFakeButtonEvent(display, button, 0, 0)
 
-        return self._with_display(run)
+            return self._with_display(run)
 
     def drag(self, from_nx, from_ny, to_nx, to_ny, steps=8):
         x0, y0 = self._pixel_coords(from_nx, from_ny)
@@ -766,6 +902,9 @@ class StealthChromeController:
             with suppress(Exception):
                 self._cua.close()
             self._cua = None
+        if self.x11 is not None:
+            with suppress(Exception):
+                self.x11.close()
 
 
 def _update_plane(plane, data, row_bytes, rows):
@@ -848,10 +987,58 @@ def _prefer_h264_codec(peer):
                         transceiver.setCodecPreferences(h264_codecs + other_codecs)
 
 
-class X11WebRTCSession:
+class _SerializedInputMixin:
+    """Serialize per-session WebRTC DataChannel input payloads through a bounded queue + single worker."""
+
+    def _init_input_queue(self, maxsize=MAX_INPUT_QUEUE):
+        self._input_queue_maxsize = max(1, int(maxsize))
+        self._input_queue = None
+        self._input_worker_task = None
+
+    def _ensure_input_worker(self):
+        if self._input_queue is None:
+            self._input_queue = asyncio.Queue(maxsize=self._input_queue_maxsize)
+        if self._input_worker_task is None or self._input_worker_task.done():
+            task = asyncio.create_task(self._run_input_worker())
+            self._input_worker_task = task
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    def _enqueue_input(self, payload):
+        if self._closed or self.on_input is None or not isinstance(payload, dict):
+            return False
+        self._ensure_input_worker()
+        try:
+            self._input_queue.put_nowait(payload)
+            return True
+        except asyncio.QueueFull:
+            if payload.get("command") == "pointer_move":
+                return False
+            with suppress(asyncio.QueueEmpty):
+                self._input_queue.get_nowait()
+            try:
+                self._input_queue.put_nowait(payload)
+                return True
+            except asyncio.QueueFull:
+                return False
+
+    async def _run_input_worker(self):
+        while not self._closed:
+            payload = await self._input_queue.get()
+            try:
+                if self._closed or self.on_input is None:
+                    break
+                with suppress(Exception):
+                    await self.on_input(payload)
+            finally:
+                self._input_queue.task_done()
+
+
+class X11WebRTCSession(_SerializedInputMixin):
     """Streams the VPS X11 viewport to iOS over WebRTC (aiortc) + receives input on RTCDataChannel."""
 
-    def __init__(self, env, width, height, *, fps=DEFAULT_FPS, on_input=None, on_state_change=None):
+    def __init__(self, env, width, height, *, fps=DEFAULT_FPS, on_input=None, on_state_change=None,
+                 input_queue_maxsize=MAX_INPUT_QUEUE):
         self.env = dict(env)
         self.width = max(320, int(width) - (int(width) % 2))
         self.height = max(320, int(height) - (int(height) % 2))
@@ -862,6 +1049,7 @@ class X11WebRTCSession:
         self._ffmpeg = None
         self._closed = False
         self._tasks = set()
+        self._init_input_queue(input_queue_maxsize)
 
     async def start(self, offer_sdp):
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
@@ -983,9 +1171,7 @@ class X11WebRTCSession:
                 with suppress(ValueError):
                     payload = json.loads(message)
                     if isinstance(payload, dict):
-                        task = asyncio.create_task(session.on_input(payload))
-                        session._tasks.add(task)
-                        task.add_done_callback(session._tasks.discard)
+                        session._enqueue_input(payload)
 
         @peer.on("connectionstatechange")
         def on_connection_state():
@@ -1024,11 +1210,12 @@ class X11WebRTCSession:
                     await proc.wait()
 
 
-class MobileWebRTCSession:
+class MobileWebRTCSession(_SerializedInputMixin):
     """Streams MobileChrome CDP screencast frames over UDP WebRTC (H.264 up to 60fps)
     and receives low-latency touch/keyboard input on the `browser-input` DataChannel."""
 
-    def __init__(self, width, height, *, fps=60, on_input=None, on_state_change=None):
+    def __init__(self, width, height, *, fps=60, on_input=None, on_state_change=None,
+                 input_queue_maxsize=MAX_INPUT_QUEUE):
         self.width = max(320, int(width) - (int(width) % 2))
         self.height = max(320, int(height) - (int(height) % 2))
         self.fps = max(15, min(60, int(fps)))
@@ -1040,6 +1227,7 @@ class MobileWebRTCSession:
         self._pending_bytes = None
         self._last_frame = None
         self._frame_event = asyncio.Event()
+        self._init_input_queue(input_queue_maxsize)
 
     def push_frame(self, encoded_bytes):
         """Accept the latest encoded JPEG/WebP/PNG bytes from CDP without queueing backlog."""
@@ -1155,9 +1343,7 @@ class MobileWebRTCSession:
                 with suppress(ValueError):
                     payload = json.loads(message)
                     if isinstance(payload, dict):
-                        task = asyncio.create_task(session.on_input(payload))
-                        session._tasks.add(task)
-                        task.add_done_callback(session._tasks.discard)
+                        session._enqueue_input(payload)
 
         @peer.on("connectionstatechange")
         def on_connection_state():

@@ -913,6 +913,196 @@ class TestStageAndCompatPatchContract(unittest.TestCase):
             # Already-applied checkout must report 0 pending patches.
             self.assertEqual(stage_mod._resolve_pending_patches(root, [patch_path]), [])
 
+    def test_h3_002_compat_patch_applies_reverses_and_fixes_steer_latch_and_thread_source(self):
+        import subprocess
+
+        patch_path = HOST / "compat" / "hermes-signet-human-origin.patch"
+        full_patch = patch_path.read_text(encoding="utf-8")
+
+        def _extract_file_diff(patch_text: str, rel_path: str) -> str:
+            marker = f"diff --git a/{rel_path} b/{rel_path}\n"
+            start = patch_text.index(marker)
+            next_idx = patch_text.find("\ndiff --git ", start + len(marker))
+            return patch_text[start:] if next_idx == -1 else patch_text[start:next_idx + 1]
+
+        codex_diff = _extract_file_diff(full_patch, "agent/transports/codex_app_server_session.py")
+        busy_diff = _extract_file_diff(full_patch, "gateway/session_busy_controls.py")
+
+        # Assert key security fixes exist in the patch text.
+        self.assertIn(
+            "+        return self._active_thread_source or self._pending_thread_source or self._resumed_thread_source",
+            codex_diff,
+        )
+        self.assertIn(
+            "+        if is_acp_session and verified_steer_principal is None and verb == 'steer':",
+            busy_diff,
+        )
+        # Ensure the pre-agent unverified check precedes authority.steer_agent(...)
+        self.assertLess(
+            busy_diff.index("+        if is_acp_session and verified_steer_principal is None and verb == 'steer':"),
+            busy_diff.index("+        agent, latched = authority.steer_agent(ref, generation, latch_payload)"),
+        )
+
+        # Verify both hunks apply cleanly forward AND reverse cleanly via `git apply`.
+        sample_codex = (
+            "class CodexAppServerSession:\n"
+            "    def __init__(\n"
+            "        self,\n"
+            "        developer_instructions: Optional[str] = None, resume_thread_id: Optional[str] = None,\n"
+            "        history_seed: Optional[str] = None,\n"
+            "        riptide_form_callback: Optional[Callable[[dict], dict]] = None,\n"
+            "    ) -> None:\n"
+            "        self._cwd = cwd or os.getcwd()\n"
+            "        self._codex_bin = codex_bin\n"
+            "        # A codex thread id persisted by an earlier process for this Hermes session: the first\n"
+            "        # ``ensure_started`` issues ``thread/resume`` for it instead of ``thread/start``.\n"
+            "        self._resume_thread_id = resume_thread_id\n"
+            "        # ``thread/start.model``: the Hermes-selected slug, for every provider. ``.modelProvider``: a named\n"
+            "        # custom provider's id in codex's own ``[model_providers.<id>]`` table; only the id travels, codex\n"
+            "        # reads base_url/env_key itself.\n"
+            "        self._pending_file_changes: dict[str, str] = {}\n"
+            "        self._closed = False\n"
+            "\n"
+            "    def ensure_started(self) -> str:\n"
+            '        """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns\n'
+            "        the codex thread id. A failed resume raises :class:`CodexThreadResumeError` once; the next call\n"
+            '        """\n'
+            "        params = {}\n"
+            "        if True:\n"
+            '            params["model"] = self._model\n'
+            "        if self._resume_thread_id:\n"
+            "            wanted, self._resume_thread_id = self._resume_thread_id, None  # one attempt per stored id\n"
+            "            thread_id = self._resume_thread(wanted, params)\n"
+            "            # A resumed thread may carry a tier an earlier process selected (CLI ``/fast`` rebuilds the agent),\n"
+            "            # so its first turn sends Hermes' tier even when that is a clearing null.\n"
+            "            self._service_tier_sent = _TIER_UNKNOWN\n"
+            "        else:\n"
+            "            if self._history_seed:\n"
+            '                params["developerInstructions"] = "\\n\\n".join(\n'
+            '                    part for part in (params.get("developerInstructions"), self._history_seed) if part)\n'
+            '            result = self._client.request("thread/start", params, timeout=15)\n'
+            "            thread_id = _extract_thread_id(result)\n"
+            "            if not thread_id:\n"
+            "                raise CodexAppServerError(\n"
+            '                    code=-32603, message=f"codex thread/start returned no thread id (payload keys: {sorted(result.keys())})",\n'
+            "                )\n"
+            "            self._service_tier_sent = None  # a new thread runs codex's own configured tier\n"
+            '            logger.info("codex app-server thread started: id=%s profile=%s cwd=%s", thread_id[:8], self._permission_profile, self._cwd)\n'
+            "        self._thread_id = thread_id\n"
+            "        return thread_id\n"
+        )
+        sample_busy = (
+            "async def correct(connection, ref, params, *, verb):\n"
+            "    attachments = params.get('attachments')\n"
+            "    has_attachments = 'attachments' in params and attachments is not None\n"
+            "    if (set(params) - {'session_id', 'profile', 'text', 'attachments', 'execution_generation'}\n"
+            "            or not isinstance(params.get('text'), str)\n"
+            "            or (not params['text'].strip() and not has_attachments)\n"
+            "            or type(params.get('execution_generation')) is not int):\n"
+            "        raise AuthorityRefusal('invalid_params')\n"
+            "    authorize(connection, ref, params, 'session:control')\n"
+            "    payload = _steer_payload_for_attachments(params['text'], attachments) if has_attachments else params['text']\n"
+            "    voice_stop = getattr(connection, '_typed_voice_stop', None)\n"
+            "    if not has_attachments and voice_stop is not None and await voice_stop(ref, params):\n"
+            "        return {'voice_stopped': True}\n"
+            "    authority = connection.authority\n"
+            "    generation = params['execution_generation']\n"
+            "    def apply():\n"
+            "        # Managed workers have a separate control channel, not a cached owner\n"
+            "        # agent. Refuse explicitly instead of acknowledging undeliverable text.\n"
+            "        if getattr(authority, 'is_managed_worker', False):\n"
+            "            raise AuthorityRefusal('unsupported_control')\n"
+            "        # Accepted for this exact claim before its turn built an agent: steer_agent latches it for\n"
+            "        # the agent this generation adopts, never a later one.\n"
+            "        agent, latched = authority.steer_agent(ref, generation, payload if verb == 'steer' else None)\n"
+            "        if latched:\n"
+            "            person_input_joined(authority, ref)\n"
+            "            return {'status': 'queued', 'text': params['text'], 'execution_generation': generation,\n"
+            "                    'authority_epoch': authority.epoch}\n"
+            "        if agent is None:\n"
+            "            return {'status': 'rejected', 'text': params['text'], 'execution_generation': generation,\n"
+            "                    'authority_epoch': authority.epoch, 'delivered': False}\n"
+            "        method = getattr(agent, verb, None)\n"
+            "        if not callable(method):\n"
+            "            raise AuthorityRefusal('execution_not_ready')\n"
+            "        accepted = method(payload)\n"
+            "        if accepted:\n"
+            "            person_input_joined(authority, ref)\n"
+            "        return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),\n"
+            "                'text': params['text'], 'execution_generation': generation,\n"
+            "                'authority_epoch': authority.epoch}\n"
+            "\n"
+            "    return await authority.with_running_generation_async(ref.session_id, generation, apply)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f_codex = root / "agent" / "transports" / "codex_app_server_session.py"
+            f_busy = root / "gateway" / "session_busy_controls.py"
+            f_codex.parent.mkdir(parents=True)
+            f_busy.parent.mkdir(parents=True)
+            f_codex.write_text(sample_codex, encoding="utf-8")
+            f_busy.write_text(sample_busy, encoding="utf-8")
+            combined_patch = root / "h3_002_subset.patch"
+            combined_patch.write_text(codex_diff + busy_diff, encoding="utf-8")
+
+            fwd = subprocess.run(["git", "apply", str(combined_patch)], cwd=root, text=True, capture_output=True)
+            self.assertEqual(fwd.returncode, 0, fwd.stderr)
+
+            rev = subprocess.run(
+                ["git", "apply", "--reverse", "--check", str(combined_patch)],
+                cwd=root, text=True, capture_output=True,
+            )
+            self.assertEqual(rev.returncode, 0, rev.stderr)
+
+            # Verify patched CodexAppServerSession.thread_source stays visible DURING thread/start & clears on error.
+            from typing import Callable, Optional
+            patched_codex_src = f_codex.read_text(encoding="utf-8")
+            ns = {
+                "Optional": Optional,
+                "Callable": Callable,
+                "os": os,
+                "cwd": "/ws",
+                "codex_bin": "/bin/codex",
+                "_TIER_UNKNOWN": "unknown",
+                "CodexAppServerError": RuntimeError,
+                "_extract_thread_id": lambda res: res.get("id"),
+                "logger": type("L", (), {"info": staticmethod(lambda *a, **k: None)})(),
+            }
+            exec(compile(patched_codex_src, str(f_codex), "exec"), ns)
+            cls = ns["CodexAppServerSession"]
+
+            seen_during_start = []
+
+            class _Client:
+                def __init__(self, sess, *, fail=False):
+                    self.sess = sess
+                    self.fail = fail
+
+                def request(self, method, params, timeout=15):
+                    seen_during_start.append((method, self.sess.thread_source, params.get("threadSource")))
+                    if self.fail:
+                        raise RuntimeError("start failed")
+                    return {"id": "thr-12345678"}
+
+            sess_ok = cls(thread_source="interactive_human")
+            sess_ok._model = "gpt"
+            sess_ok._history_seed = None
+            sess_ok._permission_profile = "default"
+            sess_ok._client = _Client(sess_ok, fail=False)
+            self.assertEqual(sess_ok.thread_source, "interactive_human")
+            sess_ok.ensure_started()
+            self.assertEqual(seen_during_start, [("thread/start", "interactive_human", "interactive_human")])
+            self.assertEqual(sess_ok.thread_source, "interactive_human")
+
+            sess_fail = cls(thread_source="interactive_human")
+            sess_fail._model = "gpt"
+            sess_fail._history_seed = None
+            sess_fail._permission_profile = "default"
+            sess_fail._client = _Client(sess_fail, fail=True)
+            with self.assertRaises(RuntimeError):
+                sess_fail.ensure_started()
+            self.assertIsNone(sess_fail.thread_source)
+
 
 if __name__ == "__main__":
     unittest.main()

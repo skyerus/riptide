@@ -30,6 +30,7 @@ DEFAULT_LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
 DEFAULT_TUNNEL_SCRIPT = Path.home() / ".agent-signet" / "ops" / "vps-tunnel.sh"
 DEFAULT_TUNNEL_PLIST = DEFAULT_LAUNCH_AGENTS / "studio.sablehouse.agent-signet-tunnel.plist"
 DEFAULT_T3_BIN = Path.home() / ".t3" / "bin" / "t3"
+DEFAULT_T3_BASE_DIR = Path.home() / ".t3"
 DEFAULT_BRIDGE_LABEL = "app.riptide.t3-bridge"
 
 
@@ -120,28 +121,32 @@ def build_launch_agent_plist(
     log_dir: Path,
     peer_id: str = "skye-laptop",
     peer_name: str = "Skye's Laptop",
+    base_dir: Path | None = DEFAULT_T3_BASE_DIR,
 ) -> dict:
+    program_args = [
+        str(python_bin),
+        "-B",
+        str(server_script),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--token-file",
+        str(token_file),
+        "--t3-bin",
+        str(t3_bin),
+        "--config",
+        str(config_file),
+        "--peer-id",
+        peer_id,
+        "--peer-name",
+        peer_name,
+    ]
+    if base_dir is not None:
+        program_args.extend(["--base-dir", str(base_dir)])
     return {
         "Label": label,
-        "ProgramArguments": [
-            str(python_bin),
-            "-B",
-            str(server_script),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--token-file",
-            str(token_file),
-            "--t3-bin",
-            str(t3_bin),
-            "--config",
-            str(config_file),
-            "--peer-id",
-            peer_id,
-            "--peer-name",
-            peer_name,
-        ],
+        "ProgramArguments": program_args,
         "EnvironmentVariables": {
             "HOME": str(Path.home()),
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
@@ -186,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--peer-id", default="skye-laptop", help="Stable workstation peer ID")
     parser.add_argument("--peer-name", default="Skye's Laptop", help="Human-readable workstation peer name")
     parser.add_argument("--t3-bin", type=Path, default=DEFAULT_T3_BIN)
+    parser.add_argument("--base-dir", type=Path, default=DEFAULT_T3_BASE_DIR)
     parser.add_argument("--python-bin", type=Path, default=Path(shutil.which("python3") or "/usr/bin/python3"))
     parser.add_argument("--tunnel-script", type=Path, default=DEFAULT_TUNNEL_SCRIPT)
     parser.add_argument("--tunnel-plist", type=Path, default=DEFAULT_TUNNEL_PLIST)
@@ -218,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=log_dir,
         peer_id=args.peer_id,
         peer_name=args.peer_name,
+        base_dir=args.base_dir,
     )
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     with plist_path.open("wb") as handle:

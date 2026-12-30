@@ -241,32 +241,40 @@ index 19fa157cad..6bb37d77d8 100644
  
 +    @property
 +    def thread_source(self) -> Optional[str]:
-+        """Verified threadSource active on the live Codex thread, or None."""
-+        return self._active_thread_source
++        """Verified threadSource active or in-flight on the live Codex thread, or None."""
++        return self._active_thread_source or self._pending_thread_source or self._resumed_thread_source
 +
      def ensure_started(self) -> str:
          """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
          the codex thread id. A failed resume raises :class:`CodexThreadResumeError` once; the next call
-@@ -283,7 +298,11 @@ class CodexAppServerSession:
+@@ -283,7 +298,14 @@ class CodexAppServerSession:
              params["model"] = self._model
          if self._resume_thread_id:
              wanted, self._resume_thread_id = self._resume_thread_id, None  # one attempt per stored id
-+            # Fail closed if a resumed thread fails and falls back to thread/start.
-+            resumed_origin, self._resumed_thread_source = self._resumed_thread_source, None
+-            thread_id = self._resume_thread(wanted, params)
++            # Keep _resumed_thread_source visible during thread/resume and fail closed if resume fails.
++            resumed_origin = self._resumed_thread_source
 +            self._pending_thread_source = None
-             thread_id = self._resume_thread(wanted, params)
++            try:
++                thread_id = self._resume_thread(wanted, params)
++            finally:
++                self._resumed_thread_source = None
 +            self._active_thread_source = resumed_origin
              # A resumed thread may carry a tier an earlier process selected (CLI ``/fast`` rebuilds the agent),
              # so its first turn sends Hermes' tier even when that is a clearing null.
              self._service_tier_sent = _TIER_UNKNOWN
-@@ -292,12 +311,16 @@ class CodexAppServerSession:
+@@ -292,12 +314,19 @@ class CodexAppServerSession:
              if self._history_seed:
                  params["developerInstructions"] = "\n\n".join(
                      part for part in (params.get("developerInstructions"), self._history_seed) if part)
-+            new_origin, self._pending_thread_source = self._pending_thread_source, None
+-            result = self._client.request("thread/start", params, timeout=15)
++            new_origin = self._pending_thread_source
 +            if new_origin:
 +                params["threadSource"] = new_origin
-             result = self._client.request("thread/start", params, timeout=15)
++            try:
++                result = self._client.request("thread/start", params, timeout=15)
++            finally:
++                self._pending_thread_source = None
              thread_id = _extract_thread_id(result)
              if not thread_id:
                  raise CodexAppServerError(
@@ -342,7 +350,21 @@ index 6b944ecbce..d0f9595f18 100644
      def apply():
          # Managed workers have a separate control channel, not a cached owner
          # agent. Refuse explicitly instead of acknowledging undeliverable text.
-@@ -253,6 +282,13 @@ async def correct(connection, ref, params, *, verb):
+@@ -239,7 +268,12 @@ async def correct(connection, ref, params, *, verb):
+             raise AuthorityRefusal('unsupported_control')
+         # Accepted for this exact claim before its turn built an agent: steer_agent latches it for
+         # the agent this generation adopts, never a later one.
+-        agent, latched = authority.steer_agent(ref, generation, payload if verb == 'steer' else None)
++        # Fail closed: never latch unverified pre-agent ACP steer text before a Codex thread exists.
++        if is_acp_session and verified_steer_principal is None and verb == 'steer':
++            latch_payload = None
++        else:
++            latch_payload = payload if verb == 'steer' else None
++        agent, latched = authority.steer_agent(ref, generation, latch_payload)
+         if latched:
+             person_input_joined(authority, ref)
+             return {'status': 'queued', 'text': params['text'], 'execution_generation': generation,
+@@ -253,6 +287,13 @@ async def correct(connection, ref, params, *, verb):
          if agent is None:
              return {'status': 'rejected', 'text': params['text'], 'execution_generation': generation,
                      'authority_epoch': authority.epoch, 'delivered': False}
@@ -356,7 +378,7 @@ index 6b944ecbce..d0f9595f18 100644
          method = getattr(agent, verb, None)
          if not callable(method):
              raise AuthorityRefusal('execution_not_ready')
-@@ -261,6 +297,25 @@ async def correct(connection, ref, params, *, verb):
+@@ -261,6 +302,25 @@ async def correct(connection, ref, params, *, verb):
              person_input_joined(authority, ref)
          return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),
                  'text': params['text'], 'execution_generation': generation,

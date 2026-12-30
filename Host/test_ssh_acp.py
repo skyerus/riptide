@@ -584,3 +584,189 @@ for line in sys.stdin:
                     self.assertNotIn("result", bad_reply)
                 finally:
                     process.terminate()
+
+    def test_h2_002_signet_admin_gating_admitted_routing_and_drain_outbound(self):
+        import asyncio
+        from unittest.mock import patch
+        import agent_jobs
+        import purchase_approval
+        import ssh_acp
+
+        # 1. Parameter allowlist & admitted() validation for Signet/Jobs/Usage/Purchase
+        self.assertTrue(admitted(
+            {"jsonrpc": "2.0", "id": 1, "method": ssh_acp.SIGNET_OAUTH_START,
+             "params": {"integrationId": "google-gmail", "oauthClientKey": "vault:gmail"}},
+            "/ws", set(),
+        ))
+        self.assertTrue(admitted(
+            {"jsonrpc": "2.0", "id": 2, "method": ssh_acp.SIGNET_AGENT_CREATE,
+             "params": {"id": "bot-1", "ownerChallengeId": "ch_1", "ownerSignatureHex": "3045"}},
+            "/ws", set(),
+        ))
+        self.assertTrue(admitted(
+            {"jsonrpc": "2.0", "id": 3, "method": ssh_acp.JOBS_LIST, "params": {}},
+            "/ws", set(),
+        ))
+        self.assertTrue(admitted(
+            {"jsonrpc": "2.0", "id": 4, "method": ssh_acp.JOBS_MUTATE,
+             "params": {"jobId": "job_1", "action": "pause"}},
+            "/ws", set(),
+        ))
+        for bad_method, bad_params in (
+            (ssh_acp.SIGNET_CRON_MANDATE_UPSERT, {
+                "agentId": "a", "jobId": "j", "instruction": "do", "allowedTools": ["t"],
+                "maxWritesPerRun": "bad",
+            }),
+            (ssh_acp.SIGNET_CRON_MANDATE_UPSERT, {
+                "agentId": "a", "jobId": "j", "instruction": "do", "allowedTools": ["t"],
+                "expiresAt": "",
+            }),
+            (ssh_acp.SIGNET_JUDGE_UPDATE, {"provider": "agy-cli", "timeoutSeconds": "bad"}),
+            (ssh_acp.SIGNET_JUDGE_UPDATE, {"provider": "agy-cli", "timeoutSeconds": True}),
+            (ssh_acp.SIGNET_ESCALATION_RESOLVE, {"escalationId": "e1", "approve": "yes"}),
+            (ssh_acp.SIGNET_OAUTH_START, {"integrationId": "github", "label": 123}),
+            (ssh_acp.JOBS_MUTATE, {"jobId": "../bad", "action": "delete"}),
+            (ssh_acp.JOBS_MUTATE, {"jobId": "j1", "action": "rm"}),
+            (ssh_acp.JOBS_LIST, {"extra": 1}),
+        ):
+            with self.subTest(method=bad_method, params=bad_params):
+                self.assertFalse(admitted(
+                    {"jsonrpc": "2.0", "id": 9, "method": bad_method, "params": bad_params},
+                    "/ws", set(),
+                ))
+
+        # 2. Runtime serve_channel gating:
+        #    - Default (enable_signet_admin=False) does NOT auto-load SIGNET_ADMIN_TOKEN
+        #    - --sender NEVER loads Signet Admin even with enable_signet_admin=True or explicit purchase_config
+        #    - Pre-init & disabled host RPCs return -32602 and NEVER reach agent.stdin
+        #    - Side-task replies & errors pace through drain_outbound()
+        agent_script = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    pkt = json.loads(line)\n"
+            "    if pkt.get('method') == 'initialize':\n"
+            "        res = {'protocolVersion': 1, 'agentCapabilities': {}}\n"
+            "    else:\n"
+            "        res = {'leakedToAgent': pkt.get('method')}\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': pkt['id'], 'result': res}), flush=True)\n"
+        )
+
+        async def run_scenario(*, sender=None, enable_signet_admin=False, purchase_config=None, jobs_config=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                in_q: asyncio.Queue[bytes] = asyncio.Queue()
+                out_q: asyncio.Queue[dict] = asyncio.Queue()
+                drain_calls = 0
+
+                async def read_line():
+                    return await in_q.get()
+
+                def write_line(data: bytes):
+                    for raw in data.splitlines():
+                        if raw:
+                            out_q.put_nowait(json.loads(raw))
+
+                async def drain_outbound():
+                    nonlocal drain_calls
+                    drain_calls += 1
+
+                task = asyncio.create_task(
+                    ssh_acp.serve_channel(
+                        read_line,
+                        write_line,
+                        str(ws),
+                        [sys.executable, "-c", agent_script],
+                        sender=sender,
+                        enable_signet_admin=enable_signet_admin,
+                        purchase_config=purchase_config,
+                        jobs_config=jobs_config,
+                        drain_outbound=drain_outbound,
+                    )
+                )
+                try:
+                    # Pre-init USAGE_READ and PURCHASE_READ must fail closed without hitting agent.stdin
+                    await in_q.put(json.dumps({
+                        "jsonrpc": "2.0", "id": 100, "method": ssh_acp.USAGE_READ, "params": {},
+                    }).encode() + b"\n")
+                    pre_usage = await asyncio.wait_for(out_q.get(), timeout=3)
+                    self.assertEqual(pre_usage["error"]["code"], -32602)
+
+                    await in_q.put(json.dumps({
+                        "jsonrpc": "2.0", "id": 101, "method": ssh_acp.PURCHASE_READ,
+                        "params": {"mandateId": "pm_12345678"},
+                    }).encode() + b"\n")
+                    pre_purchase = await asyncio.wait_for(out_q.get(), timeout=3)
+                    self.assertEqual(pre_purchase["error"]["code"], -32602)
+
+                    # Initialize
+                    await in_q.put(json.dumps({
+                        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": 1, "clientCapabilities": {}},
+                    }).encode() + b"\n")
+                    init_reply = await asyncio.wait_for(out_q.get(), timeout=3)
+
+                    # Post-init PURCHASE_READ & SIGNET_OVERVIEW
+                    await in_q.put(json.dumps({
+                        "jsonrpc": "2.0", "id": 2, "method": ssh_acp.PURCHASE_READ,
+                        "params": {"mandateId": "pm_12345678"},
+                    }).encode() + b"\n")
+                    purchase_reply = await asyncio.wait_for(out_q.get(), timeout=3)
+
+                    await in_q.put(json.dumps({
+                        "jsonrpc": "2.0", "id": 3, "method": ssh_acp.SIGNET_OVERVIEW, "params": {},
+                    }).encode() + b"\n")
+                    signet_reply = await asyncio.wait_for(out_q.get(), timeout=3)
+
+                    jobs_reply = None
+                    if jobs_config is not None:
+                        await in_q.put(json.dumps({
+                            "jsonrpc": "2.0", "id": 4, "method": ssh_acp.JOBS_LIST, "params": {},
+                        }).encode() + b"\n")
+                        jobs_reply = await asyncio.wait_for(out_q.get(), timeout=3)
+
+                    return init_reply, purchase_reply, signet_reply, jobs_reply, drain_calls
+                finally:
+                    await in_q.put(b"")
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+
+        with patch.dict(os.environ, {"SIGNET_ADMIN_TOKEN": "secret-admin-token-for-test"}):
+            # Default key without --enable-signet-admin does NOT auto-load admin token
+            init_def, purch_def, sig_def, _, drains_def = asyncio.run(run_scenario())
+            meta_def = init_def["result"]["agentCapabilities"]["_meta"]
+            self.assertNotIn("riptide.app/purchase-approval", meta_def)
+            self.assertNotIn("riptide.app/signet-oauth", meta_def)
+            self.assertEqual(purch_def["error"]["code"], -32602)
+            self.assertEqual(sig_def["error"]["code"], -32602)
+            self.assertGreaterEqual(drains_def, 5)
+
+            # Restricted --sender key is ALWAYS denied even with enable_signet_admin=True & explicit purchase_config
+            explicit_cfg = purchase_approval.PurchaseBridgeConfig(
+                base_url="http://127.0.0.1:1",
+                admin_token="explicit-token",
+            )
+            init_snd, purch_snd, sig_snd, _, _ = asyncio.run(
+                run_scenario(sender="Alice", enable_signet_admin=True, purchase_config=explicit_cfg)
+            )
+            meta_snd = init_snd["result"]["agentCapabilities"]["_meta"]
+            self.assertNotIn("riptide.app/purchase-approval", meta_snd)
+            self.assertNotIn("riptide.app/signet-oauth", meta_snd)
+            self.assertEqual(purch_snd["error"]["code"], -32602)
+            self.assertEqual(sig_snd["error"]["code"], -32602)
+
+            # Owner key with --enable-signet-admin advertises capabilities and handles side tasks via drain_outbound
+            with tempfile.TemporaryDirectory() as jtmp:
+                jf = Path(jtmp) / "jobs.json"
+                jf.write_text("[]", encoding="utf-8")
+                jcfg = agent_jobs.JobsConfig(runtime="generic", jobs_file=jf)
+                init_own, _, _, jobs_own, drains_own = asyncio.run(
+                    run_scenario(enable_signet_admin=True, jobs_config=jcfg)
+                )
+                meta_own = init_own["result"]["agentCapabilities"]["_meta"]
+                self.assertEqual(meta_own["riptide.app/purchase-approval"], 1)
+                self.assertEqual(meta_own["riptide.app/signet-oauth"], 1)
+                self.assertEqual(jobs_own["result"]["jobs"], [])
+                self.assertGreaterEqual(drains_own, 6)

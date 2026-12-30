@@ -77,23 +77,48 @@ class T3BridgeService:
     def _projects(self) -> list[dict]:
         return load_projects_config(self.config_path)
 
+    @staticmethod
+    def _validate_operand(label: str, value: object, *, allow_leading_dash: bool = False) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{label} must be a string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(f"{label} must be non-empty.")
+        if "\x00" in cleaned or "\r" in cleaned or "\n" in cleaned:
+            raise ValueError(f"{label} contains unsupported control characters.")
+        if not allow_leading_dash and cleaned.startswith("-"):
+            raise ValueError(f"{label} must not start with '-'.")
+        return cleaned
+
     def _resolve_project(self, value: str) -> str:
-        raw = value.strip()
-        if not raw:
-            raise ValueError("project must be non-empty.")
+        raw = self._validate_operand("project", value)
         projects = self._projects()
         lower = raw.lower()
+        raw_real = os.path.realpath(raw) if os.path.isabs(raw) else None
         for item in projects:
+            workspace_root = str(item.get("workspaceRoot") or "").strip()
+            if not workspace_root or workspace_root.startswith("-"):
+                continue
             if item.get("id") == raw or str(item.get("title", "")).lower() == lower:
-                return item["workspaceRoot"]
-            if item.get("workspaceRoot") == raw:
-                return raw
+                return workspace_root
+            if workspace_root == raw:
+                return workspace_root
+            if raw_real is not None and os.path.isabs(workspace_root) and os.path.realpath(workspace_root) == raw_real:
+                return workspace_root
+        if self.config_path is not None:
+            raise ValueError(f"Project {raw!r} is not in the configured allowlist.")
         return raw
 
     def _run_t3(self, args: list[str], *, stdin_text: str | None = None, timeout: float = 180.0) -> tuple[int, str, str]:
-        cmd = [str(self.t3_bin), *args]
+        run_args = list(args)
         if self.base_dir is not None:
-            cmd.extend(["--base-dir", str(self.base_dir)])
+            base_flags = ["--base-dir", str(self.base_dir)]
+            if "--" in run_args:
+                sep = run_args.index("--")
+                run_args = run_args[:sep] + base_flags + run_args[sep:]
+            else:
+                run_args.extend(base_flags)
+        cmd = [str(self.t3_bin), *run_args]
         try:
             proc = subprocess.run(
                 cmd,
@@ -171,11 +196,12 @@ class T3BridgeService:
                 thread_id = arguments.get("thread_id")
                 if not isinstance(thread_id, str) or not thread_id.strip():
                     return {"error": "thread_id is required."}
+                clean_tid = self._validate_operand("thread_id", thread_id)
                 messages = arguments.get("messages", 10)
                 if type(messages) is not int or not 1 <= messages <= 50:
                     return {"error": "messages must be an integer between 1 and 50."}
                 rc, out, err = self._run_t3(
-                    ["thread", "show", "--messages", str(messages), "--json", thread_id.strip()],
+                    ["thread", "show", "--messages", str(messages), "--json", "--", clean_tid],
                     timeout=30.0,
                 )
                 parsed = self._parse_json_output(out, err, rc)
@@ -199,22 +225,25 @@ class T3BridgeService:
                 cmd = ["thread", "start", "--json"]
                 title = arguments.get("title")
                 if isinstance(title, str) and title.strip():
-                    cmd.extend(["--title", title.strip()])
+                    cmd.extend(["--title", self._validate_operand("title", title)])
                 worktree = arguments.get("worktree")
                 if isinstance(worktree, str) and worktree.strip():
-                    cmd.extend(["--worktree", worktree.strip()])
+                    cmd.extend(["--worktree", self._validate_operand("worktree", worktree)])
                 branch = arguments.get("branch")
                 if isinstance(branch, str) and branch.strip():
-                    cmd.extend(["--branch", branch.strip()])
+                    cmd.extend(["--branch", self._validate_operand("branch", branch)])
                 provider = arguments.get("provider")
                 model = arguments.get("model")
                 if provider or model:
                     if not (isinstance(provider, str) and provider.strip() and isinstance(model, str) and model.strip()):
                         return {"error": "provider and model must be specified together."}
-                    cmd.extend(["--provider", provider.strip(), "--model", model.strip()])
+                    cmd.extend([
+                        "--provider", self._validate_operand("provider", provider),
+                        "--model", self._validate_operand("model", model),
+                    ])
                 if wait:
                     cmd.append("--wait")
-                cmd.extend([resolved, "-"])
+                cmd.extend(["--", resolved, "-"])
 
                 rc, out, err = self._run_t3(cmd, stdin_text=message, timeout=float(timeout_seconds))
                 parsed = self._parse_json_output(out, err, rc)
@@ -230,6 +259,7 @@ class T3BridgeService:
                 message = arguments.get("message")
                 if not isinstance(thread_id, str) or not thread_id.strip():
                     return {"error": "thread_id is required."}
+                clean_tid = self._validate_operand("thread_id", thread_id)
                 if not isinstance(message, str) or not message.strip():
                     return {"error": "message is required."}
                 wait = arguments.get("wait", True)
@@ -242,14 +272,14 @@ class T3BridgeService:
                 cmd = ["thread", "send", "--json"]
                 if wait:
                     cmd.append("--wait")
-                cmd.extend([thread_id.strip(), "-"])
+                cmd.extend(["--", clean_tid, "-"])
 
                 rc, out, err = self._run_t3(cmd, stdin_text=message, timeout=float(timeout_seconds))
                 parsed = self._parse_json_output(out, err, rc)
                 return {
                     "ok": rc in (0, 2),
                     "waitingForUser": rc == 2,
-                    "threadId": thread_id.strip(),
+                    "threadId": clean_tid,
                     "result": parsed,
                 }
 

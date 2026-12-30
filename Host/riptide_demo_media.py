@@ -63,6 +63,8 @@ _IMG_SRC_RE = re.compile(
     r"""(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2""",
     re.IGNORECASE,
 )
+_CLOSING_STYLE_RE = re.compile(r"</(style)", re.IGNORECASE)
+_CLOSING_SCRIPT_RE = re.compile(r"</(script)", re.IGNORECASE)
 
 
 def valid_asset_id(value: object) -> str | None:
@@ -105,27 +107,38 @@ def _ensure_private_dir(directory: Path) -> Path:
 
 
 def allowed_source_roots(workspace: str | Path | None = None, *, home: str | Path | None = None) -> list[Path]:
-    """Return resolved roots from which `present_demo` may stage local demo files."""
-    base_home = Path(home) if home is not None else Path.home()
-    candidates = [
-        Path(workspace) if workspace else None,
-        Path(tempfile.gettempdir()),
-        Path("/tmp"),
-        base_home / ".riptide-antigravity" / "antigravity-cli" / "brain",
-        base_home / ".gemini" / "antigravity" / "brain",
-        base_home / ".hermes",
-    ]
-    roots: list[Path] = []
-    for candidate in candidates:
-        if candidate is None:
-            continue
+    """Return resolved roots from which `present_demo` may stage local demo files.
+
+    Strictly confined to the active `--workspace` plus that profile's own `demo-staging`
+    subdirectory (failing closed when `--workspace` is absent). Never admits sibling
+    `~/.hermes/*` profiles or shared `/tmp`.
+    """
+    if not workspace:
+        return []
+    ws_path = Path(workspace).expanduser()
+    try:
+        if not ws_path.is_dir():
+            return []
+        ws_resolved = ws_path.resolve()
+    except OSError:
+        return []
+
+    roots: list[Path] = [ws_resolved]
+    # Profile layout: <hermes_home>/profiles/<slug>/workspace -> allow sibling <slug>/demo-staging ONLY.
+    profile_staging: Path | None = None
+    if ws_resolved.name == "workspace" and ws_resolved.parent.is_dir():
+        profile_staging = ws_resolved.parent / "demo-staging"
+    else:
+        profile_staging = ws_resolved / "demo-staging"
+    if profile_staging is not None:
         try:
-            if candidate.is_dir():
-                resolved = candidate.resolve()
-                if resolved not in roots:
-                    roots.append(resolved)
+            if not profile_staging.is_symlink() and profile_staging.is_dir():
+                staging_resolved = profile_staging.resolve()
+                expected_parent = ws_resolved.parent if ws_resolved.name == "workspace" else ws_resolved
+                if staging_resolved.is_relative_to(expected_parent) and staging_resolved not in roots:
+                    roots.append(staging_resolved)
         except OSError:
-            continue
+            pass
     return roots
 
 
@@ -197,12 +210,13 @@ def _resolve_confined_path(raw_path: str | Path, *, workspace: str | Path | None
     resolved = candidate.resolve(strict=True)
     if _has_forbidden_component(resolved):
         raise ValueError("Demo path resolves to a restricted location.")
-    if workspace is not None:
-        roots = allowed_source_roots(workspace, home=home)
-        if not any(resolved.is_relative_to(root) for root in roots):
-            raise ValueError(
-                "Demo file must live inside the workspace, temporary directory, or agent output directory."
-            )
+    if not workspace:
+        raise ValueError("Demo file staging requires a configured workspace.")
+    roots = allowed_source_roots(workspace, home=home)
+    if not roots or not any(resolved.is_relative_to(root) for root in roots):
+        raise ValueError(
+            "Demo file must live inside the active workspace or profile demo-staging directory."
+        )
     return resolved
 
 
@@ -293,7 +307,7 @@ def bundle_relative_html_assets(html_text: str, base_dir: Path, *, max_bytes: in
         if raw is None or b"\x00" in raw:
             return match.group(0)
         try:
-            css = raw.decode("utf-8").replace("</style", "<\\/style")
+            css = _CLOSING_STYLE_RE.sub(lambda m: f"<\\/{m.group(1)}", raw.decode("utf-8"))
         except UnicodeDecodeError:
             return match.group(0)
         budget[0] -= len(raw)
@@ -308,7 +322,7 @@ def bundle_relative_html_assets(html_text: str, base_dir: Path, *, max_bytes: in
         if raw is None or b"\x00" in raw:
             return match.group(0)
         try:
-            js = raw.decode("utf-8").replace("</script", "<\\/script")
+            js = _CLOSING_SCRIPT_RE.sub(lambda m: f"<\\/{m.group(1)}", raw.decode("utf-8"))
         except UnicodeDecodeError:
             return match.group(0)
         budget[0] -= len(raw)

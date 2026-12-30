@@ -3361,6 +3361,85 @@ class TransientNotFoundRecoveryTests(unittest.TestCase):
         nested = '````markdown\n```action-card\n{"card_id": "x"\n```action-card\n{"title": "Ok"}\n```\n````'
         self.assertEqual(card_markdown.normalize_card_fences(nested), nested)
 
+    def test_h2_012_acp_process_large_image_line_cap_close_race_and_non_dict_json(self):
+        from riptide_execution_test.transport import MAX_ACP_LINE_BYTES
+
+        self.assertGreaterEqual(MAX_ACP_LINE_BYTES, 24 * 1024 * 1024)
+
+        # 1. Verify ACPProcess reads >2 MiB lines cleanly without truncating (e.g. inline generated images)
+        big_fixture = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    payload = 'A' * (3 * 1024 * 1024)\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'blob': payload}}), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            with ACPProcess(
+                [sys.executable, "-c", big_fixture],
+                workspace,
+                lambda: False,
+                lambda _: None,
+                lambda _: None,
+                timeout=10,
+            ) as proc:
+                res = proc.call("initialize", {"protocolVersion": 1})
+                self.assertEqual(len(res["blob"]), 3 * 1024 * 1024)
+
+        # 2. Non-dict JSON frames (list/str/int) raise ACPFailure cleanly instead of AttributeError
+        for raw_frame in (b'["not-an-object"]\n', b'"just-a-string"\n', b'123\n', b'{not-json\n'):
+            with self.subTest(frame=raw_frame):
+                client = ACPProcess([], "/workspace", lambda: False, lambda _: None, lambda _: None, timeout=2)
+                client.send = lambda **_: None
+                client.frames.put(raw_frame)
+                with self.assertRaises(ACPFailure):
+                    client.call("initialize", {})
+
+        # 3. _enqueue() holding local proc reference survives close() setting self.process = None
+        client = ACPProcess([], "/workspace", lambda: False, lambda _: None, lambda _: None, timeout=1)
+        class _DummyProc:
+            def poll(self):
+                return 0
+        dummy = _DummyProc()
+        client.process = None
+        self.assertTrue(client._enqueue(b'{"jsonrpc":"2.0"}\n', dummy))
+
+    def test_h2_004_owner_paired_editor_mcps_rejects_riptide_ui_without_workspace_or_wrong_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            other_ws = root / "other"
+            ws.mkdir()
+            other_ws.mkdir()
+            host_dir = Path(__file__).resolve().parent
+            ui_script = str(host_dir / "riptide_ui_mcp.py")
+
+            for bad_args in (
+                [ui_script],  # missing --workspace
+                [ui_script, "--media-dir", str(root / "m")],  # missing --workspace
+                [ui_script, "--workspace", str(other_ws)],  # workspace != policy.cwd
+                [ui_script, "--workspace", str(ws), "--workspace", str(ws)],  # duplicate flag
+            ):
+                authority = SimpleNamespace(
+                    profile_id=str(root),
+                    _local_editor_mcp={
+                        "s": [{"name": "riptide_ui", "command": sys.executable, "args": bad_args, "env": []}]
+                    },
+                )
+                policy = SimpleNamespace(editor_mcp_json=json.dumps({"scope": "s"}), cwd=str(ws))
+                self.assertEqual(owner._paired_editor_mcps(authority, policy), [], bad_args)
+
+            # Matching --workspace is forwarded cleanly
+            good_auth = SimpleNamespace(
+                profile_id=str(root),
+                _local_editor_mcp={
+                    "s": [{"name": "riptide_ui", "command": sys.executable, "args": [ui_script, "--workspace", str(ws)], "env": []}]
+                },
+            )
+            policy = SimpleNamespace(editor_mcp_json=json.dumps({"scope": "s"}), cwd=str(ws))
+            forwarded = owner._paired_editor_mcps(good_auth, policy)
+            self.assertEqual([s["name"] for s in forwarded], ["riptide_ui"])
+
 
 if __name__ == "__main__":
     unittest.main()

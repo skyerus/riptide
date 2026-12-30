@@ -504,6 +504,7 @@ class Display:
         self._owned_before_release = False
         self._released = False
         self._gateway_lock = asyncio.Lock()
+        self._input_lock = asyncio.Lock()
 
     def _viewer_marker_path(self):
         return Path(self.home) / "bot-desktop" / VIEWER_MARKER_NAME
@@ -736,6 +737,10 @@ class Display:
             report("page_state", page=state)
 
     async def _handle_browser_input(self, command):
+        async with self._input_lock:
+            await self._handle_browser_input_locked(command)
+
+    async def _handle_browser_input_locked(self, command):
         if self.controller is None or not self._owns_lease or self._released:
             return
         name = command.get("command")

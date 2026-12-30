@@ -1341,6 +1341,156 @@ class TestPurchaseApprovalHost(unittest.TestCase):
             self.assertEqual(driver_dom2.calls[3][1]["snapshot_format"], "dom_refs_v1")
             self.assertEqual(driver_dom2.calls[4][1]["ref"], "p1:8")
 
+    def test_h1_008_cua_browser_batch_aborts_immediately_on_refusals_ok_false_and_toolcontent(self) -> None:
+        from mcp_stdio import ToolContent
+
+        refusal_shapes = [
+            ("effect_refused", {"effect": "refused", "reason": "blocked by policy"}),
+            ("refusal_field", {"refusal": {"code": "denied", "message": "not allowed"}}),
+            ("ok_false", {"ok": False, "reason": "stale ref"}),
+            (
+                "toolcontent_refused",
+                ToolContent([{"type": "text", "text": json.dumps({"effect": "refused", "message": "driver refused"})}]),
+            ),
+        ]
+        for label, first_reply in refusal_shapes:
+            with self.subTest(shape=label):
+                calls = []
+
+                class _BatchDriver:
+                    def call_tool(self, tool_name, arguments, *, env):
+                        calls.append((tool_name, dict(arguments)))
+                        if len(calls) == 1:
+                            return first_reply
+                        return {"ok": True}
+
+                chrome = hermes_browser_mcp.Chrome(
+                    home=Path("/tmp"),
+                    lease=None,
+                    desktop=_FakeDesktop(),
+                    placement=None,
+                    native=None,
+                    codex_reviewed_input=True,
+                    signet_reviewed_input=False,
+                    signet_client=None,
+                    cua_driver=_BatchDriver(),
+                )
+                chrome.epoch = lambda: 1
+                chrome.window = lambda epoch, **kw: (":1", 42, 999)
+                chrome._last_desktop_env = {"DISPLAY": ":1"}
+                chrome.captured = (1, (":1", 42, 999), None)
+
+                res = chrome.perform(
+                    "cua_browser",
+                    {
+                        "action": "batch",
+                        "target_id": "bt-1",
+                        "tab_id": "tab-1",
+                        "steps": [
+                            {"action": "click", "ref": "step-0"},
+                            {"action": "click", "ref": "step-1-must-not-run"},
+                        ],
+                    },
+                    None,
+                )
+                self.assertFalse(res["ok"], res)
+                self.assertEqual(res["failed_step"], 0)
+                self.assertEqual(res["completed_steps"], 0)
+                self.assertFalse(res["results"][0]["ok"])
+                self.assertEqual(len(calls), 1, f"Step 1 must NOT execute after step 0 refusal ({label})")
+
+    def test_h1_003_legacy_non_cua_execute_approved_purchase_forces_fresh_recapture_and_turn(self) -> None:
+        class _FakeNative:
+            def __init__(self, capture_reply):
+                self.capture_reply = capture_reply
+                self.reset_calls = []
+                self.calls = []
+                self.approval_cb = None
+
+            def reset_screenshot_dedup(self, session_id):
+                self.reset_calls.append(session_id)
+
+            def set_approval_callback(self, cb):
+                self.approval_cb = cb
+
+            def handle_computer_use(self, payload, *, session_id):
+                self.calls.append((session_id, dict(payload)))
+                if payload.get("action") == "capture":
+                    return self.capture_reply
+                return {"ok": True, "clicked": True}
+
+        class _LegacySignet:
+            def __init__(self):
+                self.observed = []
+                self.consumed = []
+
+            def observe_capture(self, result, *, page_id="default"):
+                self.observed.append(result)
+                return "f" * 64  # fresh capture digest (distinct from stale "0"*64)
+
+            def consume_purchase_mandate(self, mandate_id, *, capture_sha256, action_tool=None, action_args=None):
+                self.consumed.append((mandate_id, capture_sha256))
+                return True, "ok", {
+                    "mandate_id": mandate_id,
+                    "mandate_sha256": "e" * 64,
+                    "verification_code": "EEEE-EEEE",
+                    "merchant": "Shop",
+                    "total_display": "£10.00",
+                    "action": {
+                        "tool_name": "chrome_input",
+                        "tool_args": {"action": "click", "x": 100, "y": 200},
+                    },
+                }
+
+        # 1. Fresh capture succeeds: resets dedup, captures live, sends fresh sha256 (never stale), clears captured
+        native_ok = _FakeNative({"ok": True, "screenshot_b64": "iVBORw0KGgo="})
+        signet_ok = _LegacySignet()
+        chrome = hermes_browser_mcp.Chrome(
+            home=Path("/tmp"),
+            lease=None,
+            desktop=_FakeDesktop(),
+            placement=None,
+            native=native_ok,
+            signet_reviewed_input=True,
+            signet_client=signet_ok,
+            cua_driver=None,
+        )
+        chrome.epoch = lambda: 7
+        chrome.window = lambda epoch, **kw: (":1", 42, 999)
+        chrome.captured = (7, (":1", 42, 999), 1)
+        chrome.captured_sha256 = "0" * 64  # stale digest that MUST NOT be reused
+
+        res = chrome.perform("execute_approved_purchase", {"mandate_id": "pm_legacyrecap001"}, None, turn=5)
+        self.assertEqual(res["status"], "approved_and_executed", res)
+        self.assertEqual(native_ok.reset_calls, [hermes_browser_mcp.SERVER])
+        self.assertEqual(native_ok.calls[0][1]["action"], "capture")
+        self.assertEqual(signet_ok.consumed, [("pm_legacyrecap001", "f" * 64)])
+        self.assertIsNone(chrome.captured)
+        self.assertEqual(chrome.captured_sha256, "")
+
+        # 2. If native still returns screen_unchanged=True without pixels, fail closed (do not consume or click)
+        native_dedup = _FakeNative({"screen_unchanged": True})
+        signet_dedup = _LegacySignet()
+        chrome2 = hermes_browser_mcp.Chrome(
+            home=Path("/tmp"),
+            lease=None,
+            desktop=_FakeDesktop(),
+            placement=None,
+            native=native_dedup,
+            signet_reviewed_input=True,
+            signet_client=signet_dedup,
+            cua_driver=None,
+        )
+        chrome2.epoch = lambda: 7
+        chrome2.window = lambda epoch, **kw: (":1", 42, 999)
+        chrome2.captured = (7, (":1", 42, 999), 4)
+        chrome2.captured_sha256 = "0" * 64
+
+        res2 = chrome2.perform("execute_approved_purchase", {"mandate_id": "pm_legacyrecap002"}, None, turn=5)
+        self.assertEqual(res2["status"], "not_executed", res2)
+        self.assertEqual(native_dedup.reset_calls, [hermes_browser_mcp.SERVER])
+        self.assertEqual(signet_dedup.consumed, [])
+
 
 if __name__ == "__main__":
     unittest.main()

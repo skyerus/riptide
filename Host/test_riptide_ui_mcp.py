@@ -842,6 +842,81 @@ class RiptideUIMCPTests(unittest.TestCase):
         self.assertNotIn("enrichment", direct)
         self.assertNotIn("unresolved_images", direct)
 
+    def test_h2_004_present_demo_strict_workspace_confinement_and_case_insensitive_escaping(self):
+        from riptide_demo_media import allowed_source_roots, bundle_relative_html_assets, stage_media_file
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        fake_home = root / "home"
+        hermes = fake_home / ".hermes"
+        profile_a = hermes / "profiles" / "alpha"
+        ws_a = profile_a / "workspace"
+        staging_a = profile_a / "demo-staging"
+        profile_b = hermes / "profiles" / "beta"
+        ws_b = profile_b / "workspace"
+        outside_tmp = root / "shared-tmp"
+        for d in (ws_a, staging_a, ws_b, outside_tmp):
+            d.mkdir(parents=True)
+
+        media_dir = root / "media"
+        (ws_a / "ok.html").write_text("<div>ok</div>", encoding="utf-8")
+        (staging_a / "staged.html").write_text("<div>staged</div>", encoding="utf-8")
+        sibling_secret = profile_b / "signet.token"
+        sibling_secret.write_text("asig_sibling_secret", encoding="utf-8")
+        root_config = hermes / "config.yaml"
+        root_config.write_text("secret: value", encoding="utf-8")
+        tmp_secret = outside_tmp / "leak.html"
+        tmp_secret.write_text("<div>tmp</div>", encoding="utf-8")
+
+        # 1. Fail closed when workspace is missing
+        self.assertEqual(allowed_source_roots(None, home=fake_home), [])
+        with self.assertRaises(ValueError):
+            stage_media_file(ws_a / "ok.html", kind="html", media_dir=media_dir, workspace=None, home=fake_home)
+
+        # 2. Only active workspace and profile's own demo-staging are admitted
+        roots = allowed_source_roots(ws_a, home=fake_home)
+        self.assertEqual(roots, [ws_a, staging_a])
+        self.assertNotIn(hermes, roots)
+        self.assertNotIn(Path("/tmp").resolve(), roots)
+
+        # Valid workspace and profile demo-staging files succeed
+        staged_ws = stage_media_file("ok.html", kind="html", media_dir=media_dir, workspace=ws_a, home=fake_home)
+        self.assertEqual(staged_ws["mime_type"], "text/html")
+        staged_own = stage_media_file(staging_a / "staged.html", kind="html", media_dir=media_dir, workspace=ws_a, home=fake_home)
+        self.assertEqual(staged_own["mime_type"], "text/html")
+
+        # Sibling profile, parent ~/.hermes, and /tmp files are rejected
+        for forbidden in (sibling_secret, root_config, tmp_secret):
+            with self.subTest(forbidden=forbidden):
+                with self.assertRaises(ValueError):
+                    stage_media_file(forbidden, kind="html", media_dir=media_dir, workspace=ws_a, home=fake_home)
+
+        # Also reject a real file placed in system tempdir outside workspace
+        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as tf:
+            tf.write("<div>outside</div>")
+            sys_tmp_file = Path(tf.name)
+        self.addCleanup(sys_tmp_file.unlink, missing_ok=True)
+        with self.assertRaises(ValueError):
+            stage_media_file(sys_tmp_file, kind="html", media_dir=media_dir, workspace=ws_a, home=fake_home)
+
+        # 3. Case-insensitive </SCRIPT and </STYLE escaping in bundled HTML assets
+        bundle_dir = ws_a / "case-demo"
+        bundle_dir.mkdir()
+        (bundle_dir / "app.js").write_text('const a = "</SCRIPT></ScRiPt></script>";', encoding="utf-8")
+        (bundle_dir / "style.css").write_text('/* </STYLE> </StYlE> </style> */ body {}', encoding="utf-8")
+        html = (
+            '<!doctype html><html><head><link rel="stylesheet" href="style.css"></head>'
+            '<body><script src="app.js"></script></body></html>'
+        )
+        bundled = bundle_relative_html_assets(html, bundle_dir)
+        self.assertNotIn("</SCRIPT>", bundled)
+        self.assertNotIn("</ScRiPt>", bundled)
+        self.assertNotIn("</STYLE>", bundled)
+        self.assertNotIn("</StYlE>", bundled)
+        self.assertIn(r"<\/SCRIPT>", bundled)
+        self.assertIn(r"<\/ScRiPt>", bundled)
+        self.assertIn(r"<\/STYLE>", bundled)
+        self.assertIn(r"<\/StYlE>", bundled)
+
 
 if __name__ == "__main__":
     unittest.main()
