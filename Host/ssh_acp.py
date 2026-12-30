@@ -1383,8 +1383,12 @@ def build_parser():
                         help="Attach the generic Riptide interactive UI card MCP server.")
     parser.add_argument("--enable-terminal", action="store_true",
                         help="Explicitly authorize the interactive riptide-terminal shell for this owner key.")
+    parser.add_argument("--disable-terminal", action="store_true",
+                        help="Explicitly deny the interactive riptide-terminal shell for this owner key.")
     parser.add_argument("--enable-signet-admin", action="store_true",
                         help="Explicitly authorize Signet Admin and purchase approval RPCs for this owner key.")
+    parser.add_argument("--disable-signet-admin", action="store_true",
+                        help="Explicitly deny Signet Admin and purchase approval RPCs for this owner key.")
     parser.add_argument("--usage-provider", choices=("antigravity", "codex", "http"))
     parser.add_argument("--usage-source")
     parser.add_argument("--usage-token-file", type=Path)
@@ -1401,13 +1405,27 @@ def build_parser():
 
 
 def terminal_authorized(args) -> bool:
-    """Interactive terminal access requires explicit --enable-terminal opt-in and is never granted to --sender keys."""
-    return bool(getattr(args, "enable_terminal", False)) and getattr(args, "sender", None) is None
+    """Interactive terminal access is permitted for owner keys unless --disable-terminal is set,
+    and is unconditionally denied for --sender and --notification-device keys."""
+    if getattr(args, "sender", None) is not None:
+        return False
+    if getattr(args, "notification_device", None) is not None:
+        return False
+    if bool(getattr(args, "disable_terminal", False)):
+        return False
+    return True
 
 
 def signet_admin_authorized(args) -> bool:
-    """Signet Admin / purchase RPC access requires explicit --enable-signet-admin opt-in and is never granted to --sender keys."""
-    return bool(getattr(args, "enable_signet_admin", False)) and getattr(args, "sender", None) is None
+    """Signet Admin / purchase RPC access is permitted for owner keys unless --disable-signet-admin is set,
+    and is unconditionally denied for --sender and --notification-device keys."""
+    if getattr(args, "sender", None) is not None:
+        return False
+    if getattr(args, "notification_device", None) is not None:
+        return False
+    if bool(getattr(args, "disable_signet_admin", False)):
+        return False
+    return True
 
 
 def resolve_channel_kwargs(args, command):

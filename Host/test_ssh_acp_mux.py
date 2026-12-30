@@ -505,6 +505,7 @@ for line in sys.stdin:
             default_line_argv = [
                 sys.executable, str(ssh_acp_path),
                 "--workspace", str(ws1),
+                "--disable-terminal",
                 "--daemon-socket", str(sock_path),
                 "--", *cmd1,
             ]

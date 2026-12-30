@@ -770,3 +770,9 @@ for line in sys.stdin:
                 self.assertEqual(meta_own["riptide.app/signet-oauth"], 1)
                 self.assertEqual(jobs_own["result"]["jobs"], [])
                 self.assertGreaterEqual(drains_own, 6)
+
+            parser = ssh_acp.build_parser()
+            self.assertTrue(ssh_acp.signet_admin_authorized(parser.parse_args(["--workspace", "/tmp", "--", "/bin/true"])))
+            self.assertFalse(ssh_acp.signet_admin_authorized(parser.parse_args(["--workspace", "/tmp", "--disable-signet-admin", "--", "/bin/true"])))
+            self.assertFalse(ssh_acp.signet_admin_authorized(parser.parse_args(["--workspace", "/tmp", "--enable-signet-admin", "--sender", "Alice", "--", "/bin/true"])))
+            self.assertFalse(ssh_acp.signet_admin_authorized(parser.parse_args(["--workspace", "/tmp", "--enable-signet-admin", "--notification-device", "dev-1", "--", "/bin/true"])))
