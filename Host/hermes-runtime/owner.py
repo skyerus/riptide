@@ -10,7 +10,13 @@ import sqlite3
 import stat
 
 from .antigravity_session import ACP_GEMINI_DIR, SESSION_CONFIG_ID, config_response
-from .profile_mcp import CURRENT_CRON_MANDATE_ID, acp_profile_mcp_servers, active_profile_home, profile_has_signet
+from .profile_mcp import (
+    CURRENT_CRON_ACTIVE,
+    CURRENT_CRON_MANDATE_ID,
+    acp_profile_mcp_servers,
+    active_profile_home,
+    profile_has_signet,
+)
 from .transport import ACPFailure, discover_models
 
 CONFIG_ID = "execution_runtime"
@@ -289,17 +295,24 @@ def _paired_editor_mcps(authority, policy):
                     or not Path(script_args[0]).is_absolute()):
                 continue
             tail = script_args[1:]
-            valid_tail = len(tail) == 0 or (
-                len(tail) in (2, 4)
-                and len(tail) % 2 == 0
-                and all(
-                    tail[idx] in ("--workspace", "--media-dir")
-                    and Path(tail[idx + 1]).is_absolute()
-                    for idx in range(0, len(tail), 2)
-                )
-            )
-            if not valid_tail:
+            tail_flags: dict[str, str] = {}
+            valid_tail = len(tail) in (2, 4) and len(tail) % 2 == 0
+            if valid_tail:
+                for idx in range(0, len(tail), 2):
+                    flag, val = tail[idx], tail[idx + 1]
+                    if flag not in ("--workspace", "--media-dir") or flag in tail_flags or not Path(val).is_absolute():
+                        valid_tail = False
+                        break
+                    tail_flags[flag] = val
+            if not valid_tail or "--workspace" not in tail_flags:
                 continue
+            policy_cwd = getattr(policy, "cwd", None)
+            if isinstance(policy_cwd, str) and policy_cwd:
+                try:
+                    if Path(tail_flags["--workspace"]).resolve() != Path(policy_cwd).resolve():
+                        continue
+                except OSError:
+                    continue
             forwarded.append({"name": name, "command": command, "args": list(args), "env": env})
             seen.add(name)
         elif name == "riptide_agent_profile":
@@ -458,10 +471,18 @@ def cron_execution_scope(job, agent=None, *, profile_home=None):
                             "profile_home": str(home),
                         },
                     )
+    from .human_origin import CURRENT_ACP_STRICT_ORIGIN, CURRENT_TURN_ORIGIN
+
     token = CURRENT.set(selection)
+    cron_active_token = CURRENT_CRON_ACTIVE.set(True)
     mandate_token = CURRENT_CRON_MANDATE_ID.set(cron_job_id or None)
+    strict_token = CURRENT_ACP_STRICT_ORIGIN.set(True)
+    origin_token = CURRENT_TURN_ORIGIN.set(None)
     try:
         yield
     finally:
+        CURRENT_TURN_ORIGIN.reset(origin_token)
+        CURRENT_ACP_STRICT_ORIGIN.reset(strict_token)
         CURRENT_CRON_MANDATE_ID.reset(mandate_token)
+        CURRENT_CRON_ACTIVE.reset(cron_active_token)
         CURRENT.reset(token)

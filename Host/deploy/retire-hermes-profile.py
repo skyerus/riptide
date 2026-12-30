@@ -19,6 +19,11 @@ import sys
 import time
 
 DEPLOY = Path(__file__).resolve().parent
+HOST_DIR = DEPLOY.parent
+if str(HOST_DIR) not in sys.path:
+    sys.path.insert(0, str(HOST_DIR))
+from ssh_pairing_files import lock_keys
+
 DEFAULT_HERMES_HOME = Path("/root/.hermes")
 DEFAULT_AUTHORIZED_KEYS = Path("/root/.ssh/authorized_keys")
 DEFAULT_AGENT_PROFILES_DIR = Path("/var/lib/riptide-agent-profiles")
@@ -128,12 +133,42 @@ def remove_from_pairing_manifest(manifest_path: Path, profile: str, profile_dir:
     return len(to_remove)
 
 
+def _has_remaining_acp_profiles(text: str) -> bool:
+    """Return True if authorized_keys retains at least one non-notification ssh_acp.py profile."""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _COMMAND_OPTION.search(stripped)
+        if not match:
+            continue
+        raw_command = match.group(1).replace(r'\"', '"').replace(r"\\", "\\")
+        try:
+            argv = shlex.split(raw_command)
+        except ValueError:
+            continue
+        if not any(Path(token).name == "ssh_acp.py" for token in argv):
+            continue
+        if "--notification-device" in argv:
+            continue
+        if "--workspace" in argv and "--" in argv:
+            return True
+    return False
+
+
 def clean_signet_dropin_file(path: Path, profile: str, *, dry_run: bool) -> int:
     if not path.is_file():
         return 0
-    marker = f"signet-{profile}:"
+    slug = re.sub(r"[^a-z0-9-]+", "-", profile.lower()).strip("-")
+    markers = {
+        f"signet-{profile}:",
+        f"signet-host-key-{profile}:",
+    }
+    if slug:
+        markers.add(f"signet-{slug}:")
+        markers.add(f"signet-host-key-{slug}:")
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    kept = [line for line in lines if marker not in line]
+    kept = [line for line in lines if not any(marker in line for marker in markers)]
     removed = len(lines) - len(kept)
     if removed and not dry_run:
         mode = path.stat().st_mode & 0o777
@@ -157,7 +192,6 @@ def retire_profile(
     profile = validate_profile_name(profile)
     profile_dir = hermes_home / "profiles" / profile
     state_dir = agent_profiles_dir / profile
-    stamp = str(int(time.time()))
 
     summary = {
         "profile": profile,
@@ -169,39 +203,59 @@ def retire_profile(
         "signetDropinLinesRemoved": 0,
     }
 
-    if authorized_keys.is_file():
-        original = authorized_keys.read_text(encoding="utf-8")
-        updated, removed = filter_authorized_keys(original, profile, profile_dir)
-        summary["authorizedKeysRemoved"] = removed
-        if removed and not dry_run:
-            backup = authorized_keys.with_name(f"{authorized_keys.name}.bak.retire-{profile}.{stamp}")
-            _write_atomic(backup, original, mode=0o600)
-            _write_atomic(authorized_keys, updated, mode=0o600)
+    keys_snapshot: str | None = None
+    manifest_snapshot: tuple[str, int] | None = None
+    dropin_snapshots: list[tuple[Path, str, int]] = []
 
+    if authorized_keys.is_file():
+        if dry_run:
+            original = authorized_keys.read_text(encoding="utf-8")
+            updated, removed = filter_authorized_keys(original, profile, profile_dir)
+            if release_dir is not None and not _has_remaining_acp_profiles(updated):
+                raise ValueError("Refusing to retire the last remaining Riptide ACP profile while regenerating acp-daemon.json.")
+            summary["authorizedKeysRemoved"] = removed
+        else:
+            with lock_keys(authorized_keys):
+                original = authorized_keys.read_text(encoding="utf-8")
+                updated, removed = filter_authorized_keys(original, profile, profile_dir)
+                if release_dir is not None and not _has_remaining_acp_profiles(updated):
+                    raise ValueError("Refusing to retire the last remaining Riptide ACP profile while regenerating acp-daemon.json.")
+                summary["authorizedKeysRemoved"] = removed
+                if removed:
+                    keys_snapshot = original
+                    _write_atomic(authorized_keys, updated, mode=0o600)
+
+    if pairing_manifest.is_file() and not dry_run:
+        manifest_snapshot = (
+            pairing_manifest.read_text(encoding="utf-8"),
+            pairing_manifest.stat().st_mode & 0o777,
+        )
     summary["manifestTargetsRemoved"] = remove_from_pairing_manifest(
         pairing_manifest, profile, profile_dir, dry_run=dry_run
     )
-
-    if state_dir.exists():
-        summary["agentProfileStateRemoved"] = True
-        if not dry_run:
-            shutil.rmtree(state_dir)
-
-    if profile_dir.exists():
-        summary["profileDirRemoved"] = True
-        if not dry_run:
-            shutil.rmtree(profile_dir)
 
     if clean_signet_dropins:
         removed_dropins = 0
         for dropin_dir in signet_dropin_dirs:
             conf = dropin_dir / "signet-creds.conf"
+            if conf.is_file() and not dry_run:
+                dropin_snapshots.append((conf, conf.read_text(encoding="utf-8"), conf.stat().st_mode & 0o777))
             removed_dropins += clean_signet_dropin_file(conf, profile, dry_run=dry_run)
         summary["signetDropinLinesRemoved"] = removed_dropins
 
-    if not dry_run:
-        if release_dir is not None:
-            enable_script = release_dir.resolve(strict=True) / "Host" / "deploy" / "enable-acp-daemon.py"
+    def _rollback_configs() -> None:
+        if keys_snapshot is not None:
+            with lock_keys(authorized_keys):
+                _write_atomic(authorized_keys, keys_snapshot, mode=0o600)
+        if manifest_snapshot is not None and summary["manifestTargetsRemoved"] > 0:
+            _write_atomic(pairing_manifest, manifest_snapshot[0], mode=manifest_snapshot[1])
+        for conf_path, conf_text, conf_mode in dropin_snapshots:
+            _write_atomic(conf_path, conf_text, mode=conf_mode)
+
+    # Validate and regenerate acp-daemon.json BEFORE destructive rmtree of profile/state dirs.
+    if not dry_run and release_dir is not None:
+        enable_script = release_dir.resolve(strict=True) / "Host" / "deploy" / "enable-acp-daemon.py"
+        try:
             subprocess.run(
                 [
                     sys.executable,
@@ -215,13 +269,27 @@ def retire_profile(
                 ],
                 check=True,
             )
-        if restart_services:
-            if summary["signetDropinLinesRemoved"] > 0:
-                subprocess.run(["systemctl", "daemon-reload"], check=True)
-            for unit in ("riptide-agent-bridge.service", "hermes-gateway.service"):
-                subprocess.run(["systemctl", "restart", unit], check=True)
-            if release_dir is None:
-                subprocess.run(["systemctl", "restart", "riptide-acp-daemon.service"], check=True)
+        except BaseException:
+            _rollback_configs()
+            raise
+
+    if state_dir.exists():
+        summary["agentProfileStateRemoved"] = True
+        if not dry_run:
+            shutil.rmtree(state_dir)
+
+    if profile_dir.exists():
+        summary["profileDirRemoved"] = True
+        if not dry_run:
+            shutil.rmtree(profile_dir)
+
+    if not dry_run and restart_services:
+        if summary["signetDropinLinesRemoved"] > 0:
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+        for unit in ("riptide-agent-bridge.service", "hermes-gateway.service"):
+            subprocess.run(["systemctl", "restart", unit], check=True)
+        if release_dir is None:
+            subprocess.run(["systemctl", "restart", "riptide-acp-daemon.service"], check=True)
 
     return summary
 

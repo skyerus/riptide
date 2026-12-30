@@ -38,10 +38,6 @@ struct WorkspaceNavigation: View {
             get: { workspace.calls.presentation }, set: { workspace.calls.presentation = $0 }
         )) { presentation in
             switch presentation {
-            case .codex(let call):
-                CodexVoiceScreen(call: call) {
-                    workspace.calls.presentation = nil
-                }
             case .native(let call):
                 AgentCallScreen(call: call, agentID: call.locator.workspace, context: nil,
                                 accessibilityPrefix: "native-voice", minimize: { workspace.calls.presentation = nil }) {
@@ -205,7 +201,7 @@ private struct WorkspaceDestination: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !route.opensMainChat, route.chat != nil || route.startsNewChat,
+            if !route.opensMainChat, route.chat != nil,
                let agent = workspace.agent(route.workspace) {
                 HStack {
                     Button("Main Chat", systemImage: "arrow.uturn.backward") { workspace.openMainChat(agent.id) }
@@ -318,13 +314,8 @@ private struct WorkspaceSwitcher: View {
     @Environment(WorkspaceState.self) private var workspace
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
-    @State private var conversationSearch: CodexConversationSearch?
-    @State private var searchAttempt = 0
 
     private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var searchesCodex: Bool {
-        query.count >= 2 && workspace.agents.contains { $0.connector == RemoteKind.retiredCodex.name }
-    }
     private func agentMatches(_ search: WorkspaceSearch, in agents: [WorkspaceAgent]) -> [WorkspaceAgent] {
         if search.isEmpty { return agents }
         var matches: [(agent: WorkspaceAgent, score: Int)] = []
@@ -358,16 +349,8 @@ private struct WorkspaceSwitcher: View {
         let parsed = WorkspaceSearch(query)
         let agents = workspace.agents
         let names = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0.name) })
-        let matchingAgents = agentMatches(parsed, in: workspace.connectorAgents.filter {
-            !parsed.isEmpty || $0.id != WorkspaceRoute.codexConnector.workspace
-        })
+        let matchingAgents = agentMatches(parsed, in: workspace.connectorAgents)
         let matchingChats = chatMatches(parsed, names: names)
-        let currentSearch = conversationSearch.flatMap { $0.query == query ? $0 : nil }
-        let matchingIDs = Set(matchingChats.map(\.id))
-        let contents = currentSearch?.matches.filter {
-            !matchingIDs.contains($0.id) && names[$0.id.workspace] != nil && !workspace.isCodexArchived($0.id)
-        } ?? []
-        let waitingForContents = searchesCodex && currentSearch == nil
         NavigationStack {
             List {
                 if query.isEmpty {
@@ -378,10 +361,6 @@ private struct WorkspaceSwitcher: View {
                             .foregroundStyle(ChatTheme.sidebarAccent)
                     }
                     .accessibilityIdentifier("switcher-new-thread")
-                    if !workspace.remotes.codexConnections.isEmpty {
-                        Button("Codex projects", systemImage: "folder") { select(.codexConnector) }
-                            .accessibilityIdentifier("switcher-codex-projects")
-                    }
                     Button {
                         workspace.sidebarRequested = .threads
                         dismiss()
@@ -410,9 +389,7 @@ private struct WorkspaceSwitcher: View {
                     Section("Workspaces") {
                         ForEach(matchingAgents) { agent in
                             Button {
-                                let route: WorkspaceRoute = agent.id == WorkspaceRoute.codexConnector.workspace
-                                    ? .codexConnector : .init(workspace: agent.id, opensMainChat: true)
-                                select(route)
+                                select(.init(workspace: agent.id, opensMainChat: true))
                             } label: {
                                 WorkspaceRow(title: agent.name, subtitle: agent.connector, symbol: agent.symbol)
                             }
@@ -421,8 +398,7 @@ private struct WorkspaceSwitcher: View {
                     }
                 }
                 if !parsed.isEmpty && !matchingChats.isEmpty { chats(matchingChats, names: names, recent: false) }
-                if !contents.isEmpty { conversationMatches(contents, names: names) }
-                if !parsed.isEmpty && (workspace.indexingChats || waitingForContents) {
+                if !parsed.isEmpty && workspace.indexingChats {
                     Section {
                         ForEach(0..<3, id: \.self) { index in
                             SkeletonListRow(
@@ -437,12 +413,7 @@ private struct WorkspaceSwitcher: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Finding chats")
                     .accessibilityIdentifier("switcher-search-skeleton")
-                } else if currentSearch?.failed == true {
-                    Button("Retry Codex search", systemImage: "arrow.clockwise") {
-                        conversationSearch = nil
-                        searchAttempt += 1
-                    }
-                } else if !parsed.isEmpty && matchingAgents.isEmpty && matchingChats.isEmpty && contents.isEmpty {
+                } else if !parsed.isEmpty && matchingAgents.isEmpty && matchingChats.isEmpty {
                     ContentUnavailableView.search(text: query)
                 }
             }
@@ -452,14 +423,6 @@ private struct WorkspaceSwitcher: View {
             .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find an agent or chat")
             .task(id: query.count >= 2) {
                 if query.count >= 2 { await workspace.loadSearchCatalog() }
-            }
-            .task(id: ConversationSearchRequest(query: query, attempt: searchAttempt)) {
-                guard searchesCodex else { return }
-                let requestQuery = query
-                do { try await Task.sleep(for: .milliseconds(300)) }
-                catch { return }
-                let result = await CodexConversationSearch.find(requestQuery, in: workspace)
-                if !Task.isCancelled { conversationSearch = result }
             }
             .navigationTitle("Switch")
             .navigationBarTitleDisplayMode(.inline)
@@ -485,24 +448,6 @@ private struct WorkspaceSwitcher: View {
                     WorkspaceRow(title: chat.title, subtitle: names[chat.id.workspace] ?? "", symbol: "bubble.left")
                 }
                 .accessibilityIdentifier("switch-chat-\(chat.id.workspace)-\(chat.id.chat)")
-            }
-        }
-    }
-
-    private struct ConversationSearchRequest: Equatable {
-        let query: String
-        let attempt: Int
-    }
-
-    private func conversationMatches(_ matches: [CodexConversationSearch.Match], names: [String: String]) -> some View {
-        Section("Conversation matches") {
-            ForEach(matches, id: \.id) { match in
-                Button { select(.init(workspace: match.id.workspace, chat: match.id.chat)) } label: {
-                    WorkspaceRow(title: match.result.chat.title,
-                                 subtitle: [names[match.id.workspace], match.result.snippet].compactMap(\.self).joined(separator: " · "),
-                                 symbol: "bubble.left")
-                }
-                .accessibilityIdentifier("switch-content-match-\(match.id.workspace)-\(match.id.chat)")
             }
         }
     }

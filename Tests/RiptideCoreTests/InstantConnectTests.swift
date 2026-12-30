@@ -231,7 +231,11 @@ struct InstantConnectTests {
         let secondClient = ACPClient(transport: secondTransport)
         let clients = Mutex([firstClient, secondClient])
 
-        let model = AgentChatModel(target: target, snapshotCache: cache) {
+        let model = AgentChatModel(
+            target: target,
+            snapshotCache: cache,
+            reconnectDelay: { _ in .milliseconds(20) }
+        ) {
             clients.withLock { $0.removeFirst() }
         }
         model.setSceneActive(true)
@@ -263,7 +267,10 @@ struct InstantConnectTests {
         let first = ProbeTestTransport(supportsList: true, behavior: .respond, mainText: "First connection")
         let second = ProbeTestTransport(supportsList: true, behavior: .respond, mainText: "Reconnected fresh")
         let clients = Mutex([ACPClient(transport: first), ACPClient(transport: second)])
-        let model = AgentChatModel(target: target) {
+        let model = AgentChatModel(
+            target: target,
+            foregroundProbeTimeout: .milliseconds(40)
+        ) {
             clients.withLock { $0.removeFirst() }
         }
 

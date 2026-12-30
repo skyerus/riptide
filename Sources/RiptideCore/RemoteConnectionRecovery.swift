@@ -138,10 +138,31 @@ public enum RemoteConnectionRecovery {
         guard let challenge = helloFrame["challenge"] as? String, !challenge.isEmpty else {
             throw RemoteConnectionRecoveryError.connectionFailed("The host returned an invalid challenge.")
         }
-        let advertisedURL = (helloFrame["wsMuxUrl"] as? String).flatMap(SSHHostMultiplexer.validateWSMuxURL) ?? url
+        // Pin recovery endpoints to the user-entered WSS origin so a compromised or misconfigured
+        // host cannot silently redirect recovered profiles to a cross-origin wss:// URL.
+        func sameOriginWSMuxURL(_ raw: String?) -> URL? {
+            guard let candidate = SSHHostMultiplexer.validateWSMuxURL(raw),
+                  SSHHostMultiplexer.isSameWSSOrigin(candidate, url) else {
+                return nil
+            }
+            return candidate
+        }
+        let advertisedURL = sameOriginWSMuxURL(helloFrame["wsMuxUrl"] as? String) ?? url
 
         let keyByPublic = Dictionary(uniqueKeysWithValues: validKeys.map { ($0.1.publicKey, $0.0) })
+        let existingProfileIDs = Set(existingProfiles.map(\.id))
         let existingRoutes = Set(existingProfiles.map(routeKey(for:)))
+        let existingPinnedRoutes = Set(
+            existingProfiles.compactMap { existing -> RouteKey? in
+                guard existing.sshHostFingerprint != nil,
+                      let sshHost = existing.legacySSHHostKey?.host.lowercased() else { return nil }
+                return RouteKey(
+                    endpoint: sshHost,
+                    workspace: normalizedWorkspace(existing.workspace),
+                    mainSessionID: existing.mainSessionID ?? ""
+                )
+            }
+        )
         var seenRecoveredRoutes = Set<RouteKey>()
         var discovered: [DiscoveredRemoteConnection] = []
 
@@ -203,7 +224,7 @@ public enum RemoteConnectionRecovery {
                 throw RemoteConnectionRecoveryError.connectionFailed(error.localizedDescription)
             }
 
-            let effectiveURL = (replyFrame["wsMuxUrl"] as? String).flatMap(SSHHostMultiplexer.validateWSMuxURL) ?? advertisedURL
+            let effectiveURL = sameOriginWSMuxURL(replyFrame["wsMuxUrl"] as? String) ?? advertisedURL
             let rows = replyFrame["profiles"] as? [[String: Any]] ?? []
             for row in rows {
                 guard let pubKey = row["publicKey"] as? String,
@@ -228,12 +249,19 @@ public enum RemoteConnectionRecovery {
 
                 let route = routeKey(for: profile)
                 guard seenRecoveredRoutes.insert(route).inserted else { continue }
+                let pinnedRoute = RouteKey(
+                    endpoint: (effectiveURL.host ?? "").lowercased(),
+                    workspace: normalizedWorkspace(profile.workspace),
+                    mainSessionID: profile.mainSessionID ?? ""
+                )
+                let matchesExistingSSHPin = existingProfileIDs.contains(key.id)
+                    || existingPinnedRoutes.contains(pinnedRoute)
                 discovered.append(
                     DiscoveredRemoteConnection(
                         id: key.id,
                         profile: profile,
                         credential: key.credential,
-                        alreadyConnected: existingRoutes.contains(route)
+                        alreadyConnected: existingRoutes.contains(route) || matchesExistingSSHPin
                     )
                 )
             }
@@ -253,12 +281,15 @@ public enum RemoteConnectionRecovery {
         let mainSessionID: String
     }
 
+    private static func normalizedWorkspace(_ workspace: String) -> String {
+        "/\(workspace.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+    }
+
     private static func routeKey(for profile: RemoteProfile) -> RouteKey {
         let endpoint = (profile.resolvedWSMuxURL()?.absoluteString ?? profile.address).lowercased()
-        let workspace = profile.workspace.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return RouteKey(
             endpoint: endpoint,
-            workspace: "/\(workspace)",
+            workspace: normalizedWorkspace(profile.workspace),
             mainSessionID: profile.mainSessionID ?? ""
         )
     }

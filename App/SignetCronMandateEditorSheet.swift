@@ -21,6 +21,7 @@ struct SignetCronMandateEditorSheet: View {
     @State private var maxWritesPerRun: Int
     @State private var instruction: String
     @State private var enabled: Bool
+    @State private var expiresAt: Int?
     @State private var saving = false
     @State private var confirmingDelete = false
     @State private var errorMessage: String?
@@ -36,6 +37,7 @@ struct SignetCronMandateEditorSheet: View {
         initialAllowedTools: [String] = [],
         initialMaxWritesPerRun: Int = 25,
         initialInstruction: String = "",
+        initialExpiresAt: Int? = nil,
         onSaved: @escaping (SignetCronMandateRecord) -> Void,
         onDeleted: ((String) -> Void)? = nil
     ) {
@@ -59,6 +61,10 @@ struct SignetCronMandateEditorSheet: View {
         _maxWritesPerRun = State(initialValue: existingMandate?.maxWritesPerRun ?? initialMaxWritesPerRun)
         _instruction = State(initialValue: existingMandate?.instruction ?? initialInstruction)
         _enabled = State(initialValue: existingMandate?.enabled ?? true)
+        _expiresAt = State(initialValue: SignetCronMandateRecord.resolvedExpiresAt(
+            existing: existingMandate,
+            override: initialExpiresAt
+        ))
     }
 
     private var canSubmit: Bool {
@@ -209,6 +215,19 @@ struct SignetCronMandateEditorSheet: View {
                     Toggle("Enabled", isOn: $enabled)
                         .tint(ChatTheme.sidebarAccent)
                         .listRowBackground(ChatTheme.surface)
+
+                    if let expiresAt, expiresAt > 0 {
+                        let expDate = Date(timeIntervalSince1970: TimeInterval(expiresAt))
+                        HStack {
+                            Text("Expires")
+                                .foregroundStyle(ChatTheme.ink)
+                            Spacer()
+                            Text(expDate.formatted(date: .abbreviated, time: .shortened))
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(ChatTheme.muted)
+                        }
+                        .listRowBackground(ChatTheme.surface)
+                    }
                 } header: {
                     Text("Limits")
                         .textCase(nil)
@@ -351,6 +370,7 @@ struct SignetCronMandateEditorSheet: View {
                     instruction: cleanInstr,
                     allowedTools: allowedTools,
                     maxWritesPerRun: maxWritesPerRun,
+                    expiresAt: expiresAt,
                     enabled: enabled,
                     ownerChallengeID: challengeID,
                     ownerSignatureHex: sigHex

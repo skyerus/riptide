@@ -145,6 +145,94 @@ class RetireHermesProfileTests(unittest.TestCase):
         self.assertFalse(second["agentProfileStateRemoved"])
         self.assertEqual(second["signetDropinLinesRemoved"], 0)
 
+    def test_h3_011_strips_host_key_dropin_locks_keys_and_guards_destructive_rmtree(self):
+        import subprocess
+        from unittest import mock
+
+        # 1. clean_signet_dropin_file strips BOTH signet-<profile>: and signet-host-key-<profile>:
+        self.dropin_file.write_text(
+            "[Service]\n"
+            "LoadCredentialEncrypted=signet-sable-socials:/etc/credstore/signet-sable-socials\n"
+            "LoadCredentialEncrypted=signet-host-key-sable-socials:/etc/credstore/signet-host-key-sable-socials\n"
+            "LoadCredentialEncrypted=signet-sable-house:/etc/credstore/signet-sable-house\n"
+            "LoadCredentialEncrypted=signet-host-key-sable-house:/etc/credstore/signet-host-key-sable-house\n",
+            encoding="utf-8",
+        )
+        removed = self.mod.clean_signet_dropin_file(self.dropin_file, "sable-socials", dry_run=False)
+        self.assertEqual(removed, 2)
+        dropin_after = self.dropin_file.read_text(encoding="utf-8")
+        self.assertNotIn("signet-sable-socials:", dropin_after)
+        self.assertNotIn("signet-host-key-sable-socials:", dropin_after)
+        self.assertIn("signet-sable-house:", dropin_after)
+        self.assertIn("signet-host-key-sable-house:", dropin_after)
+
+        # Restore dropin for rollback & lock tests
+        orig_dropin = (
+            "[Service]\n"
+            "LoadCredentialEncrypted=signet-sable-socials:/etc/credstore/signet-sable-socials\n"
+            "LoadCredentialEncrypted=signet-host-key-sable-socials:/etc/credstore/signet-host-key-sable-socials\n"
+            "LoadCredentialEncrypted=signet-sable-house:/etc/credstore/signet-sable-house\n"
+        )
+        self.dropin_file.write_text(orig_dropin, encoding="utf-8")
+        orig_keys = self.auth_keys.read_text(encoding="utf-8")
+        orig_manifest = self.manifest.read_text(encoding="utf-8")
+
+        fake_release = self.root / "release"
+        enable_script = fake_release / "Host" / "deploy" / "enable-acp-daemon.py"
+        enable_script.parent.mkdir(parents=True)
+        enable_script.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+
+        # 2. If enable-acp-daemon.py fails, rollback configs and NEVER rmtree profile_dir / state_dir!
+        lock_calls = []
+        real_lock = self.mod.lock_keys
+
+        def spy_lock(path):
+            lock_calls.append(path)
+            return real_lock(path)
+
+        with mock.patch.object(self.mod, "lock_keys", side_effect=spy_lock):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.mod.retire_profile(
+                    "sable-socials",
+                    hermes_home=self.hermes_home,
+                    authorized_keys=self.auth_keys,
+                    pairing_manifest=self.manifest,
+                    agent_profiles_dir=self.agent_profiles_dir,
+                    signet_dropin_dirs=(self.dropin_dir,),
+                    clean_signet_dropins=True,
+                    release_dir=fake_release,
+                    restart_services=False,
+                    dry_run=False,
+                )
+
+        self.assertGreaterEqual(len(lock_calls), 2)  # once on write, once on rollback
+        self.assertTrue(self.profile_dir.exists(), "profile_dir must survive failed daemon regeneration")
+        self.assertTrue((self.agent_profiles_dir / "sable-socials").exists(), "state_dir must survive failed daemon regeneration")
+        self.assertEqual(self.auth_keys.read_text(encoding="utf-8"), orig_keys)
+        self.assertEqual(self.manifest.read_text(encoding="utf-8"), orig_manifest)
+        self.assertEqual(self.dropin_file.read_text(encoding="utf-8"), orig_dropin)
+
+        # 3. Retiring the LAST remaining ACP profile with release_dir fails closed BEFORE touching files/dirs
+        self.auth_keys.write_text(
+            f'restrict,command="/usr/bin/python3 -B /opt/Host/ssh_acp.py --workspace {self.profile_dir}/workspace -- /usr/bin/hermes -p sable-socials acp" ssh-ed25519 AAAAonly\n',
+            encoding="utf-8",
+        )
+        only_keys = self.auth_keys.read_text(encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.mod.retire_profile(
+                "sable-socials",
+                hermes_home=self.hermes_home,
+                authorized_keys=self.auth_keys,
+                pairing_manifest=self.manifest,
+                agent_profiles_dir=self.agent_profiles_dir,
+                release_dir=fake_release,
+                restart_services=False,
+                dry_run=False,
+            )
+        self.assertEqual(self.auth_keys.read_text(encoding="utf-8"), only_keys)
+        self.assertTrue(self.profile_dir.exists())
+        self.assertTrue((self.agent_profiles_dir / "sable-socials").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

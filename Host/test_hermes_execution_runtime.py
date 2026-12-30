@@ -1044,7 +1044,7 @@ while True:
 
             srv = HTTPServer(("127.0.0.1", 0), MockSignet)
             port = srv.server_address[1]
-            t = Thread(target=srv.serve_forever, daemon=True)
+            t = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 (profile / "config.yaml").write_text(
@@ -1119,6 +1119,7 @@ while True:
             finally:
                 srv.shutdown()
                 srv.server_close()
+                t.join(timeout=2.0)
 
     def test_cron_execution_scope_follows_origin_chat_backend_switch(self):
         import contextvars
@@ -2389,6 +2390,17 @@ class AntigravityGeneratedImageTests(unittest.TestCase):
             source.index("GENERATED_IMAGES_PATCH,\n"),
             source.index("STREAMED_REPLY_RESUME_PATCH,\n"),
         )
+        integrity_patch = stage_mod.FAST_RESUME_INTEGRITY_PATCH
+        self.assertTrue(integrity_patch.is_file(), f"Missing compat patch: {integrity_patch}")
+        self.assertEqual(stage_mod._patch_targets(integrity_patch), ["acp_adapter/gateway_server.py"])
+        self.assertLess(
+            source.index("HUMAN_ORIGIN_PATCH,\n"),
+            source.index("FAST_RESUME_INTEGRITY_PATCH,\n"),
+        )
+        integrity_text = integrity_patch.read_text(encoding="utf-8")
+        self.assertIn('+                    history_update_count = 0', integrity_text)
+        self.assertIn('+                        history_update_count += 1', integrity_text)
+        self.assertIn('"historyUpdateCount": history_update_count', integrity_text)
 
     def test_antigravity_skills_discovers_nested_skills_and_syncs_profile_scoped_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3348,6 +3360,85 @@ class TransientNotFoundRecoveryTests(unittest.TestCase):
         self.assertEqual(card_markdown.normalize_card_fences(malformed), malformed)
         nested = '````markdown\n```action-card\n{"card_id": "x"\n```action-card\n{"title": "Ok"}\n```\n````'
         self.assertEqual(card_markdown.normalize_card_fences(nested), nested)
+
+    def test_h2_012_acp_process_large_image_line_cap_close_race_and_non_dict_json(self):
+        from riptide_execution_test.transport import MAX_ACP_LINE_BYTES
+
+        self.assertGreaterEqual(MAX_ACP_LINE_BYTES, 24 * 1024 * 1024)
+
+        # 1. Verify ACPProcess reads >2 MiB lines cleanly without truncating (e.g. inline generated images)
+        big_fixture = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    payload = 'A' * (3 * 1024 * 1024)\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'blob': payload}}), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as workspace:
+            with ACPProcess(
+                [sys.executable, "-c", big_fixture],
+                workspace,
+                lambda: False,
+                lambda _: None,
+                lambda _: None,
+                timeout=10,
+            ) as proc:
+                res = proc.call("initialize", {"protocolVersion": 1})
+                self.assertEqual(len(res["blob"]), 3 * 1024 * 1024)
+
+        # 2. Non-dict JSON frames (list/str/int) raise ACPFailure cleanly instead of AttributeError
+        for raw_frame in (b'["not-an-object"]\n', b'"just-a-string"\n', b'123\n', b'{not-json\n'):
+            with self.subTest(frame=raw_frame):
+                client = ACPProcess([], "/workspace", lambda: False, lambda _: None, lambda _: None, timeout=2)
+                client.send = lambda **_: None
+                client.frames.put(raw_frame)
+                with self.assertRaises(ACPFailure):
+                    client.call("initialize", {})
+
+        # 3. _enqueue() holding local proc reference survives close() setting self.process = None
+        client = ACPProcess([], "/workspace", lambda: False, lambda _: None, lambda _: None, timeout=1)
+        class _DummyProc:
+            def poll(self):
+                return 0
+        dummy = _DummyProc()
+        client.process = None
+        self.assertTrue(client._enqueue(b'{"jsonrpc":"2.0"}\n', dummy))
+
+    def test_h2_004_owner_paired_editor_mcps_rejects_riptide_ui_without_workspace_or_wrong_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            other_ws = root / "other"
+            ws.mkdir()
+            other_ws.mkdir()
+            host_dir = Path(__file__).resolve().parent
+            ui_script = str(host_dir / "riptide_ui_mcp.py")
+
+            for bad_args in (
+                [ui_script],  # missing --workspace
+                [ui_script, "--media-dir", str(root / "m")],  # missing --workspace
+                [ui_script, "--workspace", str(other_ws)],  # workspace != policy.cwd
+                [ui_script, "--workspace", str(ws), "--workspace", str(ws)],  # duplicate flag
+            ):
+                authority = SimpleNamespace(
+                    profile_id=str(root),
+                    _local_editor_mcp={
+                        "s": [{"name": "riptide_ui", "command": sys.executable, "args": bad_args, "env": []}]
+                    },
+                )
+                policy = SimpleNamespace(editor_mcp_json=json.dumps({"scope": "s"}), cwd=str(ws))
+                self.assertEqual(owner._paired_editor_mcps(authority, policy), [], bad_args)
+
+            # Matching --workspace is forwarded cleanly
+            good_auth = SimpleNamespace(
+                profile_id=str(root),
+                _local_editor_mcp={
+                    "s": [{"name": "riptide_ui", "command": sys.executable, "args": [ui_script, "--workspace", str(ws)], "env": []}]
+                },
+            )
+            policy = SimpleNamespace(editor_mcp_json=json.dumps({"scope": "s"}), cwd=str(ws))
+            forwarded = owner._paired_editor_mcps(good_auth, policy)
+            self.assertEqual([s["name"] for s in forwarded], ["riptide_ui"])
 
 
 if __name__ == "__main__":

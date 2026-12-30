@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 HUMAN_ORIGIN_GRANT_KEY = "riptide.app/humanOriginGrant"
 HUMAN_ORIGIN_CONTROL_VERB = "riptide-human-origin"
 CODEX_HUMAN_THREAD_SOURCE = "user"
+DEFAULT_OWNER_PRINCIPAL = "owner"
 SESSION_META_KEY_PREFIX = "riptide.human_origin_session.v1:"
 
 _DEFAULT_INGRESS_TTL_SECONDS = 60.0
@@ -50,6 +51,17 @@ _MAX_ADMISSION_BINDINGS = 1024
 _MAX_THREAD_GRANTS = 512
 _FORBIDDEN_PRINCIPAL_CHARS = frozenset('[]"`\\$')
 _ALLOWED_ACTIONS = frozenset({"create", "prompt", "steer"})
+_NON_HUMAN_POLICY_SOURCES = frozenset({
+    "cron",
+    "automation",
+    "local_automation",
+    "peer",
+    "a2a",
+    "agent",
+    "hosted_room",
+    "system",
+    "internal",
+})
 
 
 class ProvenanceError(ValueError):
@@ -92,6 +104,23 @@ class ThreadSourceAdapter:
             or not isinstance(g, int)
         ):
             raise ProvenanceError("invalid binding parameters")
+        consume_matching = getattr(self._verifier, "consume_matching", None)
+        if callable(consume_matching):
+            att = consume_matching(
+                grant,
+                principal=p,
+                session=s,
+                admission=a,
+                generation=g,
+            )
+            if (
+                not isinstance(att, VerifiedOrigin)
+                or att.is_new_interactive_human is not True
+                or not isinstance(att.origin, str)
+                or not att.origin
+            ):
+                raise ProvenanceError("missing, non-interactive, or mismatched verified origin")
+            return {"threadSource": att.origin}
         att = self._verifier.consume(grant)
         if (
             not isinstance(att, VerifiedOrigin)
@@ -119,6 +148,17 @@ def validate_principal(value: Any) -> str:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _FORBIDDEN_PRINCIPAL_CHARS for ch in cleaned):
         raise ValueError("principal contains unsupported characters")
     return cleaned
+
+
+def resolve_ingress_principal(sender: str | None) -> str:
+    """Resolve the verified human-origin principal for authenticated SSH/WSS ingress.
+
+    Multi-human restricted pairings carry their explicit ``--sender`` principal; single-owner
+    pairings without ``--sender`` carry the unambiguous ``DEFAULT_OWNER_PRINCIPAL``.
+    """
+    if sender is None:
+        return DEFAULT_OWNER_PRINCIPAL
+    return validate_principal(sender)
 
 
 def content_digest(text: str, image_digests: Sequence[str] = ()) -> str:
@@ -188,6 +228,7 @@ class HumanOriginStore:
         self._ingress_grants: OrderedDict[str, _IngressGrant] = OrderedDict()
         self._admission_principals: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
         self._thread_grants: OrderedDict[str, _ThreadGrant] = OrderedDict()
+        self._tainted_sessions: set[str] = set()
 
     def _prune_locked(self, now: float) -> None:
         for grant, entry in list(self._ingress_grants.items()):
@@ -355,6 +396,60 @@ class HumanOriginStore:
                 return None
             return entry.origin
 
+    def consume_matching(
+        self,
+        grant: str,
+        *,
+        principal: str,
+        session: str,
+        admission: str,
+        generation: int,
+    ) -> VerifiedOrigin | None:
+        """Validate bindings BEFORE consuming so mismatched probes cannot burn a valid grant."""
+        if not isinstance(grant, str) or not grant:
+            return None
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            entry = self._thread_grants.get(grant)
+            if entry is None:
+                return None
+            if entry.expires_at <= now:
+                self._thread_grants.pop(grant, None)
+                return None
+            att = entry.origin
+            if (
+                att.is_new_interactive_human is not True
+                or isinstance(att.generation, bool)
+                or (att.principal, att.session, att.admission, att.generation)
+                != (principal, session, admission, generation)
+            ):
+                return None
+            self._thread_grants.pop(grant, None)
+            return att
+
+    def revoke_thread_grant(self, grant: str | None) -> None:
+        if not isinstance(grant, str) or not grant:
+            return
+        with self._lock:
+            self._thread_grants.pop(grant, None)
+
+    def mark_tainted(self, persistence_store: Any, session_id: str) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self._tainted_sessions.add(session_id)
+        self.taint_session_non_human(persistence_store, session_id)
+
+    def is_session_tainted(self, persistence_store: Any, session_id: str) -> bool:
+        if not session_id:
+            return True
+        with self._lock:
+            if session_id in self._tainted_sessions:
+                return True
+        state = self.session_human_origin_state(persistence_store, session_id)
+        return bool(state and state.get("tainted") is True)
+
     @staticmethod
     def _meta_key(session_id: str) -> str:
         return f"{SESSION_META_KEY_PREFIX}{session_id}"
@@ -394,13 +489,16 @@ class HumanOriginStore:
 
     @classmethod
     def taint_session_non_human(cls, persistence_store: Any, session_id: str) -> None:
+        if not session_id:
+            return
         state = cls.session_human_origin_state(persistence_store, session_id)
-        if not state or state.get("tainted") is True:
+        if state and state.get("tainted") is True:
             return
         state_meta = getattr(persistence_store, "state_meta", None)
         if state_meta is None:
             return
-        updated = json.dumps({**state, "tainted": True}, sort_keys=True, separators=(",", ":"))
+        base = dict(state) if isinstance(state, dict) else {"created_human": False}
+        updated = json.dumps({**base, "tainted": True}, sort_keys=True, separators=(",", ":"))
         try:
             state_meta.set(cls._meta_key(session_id), updated)
         except Exception:
@@ -418,6 +516,7 @@ class TurnOriginContext:
     is_new_interactive_human: bool
     thread_grant: str | None
     verifier: HostVerifier
+    tainted: bool = False
 
     def attach_new_thread_source(self) -> str | None:
         """Consume the single-use grant via ThreadSourceAdapter for brand-new interactive thread creation."""
@@ -449,11 +548,22 @@ CURRENT_ACP_STRICT_ORIGIN: contextvars.ContextVar[bool] = contextvars.ContextVar
 
 def get_human_origin_store(owner: Any) -> HumanOriginStore:
     """Return the shared HumanOriginStore anchored on the gateway runner (or authority fallback)."""
-    host = getattr(owner, "runner", None) or owner
-    store = getattr(host, "_riptide_human_origin_store", None)
-    if store is None:
-        store = HumanOriginStore()
-        host._riptide_human_origin_store = store
+    runner = getattr(owner, "runner", None)
+    for host in (runner, owner):
+        if host is None:
+            continue
+        store = getattr(host, "_riptide_human_origin_store", None)
+        if store is not None:
+            return store
+    store = HumanOriginStore()
+    for host in (runner, owner):
+        if host is None:
+            continue
+        try:
+            host._riptide_human_origin_store = store
+            return store
+        except AttributeError:
+            continue
     return store
 
 
@@ -526,9 +636,10 @@ def _is_non_human_admission(authority: Any, admission_id: str | None) -> bool:
 
         row = authority_persistence(authority).admissions.get(admission_id=admission_id)
     except Exception:
-        return False
+        # Fail closed when admission persistence cannot be read.
+        return True
     if row is None:
-        return False
+        return True
     payload = getattr(row, "payload", None)
     if isinstance(payload, dict):
         if "local_automation_v1" in payload:
@@ -541,64 +652,94 @@ def _is_non_human_admission(authority: Any, admission_id: str | None) -> bool:
 @contextlib.contextmanager
 def verified_turn_origin_scope(approval_owner: Any, policy: Any):
     """Bind turn-scoped verified human-origin provenance for ACP turns (fail-closed)."""
-    from .profile_mcp import CURRENT_CRON_MANDATE_ID
+    from .profile_mcp import (
+        _ACTIVE_HYDRATED_SIGNET_TURNS,
+        CURRENT_CRON_ACTIVE,
+        CURRENT_CRON_MANDATE_ID,
+        close_signet_turn_context,
+    )
 
     turn_origin: TurnOriginContext | None = None
     strict_acp = False
+    origin_store: HumanOriginStore | None = None
+    thread_grant: str | None = None
+    hydrated_turns: list[tuple[Path, str, str | None]] = []
 
-    if (
-        approval_owner is not None
-        and policy is not None
-        and getattr(policy, "source", None) == "acp"
-        and not (CURRENT_CRON_MANDATE_ID.get() or "").strip()
-    ):
+    in_cron = CURRENT_CRON_ACTIVE.get() or bool((CURRENT_CRON_MANDATE_ID.get() or "").strip())
+    if in_cron:
         strict_acp = True
+    elif approval_owner is not None:
         authority, session_id, generation = approval_owner
-        origin_store = get_human_origin_store(authority)
-        persistence_store = None
-        with contextlib.suppress(Exception):
-            from gateway.session_persistence import authority_persistence
+        policy_source = getattr(policy, "source", None) if policy is not None else None
+        if policy_source == "acp":
+            strict_acp = True
+            origin_store = get_human_origin_store(authority)
+            persistence_store = None
+            with contextlib.suppress(Exception):
+                from gateway.session_persistence import authority_persistence
 
-            persistence_store = authority_persistence(authority)
-        admission_id = _active_admission_id(authority, session_id, generation)
-        principal = None
-        if admission_id and not _is_non_human_admission(authority, admission_id):
-            principal = origin_store.take_admission_principal(session_id, admission_id)
-        if principal is not None and isinstance(generation, int) and not isinstance(generation, bool):
-            sess_state = origin_store.session_human_origin_state(persistence_store, session_id)
-            is_new_human = bool(
-                sess_state
-                and sess_state.get("created_human") is True
-                and sess_state.get("tainted") is not True
-                and sess_state.get("principal") == principal
-            )
-            thread_grant = (
-                origin_store.issue_turn_thread_grant(
-                    principal=principal,
-                    session_id=session_id,
-                    admission_id=admission_id,
-                    generation=generation,
-                    is_new_interactive_human=True,
+                persistence_store = authority_persistence(authority)
+            admission_id = _active_admission_id(authority, session_id, generation)
+            principal = None
+            if admission_id and not _is_non_human_admission(authority, admission_id):
+                principal = origin_store.take_admission_principal(session_id, admission_id)
+            if principal is not None and isinstance(generation, int) and not isinstance(generation, bool):
+                sess_state = origin_store.session_human_origin_state(persistence_store, session_id)
+                session_tainted = origin_store.is_session_tainted(persistence_store, session_id)
+                is_new_human = bool(
+                    sess_state
+                    and sess_state.get("created_human") is True
+                    and not session_tainted
+                    and sess_state.get("principal") == principal
                 )
-                if is_new_human
-                else None
-            )
-            turn_origin = TurnOriginContext(
-                principal=principal,
-                session=session_id,
-                admission=admission_id,
-                generation=generation,
-                is_new_interactive_human=is_new_human,
-                thread_grant=thread_grant,
-                verifier=origin_store,
-            )
-        else:
-            origin_store.taint_session_non_human(persistence_store, session_id)
+                thread_grant = (
+                    origin_store.issue_turn_thread_grant(
+                        principal=principal,
+                        session_id=session_id,
+                        admission_id=admission_id,
+                        generation=generation,
+                        is_new_interactive_human=True,
+                    )
+                    if is_new_human
+                    else None
+                )
+                turn_origin = TurnOriginContext(
+                    principal=principal,
+                    session=session_id,
+                    admission=admission_id,
+                    generation=generation,
+                    is_new_interactive_human=is_new_human,
+                    thread_grant=thread_grant,
+                    verifier=origin_store,
+                    tainted=session_tainted,
+                )
+            else:
+                origin_store.mark_tainted(persistence_store, session_id)
+        elif policy is None or (
+            isinstance(policy_source, str) and policy_source.strip().lower() in _NON_HUMAN_POLICY_SOURCES
+        ):
+            strict_acp = True
+            origin_store = get_human_origin_store(authority)
+            persistence_store = None
+            with contextlib.suppress(Exception):
+                from gateway.session_persistence import authority_persistence
+
+                persistence_store = authority_persistence(authority)
+            origin_store.mark_tainted(persistence_store, session_id)
 
     origin_token = CURRENT_TURN_ORIGIN.set(turn_origin)
     strict_token = CURRENT_ACP_STRICT_ORIGIN.set(strict_acp)
+    hydrated_token = _ACTIVE_HYDRATED_SIGNET_TURNS.set(hydrated_turns)
     try:
         yield turn_origin
     finally:
+        pending_close = list(hydrated_turns)
+        hydrated_turns.clear()
+        for p_home, conv_id, t_id in pending_close:
+            with contextlib.suppress(Exception):
+                close_signet_turn_context(home=p_home, session_id=conv_id, turn_id=t_id)
+        if origin_store is not None and thread_grant is not None:
+            origin_store.revoke_thread_grant(thread_grant)
+        _ACTIVE_HYDRATED_SIGNET_TURNS.reset(hydrated_token)
         CURRENT_ACP_STRICT_ORIGIN.reset(strict_token)
         CURRENT_TURN_ORIGIN.reset(origin_token)

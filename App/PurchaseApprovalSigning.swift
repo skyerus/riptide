@@ -12,11 +12,13 @@ struct PurchaseSignatureProof: Sendable {
 }
 
 /// Prompts Face ID / device passcode and signs an exact Cart Mandate digest using a hardware-backed
-/// iOS Secure Enclave P-256 key (falling back to a Keychain P-256 key on Simulator).
+/// iOS Secure Enclave P-256 key protected with biometric/userPresence ACLs (software Keychain P-256
+/// fallback is strictly restricted to Simulator builds).
 @MainActor
 enum PurchaseApprovalSigning {
-    private static let keyTag = "app.riptide.client.purchase-approval.p256.v1"
+    private static let keyTag = "app.riptide.client.purchase-approval.p256.v2"
     private static let deviceIDKey = "riptidePurchaseApproverDeviceID"
+    private static var cachedAuthSymbol: String?
 
     enum SigningError: LocalizedError {
         case cancelled
@@ -42,6 +44,13 @@ enum PurchaseApprovalSigning {
     }
 
     static var authSymbol: String {
+        if let cached = cachedAuthSymbol { return cached }
+        let resolved = computeAuthSymbol()
+        cachedAuthSymbol = resolved
+        return resolved
+    }
+
+    nonisolated static func computeAuthSymbol() -> String {
         let context = LAContext()
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         switch context.biometryType {
@@ -68,16 +77,19 @@ enum PurchaseApprovalSigning {
     }
 
     static func sign(_ mandate: PurchaseMandate) async throws -> PurchaseSignatureProof {
+        let authContext = LAContext()
+        let biometryAvailable = authContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        let biometryType = authContext.biometryType
+
         if !bypassAuthenticationForSimulatorFixture {
-            let context = LAContext()
             let policy = LAPolicy.deviceOwnerAuthentication
-            guard context.canEvaluatePolicy(policy, error: nil) else {
+            guard authContext.canEvaluatePolicy(policy, error: nil) else {
                 throw SigningError.authenticationUnavailable
             }
 
             let reason = "Approve \(mandate.totalDisplay) purchase at \(mandate.merchant) (#\(mandate.verificationCode))."
             do {
-                let verified = try await context.evaluatePolicy(policy, localizedReason: reason)
+                let verified = try await authContext.evaluatePolicy(policy, localizedReason: reason)
                 guard verified else { throw SigningError.authenticationFailed }
             } catch let error as LAError {
                 switch error.code {
@@ -96,10 +108,17 @@ enum PurchaseApprovalSigning {
         let deviceID = stableDeviceID()
         let message = mandate.signingMessage
 
-        if let secureEnclaveProof = try? signWithSecureEnclave(message: message, deviceID: deviceID) {
-            return secureEnclaveProof
-        }
+        #if targetEnvironment(simulator)
         return try signWithSoftwareKey(message: message, deviceID: deviceID)
+        #else
+        return try signWithSecureEnclave(
+            message: message,
+            deviceID: deviceID,
+            authContext: authContext,
+            biometryAvailable: biometryAvailable,
+            biometryType: biometryType
+        )
+        #endif
     }
 
     private static func stableDeviceID() -> String {
@@ -111,16 +130,41 @@ enum PurchaseApprovalSigning {
         return created
     }
 
-    private static func signWithSecureEnclave(message: Data, deviceID: String) throws -> PurchaseSignatureProof {
+    #if !targetEnvironment(simulator)
+    private static func secureEnclaveAuthMethod(biometryAvailable: Bool, biometryType: LABiometryType) -> String {
+        guard biometryAvailable else { return "device_passcode_secure_enclave" }
+        switch biometryType {
+        case .faceID:
+            return "face_id_secure_enclave"
+        case .touchID:
+            return "touch_id_secure_enclave"
+        case .opticID:
+            return "optic_id_secure_enclave"
+        default:
+            return "device_passcode_secure_enclave"
+        }
+    }
+
+    private static func signWithSecureEnclave(
+        message: Data,
+        deviceID: String,
+        authContext: LAContext,
+        biometryAvailable: Bool,
+        biometryType: LABiometryType
+    ) throws -> PurchaseSignatureProof {
         guard SecureEnclave.isAvailable else {
             throw SigningError.keyGenerationFailed
         }
         let tagData = Data(keyTag.utf8)
         let privateKey: SecKey
-        if let existing = loadKeychainKey(tag: tagData) {
+        if let existing = loadKeychainKey(tag: tagData, authContext: authContext) {
             privateKey = existing
         } else {
-            privateKey = try createSecureEnclaveKey(tag: tagData)
+            privateKey = try createSecureEnclaveKey(
+                tag: tagData,
+                authContext: authContext,
+                preferBiometryCurrentSet: biometryAvailable
+            )
         }
 
         guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
@@ -143,15 +187,16 @@ enum PurchaseApprovalSigning {
             signatureBase64: sigData.base64EncodedString(),
             publicKeyBase64: pubData.base64EncodedString(),
             deviceID: deviceID,
-            authMethod: "face_id_secure_enclave"
+            authMethod: secureEnclaveAuthMethod(biometryAvailable: biometryAvailable, biometryType: biometryType)
         )
     }
 
-    private static func loadKeychainKey(tag: Data) -> SecKey? {
+    private static func loadKeychainKey(tag: Data, authContext: LAContext) -> SecKey? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: tag,
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecUseAuthenticationContext as String: authContext,
             kSecReturnRef as String: true,
         ]
         var item: CFTypeRef?
@@ -160,20 +205,34 @@ enum PurchaseApprovalSigning {
         return (item as! SecKey)
     }
 
-    private static func createSecureEnclaveKey(tag: Data) throws -> SecKey {
+    private static func createSecureEnclaveKey(
+        tag: Data,
+        authContext: LAContext,
+        preferBiometryCurrentSet: Bool
+    ) throws -> SecKey {
+        let aclFlags: SecAccessControlCreateFlags = preferBiometryCurrentSet
+            ? [.privateKeyUsage, .biometryCurrentSet]
+            : [.privateKeyUsage, .userPresence]
         var accessError: Unmanaged<CFError>?
-        guard let access = SecAccessControlCreateWithFlags(
+        let access = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage],
+            aclFlags,
             &accessError
-        ) else {
+        ) ?? SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            [.privateKeyUsage, .userPresence],
+            &accessError
+        )
+        guard let access else {
             throw SigningError.keyGenerationFailed
         }
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeySizeInBits as String: 256,
             kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
+            kSecUseAuthenticationContext as String: authContext,
             kSecPrivateKeyAttrs as String: [
                 kSecAttrIsPermanent as String: true,
                 kSecAttrApplicationTag as String: tag,
@@ -186,7 +245,9 @@ enum PurchaseApprovalSigning {
         }
         return key
     }
+    #endif
 
+    #if targetEnvironment(simulator)
     private static func signWithSoftwareKey(message: Data, deviceID: String) throws -> PurchaseSignatureProof {
         let account = "\(keyTag).software"
         let key: P256.Signing.PrivateKey
@@ -195,7 +256,7 @@ enum PurchaseApprovalSigning {
             key = restored
         } else {
             let fresh = P256.Signing.PrivateKey()
-            saveGenericKeychainSecret(fresh.rawRepresentation, account: account)
+            try saveGenericKeychainSecret(fresh.rawRepresentation, account: account)
             key = fresh
         }
         let signature = try key.signature(for: message)
@@ -220,16 +281,20 @@ enum PurchaseApprovalSigning {
         return item as? Data
     }
 
-    private static func saveGenericKeychainSecret(_ data: Data, account: String) {
+    private static func saveGenericKeychainSecret(_ data: Data, account: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keyTag,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        _ = SecItemDelete(query as CFDictionary)
         var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        SecItemAdd(attributes as CFDictionary, nil)
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw SigningError.keyGenerationFailed
+        }
     }
+    #endif
 }

@@ -1,3 +1,4 @@
+#if DEBUG
 import CryptoKit
 import Foundation
 
@@ -384,3 +385,4 @@ fe+BA9AfPhYVFYED/Il/J64GGGghCH4CQzv+IwbhhYp8CFiF/l/4aJlfEFxXCRj4exXNXE8NSuogCBil
 DMX//4CPXtpeEQQTLwiF4jBSC752IyebB9nsBAgy6BACef5nrZCQ3NT2o58R8f8Z
 """
 }
+#endif

@@ -41,7 +41,7 @@ from .antigravity_skills import (
 )
 from .card_markdown import normalize_card_fences, sanitize_prior_retry_text
 from .owner import CURRENT, acp_argv
-from .profile_mcp import hydrate_signet_turn_context, profile_signet_env
+from .profile_mcp import close_signet_turn_context, hydrate_signet_turn_context, profile_signet_env
 from .transport import ACPFailure, ACPProcess, TurnOutput
 
 
@@ -577,6 +577,10 @@ def run_selected_turn(agent, state):
     pre_brain_dir = None
     pre_brain_snapshot = {}
     resume_id = None
+    signet_session_id = None
+    signet_mandate_id = None
+    signet_turn_id = None
+    signet_hydrated = False
     try:
         if not config:
             raise ACPFailure("Antigravity is unavailable in this Hermes workspace")
@@ -632,12 +636,18 @@ def run_selected_turn(agent, state):
         touch = lambda description: _touch_activity(agent, description)
         extra_env = _browser_signet_env(mcp_servers, profile_home=profile_home)
         if profile_home:
-            hydrate_signet_turn_context(
-                agent, state.messages,
-                getattr(state, "user_message", None) or getattr(state, "api_message", None),
-                home=Path(profile_home),
-                session_id=config.get("signet_session_id") or hermes_session_id,
-                mandate_id=config.get("signet_mandate_id"),
+            signet_session_id = config.get("signet_session_id") or hermes_session_id
+            signet_mandate_id = config.get("signet_mandate_id")
+            signet_turn_id = str(getattr(state, "turn_id", "") or "").strip() or None
+            signet_hydrated = bool(
+                hydrate_signet_turn_context(
+                    agent, state.messages,
+                    getattr(state, "user_message", None) or getattr(state, "api_message", None),
+                    home=Path(profile_home),
+                    session_id=signet_session_id,
+                    mandate_id=signet_mandate_id,
+                    turn_id=signet_turn_id,
+                )
             )
         acp_kwargs = {"activity": touch, "skip_permissions": bypass}
         if extra_env:
@@ -861,6 +871,16 @@ def run_selected_turn(agent, state):
         error = str(exc)
     except (OSError, KeyError, ValueError, TypeError):
         error = "The official Antigravity ACP connection failed."
+    finally:
+        if signet_hydrated and profile_home:
+            with suppress(Exception):
+                close_signet_turn_context(
+                    agent,
+                    home=Path(profile_home),
+                    session_id=signet_session_id,
+                    turn_id=signet_turn_id,
+                    mandate_id=signet_mandate_id,
+                )
     strip_cancelled_transient_404 = (
         stop_reason == "cancelled" and ends_with_transient_not_found_error("".join(output.text))
     )

@@ -18,7 +18,7 @@ struct NewThreadSheet: View {
     }
 
     private var availableAgents: [WorkspaceAgent] {
-        workspace.rosterAgents().filter { $0.id != WorkspaceRoute.codexConnector.workspace }
+        workspace.rosterAgents()
     }
 
     private var activeAgentID: String? {

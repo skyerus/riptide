@@ -112,7 +112,6 @@ struct AgentGrid: View {
         let profile = workspace.profile(agent.id)
         let isPinned = workspace.favorites.contains(agent.id)
         let status = workspace.connectionStatus(for: agent.id)
-        let isCodexConnector = agent.id == WorkspaceRoute.codexConnector.workspace
         let isOffline: Bool = {
             if isDemo { return false }
             if case .offline = status { return true }
@@ -158,8 +157,7 @@ struct AgentGrid: View {
             agentContextMenu(
                 agent: agent,
                 profile: profile,
-                isPinned: isPinned,
-                isCodexConnector: isCodexConnector
+                isPinned: isPinned
             )
         }
     }
@@ -168,8 +166,7 @@ struct AgentGrid: View {
     private func agentContextMenu(
         agent: WorkspaceAgent,
         profile: RemoteProfile?,
-        isPinned: Bool,
-        isCodexConnector: Bool
+        isPinned: Bool
     ) -> some View {
         Button("Open Main Chat", systemImage: "bubble.left") {
             workspace.openMainChat(agent.id)
@@ -189,10 +186,8 @@ struct AgentGrid: View {
             .accessibilityIdentifier("agent-context-open-terminal-\(agent.id)")
         }
 
-        if !isCodexConnector {
-            Button("New thread", systemImage: "square.and.pencil") {
-                workspace.presentNewThread(workspaceID: agent.id)
-            }
+        Button("New thread", systemImage: "square.and.pencil") {
+            workspace.presentNewThread(workspaceID: agent.id)
         }
 
         Button("Edit profile photo", systemImage: "person.crop.circle") {

@@ -925,7 +925,13 @@ class CuaDriverClient:
 def _profile_signet_credential_name(home):
     home = Path(home)
     slug = home.name if home.parent.name == "profiles" and home.name else "main"
-    default_cred = f"signet-{''.join(c if (c.isalnum() or c in '._-') else '-' for c in slug)}"
+    safe = "".join(c if (c.isalnum() or c in "._-") else "-" for c in slug)
+    candidates = [f"signet-{safe}"]
+    if not safe.startswith("vps-"):
+        candidates.append(f"signet-vps-{safe}")
+    if not safe.startswith(("vps-hermes-", "hermes-")):
+        candidates.append(f"signet-vps-hermes-{safe}")
+        candidates.append(f"signet-hermes-{safe}")
     cfg = home / "config.yaml"
     if cfg.is_file():
         try:
@@ -938,11 +944,31 @@ def _profile_signet_credential_name(home):
                         return val
         except OSError:
             pass
-    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
-    if cred_dir and (Path(cred_dir) / default_cred).is_file():
-        return default_cred
-    if (Path("/etc/credstore.encrypted") / f"{default_cred}.cred").is_file():
-        return default_cred
+    cred_dir_raw = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir_raw:
+        cred_dir = Path(cred_dir_raw)
+        for cand in candidates:
+            try:
+                if (cred_dir / cand).is_file():
+                    return cand
+            except OSError:
+                continue
+        try:
+            mounted = sorted(
+                p.name
+                for p in cred_dir.iterdir()
+                if p.name.startswith("signet-") and not p.name.startswith("signet-host-key-") and p.is_file()
+            )
+        except OSError:
+            mounted = []
+        if len(mounted) == 1:
+            return mounted[0]
+    for cand in candidates:
+        try:
+            if (Path("/etc/credstore.encrypted") / f"{cand}.cred").is_file():
+                return cand
+        except OSError:
+            continue
     return None
 
 
@@ -1582,7 +1608,7 @@ class SignetBrowserClient:
         if not token:
             return False, "Agent Signet token is unavailable on this profile.", None
         quoted = urllib.parse.quote(str(mandate_id), safe="")
-        body = {"capture_sha256": capture_sha256}
+        body = {"capture_sha256": capture_sha256, "scope_key": self.scope_key}
         if action_tool:
             body["action_tool"] = action_tool
         if action_args is not None:
@@ -1625,6 +1651,7 @@ class Chrome:
         self.cua_driver = cua_driver
         self.captured = None
         self.captured_sha256 = ""
+        self._last_capture_context = None
         self._last_desktop_env = None
         self._browser_tab_urls = {}
         self._browser_ref_descriptors = {}
@@ -1786,7 +1813,7 @@ class Chrome:
             except OSError:
                 continue
 
-    def _persist_purchase_binding(self, mandate, *, capture_sha256, act_args, ttl_seconds=None):
+    def _persist_purchase_binding(self, mandate, *, capture_sha256, act_args, ttl_seconds=None, capture_context=None):
         mandate_id = str(mandate.get("mandate_id") or "").strip()
         if not _SAFE_MANDATE_ID_RE.fullmatch(mandate_id):
             return
@@ -1797,10 +1824,21 @@ class Chrome:
         ref_str = str(act_args.get("ref") or "").strip()
         ref_descriptor = self._lookup_observed_ref_descriptor(act_args) if ref_str else None
         url = self._lookup_observed_browser_url(act_args, ref_descriptor=ref_descriptor, mandate=mandate)
+        cap_ctx = capture_context if isinstance(capture_context, dict) else {}
+        capture_mode = "browser" if cap_ctx.get("mode") == "browser" else "window"
+        target_id = str(cap_ctx.get("target_id") or act_args.get("target_id") or "").strip()
+        tab_id = str(cap_ctx.get("tab_id") or act_args.get("tab_id") or "").strip()
+        session = str(cap_ctx.get("session") or act_args.get("session") or "").strip()
+        if not url:
+            url = str(cap_ctx.get("url") or "").strip()
         record = {
             "mandate_id": mandate_id,
             "mandate_sha256": str(mandate.get("mandate_sha256") or "").strip(),
             "capture_sha256": str(capture_sha256 or "").strip(),
+            "capture_mode": capture_mode,
+            "target_id": target_id,
+            "tab_id": tab_id,
+            "session": session,
             "ref": ref_str,
             "ref_descriptor": ref_descriptor,
             "url": url,
@@ -1851,6 +1889,29 @@ class Chrome:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def _peek_purchase_binding(self, mandate_id):
+        """Non-destructively read persisted Turn-1 capture metadata before mandate consumption."""
+        if not isinstance(mandate_id, str) or not _SAFE_MANDATE_ID_RE.fullmatch(mandate_id):
+            return None
+        now = time.time()
+        self._prune_purchase_bindings(now=now)
+        mem_record = self._purchase_bindings.get(mandate_id)
+        if isinstance(mem_record, dict):
+            return dict(mem_record)
+        path = self._purchase_binding_path(mandate_id)
+        if path is None or not path.exists() or path.is_symlink():
+            return None
+        try:
+            parsed = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        expires_at = parsed.get("expires_at")
+        if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool) and now > float(expires_at):
+            return None
+        return parsed
 
     def _delete_purchase_binding(self, mandate_id):
         if isinstance(mandate_id, str) and mandate_id:
@@ -2137,8 +2198,9 @@ class Chrome:
             if session:
                 p_args["session"] = session
             res = self.cua_driver.call_tool("page", p_args, env=env)
-            if isinstance(res, dict) and "error" in res:
-                out["text_error"] = res["error"]
+            text_err = _checkout_action_error(res)
+            if text_err:
+                out["text_error"] = text_err
             else:
                 raw_txt = res.get("text", "") if isinstance(res, dict) else str(res)
                 if len(raw_txt) > max_text_chars:
@@ -2195,6 +2257,21 @@ class Chrome:
         if self.epoch() != epoch:
             raise ScreenError("Chrome control changed. Observe again after handback.")
         self.captured = (epoch, target, turn)
+        if (
+            args.get("include_browser_state")
+            and args.get("include_screenshot")
+            and args.get("target_id")
+            and args.get("tab_id")
+        ):
+            self._last_capture_context = {
+                "mode": "browser",
+                "target_id": str(args["target_id"]),
+                "tab_id": str(args["tab_id"]),
+                "session": str(args.get("session") or ""),
+                "url": self._lookup_observed_browser_url(args),
+            }
+        else:
+            self._last_capture_context = None
         if self.signet_client is not None:
             surface = (
                 f"tab:{args['target_id']}:{args['tab_id']}"
@@ -2230,10 +2307,11 @@ class Chrome:
                 obs_args["session"] = args["session"]
             obs = self.cua_driver.call_tool("get_window_state", obs_args, env=env)
             surface = f"win:{obs_args['window_id']}"
-        if self.epoch() == epoch and (isinstance(obs, ToolContent) or (isinstance(obs, dict) and "error" not in obs)):
+        if self.epoch() == epoch and isinstance(obs, (ToolContent, dict)) and not _checkout_action_error(obs):
             if is_browser and args.get("target_id") and args.get("tab_id"):
                 self._record_browser_observation(obs, obs_args)
             self.captured = (epoch, target, turn)
+            self._last_capture_context = None
             if self.signet_client is not None:
                 self.captured_sha256 = self.signet_client.observe_capture(obs, page_id=surface)
             return obs if isinstance(obs, dict) else "captured"
@@ -2278,14 +2356,15 @@ class Chrome:
                 step_args["delivery_mode"] = "foreground"
 
             res = self.cua_driver.call_tool(driver_tool, step_args, env=env)
-            if isinstance(res, dict) and "error" in res:
-                results.append({"step": idx, "action": s_action, "ok": False, "error": res["error"]})
+            step_err = _checkout_action_error(res)
+            if step_err:
+                results.append({"step": idx, "action": s_action, "ok": False, "error": step_err})
                 return {
                     "ok": False,
                     "completed_steps": completed,
                     "failed_step": idx,
                     "may_have_mutated": completed > 0,
-                    "error": f"Batch stopped at step {idx} ({s_action}): {res['error']}",
+                    "error": f"Batch stopped at step {idx} ({s_action}): {step_err}",
                     "results": results,
                 }
             results.append({"step": idx, "action": s_action, "ok": True, "result": res if isinstance(res, dict) else "ok"})
@@ -2309,7 +2388,7 @@ class Chrome:
                     {"pid": pid, "window_id": window_id, "include_screenshot": False},
                     env=env,
                 )
-                if self.epoch() == epoch and (isinstance(obs, ToolContent) or (isinstance(obs, dict) and "error" not in obs)):
+                if self.epoch() == epoch and isinstance(obs, (ToolContent, dict)) and not _checkout_action_error(obs):
                     self.captured = (epoch, target, turn)
                     if self.signet_client is not None:
                         self.captured_sha256 = self.signet_client.observe_capture(obs, page_id=f"win:{window_id}")
@@ -2363,7 +2442,7 @@ class Chrome:
         res = self.cua_driver.call_tool("run_steps", driver_args, env=env)
         if self.epoch() != epoch:
             raise ScreenError("Chrome control changed. Observe again after handback.")
-        if observe_after and (isinstance(res, ToolContent) or (isinstance(res, dict) and "error" not in res)):
+        if observe_after and isinstance(res, (ToolContent, dict)) and not _checkout_action_error(res):
             self.captured = (epoch, target, turn)
             if self.signet_client is not None:
                 self.captured_sha256 = self.signet_client.observe_capture(res, page_id=f"win:{target_win}")
@@ -2427,10 +2506,38 @@ class Chrome:
             result = self.cua_driver.call_tool(driver_tool, cua_args, env=env)
             if self.epoch() != epoch:
                 raise ScreenError("Chrome control changed. Observe again after handback.")
-            if isinstance(result, ToolContent) or (isinstance(result, dict) and "error" not in result):
+            if isinstance(result, (ToolContent, dict)) and not _checkout_action_error(result):
                 if obs_target == "browser":
                     self._record_browser_observation(result, cua_args)
                 self.captured = (epoch, target, turn)
+                if obs_target == "browser" and cua_args.get("target_id") and cua_args.get("tab_id"):
+                    has_browser_shot = bool(cua_args.get("include_screenshot")) or (
+                        isinstance(result, ToolContent)
+                        and any(isinstance(b, dict) and b.get("type") == "image" and b.get("data") for b in result.content)
+                    ) or (
+                        isinstance(result, dict)
+                        and isinstance(result.get("screenshot"), dict)
+                        and bool(str(result["screenshot"].get("data") or "").strip())
+                    )
+                    self._last_capture_context = (
+                        {
+                            "mode": "browser",
+                            "target_id": str(cua_args["target_id"]),
+                            "tab_id": str(cua_args["tab_id"]),
+                            "session": str(cua_args.get("session") or ""),
+                            "url": self._lookup_observed_browser_url(cua_args),
+                        }
+                        if has_browser_shot
+                        else None
+                    )
+                elif obs_target == "window":
+                    self._last_capture_context = {
+                        "mode": "window",
+                        "window_id": cua_args.get("window_id") or window_id,
+                        "pid": cua_args.get("pid") or pid,
+                    }
+                else:
+                    self._last_capture_context = None
                 if self.signet_client is not None:
                     observed_window_id = cua_args.get("window_id") or window_id
                     surface = "desktop" if obs_target == "desktop" else f"win:{observed_window_id}"
@@ -2510,7 +2617,7 @@ class Chrome:
 
         # Auto-refresh lightweight observation after successful actions so the next step can
         # chain immediately without burning a separate cua_observe turn.
-        action_ok = isinstance(result, ToolContent) or (isinstance(result, dict) and "error" not in result)
+        action_ok = isinstance(result, (ToolContent, dict)) and not _checkout_action_error(result)
         if action_ok and name == "cua_browser":
             auto_obs = action in CUA_BROWSER_AUTO_OBSERVE_ACTIONS and bool(args.get("target_id") and args.get("tab_id"))
             want_obs = bool(args.get("observe_after", auto_obs))
@@ -2632,9 +2739,135 @@ class Chrome:
             raise ScreenError("Chrome control changed. Capture it again after handback.")
         if capture and (isinstance(result, ToolContent) or "error" not in result):
             self.captured = (epoch, target, turn)
+            self._last_capture_context = {"mode": "window"}
             if self.signet_client is not None:
                 self.captured_sha256 = self.signet_client.observe_capture(result)
         return result
+
+    def _recapture_live_checkout(self, epoch, target, *, capture_context=None, mandate_id=None):
+        """Capture a fresh live frame matching Turn 1's capture surface (browser viewport vs OS window)."""
+        ctx = capture_context if isinstance(capture_context, dict) else self._peek_purchase_binding(mandate_id)
+        want_browser = (
+            self.cua_driver is not None
+            and isinstance(ctx, dict)
+            and (ctx.get("mode") == "browser" or ctx.get("capture_mode") == "browser")
+        )
+        _, window_id, pid = target
+        if want_browser:
+            env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
+            target_id = str(ctx.get("target_id") or "").strip()
+            tab_id = str(ctx.get("tab_id") or "").strip()
+            session = str(ctx.get("session") or "").strip()
+            expected_url = str(ctx.get("url") or "").strip()
+
+            obs_result = None
+            live_target_id = target_id
+            live_tab_id = tab_id
+            live_url = expected_url
+            used_req_args = {}
+
+            if target_id and tab_id:
+                req_args = {
+                    "target_id": target_id,
+                    "tab_id": tab_id,
+                    "include_screenshot": True,
+                    "include_snapshot": False,
+                }
+                if session:
+                    req_args["session"] = session
+                used_req_args = req_args
+                obs_result = self.cua_driver.call_tool("get_browser_state", req_args, env=env)
+
+            if obs_result is None or _checkout_action_error(obs_result):
+                # Re-bind browser tab (e.g. fresh Turn-2 cua-driver process) and recapture viewport + URL.
+                bind_session = session or (
+                    f"checkout-{mandate_id[-16:]}"[:32] if isinstance(mandate_id, str) and mandate_id else ""
+                )
+                bind_args = {"pid": pid, "window_id": window_id}
+                if bind_session:
+                    bind_args["session"] = bind_session
+                bind_res = self.cua_driver.call_tool("get_browser_state", bind_args, env=env)
+                if _needs_browser_prepare(bind_res):
+                    if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+                        return ""
+                    prepare_args = {
+                        "pid": pid,
+                        "window_id": window_id,
+                        "strategy": {"kind": "existing_profile"},
+                    }
+                    if bind_session:
+                        prepare_args["session"] = bind_session
+                    if sys.platform.startswith("linux"):
+                        prepare_args["delivery_mode"] = "foreground"
+                    prep_res = self.cua_driver.call_tool("browser_prepare", prepare_args, env=env)
+                    if _checkout_action_error(prep_res):
+                        return ""
+                    bind_res = self.cua_driver.call_tool("get_browser_state", bind_args, env=env)
+                if _checkout_action_error(bind_res):
+                    return ""
+                bind_data = _extract_cua_result_dict(bind_res)
+                if not isinstance(bind_data, dict):
+                    return ""
+                live_target_id = str(bind_data.get("target_id") or "").strip()
+                if not live_target_id:
+                    return ""
+                self._record_browser_observation(bind_res, bind_args)
+                tabs = _extract_bind_tabs(bind_data)
+                selected_tab, tab_err = _select_rebind_tab(
+                    tabs,
+                    expected_url=expected_url,
+                    grounded_origin=_url_origin(expected_url),
+                )
+                if tab_err or selected_tab is None:
+                    return ""
+                live_tab_id = selected_tab["tab_id"]
+                live_url = selected_tab.get("url") or expected_url
+                req_args = {
+                    "target_id": live_target_id,
+                    "tab_id": live_tab_id,
+                    "include_screenshot": True,
+                    "include_snapshot": False,
+                }
+                if bind_session:
+                    req_args["session"] = bind_session
+                used_req_args = req_args
+                obs_result = self.cua_driver.call_tool("get_browser_state", req_args, env=env)
+
+            if _checkout_action_error(obs_result) or not isinstance(obs_result, (ToolContent, dict)):
+                return ""
+            self._record_browser_observation(obs_result, used_req_args)
+            obs_for_signet = obs_result
+            if isinstance(obs_result, dict) and not _extract_browser_url_from_payload(obs_result, tab_id=live_tab_id):
+                resolved_url = live_url or self._lookup_observed_browser_url(used_req_args)
+                if resolved_url:
+                    obs_for_signet = {**obs_result, "url": resolved_url}
+            return self.signet_client.observe_capture(obs_for_signet, page_id=f"tab:{live_target_id}:{live_tab_id}")
+
+        if self.cua_driver is not None:
+            env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
+            obs_result = self.cua_driver.call_tool(
+                "get_window_state",
+                {"pid": pid, "window_id": window_id, "include_screenshot": True},
+                env=env,
+            )
+            if not _checkout_action_error(obs_result) and isinstance(obs_result, (ToolContent, dict)):
+                return self.signet_client.observe_capture(obs_result, page_id=f"win:{window_id}")
+            return ""
+
+        if self.native is not None:
+            if callable(getattr(self.native, "reset_screenshot_dedup", None)):
+                self.native.reset_screenshot_dedup(SERVER)
+            obs_result = tool_result(self.native.handle_computer_use(
+                {"action": "capture", "mode": "vision", "app": "chrome", "pid": pid, "window_id": window_id},
+                session_id=SERVER,
+            ))
+            if self.epoch() != epoch:
+                return ""
+            if isinstance(obs_result, dict) and obs_result.get("screen_unchanged") is True and not obs_result.get("screenshot_path"):
+                return ""
+            if not _checkout_action_error(obs_result) and isinstance(obs_result, (ToolContent, dict)):
+                return self.signet_client.observe_capture(obs_result)
+        return ""
 
     def _perform_purchase_approval(self, args, epoch, elicit, *, turn=None):
         if not args.keys() <= PURCHASE_APPROVAL_FIELDS:
@@ -2669,6 +2902,7 @@ class Chrome:
         target = self.window(epoch, open_or_activate=False, fit_capture=False)
         was_captured, self.captured = self.captured, None
         was_sha256, self.captured_sha256 = self.captured_sha256, ""
+        turn1_capture_ctx, self._last_capture_context = self._last_capture_context, None
         previous_turn = None if turn is None else turn - 1
         if was_captured != (epoch, target, previous_turn) or not was_sha256:
             return {
@@ -2697,12 +2931,13 @@ class Chrome:
             return {"error": err or "Could not register Cart Mandate with Agent Signet."}
 
         mandate_id = str(mandate["mandate_id"])
-        if act_tool == "cua_browser":
+        if act_tool == "cua_browser" or (isinstance(turn1_capture_ctx, dict) and turn1_capture_ctx.get("mode") == "browser"):
             self._persist_purchase_binding(
                 mandate,
                 capture_sha256=was_sha256,
                 act_args=act_args,
                 ttl_seconds=args.get("ttl_seconds", 90),
+                capture_context=turn1_capture_ctx,
             )
         wait_for_approval = bool(args.get("wait_for_approval") is True)
         if not wait_for_approval:
@@ -2732,10 +2967,32 @@ class Chrome:
         with keep_desktop_active(self.desktop):
             ask_purchase_approval(elicit, mandate_id, summary)
 
+        if self.epoch() != epoch or self.window(epoch, open_or_activate=False) != target:
+            self._delete_purchase_binding(mandate_id)
+            return {
+                "error": "Chrome control or window changed during purchase approval. Observe again before retrying.",
+                "mandate_id": mandate_id,
+            }
+
+        # Always recapture live checkout state after approval wait so Signet verifies visual/origin drift.
+        live_sha256 = self._recapture_live_checkout(
+            epoch,
+            target,
+            capture_context=turn1_capture_ctx,
+            mandate_id=mandate_id,
+        )
+        if not live_sha256:
+            self._delete_purchase_binding(mandate_id)
+            return {
+                "status": "declined",
+                "mandate_id": mandate_id,
+                "reason": "Could not capture the live checkout screen to verify against the approved Cart Mandate.",
+            }
+
         # Always verify cryptographic approval & single-use consumption with Agent Signet (fail-closed).
         ok, reason, consumed = self.signet_client.consume_purchase_mandate(
             mandate_id,
-            capture_sha256=was_sha256,
+            capture_sha256=live_sha256,
             action_tool=act_tool,
             action_args=act_args,
         )
@@ -2792,41 +3049,34 @@ class Chrome:
         if self.signet_client is None:
             return {"error": "Purchase approval requires Agent Signet to be enabled for this browser route."}
 
-        # Refresh a live capture from Chrome so Agent Signet verifies the exact checkout pixels haven't drifted.
+        # Never reuse a stale pre-approval capture digest; always force a fresh live capture
+        # bound to this (epoch, target, turn) before consuming the Cart Mandate.
+        self.captured = None
+        self.captured_sha256 = ""
         target = self.window(epoch, open_or_activate=True, fit_capture=False)
-        live_sha256 = ""
-        if self.cua_driver is not None:
-            _, window_id, pid = target
-            env = self._last_desktop_env or self._desktop_env(start_if_needed=False)
-            obs_result = self.cua_driver.call_tool(
-                "get_window_state",
-                {"pid": pid, "window_id": window_id, "include_screenshot": True},
-                env=env,
-            )
-            if not _checkout_action_error(obs_result) and (isinstance(obs_result, ToolContent) or isinstance(obs_result, dict)):
-                live_sha256 = self.signet_client.observe_capture(obs_result, page_id=f"win:{window_id}")
-        elif self.captured and self.captured[0] == epoch and self.captured[1] == target and self.captured_sha256:
-            live_sha256 = self.captured_sha256
-        elif self.native is not None:
-            _, window_id, pid = target
-            obs_result = tool_result(self.native.handle_computer_use(
-                {"action": "capture", "mode": "vision", "app": "chrome", "pid": pid, "window_id": window_id},
-                session_id=SERVER,
-            ))
-            if not _checkout_action_error(obs_result) and (isinstance(obs_result, ToolContent) or isinstance(obs_result, dict)):
-                live_sha256 = self.signet_client.observe_capture(obs_result)
+        live_sha256 = self._recapture_live_checkout(epoch, target, mandate_id=mandate_id)
 
-        if not live_sha256:
+        if not live_sha256 or self.epoch() != epoch:
             return {
                 "status": "not_executed",
                 "mandate_id": mandate_id,
                 "reason": "Could not capture the live checkout window to verify against the approved Cart Mandate.",
+            }
+        self.captured = (epoch, target, turn)
+        self.captured_sha256 = live_sha256
+        if self.captured != (epoch, target, turn):
+            return {
+                "status": "not_executed",
+                "mandate_id": mandate_id,
+                "reason": "Checkout capture turn did not match active browser turn.",
             }
 
         ok, reason, consumed = self.signet_client.consume_purchase_mandate(
             mandate_id,
             capture_sha256=live_sha256,
         )
+        self.captured = None
+        self.captured_sha256 = ""
         if not ok or not isinstance(consumed, dict):
             return {
                 "status": "not_executed",

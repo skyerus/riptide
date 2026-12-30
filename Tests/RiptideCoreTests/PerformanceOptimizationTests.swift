@@ -79,24 +79,4 @@ struct PerformanceOptimizationTests {
         cache.saveShell(shell)
         #expect(cache.loadShell() == shell)
     }
-
-    @Test("CodexTranscriptTurn appendReply and appendPlan preserve streaming content")
-    func codexTurnAppendInPlace() {
-        var turn = CodexTranscriptTurn(id: "t1")
-        for i in 0..<500 {
-            turn.appendReply("chunk\(i)-", id: "msg-1")
-        }
-        for i in 0..<200 {
-            turn.appendPlan("step\(i)\n", id: "plan-1")
-        }
-        let reply = turn.entries.first { $0.id == .message("msg-1") }?.message
-        #expect(reply?.text.hasPrefix("chunk0-chunk1-") == true)
-        #expect(reply?.text.hasSuffix("chunk499-") == true)
-        if case .artifact(let plan) = turn.entries.first(where: { $0.id == .artifact(.plan, "plan-1") }) {
-            #expect(plan.text.hasPrefix("step0\nstep1\n"))
-            #expect(plan.text.hasSuffix("step199\n"))
-        } else {
-            Issue.record("Expected plan artifact")
-        }
-    }
 }

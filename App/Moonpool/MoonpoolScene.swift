@@ -39,14 +39,16 @@ struct MoonpoolScene: View {
 
     var body: some View {
         let lighting = ChatTheme.light
-        let motion = MoonpoolClock.shared.motion && !reduceMotion
+        let clock = MoonpoolClock.shared
+        let motion = clock.motion && !reduceMotion
+        let lowPower = clock.lowPower
         // Conversation backgrounds draw only sky and water behind the title.
         let portraitID = layout == .conversation ? nil : agentID
         let photo = portraitID.flatMap { avatars.image(for: $0) }
         let configuration = SceneConfiguration(
             layout: layout, light: lighting, identity: agentID.map(MoonpoolIdentity.init),
             photo: photo, working: working, speech: speech, motion: motion,
-            running: visible && appeared && phase == .active
+            lowPower: lowPower, running: visible && appeared && phase == .active
         )
         ZStack {
             if let renderer = MoonpoolRendererLoader.shared.renderer {
@@ -190,6 +192,7 @@ private struct SceneConfiguration {
     let working: Bool
     let speech: Float
     let motion: Bool
+    let lowPower: Bool
     let running: Bool
 }
 
@@ -366,7 +369,7 @@ private final class PoolView: MTKView {
 
     func refresh() {
         let active = window != nil && configuration.running
-        preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 60
+        preferredFramesPerSecond = (configuration.lowPower || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 30 : 60
         isPaused = !active || !configuration.motion
         if active && isPaused && bounds.width > 0 { draw() }
     }
@@ -452,11 +455,14 @@ struct MoonpoolBars: View {
     var height: CGFloat = 15
     var energy: Float = 0.8
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
 
     var body: some View {
-        let animated = appeared && MoonpoolClock.shared.motion && scenePhase == .active
-        TimelineView(.animation(minimumInterval: 1 / 60, paused: !animated)) { timeline in
+        let clock = MoonpoolClock.shared
+        let lowPower = clock.lowPower
+        let animated = appeared && clock.motion && !reduceMotion && scenePhase == .active && !lowPower
+        TimelineView(.animation(minimumInterval: lowPower ? 1 / 20 : 1 / 60, paused: !animated)) { timeline in
             let t = animated ? timeline.date.timeIntervalSinceReferenceDate : 0
             Canvas { context, size in
                 let dx = size.width / CGFloat(count)

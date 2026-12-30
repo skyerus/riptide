@@ -548,56 +548,6 @@ struct VoiceSelectorSkeleton: View {
     }
 }
 
-/// Skeleton matching CodeReviewSourceView's file path header and indented source lines.
-struct CodeSourceSkeleton: View {
-    private let lines: [(indent: CGFloat, width: CGFloat)] = [
-        (0, 0.56), (0, 0.42), (0, 0.0),
-        (0, 0.68), (18, 0.74), (18, 0.52), (36, 0.64), (36, 0.48),
-        (18, 0.34), (0, 0.14), (0, 0.0),
-        (0, 0.60), (18, 0.80), (18, 0.58), (36, 0.44), (0, 0.16),
-    ]
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                SkeletonLine(width: 190, height: 11, elevated: true)
-
-                GeometryReader { proxy in
-                    let usable = max(proxy.size.width - 24, 160)
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                            if line.width > 0 {
-                                SkeletonLine(
-                                    width: max(28, (usable - line.indent) * line.width),
-                                    height: 10,
-                                    elevated: line.indent == 0
-                                )
-                                .padding(.leading, line.indent)
-                            } else {
-                                Color.clear.frame(height: 6)
-                            }
-                        }
-                    }
-                }
-                .frame(height: 310)
-                .padding(14)
-                .background(ChatTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(ChatTheme.border, lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
-            }
-            .padding()
-        }
-        .skeletonPulse()
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Opening source")
-        .accessibilityIdentifier("code-source-skeleton")
-    }
-}
-
 /// Reusable list/form row skeleton for projects, folders, branches, tools, search, and rate limits.
 struct SkeletonListRow: View {
     var showLeadingIcon: Bool = true

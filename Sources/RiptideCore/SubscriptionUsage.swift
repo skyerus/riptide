@@ -247,36 +247,6 @@ public struct SubscriptionUsageSnapshot: Equatable, Sendable {
         )
     }
 
-    public init(codexRateLimits limits: [CodexRateLimit], planLabel: String? = nil, checkedAt: Date = .now) {
-        let multiBucket = Set(limits.map(\.name)).count > 1
-        let windows: [Window] = limits.map { limit in
-            let kind: Window.Kind = if let mins = limit.durationMinutes {
-                mins >= 43_200 ? .monthly : mins >= 10_080 ? .weekly : .session
-            } else {
-                limit.id.hasSuffix(":secondary") ? .weekly : .session
-            }
-            let baseLabel = kind.defaultLabel
-            let label = multiBucket ? "\(limit.name) · \(baseLabel)" : baseLabel
-            return Window(
-                id: limit.id,
-                kind: kind,
-                label: label,
-                group: multiBucket ? limit.name : nil,
-                usedPercent: limit.usedPercent,
-                resetsAt: limit.resetsAt,
-                windowDurationMinutes: limit.durationMinutes
-            )
-        }
-        self.init(
-            providerName: "Codex",
-            planLabel: planLabel,
-            checkedAt: checkedAt,
-            windows: windows,
-            unavailableReason: windows.isEmpty ? .unsupported : nil,
-            unavailableMessage: windows.isEmpty ? "No subscription limits reported by Codex." : nil
-        )
-    }
-
     private static func sorted(_ windows: [Window]) -> [Window] {
         var seen = Set<String>()
         return windows.filter { seen.insert($0.id).inserted }

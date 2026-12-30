@@ -32,10 +32,52 @@ SIGNET_OAUTH_CALLBACK_PATH = "/signet/oauth/callback"
 DEFAULT_DAEMON_CONFIG_PATH = Path("/etc/riptide/acp-daemon.json")
 
 
+def _is_valid_https_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    if not candidate or len(candidate) > 4096 or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in candidate):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def _is_valid_redirect_uri(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    if not candidate or len(candidate) > 2048 or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in candidate):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme == "riptide":
+        return bool(parsed.netloc)
+    if scheme == "https":
+        return bool(parsed.hostname) and parsed.username is None and parsed.password is None
+    if scheme == "http":
+        return (
+            parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+            and parsed.username is None
+            and parsed.password is None
+        )
+    return False
+
+
 def resolve_default_redirect_uri(daemon_config_path: Path = DEFAULT_DAEMON_CONFIG_PATH) -> str:
     """Resolve the public HTTPS OAuth callback bounce URL (preferred by Google/Slack/FreeAgent) when configured."""
     env_uri = os.environ.get("SIGNET_OAUTH_REDIRECT_URI", "").strip()
-    if env_uri.startswith(("https://", "riptide://", "http://127.0.0.1", "http://localhost")):
+    if _is_valid_redirect_uri(env_uri):
         return env_uri
     try:
         if daemon_config_path.is_file():
@@ -59,7 +101,7 @@ SIGNET_RPC_PARAMS: dict[str, set[str]] = {
     SIGNET_CONNECT: {"integrationId", "instanceId", "label", "authType", "token", "url", "transport", "grantAgentId"},
     SIGNET_DISCONNECT: {"upstreamId", "deleteAccount"},
     SIGNET_AGENT_GRANTS: {"agentId", "grants", "ownerChallengeId", "ownerSignatureHex"},
-    SIGNET_AGENT_CREATE: {"id", "name", "description", "grants", "escalationMode"},
+    SIGNET_AGENT_CREATE: {"id", "name", "description", "grants", "escalationMode", "ownerChallengeId", "ownerSignatureHex"},
     SIGNET_JUDGE_UPDATE: {"provider", "model", "baseUrl", "timeoutSeconds"},
     SIGNET_JUDGE_TEST: set(),
     SIGNET_ESCALATION_RESOLVE: {"escalationId", "approve", "note"},
@@ -156,20 +198,41 @@ def _format_account(raw: dict) -> dict:
     }
 
 
+def _normalize_grant_key(grant: object) -> tuple[str, str] | None:
+    if not isinstance(grant, dict):
+        return None
+    if grant.get("integration"):
+        return (str(grant["integration"]), str(grant.get("instance") or "*"))
+    if grant.get("upstream"):
+        up = str(grant["upstream"])
+        if "/" in up:
+            integ, inst = up.split("/", 1)
+            return (integ, inst or "*")
+        return (up, "*")
+    return None
+
+
+def _preserve_grant_dict(grant: dict, *, base: dict | None = None) -> dict | None:
+    key = _normalize_grant_key(grant)
+    if key is None:
+        return None
+    merged: dict = dict(base) if isinstance(base, dict) else {}
+    for k, v in grant.items():
+        if k in ("integration", "instance", "upstream"):
+            continue
+        merged[k] = v
+    merged.pop("upstream", None)
+    merged["integration"] = key[0]
+    merged["instance"] = key[1]
+    return merged
+
+
 def _format_agent(raw: dict) -> dict:
     grants = []
     for g in raw.get("grants") or []:
-        if not isinstance(g, dict):
-            continue
-        if g.get("integration"):
-            grants.append({"integration": str(g.get("integration")), "instance": str(g.get("instance") or "*")})
-        elif g.get("upstream"):
-            up = str(g.get("upstream"))
-            if "/" in up:
-                integ, inst = up.split("/", 1)
-                grants.append({"integration": integ, "instance": inst})
-            else:
-                grants.append({"integration": up, "instance": "*"})
+        normalized = _preserve_grant_dict(g) if isinstance(g, dict) else None
+        if normalized is not None:
+            grants.append(normalized)
     return {
         "id": str(raw.get("id") or ""),
         "name": str(raw.get("name") or raw.get("id") or ""),
@@ -270,17 +333,17 @@ def _resolve_public_signet_url(
     caddyfile_path: Path = Path("/etc/caddy/Caddyfile"),
 ) -> str:
     cand = str(explicit or "").strip().rstrip("/")
-    if cand.startswith("https://"):
+    if _is_valid_https_url(cand):
         return cand
     for env_key in ("SIGNET_PUBLIC_URL", "VPS_SSH_CERT_URL"):
         val = os.environ.get(env_key, "").strip().rstrip("/")
-        if val.startswith("https://"):
+        if _is_valid_https_url(val):
             return val
     try:
         if daemon_config_path.is_file():
             raw = json.loads(daemon_config_path.read_text(encoding="utf-8"))
             cfg_url = str(raw.get("signetPublicUrl") or "").strip().rstrip("/") if isinstance(raw, dict) else ""
-            if cfg_url.startswith("https://"):
+            if _is_valid_https_url(cfg_url):
                 return cfg_url
     except (OSError, ValueError):
         pass
@@ -294,7 +357,9 @@ def _resolve_public_signet_url(
             if m:
                 host = m.group(1).strip()
                 if "." in host and not host.startswith(("127.", "localhost")):
-                    return f"https://{host}"
+                    candidate = f"https://{host}"
+                    if _is_valid_https_url(candidate):
+                        return candidate
     except OSError:
         pass
     return ""
@@ -478,6 +543,61 @@ def disconnect_signet_sync(config: PurchaseBridgeConfig, *, upstream_id: str, de
     }
 
 
+def _fetch_existing_agent_grants(
+    config: PurchaseBridgeConfig,
+    admin_tok: str,
+    agent_id: str,
+) -> tuple[list[dict] | None, str | None]:
+    """Fetch existing raw grants from Signet so mobile toggles never wipe per-grant RBAC rules or peer/* grants."""
+    status, body = _http_json(f"{config.base_url}/admin/api/agents", admin_tok, None)
+    if status == 404:
+        status, body = _http_json(f"{config.base_url}/admin/api/mobile/overview", admin_tok, None)
+        if status == 404:
+            return [], None
+    if status != 200 or not isinstance(body.get("agents"), list):
+        return None, str(body.get("error") or f"Could not inspect existing agent grants (HTTP {status}).")
+    for agent in body["agents"]:
+        if isinstance(agent, dict) and str(agent.get("id") or "") == agent_id:
+            raw = agent.get("grants")
+            return ([g for g in raw if isinstance(g, dict)] if isinstance(raw, list) else []), None
+    return [], None
+
+
+def _merge_agent_grants(requested_grants: list, existing_grants: list[dict]) -> list[dict]:
+    """Preserve existing per-grant RBAC rules and hidden peer/* grants across mobile grant updates."""
+    existing_by_key: dict[tuple[str, str], dict] = {}
+    existing_peer_grants: list[tuple[tuple[str, str], dict]] = []
+    for eg in existing_grants:
+        key = _normalize_grant_key(eg)
+        if key is None:
+            continue
+        if key not in existing_by_key:
+            existing_by_key[key] = eg
+        if key[0] == "peer":
+            existing_peer_grants.append((key, eg))
+
+    merged: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for g in requested_grants:
+        if not isinstance(g, dict):
+            continue
+        key = _normalize_grant_key(g)
+        if key is None or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        preserved = _preserve_grant_dict(g, base=existing_by_key.get(key))
+        if preserved is not None:
+            merged.append(preserved)
+
+    # Mobile upstreams never list peer/* grants; preserve existing peer/* grants unless explicitly supplied.
+    for peer_key, peer_grant in existing_peer_grants:
+        if peer_key not in seen_keys:
+            seen_keys.add(peer_key)
+            merged.append(dict(peer_grant))
+
+    return merged
+
+
 def update_signet_agent_grants_sync(
     config: PurchaseBridgeConfig,
     *,
@@ -491,15 +611,15 @@ def update_signet_agent_grants_sync(
         return {"ok": False, "error": "Invalid agentId."}
     if not isinstance(grants, list):
         return {"ok": False, "error": "grants must be a list."}
-    clean_grants = []
-    for g in grants:
-        if isinstance(g, dict) and g.get("integration"):
-            clean_grants.append({"integration": str(g["integration"]), "instance": str(g.get("instance") or "*")})
     admin_tok = config.resolve_admin_token()
     if not admin_tok:
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
+    existing_grants, fetch_err = _fetch_existing_agent_grants(config, admin_tok, aid)
+    if existing_grants is None:
+        return {"ok": False, "error": fetch_err or "Could not inspect existing agent grants."}
+    merged_grants = _merge_agent_grants(grants, existing_grants)
     encoded = urllib.parse.quote(aid, safe="")
-    payload: dict = {"grants": clean_grants}
+    payload: dict = {"grants": merged_grants}
     if owner_challenge_id and owner_signature_hex:
         payload["owner_challenge_id"] = str(owner_challenge_id).strip()
         payload["owner_signature_hex"] = str(owner_signature_hex).strip()
@@ -536,6 +656,22 @@ def upsert_signet_cron_mandate_sync(
         return {"ok": False, "error": "instruction is required."}
     if not isinstance(allowed_tools, list) or not allowed_tools:
         return {"ok": False, "error": "allowedTools must be a non-empty list."}
+    if isinstance(max_writes_per_run, bool):
+        return {"ok": False, "error": "maxWritesPerRun must be an integer."}
+    try:
+        parsed_max_writes = int(25 if max_writes_per_run is None else max_writes_per_run)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "maxWritesPerRun must be an integer."}
+    if parsed_max_writes < 1 or parsed_max_writes > 500:
+        return {"ok": False, "error": "maxWritesPerRun must be between 1 and 500."}
+    parsed_expires_at: int | None = None
+    if expires_at is not None:
+        if isinstance(expires_at, bool):
+            return {"ok": False, "error": "expiresAt must be an integer timestamp."}
+        try:
+            parsed_expires_at = int(expires_at)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "expiresAt must be an integer timestamp."}
     admin_tok = config.resolve_admin_token()
     if not admin_tok:
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
@@ -544,11 +680,11 @@ def upsert_signet_cron_mandate_sync(
         "name": str(name or jid).strip(),
         "instruction": instr,
         "allowed_tools": [str(t).strip() for t in allowed_tools if str(t or "").strip()],
-        "max_writes_per_run": int(max_writes_per_run or 25),
+        "max_writes_per_run": parsed_max_writes,
         "enabled": bool(enabled),
     }
-    if expires_at is not None and int(expires_at) > 0:
-        payload["expires_at"] = int(expires_at)
+    if parsed_expires_at is not None and parsed_expires_at > 0:
+        payload["expires_at"] = parsed_expires_at
     if owner_challenge_id and owner_signature_hex:
         payload["owner_challenge_id"] = str(owner_challenge_id).strip()
         payload["owner_signature_hex"] = str(owner_signature_hex).strip()
@@ -610,12 +746,19 @@ def enroll_signet_owner_key_sync(
     status, body = _http_json(f"{config.base_url}/admin/api/owner-keys/enroll-request", admin_tok, payload)
     if status != 200 or not body.get("ok"):
         return {"ok": False, "error": str(body.get("error") or f"Owner key enrollment failed (HTTP {status}).")}
+    enrolled = bool(body.get("enrolled", False))
+    approve_url = str(body.get("approve_url") or "").strip()
+    if approve_url:
+        if not _is_valid_https_url(approve_url):
+            return {"ok": False, "error": "Agent Signet returned an invalid approveUrl (https:// with host required)."}
+    elif not enrolled:
+        return {"ok": False, "error": "Agent Signet returned a missing approveUrl (https:// with host required)."}
     return {
         "ok": True,
-        "enrolled": bool(body.get("enrolled", False)),
+        "enrolled": enrolled,
         "alreadyEnrolled": bool(body.get("already_enrolled", False)),
         "requestId": str(body.get("request_id") or ""),
-        "approveUrl": str(body.get("approve_url") or ""),
+        "approveUrl": approve_url,
         "expiresInSeconds": int(body.get("expires_in_seconds") or 300),
     }
 
@@ -647,6 +790,8 @@ def create_signet_agent_sync(
     description: str = "",
     grants: list | None = None,
     escalation_mode: str = "conversational_deny",
+    owner_challenge_id: str = "",
+    owner_signature_hex: str = "",
 ) -> dict:
     aid = str(agent_id or "").strip().lower()
     if not SAFE_ID_RE.fullmatch(aid):
@@ -655,21 +800,27 @@ def create_signet_agent_sync(
     if not admin_tok:
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
     clean_grants = [
-        {"integration": str(g["integration"]), "instance": str(g.get("instance") or "*")}
+        preserved
         for g in (grants or [])
-        if isinstance(g, dict) and g.get("integration")
+        if isinstance(g, dict) and (preserved := _preserve_grant_dict(g)) is not None
     ]
+    payload: dict = {
+        "id": aid,
+        "name": str(name or aid).strip(),
+        "description": str(description or "").strip(),
+        "grants": clean_grants,
+        "escalation_mode": str(escalation_mode or "conversational_deny"),
+    }
+    if owner_challenge_id and owner_signature_hex:
+        payload["owner_challenge_id"] = str(owner_challenge_id).strip()
+        payload["owner_signature_hex"] = str(owner_signature_hex).strip()
     status, body = _http_json(
         f"{config.base_url}/admin/api/agents",
         admin_tok,
-        {
-            "id": aid,
-            "name": str(name or aid).strip(),
-            "description": str(description or "").strip(),
-            "grants": clean_grants,
-            "escalation_mode": str(escalation_mode or "conversational_deny"),
-        },
+        payload,
     )
+    if status == 428 and body.get("decision") == "owner_touchid_required":
+        return _format_owner_challenge_428(body)
     if status != 200 or not isinstance(body.get("agent"), dict):
         return {"ok": False, "error": str(body.get("error") or f"Could not create agent (HTTP {status}).")}
     return {"ok": True, "agent": _format_agent(body["agent"]), "token": str(body.get("token") or "")}
@@ -691,7 +842,15 @@ def update_signet_judge_sync(
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
     payload: dict = {"provider": prov, "model": str(model or "").strip(), "base_url": str(base_url or "").strip()}
     if timeout_seconds is not None:
-        payload["timeout_seconds"] = float(timeout_seconds)
+        if isinstance(timeout_seconds, bool):
+            return {"ok": False, "error": "timeoutSeconds must be a positive number."}
+        try:
+            parsed_timeout = float(timeout_seconds)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "timeoutSeconds must be a positive number."}
+        if not (0 < parsed_timeout <= 300):
+            return {"ok": False, "error": "timeoutSeconds must be between 0 and 300."}
+        payload["timeout_seconds"] = parsed_timeout
     status, body = _http_json(f"{config.base_url}/admin/api/judge", admin_tok, payload)
     if status != 200 or not isinstance(body.get("judge"), dict):
         return {"ok": False, "error": str(body.get("error") or f"Could not update judge (HTTP {status}).")}
@@ -774,8 +933,8 @@ def start_signet_oauth_sync(
         redir = default_redir
     else:
         redir = raw_redir
-    if not redir.startswith(("riptide://", "https://", "http://127.0.0.1", "http://localhost")):
-        return {"ok": False, "error": "Unsupported redirectUri scheme."}
+    if not _is_valid_redirect_uri(redir):
+        return {"ok": False, "error": "Unsupported redirectUri scheme or host."}
     token = config.resolve_admin_token()
     if not token:
         return {"ok": False, "error": "Agent Signet is not reachable from this connection."}
@@ -786,18 +945,22 @@ def start_signet_oauth_sync(
         "register_upstream": True,
         "grant_agent_id": str(grant_agent_id or "*").strip(),
     }
-    if label.strip():
-        payload["label"] = label.strip()
-    if scopes is not None and scopes.strip():
-        payload["scopes"] = scopes.strip()
+    clean_label = str(label or "").strip()
+    if clean_label:
+        payload["label"] = clean_label
+    if scopes is not None and str(scopes).strip():
+        payload["scopes"] = str(scopes).strip()
     if oauth_client_key is not None and str(oauth_client_key).strip():
         payload["oauth_client_key"] = str(oauth_client_key).strip()
     status, body = _http_json(f"{config.base_url}/admin/api/oauth/start", token, payload)
     if status != 200 or not body.get("authorize_url"):
         return {"ok": False, "error": str(body.get("error") or f"Could not start OAuth flow (HTTP {status}).")}
+    authorize_url = str(body["authorize_url"]).strip()
+    if not _is_valid_https_url(authorize_url):
+        return {"ok": False, "error": "Agent Signet returned an invalid authorizeUrl (https:// with host required)."}
     return {
         "ok": True,
-        "authorizeUrl": str(body["authorize_url"]),
+        "authorizeUrl": authorize_url,
         "state": str(body.get("state") or ""),
         "redirectUri": str(body.get("redirect_uri") or redir),
         "accountId": str(body.get("account_id") or f"{integ}-{inst}"),
@@ -967,6 +1130,8 @@ async def handle_signet_rpc(method: str, params: dict, config: PurchaseBridgeCon
             description=p.get("description", ""),
             grants=p.get("grants") if isinstance(p.get("grants"), list) else [],
             escalation_mode=p.get("escalationMode", "conversational_deny"),
+            owner_challenge_id=p.get("ownerChallengeId", ""),
+            owner_signature_hex=p.get("ownerSignatureHex", ""),
         )
     if method == SIGNET_JUDGE_UPDATE:
         return await asyncio.to_thread(

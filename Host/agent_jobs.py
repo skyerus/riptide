@@ -33,6 +33,8 @@ _MAX_JOBS_COUNT = 200
 _MAX_OUTPUT_PREVIEW = 2400
 _POLL_INTERVAL_SECONDS = 0.75
 _CLI_TIMEOUT_SECONDS = 15.0
+_RUN_WAIT_SECONDS = 2.0
+_BACKGROUND_REAPER_TASKS: set[asyncio.Task[Any]] = set()
 
 @dataclass(frozen=True)
 class JobsConfig:
@@ -843,6 +845,22 @@ def _atomic_mutate_json(path: Path, job_id: str, action: str) -> tuple[bool, str
     return True, None
 
 
+async def _reap_background_process(proc: asyncio.subprocess.Process) -> None:
+    try:
+        await proc.wait()
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
+
+
+def _track_background_reaper(proc: asyncio.subprocess.Process) -> asyncio.Task[Any]:
+    task = asyncio.create_task(_reap_background_process(proc))
+    _BACKGROUND_REAPER_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_REAPER_TASKS.discard)
+    return task
+
+
 async def _run_hermes_cli(config: JobsConfig, action: str, job_id: str) -> tuple[bool, str | None]:
     if not config.cli_command:
         return False, None
@@ -860,6 +878,30 @@ async def _run_hermes_cli(config: JobsConfig, action: str, job_id: str) -> tuple
         env["HERMES_HOME"] = str(config.profile_home)
 
     argv = [*config.cli_command, "cron", subcommand, job_id]
+    if action == "run":
+        # Fire-and-forget `hermes cron run` can run for minutes and produce >64 KiB output;
+        # detach stdout/stderr to DEVNULL so pipes can never deadlock and always reap via a
+        # tracked background waiter when it outlives the initial startup check.
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+        except OSError as error:
+            return False, f"Failed to run Hermes cron command: {error}"
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_RUN_WAIT_SECONDS)
+        except TimeoutError:
+            _track_background_reaper(proc)
+            return True, None
+        if proc.returncode == 0:
+            return True, None
+        return False, f"Hermes cron {subcommand} failed (exit {proc.returncode})."
+
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -868,16 +910,22 @@ async def _run_hermes_cli(config: JobsConfig, action: str, job_id: str) -> tuple
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
-        if action == "run":
-            # `hermes cron run` can take minutes if the agent executes a full turn;
-            # wait briefly to detect immediate errors, otherwise return triggered.
-            try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-            except TimeoutError:
-                return True, None
-        else:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_CLI_TIMEOUT_SECONDS)
-    except (OSError, TimeoutError) as error:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_CLI_TIMEOUT_SECONDS)
+    except TimeoutError as error:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(Exception):
+                await proc.wait()
+        return False, f"Failed to run Hermes cron command: {error}"
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(Exception):
+                await proc.wait()
+        raise
+    except OSError as error:
         return False, f"Failed to run Hermes cron command: {error}"
 
     if proc.returncode == 0:

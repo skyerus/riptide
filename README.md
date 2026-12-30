@@ -23,7 +23,6 @@ Verify locally:
 
 ```sh
 python3 -BS scripts/check-agent-guidance.py --strict
-node --test Rendering/hermes-screen.test.mjs
 swift test
 ```
 

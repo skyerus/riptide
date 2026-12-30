@@ -534,24 +534,12 @@ public enum TerminalWireEvent: Sendable, Equatable {
     }
 }
 
+#if DEBUG
 // MARK: - Interactive Demo / Fixture Terminal Transport
 
 /// Interactive simulated device shell for Demo mode (`RIPTIDE_DEMO=1`) and automated UI tests.
 /// Speaks the exact same JSON-lines protocol as `Host/riptide_terminal.py`.
 public final class FixtureTerminalTransport: JSONMessageTransport, @unchecked Sendable {
-    private struct SimSession {
-        let terminalId: String
-        var cwd: String
-        var cols: Int
-        var rows: Int
-        var status: TerminalSessionStatus
-        var history: String
-        var lineBuffer: String
-        var commandHistory: [String]
-        var historyIndex: Int?
-        var updatedAt: Double
-    }
-
     public let incoming: AsyncThrowingStream<Data, any Error>
     private let continuation: AsyncThrowingStream<Data, any Error>.Continuation
     private let state = FixtureTerminalState()
@@ -843,3 +831,4 @@ private actor FixtureTerminalState {
         }
     }
 }
+#endif

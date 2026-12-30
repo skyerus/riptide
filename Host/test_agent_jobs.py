@@ -276,6 +276,83 @@ class AgentJobsUnitTest(unittest.TestCase):
             _, changed2 = mod.sync_profile_home(profile)
             self.assertFalse(changed2)
 
+    def test_h1_009_run_detaches_pipes_without_64kib_deadlock_and_reaps_timeout_kills_mutating(self):
+        import os
+        import time
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                jobs_file = root / "jobs.json"
+                jobs_file.write_text("[]", encoding="utf-8")
+                done_marker = root / "run-finished.txt"
+                pid_file = root / "hang-pid.txt"
+
+                fake_cli = root / "fake_hermes.py"
+                fake_cli.write_text(
+                    "import os, pathlib, sys, time\n"
+                    "sub = sys.argv[2]\n"
+                    "if sub == 'run':\n"
+                    "    time.sleep(0.12)\n"
+                    "    # Write >128 KiB to both stdout and stderr (would deadlock unread PIPE at 64 KiB)\n"
+                    "    sys.stdout.write('O' * (130 * 1024))\n"
+                    "    sys.stdout.flush()\n"
+                    "    sys.stderr.write('E' * (130 * 1024))\n"
+                    "    sys.stderr.flush()\n"
+                    f"    pathlib.Path({str(done_marker)!r}).write_text('done', encoding='utf-8')\n"
+                    "elif sub == 'pause':\n"
+                    f"    pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                    "    time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+                cfg = agent_jobs.JobsConfig(
+                    runtime="hermes",
+                    jobs_file=jobs_file,
+                    cli_command=(sys.executable, str(fake_cli)),
+                    can_mutate=True,
+                    can_run_now=True,
+                )
+
+                orig_run_wait = agent_jobs._RUN_WAIT_SECONDS
+                orig_cli_timeout = agent_jobs._CLI_TIMEOUT_SECONDS
+                agent_jobs._RUN_WAIT_SECONDS = 0.05
+                agent_jobs._CLI_TIMEOUT_SECONDS = 0.15
+                try:
+                    ok, err = await agent_jobs._run_hermes_cli(cfg, "run", "job_loud")
+                    self.assertTrue(ok, err)
+                    self.assertIsNone(err)
+                    self.assertTrue(agent_jobs._BACKGROUND_REAPER_TASKS)
+                    # Wait for background child + reaper task to complete without deadlocking at 64 KiB.
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(agent_jobs._BACKGROUND_REAPER_TASKS)),
+                        timeout=5.0,
+                    )
+                    self.assertTrue(done_marker.is_file())
+                    self.assertEqual(done_marker.read_text(encoding="utf-8"), "done")
+
+                    # Mutating pause timeout MUST kill and reap the hung subprocess.
+                    ok_pause, err_pause = await agent_jobs._run_hermes_cli(cfg, "pause", "job_hang")
+                    self.assertFalse(ok_pause)
+                    self.assertIsNotNone(err_pause)
+                    self.assertTrue(pid_file.is_file())
+                    hung_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    # Verify process was killed and reaped (os.kill(pid, 0) fails with ProcessLookupError).
+                    deadline = time.monotonic() + 2.0
+                    reaped = False
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(hung_pid, 0)
+                        except ProcessLookupError:
+                            reaped = True
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(reaped, f"Hung CLI pid {hung_pid} was not killed/reaped on timeout")
+                finally:
+                    agent_jobs._RUN_WAIT_SECONDS = orig_run_wait
+                    agent_jobs._CLI_TIMEOUT_SECONDS = orig_cli_timeout
+
+        asyncio.run(scenario())
+
 
 class SSHACPJobsIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_ssh_acp_lists_mutates_watches_and_blocks_spoofed_job_events(self):

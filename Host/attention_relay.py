@@ -769,6 +769,7 @@ class AttentionState:
         self.seen = {}
         self.inbox = {}
         self.reply_receipts = {}
+        self._inflight_deliveries = set()
         if device_file and device_file.exists():
             for row in json.loads(read_secret(device_file)).values():
                 self.register(row, save=False)
@@ -952,13 +953,14 @@ class AttentionState:
         return [{"workspace": event.workspace, "chat": event.chat, "eventID": event.event_id,
                  "reason": event.reason, "observedAt": date} for event, date in latest]
 
-    def flush(self):
+    def take_flush_batch(self):
+        """Snapshot due deliveries under state_lock so network I/O runs with the lock released."""
         now = self.clock()
         if self.send is None:
-            return
-        attempted = 0
+            return []
+        batch = []
         for key, entry in list(self.pending.items()):
-            if key not in self.pending:
+            if key not in self.pending or key in self._inflight_deliveries:
                 continue
             device_id, _ = key
             device = self.devices.get(device_id)
@@ -974,26 +976,66 @@ class AttentionState:
             desktop_active = (self.effective_presence(event.workspace) or {}).get("active", False)
             if due > now or (desktop_active and policy["delivery"] == "whenAway"):
                 continue
-            attempted += 1
-            outcome = self.send(device, event)
-            if outcome == "invalid":
-                self.remove(device_id)
-            elif outcome == "retry" and retries < MAX_DELIVERY_RETRIES:
-                self.pending[key] = (event, created, now + (3 << retries), retries + 1)
-            else:
-                self.pending.pop(key, None)
-            if attempted >= MAX_FLUSH_ATTEMPTS:
+            self._inflight_deliveries.add(key)
+            batch.append((key, dict(device), event, created, retries))
+            if len(batch) >= MAX_FLUSH_ATTEMPTS:
                 break
+        return batch
 
-    def push_live_activity(self, workspace, rows):
-        if self.send_live_activity is None:
+    def record_flush_outcome(self, key, event, created, retries, outcome):
+        """Commit one delivery result under state_lock after releasing it during APNs I/O."""
+        self._inflight_deliveries.discard(key)
+        device_id, _ = key
+        if outcome == "invalid":
+            self.remove(device_id)
             return
+        current = self.pending.get(key)
+        if current is None or current[0] != event or current[1] != created:
+            return
+        if outcome == "retry" and retries < MAX_DELIVERY_RETRIES:
+            now = self.clock()
+            self.pending[key] = (event, created, now + (3 << retries), retries + 1)
+        elif outcome is not None:
+            self.pending.pop(key, None)
+
+    def flush(self, *, lock=None):
+        if self.send is None:
+            return
+        if lock is None:
+            batch = self.take_flush_batch()
+        else:
+            with lock:
+                batch = self.take_flush_batch()
+        if not batch:
+            return
+        invalidated = set()
+        for key, device, event, created, retries in batch:
+            device_id, _ = key
+            if device_id in invalidated:
+                outcome = None
+            else:
+                try:
+                    outcome = self.send(device, event)
+                except Exception:
+                    outcome = "retry"
+            if lock is None:
+                self.record_flush_outcome(key, event, created, retries, outcome)
+            else:
+                with lock:
+                    self.record_flush_outcome(key, event, created, retries, outcome)
+            if outcome == "invalid":
+                invalidated.add(device_id)
+
+    def snapshot_live_activity(self, workspace, rows):
+        """Snapshot Live Activity targets under state_lock before blocking APNs HTTP/2 sends."""
+        if self.send_live_activity is None:
+            return None
         now = self.clock()
         aggregate = build_live_activity_aggregate(workspace, rows, now)
         if aggregate is None:
-            return
+            return None
         event_kind = "update" if aggregate["activeCount"] > 0 else "end"
-        changed = False
+        targets = []
         for device in list(self.devices.values()):
             if device["workspace"] not in (None, workspace):
                 continue
@@ -1001,12 +1043,46 @@ class AttentionState:
                 continue
             if not device.get("liveActivityToken"):
                 continue
-            outcome = self.send_live_activity(device, event_kind, aggregate)
+            targets.append(dict(device))
+        if not targets:
+            return None
+        return event_kind, aggregate, targets
+
+    def record_live_activity_outcomes(self, event_kind, results):
+        """Record Live Activity push outcomes under state_lock and persist token updates."""
+        changed = False
+        for device_id, token, outcome in results:
             if outcome == "invalid" or event_kind == "end":
-                device["liveActivityToken"] = None
-                changed = True
+                live_device = self.devices.get(device_id)
+                if live_device is not None and live_device.get("liveActivityToken") == token:
+                    live_device["liveActivityToken"] = None
+                    changed = True
         if changed:
             self.persist()
+
+    def push_live_activity(self, workspace, rows, *, lock=None):
+        if self.send_live_activity is None:
+            return
+        if lock is None:
+            plan = self.snapshot_live_activity(workspace, rows)
+        else:
+            with lock:
+                plan = self.snapshot_live_activity(workspace, rows)
+        if plan is None:
+            return
+        event_kind, aggregate, targets = plan
+        results = []
+        for device in targets:
+            try:
+                outcome = self.send_live_activity(device, event_kind, aggregate)
+            except Exception:
+                outcome = "retry"
+            results.append((device["id"], device.get("liveActivityToken"), outcome))
+        if lock is None:
+            self.record_live_activity_outcomes(event_kind, results)
+        else:
+            with lock:
+                self.record_live_activity_outcomes(event_kind, results)
 
 
 class APNs:
@@ -1148,6 +1224,8 @@ class Relay(ThreadingHTTPServer):
     def __init__(self, port, state, client_token, publisher_token):
         self.state, self.client_token, self.publisher_token = state, client_token, publisher_token
         self.state_lock = threading.RLock()
+        self._flush_lock = threading.Lock()
+        self._flush_thread = None
         super().__init__(("127.0.0.1", port), Handler)
 
     def get_request(self):
@@ -1155,9 +1233,33 @@ class Relay(ThreadingHTTPServer):
         connection.settimeout(6)
         return connection, address
 
+    def _run_flush(self):
+        try:
+            self.state.flush(lock=self.state_lock)
+        finally:
+            with self._flush_lock:
+                self._flush_thread = None
+
     def service_actions(self):
+        if self.state.send is None:
+            return
         with self.state_lock:
-            self.state.flush()
+            has_pending = bool(self.state.pending)
+        if not has_pending:
+            return
+        with self._flush_lock:
+            if self._flush_thread is not None and self._flush_thread.is_alive():
+                return
+            thread = threading.Thread(target=self._run_flush, daemon=True)
+            self._flush_thread = thread
+            thread.start()
+
+    def server_close(self):
+        super().server_close()
+        with self._flush_lock:
+            thread = self._flush_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
 
 
 class Handler(BaseHTTPRequestHandler):

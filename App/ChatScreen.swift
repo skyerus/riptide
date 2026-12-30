@@ -193,21 +193,19 @@ struct ChatScreen: View {
         return title
     }
 
-    private var activePurchaseApproval: (entryID: UUID, submission: PurchaseApprovalSubmission)? {
-        chatState.transcript.activePurchaseApproval(working: chatState.working)
-    }
-
-    private var floatingStatus: FloatingTurnStatus? {
-        let chat = chatState
+    private func floatingStatus(
+        for chat: AgentChatModel.ChatState,
+        activeApproval: (entryID: UUID, submission: PurchaseApprovalSubmission)?
+    ) -> FloatingTurnStatus? {
         if chat.working {
             // Avoid duplicating the live tool or approval status when an inline progress card is already visible.
             let showsInlineWorkLog = !hasVisiblePairingRequest && !chat.transcript.activeToolCalls.isEmpty
             let showsInlinePurchaseApprovalWork = !hasVisiblePairingRequest
                 && chat.transcript.activeCompaction == nil
                 && chat.transcript.activeToolCalls.isEmpty
-                && activePurchaseApproval != nil
+                && activeApproval != nil
             if (!showsInlineWorkLog && !showsInlinePurchaseApprovalWork) || !viewport.follow.following {
-                let fallbackLabel = activePurchaseApproval != nil ? "Completing order" : "Working"
+                let fallbackLabel = activeApproval != nil ? "Completing order" : "Working"
                 return .working(label: activeToolTitle ?? fallbackLabel, startedAt: chat.turnStartedAt)
             }
             return nil
@@ -710,7 +708,8 @@ struct ChatScreen: View {
         let settings = isSelected ? composerSettings : ChatComposerSettings()
         let selected = chatState
         let loading = awaitingHistory
-        return transcript
+        let activeApproval = selected.transcript.activePurchaseApproval(working: selected.working)
+        return transcript(activeApproval: activeApproval)
         .accessibilityHidden(loading || pickerIsOpen)
         .allowsHitTesting(!loading)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { content in
@@ -728,7 +727,7 @@ struct ChatScreen: View {
                 selected: selected,
                 isSelected: isSelected,
                 settings: settings,
-                floatingStatus: floatingStatus,
+                floatingStatus: floatingStatus(for: selected, activeApproval: activeApproval),
                 showScrollToEnd: !pickerIsOpen && !viewport.follow.following,
                 showModelPicker: $showModelPicker,
                 composerFocused: $composerFocused,
@@ -959,12 +958,13 @@ struct ChatScreen: View {
         return (blocks, messageCount)
     }
 
-    private var transcript: some View {
+    private func transcript(
+        activeApproval: (entryID: UUID, submission: PurchaseApprovalSubmission)?
+    ) -> some View {
         let chat = chatState
         let history = chat.displayTranscript
         let localSender = model.localSender
         let latestLocalUserMessageID = history.latestLocalUserMessageID(localSender: localSender)
-        let activeApproval = chat.transcript.activePurchaseApproval(working: chat.working)
         let actionCardResolutions = ActionCardResolution.resolve(entries: history.entries)
         let entries = history.visibleEntries(showCompletedToolCalls: true)
         let built = buildTranscriptBlocks(from: entries, localSender: localSender)
@@ -1060,11 +1060,12 @@ struct ChatScreen: View {
                                 return RemoteBrowserToolDetector.hasBrowserActivity(in: tools)
                             }()
                             let hasExplicitBrowserCard = text.contains("```action-card") && text.contains("\"browser\"")
+                            let isStreamingMessage = !entry.isAssistantProgress && chat.working && !endsWithRunningTool &&
+                                latestAssistantID == entry.id
                             VStack(alignment: .leading, spacing: 8) {
                                 TranscriptAssistantMessage(
                                     text: text, photos: entry.photos,
-                                    streaming: !entry.isAssistantProgress && chat.working && !endsWithRunningTool &&
-                                        latestAssistantID == entry.id,
+                                    streaming: isStreamingMessage,
                                     imageLoader: chat.loaded ? { id in try await model.readGeneratedImage(id, in: chatKey.chat) } : nil,
                                     openLink: { openURL($0) },
                                     requestBuy: chat.loaded && !chat.working ? { item in
@@ -1097,7 +1098,7 @@ struct ChatScreen: View {
                                         threadId: chatKey.chat,
                                         messageId: entry.stableMessageID
                                     ),
-                                    onCite: { citeAssistantText($0) },
+                                    onCite: isStreamingMessage ? nil : { citeAssistantText($0) },
                                     highlightedCitation: highlightedCitation,
                                     allowsCopy: !entry.isAssistantProgress || !chat.working
                                 )
@@ -1538,7 +1539,7 @@ private struct ChatQueueSheet: View {
     private func queueRow(_ message: QueuedChatMessage) -> some View {
         let isSending = chat.sendingQueuedID == message.id || steeringID == message.id
         let canSendNow = isSelected && chat.loaded && !isSending && chat.sendingQueuedID == nil && steeringID == nil &&
-            (chat.queuePaused || !chat.working || chat.canSteer(attachments: message.attachments))
+            (!chat.working || chat.canSteer(attachments: message.attachments))
 
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
@@ -1594,17 +1595,11 @@ private struct ChatQueueSheet: View {
     }
 
     private func sendNow(_ message: QueuedChatMessage) {
-        if chat.queuePaused || !chat.working {
-            model.resumeQueue(in: sessionID)
-            return
-        }
-        guard chat.canSteer(attachments: message.attachments) else { return }
+        guard steeringID == nil else { return }
+        if chat.working && !chat.canSteer(attachments: message.attachments) { return }
         steeringID = message.id
         Task {
-            let sent = await model.steer(message.text, attachments: message.attachments, in: sessionID)
-            if sent {
-                model.removeQueuedMessage(message.id, in: sessionID)
-            }
+            _ = await model.sendQueuedMessageNow(message.id, in: sessionID)
             steeringID = nil
         }
     }

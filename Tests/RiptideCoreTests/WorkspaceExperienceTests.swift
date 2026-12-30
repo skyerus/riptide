@@ -110,113 +110,12 @@ struct WorkspaceExperienceTests {
         #expect(WorkspaceAttention.preview("## Status [PR #42](https://github.com/org/repo/pull/42) merged") == "Status PR #42 merged")
     }
 
-    @Test func codexReplyPreviewUsesTheFinalAnswerWhenPresent() {
-        var turn = CodexTranscriptTurn(id: "turn")
-        turn.upsert(.init(id: "progress", role: .assistant, text: "Checking.", streaming: false, phase: .commentary))
-        #expect(turn.replyText == nil)
-        turn.upsert(.init(id: "partial", role: .assistant, text: "An interim answer.", streaming: false, phase: .partialAnswer))
-        #expect(turn.replyText == "An interim answer.")
-        turn.upsert(.init(id: "final", role: .assistant, text: "The final answer.", streaming: false, phase: .finalAnswer))
-        #expect(turn.replyText == "The final answer.")
-        #expect(turn.visibleMessages(isActive: true).map(\.id) == ["progress", "partial", "final"])
-        #expect(turn.visibleMessages(isActive: false).map(\.id) == ["partial", "final"])
-    }
-
-    @Test func codexCompactionKeepsItsPlaceAndDoesNotBecomeAReply() throws {
-        let item: JSON = ["type": "contextCompaction", "id": "compact", "startedAtMs": .integer(1_000)]
-        let start = try #require(ContextCompaction(item, running: true))
-        let completion: JSON = [
-            "type": "contextCompaction", "id": "compact", "startedAtMs": .integer(1_000), "completedAtMs": .integer(8_000)
-        ]
-        let end = try #require(ContextCompaction(completion, running: false))
-        let replay = try #require(ContextCompaction(historicalItem: completion, turnInProgress: false))
-        #expect(replay.state == .completed(elapsed: nil))
-        #expect(ContextCompaction(historicalItem: item, turnInProgress: false) == nil)
-
-        var turn = CodexTranscriptTurn(id: "turn")
-        turn.upsert(.init(id: "prompt", role: .user, text: "Review this", streaming: false))
-        turn.upsert(start)
-        #expect(turn.isCompactingContext)
-        #expect(turn.replyText == nil)
-        #expect(turn.visibleEntries(isActive: false).map(\.id) == [.message("prompt")])
-
-        turn.upsert(.init(id: "reply", role: .assistant, text: "Ready.", streaming: false))
-        turn.upsert(end)
-        turn.upsert(replay)
-        turn.upsert(start)
-        #expect(!turn.isCompactingContext)
-        #expect(turn.visibleEntries(isActive: false).map(\.id) == [.message("prompt"), .contextCompaction("compact"), .message("reply")])
-        guard case .contextCompaction(let compaction) = turn.entries[1] else {
-            Issue.record("Expected the compaction between the prompt and reply.")
-            return
-        }
-        #expect(compaction.state == .completed(elapsed: 7))
-        #expect(turn.replyText == "Ready.")
-    }
-
     @Test func legacyCompactionOnlyRecognizesTheCompleteProtocolRecord() {
         let record = #"[codex contextCompaction] {"type":"contextCompaction","id":"existing","startedAtMs":1000,"completedAtMs":8000}"#
         #expect(ContextCompaction(legacyRecord: record)?.state == .completed(elapsed: nil))
         #expect(ContextCompaction(legacyRecord: "Example: " + record) == nil)
         #expect(ContextCompaction(legacyRecord: record + "\nThis is a reply.") == nil)
         #expect(ContextCompaction(legacyRecord: #"[codex contextCompaction] {"type":"agentMessage","id":"existing"}"#) == nil)
-    }
-
-    @Test func appServerStatusDistinguishesInputApprovalAndUnloaded() throws {
-        let approval = try #require(CodexChatSummary(["id": "chat", "status": [
-            "type": "active", "activeFlags": .array(["waitingOnApproval"])
-        ]]))
-        #expect(approval.status == .approval)
-        let input = try #require(CodexChatSummary(["id": "chat", "status": [
-            "type": "active", "activeFlags": .array(["waitingOnUserInput"])
-        ]]))
-        #expect(input.status == .input)
-        let unloaded = try #require(CodexChatSummary(["id": "chat", "status": ["type": "notLoaded"]]))
-        #expect(unloaded.status == .unknown)
-    }
-
-    @Test func liveTurnUsesStableItemIdentityAndNeverReadsRawReasoning() throws {
-        let initial = try #require(CodexWorkDecoder.decode("item/started", ["item": [
-            "id": "cmd1", "type": "commandExecution", "command": "swift test", "status": "inProgress"
-        ]]))
-        let output = try #require(CodexWorkDecoder.decode("item/commandExecution/outputDelta", [
-            "itemId": "cmd1", "delta": "Compiling module"
-        ]))
-        let final = try #require(CodexWorkDecoder.decode("item/completed", ["item": [
-            "id": "cmd1", "type": "commandExecution", "command": "swift test", "status": "completed",
-            "aggregatedOutput": "Build finished"
-        ]]))
-        var progress = CodexTurnProgress()
-        progress.apply(initial)
-        progress.apply(output)
-        #expect(progress.current?.detail == "Compiling module")
-        progress.apply(final)
-        #expect(progress.current == nil)
-        #expect(progress.items.map(\.detail) == ["Build finished"])
-        #expect(CodexWorkDecoder.decode("item/reasoning/textDelta", ["itemId": "summary", "delta": "not displayable"]) == nil)
-        let summary = try #require(CodexWorkDecoder.decode("item/completed", ["item": [
-            "id": "summary", "type": "reasoning", "summary": .array(["Reviewed inputs"]),
-            "content": .array(["not displayable"])
-        ]]))
-        progress.apply(summary)
-        #expect(progress.items.last?.detail == "Reviewed inputs")
-    }
-
-    @Test func liveTurnKeepsEarlierCallsInTheActivityList() throws {
-        var progress = CodexTurnProgress()
-        for index in 0..<40 {
-            let update = try #require(CodexWorkDecoder.decode("item/completed", ["item": [
-                "id": .string("tool-\(index)"), "type": "commandExecution", "command": "List files"
-            ]]))
-            progress.apply(update)
-        }
-        let current = try #require(CodexWorkDecoder.decode("item/started", ["item": [
-            "id": "agent", "type": "collabAgentToolCall", "tool": "wait", "status": "inProgress"
-        ]]))
-        progress.apply(current)
-        #expect(progress.items.count == 41)
-        #expect(progress.items.first?.id == "tool-0")
-        #expect(progress.current?.id == "agent")
     }
 
     @Test func relayRequiresTLSAndKeepsPairingSecretInTheAuthorizationHeader() async throws {

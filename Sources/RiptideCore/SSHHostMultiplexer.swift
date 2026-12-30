@@ -184,6 +184,7 @@ public actor SSHHostMultiplexer {
         let challenge: String
         let supportsPipelining: Bool
         let viaWebSocket: Bool
+        let dialedWSMuxURL: URL?
         let advertisedWSMuxURL: URL?
         let supportedServices: Set<String>
         let frameReader: MuxFrameReader
@@ -241,6 +242,18 @@ public actor SSHHostMultiplexer {
             return nil
         }
         return url
+    }
+
+    /// Returns `true` when both URLs are valid `wss://` endpoints sharing the exact same
+    /// normalized host and effective TCP port (defaulting to 443).
+    public static func isSameWSSOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let left = validateWSMuxURL(lhs.absoluteString),
+              let right = validateWSMuxURL(rhs.absoluteString),
+              let leftHost = left.host?.lowercased(),
+              let rightHost = right.host?.lowercased() else {
+            return false
+        }
+        return leftHost == rightHost && (left.port ?? 443) == (right.port ?? 443)
     }
 
     public var isConnected: Bool {
@@ -626,7 +639,11 @@ public actor SSHHostMultiplexer {
         if !handshake.viaWebSocket {
             // Pin-verified SSH mux hello is authoritative for discovering or retiring the host's WSS mux URL.
             wsMuxStore?.setURL(handshake.advertisedWSMuxURL, for: hostKey)
-        } else if let advertised = handshake.advertisedWSMuxURL {
+        } else if let advertised = handshake.advertisedWSMuxURL,
+                  let dialed = handshake.dialedWSMuxURL,
+                  Self.isSameWSSOrigin(advertised, dialed) {
+            // Unpinned CA-only WSS hello may only update a path on the exact same wss://host:port origin;
+            // cross-origin redirects are rejected so an unpinned WSS server cannot hijack pinned SSH routing.
             wsMuxStore?.setURL(advertised, for: hostKey)
         }
         let connID = handshake.id
@@ -722,7 +739,8 @@ public actor SSHHostMultiplexer {
             return try await performHelloHandshake(
                 transport: wsTransport,
                 timeout: .seconds(5),
-                viaWebSocket: true
+                viaWebSocket: true,
+                dialedWSMuxURL: directWSURL
             )
         }
 
@@ -741,7 +759,8 @@ public actor SSHHostMultiplexer {
                         let hs = try await self.performHelloHandshake(
                             transport: wsTransport,
                             timeout: .milliseconds(3500),
-                            viaWebSocket: true
+                            viaWebSocket: true,
+                            dialedWSMuxURL: wsURL
                         )
                         return .ws(.success(hs))
                     } catch {
@@ -760,7 +779,8 @@ public actor SSHHostMultiplexer {
                         let hs = try await self.performHelloHandshake(
                             transport: sshTransport,
                             timeout: .seconds(8),
-                            viaWebSocket: false
+                            viaWebSocket: false,
+                            dialedWSMuxURL: nil
                         )
                         return .ssh(.success(hs))
                     } catch {
@@ -791,7 +811,8 @@ public actor SSHHostMultiplexer {
                             return try await performHelloHandshake(
                                 transport: sshTransport,
                                 timeout: .seconds(8),
-                                viaWebSocket: false
+                                viaWebSocket: false,
+                                dialedWSMuxURL: nil
                             )
                         }
                     case .ssh(.failure(let error)):
@@ -811,14 +832,16 @@ public actor SSHHostMultiplexer {
         return try await performHelloHandshake(
             transport: sshTransport,
             timeout: .seconds(8),
-            viaWebSocket: false
+            viaWebSocket: false,
+            dialedWSMuxURL: nil
         )
     }
 
     private func performHelloHandshake(
         transport: any ACPTransport,
         timeout: Duration,
-        viaWebSocket: Bool
+        viaWebSocket: Bool,
+        dialedWSMuxURL: URL?
     ) async throws -> EstablishedHandshake {
         let frameReader = MuxFrameReader(transport.incoming)
         let helloData: Data
@@ -852,6 +875,7 @@ public actor SSHHostMultiplexer {
             challenge: challenge,
             supportsPipelining: supportsPipelining,
             viaWebSocket: viaWebSocket,
+            dialedWSMuxURL: dialedWSMuxURL,
             advertisedWSMuxURL: advertisedWSMuxURL,
             supportedServices: Set(servicesList),
             frameReader: frameReader

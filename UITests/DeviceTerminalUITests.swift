@@ -4,14 +4,25 @@ final class DeviceTerminalUITests: XCTestCase {
     @MainActor
     func testOpenDeviceTerminalRunCommandsAndAttachOutput() throws {
         continueAfterFailure = false
-        let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_TERMINAL_CAPTURE_DIR"]
-            ?? "/tmp/riptide-terminal-captures"
-        try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        let env = ProcessInfo.processInfo.environment
+        let explicitCaptureDir = env["RIPTIDE_TERMINAL_CAPTURE_DIR"]
+        let captureDir: String? = if let explicitCaptureDir, !explicitCaptureDir.isEmpty {
+            explicitCaptureDir
+        } else if env["RIPTIDE_DUMP_UI_SCREENSHOTS"] == "1" {
+            "/tmp/riptide-terminal-captures"
+        } else {
+            nil
+        }
+        if let captureDir {
+            try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        }
 
         func saveScreenshot(_ name: String, app: XCUIApplication) {
             let shot = app.screenshot()
-            let path = (captureDir as NSString).appendingPathComponent(name)
-            try? shot.pngRepresentation.write(to: URL(fileURLWithPath: path))
+            if let captureDir {
+                let path = (captureDir as NSString).appendingPathComponent(name)
+                try? shot.pngRepresentation.write(to: URL(fileURLWithPath: path))
+            }
             let attachment = XCTAttachment(screenshot: shot)
             attachment.name = name
             attachment.lifetime = .keepAlways
@@ -37,13 +48,11 @@ final class DeviceTerminalUITests: XCTestCase {
         // 1. Open the agent list, then long-press Hermes to verify Terminal in context menu
         let hermesCard = app.showAgentGrid().buttons["sidebar-agent-hermes"]
         XCTAssertTrue(hermesCard.waitForExistence(timeout: 10), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("01-unified-home-calm.png", app: app)
 
         hermesCard.press(forDuration: 1.0)
         let contextTerminalBtn = app.buttons["agent-context-open-terminal-hermes"]
         XCTAssertTrue(contextTerminalBtn.waitForExistence(timeout: 5), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.3)
         saveScreenshot("01b-agent-longpress-menu.png", app: app)
 
         // Dismiss context menu by tapping outside and open Hermes chat
@@ -60,7 +69,6 @@ final class DeviceTerminalUITests: XCTestCase {
 
         let menuTerminalBtn = app.buttons["chat-menu-open-terminal"]
         XCTAssertTrue(menuTerminalBtn.waitForExistence(timeout: 5), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("02-chat-ellipsis-menu-terminal.png", app: app)
 
         // 3. Tap Open terminal from ellipsis menu -> open GhosttyVt terminal screen with keyboard + T3 accessory bar
@@ -75,33 +83,27 @@ final class DeviceTerminalUITests: XCTestCase {
         XCTAssertTrue(app.buttons["CTRL"].waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.buttons["esc"].exists)
         XCTAssertTrue(app.buttons["Paste"].exists)
-        Thread.sleep(forTimeInterval: 0.4)
 
         // Run real commands through the soft keyboard -> TerminalInputField -> GhosttyVt renderer
         tapSoftKeys("ls", app: app)
-        Thread.sleep(forTimeInterval: 0.35)
         tapSoftKeys("git status", app: app)
-        Thread.sleep(forTimeInterval: 0.45)
         saveScreenshot("03-terminal-live-output.png", app: app)
 
         // 4. Open Terminal options menu (sessions, font size, attach output, new/close terminal)
         optionsBtn.tap()
         let captureBtn = app.buttons["terminal-capture-output"]
         XCTAssertTrue(captureBtn.waitForExistence(timeout: 5), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.3)
         saveScreenshot("04-terminal-options-menu.png", app: app)
 
         // 5. Capture visible output and verify captured sheet + Attach to chat
         captureBtn.tap()
         let attachBtn = app.buttons["terminal-captured-attach"]
         XCTAssertTrue(attachBtn.waitForExistence(timeout: 6), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("05-terminal-captured-output.png", app: app)
 
         attachBtn.tap()
         // Dismisses terminal and returns to chat with attached terminal output in composer
         XCTAssertTrue(chatActionsBtn.waitForExistence(timeout: 8), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("06-chat-with-attached-output.png", app: app)
     }
 }

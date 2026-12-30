@@ -22,6 +22,8 @@ class ACPFailure(RuntimeError):
 
 
 MODEL_CATEGORIES = ("model", "thought_level")
+# Must exceed base64-encoded IMAGE_LIMIT (16 MiB raw -> ~21.33 MiB base64) + JSON-RPC framing.
+MAX_ACP_LINE_BYTES = 24 * 1024 * 1024
 
 
 def select_choices(option):
@@ -234,6 +236,8 @@ class ACPProcess:
         self._auto_mode_enabled = False
         self._idle = False
         self._idle_fault = False
+        self._closing = False
+        self._proc_lock = Lock()
         self._send_lock = Lock()
         self._prompt_lock = Lock()
         self._active_prompt_id = None
@@ -246,9 +250,12 @@ class ACPProcess:
                 self.activity(description)
 
     def is_alive(self):
-        return (not self._idle_fault and self.process is not None
-                and self.process.poll() is None
-                and self.reader is not None and self.reader.is_alive())
+        with self._proc_lock:
+            proc = self.process
+            reader = self.reader
+        return (not self._idle_fault and not self._closing and proc is not None
+                and proc.poll() is None
+                and reader is not None and reader.is_alive())
 
     def set_idle(self, idle):
         self._idle = bool(idle)
@@ -308,19 +315,23 @@ class ACPProcess:
         return True
 
     def start(self):
-        if self.process is not None:
-            return self
-        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")}
-        for key, value in self.extra_env.items():
-            if value is not None:
-                env[str(key)] = str(value)
-        self.process = subprocess.Popen(
-            self.argv, cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, start_new_session=True,
-            env=env,
-        )
-        self.reader = Thread(target=self._read, daemon=True)
-        self.reader.start()
+        with self._proc_lock:
+            if self.process is not None:
+                return self
+            self._closing = False
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": os.path.expanduser("~")}
+            for key, value in self.extra_env.items():
+                if value is not None:
+                    env[str(key)] = str(value)
+            proc = subprocess.Popen(
+                self.argv, cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                env=env,
+            )
+            self.process = proc
+            reader = Thread(target=self._read, args=(proc,), daemon=True)
+            self.reader = reader
+            reader.start()
         return self
 
     def close(self):
@@ -329,26 +340,33 @@ class ACPProcess:
             self._active_prompt_id = None
             self._superseded_prompt_ids.clear()
             self._on_steer = None
-        if self.process is None:
+        with self._proc_lock:
+            self._closing = True
+            proc = self.process
+            reader = self.reader
+        if proc is None:
             return
-        if self.process.poll() is None:
+        if proc.poll() is None:
             with suppress(ProcessLookupError):
-                os.killpg(self.process.pid, signal.SIGTERM)
+                os.killpg(proc.pid, signal.SIGTERM)
             try:
-                self.process.wait(timeout=3)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait()
-        if self.process.stdin is not None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        if proc.stdin is not None:
             with suppress(OSError):
-                self.process.stdin.close()
-        if self.reader is not None:
-            self.reader.join(timeout=1)
-        self.process = None
-        self.reader = None
-        self._session = None
-        self._auto_mode_enabled = False
+                proc.stdin.close()
+        if reader is not None:
+            reader.join(timeout=1)
+        with self._proc_lock:
+            if self.process is proc:
+                self.process = None
+            if self.reader is reader:
+                self.reader = None
+            self._session = None
+            self._auto_mode_enabled = False
 
     def __enter__(self):
         return self.start()
@@ -356,9 +374,15 @@ class ACPProcess:
     def __exit__(self, *_):
         self.close()
 
-    def _read(self):
-        with self.process.stdout as stream:
-            while line := stream.readline(2 * 1024 * 1024 + 1):
+    def _read(self, proc=None):
+        if proc is None:
+            with self._proc_lock:
+                proc = self.process
+        if proc is None or proc.stdout is None:
+            self._enqueue(None, proc)
+            return
+        with proc.stdout as stream:
+            while line := stream.readline(MAX_ACP_LINE_BYTES + 1):
                 if not line.endswith(b"\n"):
                     break
                 if self._idle:
@@ -373,26 +397,33 @@ class ACPProcess:
                         self._idle_fault = True
                         break
                     continue
-                if not self._enqueue(line):
+                if not self._enqueue(line, proc):
                     break
-        self._enqueue(None)
+        self._enqueue(None, proc)
 
-    def _enqueue(self, frame):
-        while self.process.poll() is None or not self.frames.full():
+    def _enqueue(self, frame, proc=None):
+        if proc is None:
+            with self._proc_lock:
+                proc = self.process
+        while (not self._closing and proc is not None and proc.poll() is None) or not self.frames.full():
             try:
                 self.frames.put(frame, timeout=0.1)
                 return True
             except Full:
+                if self._closing:
+                    return False
                 continue
         return False
 
     def send(self, **frame):
         payload = json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=True).encode() + b"\n"
         with self._send_lock:
-            if self.process is None or self.process.stdin is None:
+            with self._proc_lock:
+                proc = self.process
+            if proc is None or proc.stdin is None:
                 raise OSError("Antigravity ACP stdin is closed")
-            self.process.stdin.write(payload)
-            self.process.stdin.flush()
+            proc.stdin.write(payload)
+            proc.stdin.flush()
 
     def call(self, method, params):
         renew_on_event = method == "session/prompt"
@@ -422,10 +453,15 @@ class ACPProcess:
                     continue
                 if line is None:
                     raise ACPFailure(f"Antigravity closed during {method}")
-                data = json.loads(line)
-                if data.get("jsonrpc") != "2.0":
+                try:
+                    data = json.loads(line)
+                except ValueError as exc:
+                    raise ACPFailure("Antigravity returned invalid JSON") from exc
+                if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
                     raise ACPFailure("Antigravity returned an invalid ACP message")
                 if "method" in data:
+                    if not isinstance(data.get("method"), str):
+                        raise ACPFailure("Antigravity returned an invalid ACP method")
                     self._event(data)
                     if renew_on_event:
                         idle_deadline = time.monotonic() + self.timeout
@@ -443,7 +479,8 @@ class ACPProcess:
                 elif data.get("id") != request_id:
                     raise ACPFailure("Antigravity returned a different request ID")
                 if "error" in data:
-                    code = data["error"].get("code")
+                    err_obj = data["error"] if isinstance(data["error"], dict) else {}
+                    code = err_obj.get("code")
                     if code == -32000:
                         raise ACPFailure("Google sign-in is required on the Antigravity host", code)
                     raise ACPFailure(f"Antigravity rejected {method} (ACP error {code})", code)

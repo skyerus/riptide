@@ -472,6 +472,20 @@ public struct SignetOAuthStatus: Equatable, Sendable {
     }
 }
 
+public enum SignetAuthURLValidator {
+    /// Validates that a URL passed to `ASWebAuthenticationSession` is an `https://` URL with a
+    /// non-empty host, preventing uncatchable ObjC `NSInvalidArgumentException` crashes on
+    /// relative URLs and blocking plaintext `http://` authorization sheets outside ATS.
+    public static func isValidHTTPS(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+}
+
 public struct SignetOAuthStart: Equatable, Sendable {
     public static let callbackScheme = "riptide"
     public static let defaultRedirectURI = "riptide://signet/oauth/callback"

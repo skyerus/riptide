@@ -16,10 +16,6 @@ import sys
 import time
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
-import websockets
-import websockets.exceptions
-
-from mobile_chrome import ChromeError, MobileChrome
 from hermes_browser_webrtc import (
     MobileWebRTCSession,
     StealthChromeController,
@@ -31,6 +27,81 @@ from hermes_browser_webrtc import (
     webrtc_available,
     xrandr_resize,
 )
+
+
+def _websockets():
+    ws = globals().get("websockets")
+    if ws is not None:
+        return ws
+    import websockets as ws_mod
+    globals()["websockets"] = ws_mod
+    return ws_mod
+
+
+def _ws_exception_types():
+    ws = globals().get("websockets")
+    if ws is None:
+        try:
+            import websockets.exceptions as ws_exc
+        except ModuleNotFoundError:
+            return ()
+        return (ws_exc.WebSocketException,)
+    exc_mod = getattr(ws, "exceptions", None)
+    if exc_mod is None:
+        try:
+            import websockets.exceptions as exc_mod
+        except ModuleNotFoundError:
+            return ()
+    return (exc_mod.WebSocketException,)
+
+
+def _ws_connection_closed_types():
+    ws = globals().get("websockets")
+    if ws is None:
+        try:
+            import websockets.exceptions as ws_exc
+        except ModuleNotFoundError:
+            return ()
+        return (ws_exc.ConnectionClosed,)
+    exc_mod = getattr(ws, "exceptions", None)
+    if exc_mod is None:
+        try:
+            import websockets.exceptions as exc_mod
+        except ModuleNotFoundError:
+            return ()
+    return (exc_mod.ConnectionClosed,)
+
+
+def _mobile_chrome_types():
+    chrome_err = globals().get("ChromeError")
+    mobile_cls = globals().get("MobileChrome")
+    if chrome_err is not None and mobile_cls is not None:
+        return chrome_err, mobile_cls
+    from mobile_chrome import ChromeError as err_cls, MobileChrome as mc_cls
+    globals()["ChromeError"] = err_cls
+    globals()["MobileChrome"] = mc_cls
+    return err_cls, mc_cls
+
+
+def _chrome_error_types():
+    chrome_err = globals().get("ChromeError")
+    if chrome_err is not None:
+        return (chrome_err,)
+    try:
+        from mobile_chrome import ChromeError as err_cls
+    except ModuleNotFoundError:
+        return ()
+    globals()["ChromeError"] = err_cls
+    return (err_cls,)
+
+
+def __getattr__(name):
+    if name == "websockets":
+        return _websockets()
+    if name in ("ChromeError", "MobileChrome"):
+        chrome_err, mobile_cls = _mobile_chrome_types()
+        return chrome_err if name == "ChromeError" else mobile_cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 MAX_LINE = 128 * 1024
@@ -433,6 +504,7 @@ class Display:
         self._owned_before_release = False
         self._released = False
         self._gateway_lock = asyncio.Lock()
+        self._input_lock = asyncio.Lock()
 
     def _viewer_marker_path(self):
         return Path(self.home) / "bot-desktop" / VIEWER_MARKER_NAME
@@ -527,7 +599,7 @@ class Display:
         if not self.native_mode:
             url = urlunsplit(self.endpoint._replace(path="/api/display/ws",
                               query=urlencode({"display_ticket": view["ticket"]})))
-            self.stream = await websockets.connect(url, open_timeout=8, close_timeout=2, max_size=MAX_LINE)
+            self.stream = await _websockets().connect(url, open_timeout=8, close_timeout=2, max_size=MAX_LINE)
             report("opened", in_use=view["lease"]["holder"] == "human", browser_visible=await self.browser_visible())
             return
 
@@ -615,22 +687,23 @@ class Display:
         profile = self.browser.state / "browser-profile"
         page = None
         announced_wait = False
+        chrome_error_cls, mobile_chrome_cls = _mobile_chrome_types()
+        ws_errors = _ws_exception_types()
         while True:
-            mobile = MobileChrome(report, delta=delta)
+            mobile = mobile_chrome_cls(report, delta=delta)
             self.mobile = mobile
             remaining = max(0.5, deadline - asyncio.get_running_loop().time())
             try:
                 async with asyncio.timeout(min(5.0, remaining)):
                     page = await mobile.open(profile, pid, viewport or {})
                 break
-            except (ChromeError, OSError, ValueError, KeyError, TimeoutError,
-                    websockets.exceptions.WebSocketException) as exc:
+            except (chrome_error_cls, OSError, ValueError, KeyError, TimeoutError, *ws_errors) as exc:
                 await mobile.close()
                 self.mobile = None
                 # On a cold Chrome launch, the X11 window appears before DevToolsActivePort
                 # is written or listening. Retry briefly before falling back to X11.
                 retryable = isinstance(exc, (FileNotFoundError, ConnectionRefusedError, OSError)) or (
-                    isinstance(exc, ChromeError) and "paired window" in str(exc)
+                    isinstance(exc, chrome_error_cls) and "paired window" in str(exc)
                 )
                 if not retryable or asyncio.get_running_loop().time() + 0.2 >= deadline:
                     return False
@@ -664,6 +737,10 @@ class Display:
             report("page_state", page=state)
 
     async def _handle_browser_input(self, command):
+        async with self._input_lock:
+            await self._handle_browser_input_locked(command)
+
+    async def _handle_browser_input_locked(self, command):
         if self.controller is None or not self._owns_lease or self._released:
             return
         name = command.get("command")
@@ -761,7 +838,7 @@ class Display:
             await self.check_mobile_lease()
         try:
             await self.mobile.handle(command)
-        except (ChromeError, TimeoutError):
+        except (*_chrome_error_types(), TimeoutError):
             self.mobile.world = None
             self.mobile._observer_installed = False
             self.mobile.changed.set()
@@ -825,7 +902,7 @@ class Display:
         if self.mobile:
             try:
                 await self.mobile.observe()
-            except ChromeError:
+            except _chrome_error_types():
                 if not self._released:
                     raise ScreenError("The Chrome tab stopped responding. Reconnect or use the desktop view.") from None
                 return
@@ -989,8 +1066,8 @@ async def serve(hermes, home):
             return
         native_mode = opening.get("mode") == "native"
         endpoint, protocols = await attach(hermes, home)
-        async with websockets.connect(urlunsplit(endpoint), subprotocols=protocols,
-                                      open_timeout=8, close_timeout=2) as gateway:
+        async with _websockets().connect(urlunsplit(endpoint), subprotocols=protocols,
+                                         open_timeout=8, close_timeout=2) as gateway:
             if gateway.subprotocol != protocols[0]:
                 raise ScreenError("Hermes did not accept the native gateway connection.")
             display = Display(gateway, endpoint, home)
@@ -1044,12 +1121,12 @@ async def serve(hermes, home):
                         try:
                             async with asyncio.timeout(2.5):
                                 _, owned_before_release = await display.release_lease()
-                        except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
+                        except (ScreenError, TimeoutError, *_ws_connection_closed_types(), Exception):
                             pass
                     try:
                         async with asyncio.timeout(2.5):
                             await display.cleanup_native(owned_before_release=owned_before_release)
-                    except (ScreenError, TimeoutError, websockets.exceptions.ConnectionClosed, Exception):
+                    except (ScreenError, TimeoutError, *_ws_connection_closed_types(), Exception):
                         pass
                     if display.stream is not None:
                         try:
@@ -1071,8 +1148,8 @@ if __name__ == "__main__":
         asyncio.run(serve(*sys.argv[1:]))
     except ScreenError as error:
         report("error", message=str(error))
-    except websockets.exceptions.ConnectionClosed as error:
-        report("error", message="Someone else took control of Bot Screen." if error.code == 4000
+    except _ws_connection_closed_types() as error:
+        report("error", message="Someone else took control of Bot Screen." if getattr(error, "code", None) == 4000
                else "The Hermes screen disconnected. Reopen it to reconnect.")
-    except (OSError, ValueError, TypeError, KeyError, websockets.exceptions.WebSocketException):
+    except (OSError, ValueError, TypeError, KeyError, *_ws_exception_types()):
         report("error", message="Could not connect to the native Hermes screen.")

@@ -155,6 +155,24 @@ public struct SignetCronMandateRecord: Equatable, Hashable, Identifiable, Sendab
         enabled && !expired && sealValid && sealStatus == "valid"
     }
 
+    public var expirationDate: Date? {
+        guard let expiresAt, expiresAt > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(expiresAt))
+    }
+
+    /// Resolves the `expiresAt` Unix timestamp to forward on edit/re-seal so time-bounded
+    /// mandates preserve their existing expiration instead of resetting `expires_at` to `NULL`.
+    public static func resolvedExpiresAt(
+        existing: SignetCronMandateRecord?,
+        override: Int? = nil
+    ) -> Int? {
+        if let override {
+            return override > 0 ? override : nil
+        }
+        guard let current = existing?.expiresAt, current > 0 else { return nil }
+        return current
+    }
+
     public func matchesProposal(_ proposal: SignetCronMandateBlock) -> Bool {
         guard jobID == proposal.jobID else { return false }
         if let propAgent = proposal.agentID, !propAgent.isEmpty, agentID != propAgent {
@@ -164,7 +182,7 @@ public struct SignetCronMandateRecord: Equatable, Hashable, Identifiable, Sendab
     }
 
     public func coversProposal(_ proposal: SignetCronMandateBlock) -> Bool {
-        guard isActiveAndValid else { return false }
+        guard isActiveAndValid, matchesProposal(proposal) else { return false }
         let existingSet = Set(allowedTools)
         let neededSet = Set(proposal.allowedTools)
         return neededSet.isSubset(of: existingSet)
@@ -181,6 +199,15 @@ public struct SignetCronMandateRecord: Equatable, Hashable, Identifiable, Sendab
         let tools = (wire["allowedTools"]?.array ?? wire["allowed_tools"]?.array ?? [])
             .compactMap(\.string)
             .filter { !$0.isEmpty }
+        let rawExpires: Int? = {
+            if let value = wire["expiresAt"]?.integer ?? wire["expires_at"]?.integer {
+                return value
+            }
+            if case .number(let num) = wire["expiresAt"] ?? wire["expires_at"], num.isFinite {
+                return Int(num)
+            }
+            return nil
+        }()
         self.init(
             id: id,
             agentID: wire["agentId"]?.string ?? wire["agent_id"]?.string ?? "",
@@ -189,7 +216,7 @@ public struct SignetCronMandateRecord: Equatable, Hashable, Identifiable, Sendab
             instruction: wire["instruction"]?.string ?? "",
             allowedTools: tools,
             maxWritesPerRun: wire["maxWritesPerRun"]?.integer ?? wire["max_writes_per_run"]?.integer ?? 25,
-            expiresAt: wire["expiresAt"]?.integer ?? wire["expires_at"]?.integer,
+            expiresAt: rawExpires,
             enabled: wire["enabled"] != .boolean(false),
             sealed: wire["sealed"] == .boolean(true),
             sealValid: wire["sealValid"] == .boolean(true) || wire["seal_valid"] == .boolean(true),

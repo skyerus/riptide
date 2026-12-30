@@ -76,6 +76,20 @@ struct AgentJobsTests {
         }
     }
 
+    @Test func overflowingAndOutOfRangeIntervalSchedulesDoNotTrap() {
+        let hostileIntervals = [
+            "every 100000000000000 weeks",
+            "every 999999999999999999999999999 weeks",
+            "every 5000000000 seconds",
+            "every 0 minutes",
+        ]
+        for raw in hostileIntervals {
+            let summary = AgentJobSchedule(kind: .interval, display: raw, expr: raw).humanReadableSummary
+            #expect(summary == raw)
+            #expect(JobCard(id: "1", jobID: "1", name: "Hostile", schedule: raw).humanScheduleSummary == raw)
+        }
+    }
+
     @Test func fixtureTransportListsAndMutatesScheduledJobs() async throws {
         let target = AgentTarget(id: "hermes", name: "Hermes", mainSessionID: "demo-hermes-main", cwd: "/demo")
         let transport = try FixtureTransport(target: target, jobsDemo: true)

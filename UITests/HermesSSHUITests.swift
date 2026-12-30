@@ -194,7 +194,7 @@ final class HermesSSHUITests: XCTestCase {
         if !onboarding {
             let backend = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Backend")).firstMatch
             if backend.exists && backend.isHittable { backend.tap() }
-            else { app.staticTexts["Codex"].tap() }
+            else { app.staticTexts["Hermes"].tap() }
             let hermesOption = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@",
                                                                "Hermes", "sidebar-agent-hermes")).firstMatch
             reveal(hermesOption)

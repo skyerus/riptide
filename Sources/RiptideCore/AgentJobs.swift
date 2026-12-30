@@ -157,12 +157,13 @@ private enum ScheduleText {
                        "@yearly": "Every January 1 at midnight", "@annually": "Every January 1 at midnight", "@reboot": "At startup"]
         if lower.hasPrefix("@") { return aliases[lower] ?? "Custom schedule" }
         if let match = lower.wholeMatch(of: /(?:(every|once in|in)\s+)?(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)/) {
-            let rawCount = Int(match.2) ?? 0
-            let unitCode = String(match.3.prefix(1))
-            let (count, unit) = normalizedInterval(count: rawCount, unitCode: unitCode)
-            let delay = match.1 == "in" || match.1 == "once in" || (match.1 == nil && kind != .interval)
-            if count == 1 { return delay ? "Once in 1 \(unit)" : "Every \(unit)" }
-            return (delay ? "Once in " : "Every ") + "\(count) \(unit)s"
+            if let rawCount = Int(match.2),
+               let (count, unit) = normalizedInterval(count: rawCount, unitCode: String(match.3.prefix(1))) {
+                let delay = match.1 == "in" || match.1 == "once in" || (match.1 == nil && kind != .interval)
+                if count == 1 { return delay ? "Once in 1 \(unit)" : "Every \(unit)" }
+                return (delay ? "Once in " : "Every ") + "\(count) \(unit)s"
+            }
+            return value
         }
         let iso = value.replacingOccurrences(of: "Once · ", with: "")
         // An unzoned one-shot already expresses the wall time chosen by the agent.
@@ -192,7 +193,9 @@ private enum ScheduleText {
         return value.isEmpty ? "Scheduled" : value
     }
 
-    private static func normalizedInterval(count: Int, unitCode: String) -> (Int, String) {
+    private static let maxIntervalSeconds = 100 * 365 * 86_400
+
+    private static func normalizedInterval(count: Int, unitCode: String) -> (Int, String)? {
         let baseSeconds: Int
         switch unitCode {
         case "s": baseSeconds = 1
@@ -200,13 +203,11 @@ private enum ScheduleText {
         case "h": baseSeconds = 3600
         case "d": baseSeconds = 86_400
         case "w": baseSeconds = 604_800
-        default: return (count, "minute")
+        default: return nil
         }
-        guard count > 0 else {
-            let fallback = ["s": "second", "m": "minute", "h": "hour", "d": "day", "w": "week"][unitCode] ?? "minute"
-            return (count, fallback)
-        }
-        let total = count * baseSeconds
+        guard count > 0 else { return nil }
+        let (total, overflow) = count.multipliedReportingOverflow(by: baseSeconds)
+        guard !overflow, total > 0, total <= maxIntervalSeconds else { return nil }
         let units: [(Int, String)] = [
             (604_800, "week"),
             (86_400, "day"),

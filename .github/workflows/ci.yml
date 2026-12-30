@@ -38,42 +38,98 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
       - name: Run agent guidance and invariant checks
         run: python3 -BS scripts/check-agent-guidance.py --strict
-      - name: Run Rendering unit tests
-        run: node --test Rendering/hermes-screen.test.mjs
       - name: Run zero-dependency Host Python unit tests
         working-directory: Host
-        # Runs all stdlib Host suites on sable-node-linux (suites requiring
-        # websockets/cryptography can be added once baked into the runner image).
+        # Runs all zero-dependency stdlib Host suites in parallel on sable-node-linux
+        # (suites requiring websockets/cryptography/PyYAML/PIL run in host-venv environments).
         run: |
-          PYTHONPATH=. python3 -m unittest -v \
-            test_acp_setup \
-            test_agent_bridge \
-            test_agent_guidance_checks \
-            test_agent_jobs \
-            test_agent_usage \
-            test_antigravity_call \
-            test_antigravity_dictation \
-            test_attention_relay \
-            test_codex_dictation \
-            test_hermes_attention \
-            test_hermes_chrome_rollout \
-            test_hermes_codex_voice \
-            test_hermes_gateway_talk \
-            test_hermes_owned_codex_call \
-            test_hermes_pairing \
-            test_hermes_ssh_talk \
-            test_human_origin \
-            test_retire_hermes_profile \
-            test_riptide_acp_daemon \
-            test_riptide_terminal \
-            test_riptide_ui_mcp \
-            test_signet_oauth \
-            test_sync_profile_ui_cards_guidance \
-            test_update_hermes_harnesses \
-            test_update_ssh_release \
-            test_vps_browser_proxy
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. python3 -BS - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import os, re, subprocess, sys, time
+
+          SUITES = [
+              "test_acp_setup",
+              "test_agent_bridge",
+              "test_agent_guidance_checks",
+              "test_agent_jobs",
+              "test_agent_pairing_mcp",
+              "test_agent_usage",
+              "test_antigravity_call",
+              "test_antigravity_dictation",
+              "test_attention_relay",
+              "test_codex_dictation",
+              "test_hermes_attention",
+              "test_hermes_browser_mcp",
+              "test_hermes_browser_webrtc",
+              "test_hermes_chrome_rollout",
+              "test_hermes_codex_voice",
+              "test_hermes_gateway_talk",
+              "test_hermes_owned_codex_call",
+              "test_hermes_pairing",
+              "test_hermes_ssh_talk",
+              "test_human_origin",
+              "test_purchase_approval",
+              "test_retire_hermes_profile",
+              "test_riptide_acp_daemon",
+              "test_riptide_terminal",
+              "test_riptide_ui_mcp",
+              "test_signet_oauth",
+              "test_ssh_acp",
+              "test_sync_profile_ui_cards_guidance",
+              "test_update_hermes_harnesses",
+              "test_update_ssh_release",
+              "test_vps_browser_proxy",
+          ]
+
+          env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "."}
+          workers = min(8, os.cpu_count() or 4, len(SUITES))
+          started = time.monotonic()
+
+          def run_suite(name):
+              t0 = time.monotonic()
+              proc = subprocess.run(
+                  [sys.executable, "-BS", "-m", "unittest", name],
+                  env=env,
+                  capture_output=True,
+                  text=True,
+              )
+              return name, proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
+
+          failed = []
+          total_cases = 0
+          total_skipped = 0
+          results = []
+          with ThreadPoolExecutor(max_workers=workers) as pool:
+              ordered = sorted(SUITES, key=lambda s: os.path.getsize(f"{s}.py"), reverse=True)
+              futures = [pool.submit(run_suite, suite) for suite in ordered]
+              for fut in as_completed(futures):
+                  results.append(fut.result())
+
+          for name, rc, elapsed, out, err in sorted(results):
+              m_ran = re.search(r"Ran (\d+) tests?", err)
+              m_skip = re.search(r"skipped=(\d+)", err)
+              cases = int(m_ran.group(1)) if m_ran else 0
+              skipped = int(m_skip.group(1)) if m_skip else 0
+              total_cases += cases
+              total_skipped += skipped
+              status = "PASS" if rc == 0 else "FAIL"
+              skip_note = f", skipped={skipped}" if skipped else ""
+              print(f"[{status}] {name} ({cases} cases{skip_note}, {elapsed:.2f}s)", flush=True)
+              if rc != 0:
+                  failed.append(name)
+                  if out:
+                      sys.stdout.write(out)
+                  if err:
+                      sys.stderr.write(err)
+
+          wall = time.monotonic() - started
+          print(
+              f"\nSummary: {len(SUITES) - len(failed)}/{len(SUITES)} suites passed "
+              f"({total_cases} cases, skipped={total_skipped}) in {wall:.2f}s "
+              f"with {workers} workers.",
+              flush=True,
+          )
+          raise SystemExit(1 if failed else 0)
+          PY

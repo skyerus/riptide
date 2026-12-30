@@ -27,6 +27,20 @@ struct RemoteProfileTests {
         #expect(!RemoteKind.allCases.contains(.retiredCodex))
     }
 
+    @Test func legacyCodexMetadataKeepsItsIdentityAndWorkspace() throws {
+        let json = """
+        {"id":"6EF319FD-22BF-49A4-9DD9-A9BF3077E774","kind":"codex","name":"Original",
+        "address":"wss://example.net","workspace":"/original","accountFingerprint":"paired"}
+        """
+        let legacy = try JSONDecoder().decode(RemoteProfile.self, from: Data(json.utf8))
+        #expect(legacy.id.uuidString == "6EF319FD-22BF-49A4-9DD9-A9BF3077E774")
+        #expect(legacy.kind == .retiredCodex)
+        #expect(legacy.workspace == "/original")
+        #expect(legacy.accountFingerprint == "paired")
+        #expect(legacy.codexHostID == nil)
+        #expect(legacy.codexProjectID == nil)
+    }
+
     @Test(arguments: [RemoteKind.acp, .devinCLI, .grokBuild])
     func genericACPProfilesDoNotAdmitVendorVoiceEndpoints(backend: RemoteKind) {
         #expect(NativeVoiceProfile(kind: backend, address: "https://example.net") == nil)
@@ -80,7 +94,10 @@ struct RemoteProfileTests {
         await transport.emitProfileUpdate(["activityTitle": "  Reconciling   GitHub PR checks "])
         await transport.emitProfileUpdate(["activityTitle": "Bad\ntitle"])
         await transport.emitProfileUpdate(["activityTitle": "Quarterly VAT return draft"])
-        try await Task.sleep(for: .milliseconds(50))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while received.values.count < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(received.values == ["Reconciling GitHub PR checks", "Quarterly VAT return draft"])
         await client.close()
     }

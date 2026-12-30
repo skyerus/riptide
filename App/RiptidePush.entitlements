@@ -9,6 +9,7 @@
     <key>keychain-access-groups</key>
     <array>
         <string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+        <string>$(AppIdentifierPrefix)app.riptide.client.notification-reply</string>
     </array>
     <key>aps-environment</key>
     <string>$(RIPTIDE_PUSH_ENVIRONMENT)</string>

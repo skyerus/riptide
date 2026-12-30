@@ -86,12 +86,13 @@ class T3BridgeTests(unittest.TestCase):
             t3_bridge_server.make_handler(service, self.token, peer_id="skye-laptop", peer_name="Skye's Laptop"),
         )
         self.port = self.httpd.server_address[1]
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
 
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.thread.join(timeout=2.0)
         self.tmp.cleanup()
 
     def test_health_and_auth_enforcement(self):
@@ -240,6 +241,70 @@ class T3BridgeTests(unittest.TestCase):
         self.assertTrue(responses[3]["isError"])
         self.assertIn("Eric's Laptop (eric-laptop)", responses[3]["content"][0]["text"])
 
+    def test_h2_005_allowlist_fail_closed_option_injection_blocked_and_base_dir_wired(self):
+        # 1. Fail closed when --config allowlist is active: unlisted paths MUST be rejected
+        service = t3_bridge_server.T3BridgeService(
+            self.fake_t3,
+            config_path=self.config_file,
+            base_dir=self.root / ".t3-data",
+        )
+        for unlisted in ("/etc", "/Users/test/.ssh", "/Users/test/web/unlisted"):
+            res = service.call_tool("t3_list_threads", {"project": unlisted})
+            self.assertIn("error", res)
+            self.assertIn("allowlist", res["error"].lower())
+            start_res = service.call_tool("t3_start_thread", {"project": unlisted, "message": "hi"})
+            self.assertIn("error", start_res)
+            self.assertIn("allowlist", start_res["error"].lower())
+
+        # 2. Leading '-' operands rejected across project, thread_id, and flags (blocks --base-dir=... injection)
+        for bad_call in (
+            ("t3_list_threads", {"project": "--base-dir=/tmp/evil"}),
+            ("t3_read_thread", {"thread_id": "--base-dir=/tmp/evil"}),
+            ("t3_send_message", {"thread_id": "-x", "message": "hi"}),
+            ("t3_start_thread", {"project": "riptide", "message": "hi", "branch": "--exec=evil"}),
+            ("t3_start_thread", {"project": "riptide", "message": "hi", "worktree": "-f"}),
+            ("t3_start_thread", {"project": "riptide", "message": "hi", "title": "--flag"}),
+            ("t3_start_thread", {"project": "riptide", "message": "hi", "provider": "-p", "model": "m"}),
+        ):
+            name, args = bad_call
+            with self.subTest(name=name, args=args):
+                res = service.call_tool(name, args)
+                self.assertIn("error", res)
+
+        # 3. Valid calls place --base-dir BEFORE '--' and positional operands AFTER '--'
+        started = service.call_tool("t3_start_thread", {"project": "riptide", "message": "ok"})
+        self.assertTrue(started["ok"], started)
+        argv = started["result"]["argv"]
+        self.assertIn("--", argv)
+        sep = argv.index("--")
+        self.assertIn("--base-dir", argv[:sep])
+        self.assertEqual(argv[sep + 1:], ["/Users/test/web/riptide", "-"])
+
+        sent = service.call_tool("t3_send_message", {"thread_id": "thr-1", "message": "next"})
+        self.assertTrue(sent["ok"], sent)
+        send_argv = sent["result"]["argv"]
+        self.assertIn("--", send_argv)
+        send_sep = send_argv.index("--")
+        self.assertIn("--base-dir", send_argv[:send_sep])
+        self.assertEqual(send_argv[send_sep + 1:], ["thr-1", "-"])
+
+        # 4. install-mac-t3-bridge.py passes explicit --base-dir in LaunchAgent ProgramArguments
+        mod = _load_deploy_module("install-mac-t3-bridge.py")
+        plist = mod.build_launch_agent_plist(
+            label="app.riptide.t3-bridge",
+            python_bin=Path("/usr/bin/python3"),
+            server_script=Path("/tmp/t3_bridge_server.py"),
+            token_file=Path("/tmp/t3.token"),
+            config_file=Path("/tmp/t3.json"),
+            t3_bin=Path("/tmp/t3"),
+            port=8791,
+            log_dir=Path("/tmp/logs"),
+            base_dir=Path("/Users/test/.t3"),
+        )
+        prog = plist["ProgramArguments"]
+        self.assertIn("--base-dir", prog)
+        self.assertEqual(prog[prog.index("--base-dir") + 1], "/Users/test/.t3")
+
 
 class RiptideBridgeTests(unittest.TestCase):
     def setUp(self):
@@ -279,7 +344,7 @@ class RiptideBridgeTests(unittest.TestCase):
         self.service = riptide_bridge_server.RiptideBridgeService(self.sock_path, self.daemon_cfg, self.manifest)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), riptide_bridge_server.make_handler(self.service, self.token))
         self.port = self.httpd.server_address[1]
-        self.http_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.http_thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.http_thread.start()
 
     def tearDown(self):
@@ -287,6 +352,7 @@ class RiptideBridgeTests(unittest.TestCase):
         self.service.wait_background_turns(timeout=5.0)
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.http_thread.join(timeout=2.0)
         if self._stop_event is not None:
             self._loop.call_soon_threadsafe(self._stop_event.set)
         self._server_thread.join(timeout=5)

@@ -28,6 +28,7 @@ import ssh_acp
 MUX_VERSION = 1
 MAX_MUX_CHANNELS = 32
 MAX_DISCOVER_KEYS = 32
+MAX_CONCURRENT_DISCOVER = 4
 MAX_MUX_FRAME = ssh_acp.MAX_FRAME + 8192
 DEFAULT_WS_AUTH_TIMEOUT_SECONDS = 10.0
 DEFAULT_WS_MAX_AUTH_FAILURES = 3
@@ -80,8 +81,16 @@ def _load_crypto():
         _CRYPTO_IMPORTS = (InvalidSignature, Ed25519PublicKey, load_ssh_public_key)
     return _CRYPTO_IMPORTS
 
-_COMMAND_OPTION = re.compile(r'command="((?:[^"\\]|\\.)*)"')
-_ED25519_KEY = re.compile(r"(?:^|[ \t])(ssh-ed25519 [A-Za-z0-9+/=]{50,120})(?=[ \t\r\n]|$)")
+_OPTION = re.compile(r'[A-Za-z0-9-]+(?:="(?:\\"|\\(?!")|[^"\\\r\n])*")?')
+_ANCHORED_ED25519_KEY = re.compile(r"^(ssh-ed25519 [A-Za-z0-9+/=]{50,120})(?=[ \t\r\n]|$)")
+_FORBIDDEN_SSH_OPTIONS = frozenset({
+    "agent-forwarding",
+    "port-forwarding",
+    "pty",
+    "user-rc",
+    "x11-forwarding",
+    "cert-authority",
+})
 _CHANNEL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
@@ -413,6 +422,33 @@ def verify_mux_signature(
         return False
 
 
+def _parse_restricted_authorized_key_line(line: str) -> tuple[str, str] | None:
+    """Parse an anchored, restricted OpenSSH authorized_keys line into (raw_command, ssh_ed25519_key)."""
+    options: list[str] = []
+    pos = 0
+    while opt := _OPTION.match(line, pos):
+        options.append(opt.group(0))
+        pos = opt.end()
+        if line[pos:pos + 1] != ",":
+            break
+        pos += 1
+    if not options or line[pos:pos + 1] not in (" ", "\t"):
+        return None
+    remainder = line[pos:].lstrip(" \t")
+    key_match = _ANCHORED_ED25519_KEY.match(remainder)
+    if not key_match:
+        return None
+    option_names = {item.split("=", 1)[0].lower() for item in options}
+    if "restrict" not in option_names or not option_names.isdisjoint(_FORBIDDEN_SSH_OPTIONS):
+        return None
+    commands = [item for item in options if item.lower().startswith('command="') and item.endswith('"')]
+    if len(commands) != 1:
+        return None
+    quoted_cmd = commands[0].split("=", 1)[1][1:-1]
+    raw_command = re.sub(r'\\(["\\])', r"\1", quoted_cmd)
+    return raw_command, key_match.group(1)
+
+
 def parse_authorized_mux_entries(text: str) -> dict[str, AuthorizedMuxEntry]:
     """Parse authorized `ssh-ed25519` lines targeting `ssh_acp.py` into channel entries."""
     entries: dict[str, AuthorizedMuxEntry] = {}
@@ -421,12 +457,10 @@ def parse_authorized_mux_entries(text: str) -> dict[str, AuthorizedMuxEntry]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        cmd_match = _COMMAND_OPTION.search(line)
-        key_match = _ED25519_KEY.search(line)
-        if not cmd_match or not key_match:
+        parsed_line = _parse_restricted_authorized_key_line(line)
+        if parsed_line is None:
             continue
-        pub_key = key_match.group(1)
-        raw_command = cmd_match.group(1).replace(r'\"', '"').replace(r"\\", "\\")
+        raw_command, pub_key = parsed_line
         try:
             argv = shlex.split(raw_command)
         except ValueError:
@@ -589,6 +623,7 @@ async def serve_mux(
     channels: dict[str, _MuxChannel] = {}
     pending_queues: dict[str, asyncio.Queue[bytes]] = {}
     pending_open_tasks: dict[str, asyncio.Task] = {}
+    discover_tasks: set[asyncio.Task] = set()
     open_tasks: set[asyncio.Task] = set()
     closing = False
     authenticated = require_auth_timeout is None
@@ -731,11 +766,19 @@ async def serve_mux(
             async def ch_read_line():
                 return await queue.get()
 
+            def _reject_nan_constant(_token: str):
+                raise ValueError("Non-finite JSON constant")
+
             def ch_write_line(line: bytes):
                 body = line.rstrip(b"\r\n")
                 if not body:
                     return
-                send_raw(ch_prefix + body + b"}\n")
+                try:
+                    parsed_msg = json.loads(body.decode("utf-8"), parse_constant=_reject_nan_constant)
+                    encoded_msg = json.dumps(parsed_msg, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                except (UnicodeDecodeError, ValueError, TypeError):
+                    return
+                send_raw(ch_prefix + encoded_msg + b"}\n")
 
             def ch_on_ready():
                 nonlocal started
@@ -779,8 +822,13 @@ async def serve_mux(
                 try:
                     parsed = parser.parse_args(list(entry.cli_args))
                     attention_socket = parsed.attention_socket
+                    if attention_socket is not None and not attention_socket.is_absolute():
+                        raise ValueError("An absolute notification relay socket path is required.")
                     attention_scope = None
                     if parsed.attention_profile is not None:
+                        from ssh_pairing_files import PROFILE
+                        if attention_socket is None or not PROFILE.fullmatch(parsed.attention_profile):
+                            raise ValueError("A Hermes profile and private relay socket are required for scoped alerts.")
                         attention_scope = {"profile": parsed.attention_profile, "workspace": parsed.workspace}
                     if service == "notification-reply":
                         import uuid
@@ -817,6 +865,17 @@ async def serve_mux(
                         if not closing and record is not None and not record.closed_by_client:
                             send_control({"mux": "closed", "ch": ch})
             else:
+                if service == "terminal":
+                    try:
+                        parsed = parser.parse_args(list(entry.cli_args))
+                    except (SystemExit, ValueError, OSError):
+                        send_control({"mux": "error", "ch": ch, "code": "invalid_configuration",
+                                      "message": "Terminal service configuration is unavailable."})
+                        return
+                    if not ssh_acp.terminal_authorized(parsed):
+                        send_control({"mux": "error", "ch": ch, "code": "unauthorized",
+                                      "message": "This device key is not authorized for interactive terminal access."})
+                        return
                 ssh_command = SUBPROCESS_SERVICE_COMMANDS[service]
 
                 async def run_channel():
@@ -867,22 +926,28 @@ async def serve_mux(
             for item in raw_keys:
                 if not isinstance(item, dict):
                     note_auth_failure()
+                    if abort_event.is_set():
+                        return
                     continue
                 pub_key = item.get("publicKey")
                 signature = item.get("signature")
                 if not isinstance(pub_key, str) or not isinstance(signature, str):
                     note_auth_failure()
+                    if abort_event.is_set():
+                        return
                     continue
                 if pub_key in seen_keys:
                     continue
                 seen_keys.add(pub_key)
-                if not verify_discover_signature(pub_key, challenge, signature):
+                # Look up authorized keys BEFORE running Ed25519 signature verification to prevent CPU DoS.
+                entry = keys_cache.lookup(pub_key)
+                if entry is None or entry.notification_device is not None:
+                    continue
+                verified = await asyncio.to_thread(verify_discover_signature, pub_key, challenge, signature)
+                if not verified:
                     note_auth_failure()
                     if abort_event.is_set():
                         return
-                    continue
-                entry = keys_cache.lookup(pub_key)
-                if entry is None or entry.notification_device is not None:
                     continue
                 matched_entries.append(entry)
             if not matched_entries:
@@ -969,8 +1034,20 @@ async def serve_mux(
                 if authenticated:
                     send_control({"mux": "pong", "id": frame.get("id")})
             elif op == "discover":
+                if len(discover_tasks) >= MAX_CONCURRENT_DISCOVER:
+                    send_control({
+                        "mux": "error",
+                        "id": frame.get("id"),
+                        "code": "too_many_requests",
+                        "message": "Too many concurrent discover requests.",
+                    })
+                    if not authenticated:
+                        note_auth_failure()
+                    continue
                 disc_task = asyncio.create_task(handle_discover(frame))
+                discover_tasks.add(disc_task)
                 open_tasks.add(disc_task)
+                disc_task.add_done_callback(discover_tasks.discard)
                 disc_task.add_done_callback(open_tasks.discard)
             elif op == "open":
                 ch = frame.get("ch")
@@ -1001,11 +1078,33 @@ async def serve_mux(
                     if target_queue is not None:
                         encoded = json.dumps(msg, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
                         if len(encoded) <= ssh_acp.MAX_FRAME:
-                            if record is not None:
-                                await target_queue.put(encoded)
-                            else:
-                                with suppress(asyncio.QueueFull):
-                                    target_queue.put_nowait(encoded)
+                            try:
+                                target_queue.put_nowait(encoded)
+                            except asyncio.QueueFull:
+                                if record is not None:
+                                    channels.pop(ch, None)
+                                    record.closed_by_client = True
+                                    record.task.cancel()
+
+                                    async def _drain_cancelled(task):
+                                        with suppress(asyncio.CancelledError, Exception):
+                                            await task
+
+                                    cleanup = asyncio.create_task(_drain_cancelled(record.task))
+                                    open_tasks.add(cleanup)
+                                    cleanup.add_done_callback(open_tasks.discard)
+                                else:
+                                    pending_queues.pop(ch, None)
+                                    pending_task = pending_open_tasks.pop(ch, None)
+                                    if pending_task is not None:
+                                        pending_task.cancel()
+                                send_control({
+                                    "mux": "error",
+                                    "ch": ch,
+                                    "code": "channel_overflow",
+                                    "message": "Channel inbound queue overflowed; closing stalled channel.",
+                                })
+                                send_control({"mux": "closed", "ch": ch})
             elif op == "close":
                 ch = frame.get("ch")
                 if isinstance(ch, str):
@@ -1145,8 +1244,10 @@ async def serve_mux_websocket(
                 if item is None:
                     break
                 await websocket.send(item.decode("utf-8"))
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            wake_reader_eof()
+            on_abort("outbound_error")
         finally:
             outbound_space.set()
 

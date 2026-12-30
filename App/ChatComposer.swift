@@ -53,11 +53,8 @@ struct ChatComposer: View {
     var stopping = false
     var stop: (() -> Void)? = nil
     var enqueue: (() -> Void)? = nil
-    var followUpAlternative: ComposerAction.Alternative?
-    var identifiesDictationSubmission = false
     var mentions: [Mention] = []
     var onMention: ((String) -> Void)? = nil
-    var codexTools: CodexComposerTools?
     var onOpenCitationSource: ((AssistantCitation) -> Void)? = nil
     let submit: () -> Void
 
@@ -72,7 +69,7 @@ struct ChatComposer: View {
     }
 
     var body: some View {
-        let hasDraft = ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
+        let hasDraft = ComposerDraft(text: $draft, files: $attachments).hasContent
         let compact = !hasDraft && !modelPickerVisible && !dynamicTypeSize.isAccessibilitySize
         VStack(spacing: 0) {
             if !modelPickerVisible, let error = settings.error {
@@ -101,7 +98,7 @@ struct ChatComposer: View {
                 focused: $editorFocus, prompt: prompt, editorIdentifier: fieldID, editorEnabled: ready,
                 chatID: chatID, canDictate: canDictate, draft: $draft, attachments: $attachments,
                 acceptsImages: acceptsImages, attachmentByteLimit: attachmentByteLimit, canAttach: ready && attachmentsAvailable,
-                privateFileTransfer: privateFileTransfer, codexTools: codexTools,
+                privateFileTransfer: privateFileTransfer,
                 transcribe: transcribe,
                 dismissKeyboard: {
                     editorFocus = false
@@ -110,8 +107,7 @@ struct ChatComposer: View {
                 },
                 canSubmit: canSubmit,
                 submitDraft: submitDraft,
-                dictationSubmission: identifiesDictationSubmission ? submission : .send,
-                alternative: alternative, showsAlternativeMenu: followUpAlternative != nil,
+                alternative: alternative,
                 compact: compact,
                 onOpenCitationSource: onOpenCitationSource
             ) {
@@ -254,23 +250,22 @@ struct ChatComposer: View {
     }
 
     private var alternative: ComposerAction.Alternative? {
-        let option = followUpAlternative ?? enqueue.map { ComposerAction.Alternative(submission: .queue, action: $0) }
-        return option.map { option in
-            .init(submission: option.submission, action: { perform(option.action) })
+        enqueue.map { action in
+            ComposerAction.Alternative(submission: .queue, action: { perform(action) })
         }
     }
 
     private func submitDraft() { perform(submit) }
 
     private func perform(_ action: () -> Void) {
-        guard canSubmit, retrying || ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent else { return }
+        guard canSubmit, retrying || ComposerDraft(text: $draft, files: $attachments).hasContent else { return }
         editorFocus = false
         modelPickerVisible = false
         action()
     }
 
     @ViewBuilder private func actions(canSend: Bool) -> some View {
-        let hasSubmission = retrying || ComposerDraft(text: $draft, files: $attachments, tools: codexTools?.$selected).hasContent
+        let hasSubmission = retrying || ComposerDraft(text: $draft, files: $attachments).hasContent
         if let stop, !hasSubmission {
             ComposerAction(stopTitle, symbol: "stop.fill", disabled: stopping, action: stop)
                 .accessibilityIdentifier(stopID)
@@ -370,21 +365,6 @@ struct ComposerAction: View {
             Button(submission.rawValue, systemImage: submission.symbol, action: action)
                 .accessibilityIdentifier(identifier)
         }
-
-        @MainActor func menu(disabled: Bool) -> some View {
-            Menu {
-                button
-            } label: {
-                Label("Follow-up options", systemImage: "chevron.down")
-                    .labelStyle(.iconOnly)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(disabled ? ChatTheme.muted : ChatTheme.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .disabled(disabled)
-            .accessibilityIdentifier("codex-follow-up-options")
-        }
     }
 
     let title: String
@@ -445,75 +425,5 @@ struct ComposerAction: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .accessibilityLabel(title)
-    }
-}
-
-struct ComposerQueue: View {
-    let messages: [QueuedChatMessage]
-    let sendingID: UUID?
-    var waitingForConnection = false
-    let paused: Bool
-    let canResume: Bool
-    let remove: (UUID) -> Void
-    let resume: () -> Void
-    @State private var showingMessages = false
-
-    var body: some View {
-        if !messages.isEmpty {
-            HStack {
-                Button {
-                    showingMessages = true
-                } label: {
-                    Label("\(messages.count) queued", systemImage: "text.append")
-                        .monospacedDigit()
-                }
-                .accessibilityIdentifier("queued-messages")
-                .popover(isPresented: $showingMessages, arrowEdge: .bottom) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(messages) { message in
-                                HStack(spacing: 12) {
-                                    Text(message.displayText).lineLimit(3)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    if sendingID == message.id {
-                                        ProgressView()
-                                    } else {
-                                        Button(role: .destructive) {
-                                            remove(message.id)
-                                            if messages.count == 1 { showingMessages = false }
-                                        } label: {
-                                            Label("Remove queued message", systemImage: "xmark")
-                                                .labelStyle(.iconOnly)
-                                                .frame(width: 44, height: 44)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.leading, 16)
-                        .padding(.trailing, 4)
-                    }
-                    .frame(width: 280)
-                    .frame(height: CGFloat(min(messages.count, 4)) * 48)
-                    .font(.subheadline)
-                    .presentationCompactAdaptation(.popover)
-                }
-                if waitingForConnection {
-                    Spacer(minLength: 8)
-                    Text("Sends when connected").foregroundStyle(.secondary)
-                        .accessibilityIdentifier("queue-waiting-for-connection")
-                } else if paused {
-                    Spacer(minLength: 8)
-                    Button("Resume queue", action: resume).disabled(!canResume)
-                }
-            }
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(ChatTheme.ink)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 32)
-            .chatGlass(in: Capsule())
-            .frame(maxWidth: ChatTheme.readingWidth, alignment: .leading)
-            .padding(.horizontal, ChatTheme.gutter)
-        }
     }
 }

@@ -21,6 +21,7 @@ public struct AgentTarget: Identifiable, Hashable, Sendable {
     ]
 }
 
+#if DEBUG
 public actor FixtureTransport: ACPTransport {
     public nonisolated let incoming: AsyncThrowingStream<Data, any Error>
     private let output: AsyncThrowingStream<Data, any Error>.Continuation
@@ -2234,3 +2235,4 @@ public actor FixtureTransport: ACPTransport {
         ),
     ]
 }
+#endif

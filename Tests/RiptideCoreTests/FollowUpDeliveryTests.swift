@@ -187,6 +187,58 @@ import Testing
     }
 
     @MainActor
+    @Test func sendQueuedMessageNowRestoresAtOriginalIndexOnNotDeliveredWithoutRequeueingAtTail() async throws {
+        let target = AgentTarget(id: "hermes", name: "Hermes", mainSessionID: "main", cwd: "/demo")
+        let transport = AlwaysSteerTestTransport(
+            sessionID: target.mainSessionID,
+            supportsSteering: true,
+            rejectsWithNotDelivered: true
+        )
+        let model = AgentChatModel(target: target, client: ACPClient(transport: transport))
+        // Even with alwaysSteer == false (where steer's default allowQueueFallback would be true),
+        // sendQueuedMessageNow MUST pass allowQueueFallback: false and restore the tapped row at index 0.
+        model.alwaysSteer = false
+        await model.showMain()
+        let chat = target.mainSessionID
+        #expect(model.enqueue("First queued", in: chat))
+        #expect(model.enqueue("Second queued", in: chat))
+        #expect(model.selected.queuedMessages.map(\.text) == ["First queued", "Second queued"])
+
+        let firstID = try #require(model.selected.queuedMessages.first?.id)
+        let sent = await model.sendQueuedMessageNow(firstID, in: chat)
+        #expect(!sent)
+        // Order & original ID preserved at index 0 (never moved to tail or duplicated).
+        #expect(model.selected.queuedMessages.map(\.text) == ["First queued", "Second queued"])
+        #expect(model.selected.queuedMessages.first?.id == firstID)
+    }
+
+    @MainActor
+    @Test func sendQueuedMessageNowDispatchesTappedMessageWhenQueueIsPausedAndIdle() async throws {
+        let target = AgentTarget(id: "hermes", name: "Hermes", mainSessionID: "main", cwd: "/demo")
+        let transport = PausedQueueSendNowTransport(sessionID: target.mainSessionID)
+        let model = AgentChatModel(target: target, client: ACPClient(transport: transport))
+        await model.showMain()
+        let chat = target.mainSessionID
+
+        // Start a turn, queue two follow-ups, then stop so queue pauses while idle.
+        #expect(model.submit("Initial turn"))
+        try await waitUntil { model.selected.working }
+        #expect(model.enqueue("Head message", in: chat))
+        #expect(model.enqueue("Tapped second message", in: chat))
+        await model.stop()
+        try await waitUntil { !model.selected.working && model.selected.queuePaused }
+        #expect(model.selected.queuedMessages.map(\.text) == ["Head message", "Tapped second message"])
+
+        // Tapping "Send now" on the SECOND row must dispatch THAT row specifically, leaving row 0 paused.
+        let secondID = try #require(model.selected.queuedMessages.last?.id)
+        let dispatched = await model.sendQueuedMessageNow(secondID, in: chat)
+        #expect(dispatched)
+        try await waitUntil { await transport.receivedPrompts.contains("Tapped second message") }
+        #expect(model.selected.queuedMessages.map(\.text) == ["Head message"])
+        #expect(model.selected.queuePaused)
+    }
+
+    @MainActor
     private func waitUntil(timeout: Duration = .seconds(3), _ condition: @MainActor () async -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while !(await condition()) {
@@ -273,6 +325,58 @@ private actor AlwaysSteerTestTransport: ACPTransport {
             }
         default:
             break
+        }
+    }
+
+    private func emit(_ packet: JSON) throws {
+        output.yield(try JSONEncoder().encode(packet))
+    }
+}
+
+private actor PausedQueueSendNowTransport: ACPTransport {
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private let sessionID: String
+    private var activePromptID: JSON?
+    private(set) var receivedPrompts: [String] = []
+
+    init(sessionID: String) {
+        self.sessionID = sessionID
+        (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    deinit { output.finish() }
+
+    func send(_ message: Data) async throws {
+        let packet = try JSONDecoder().decode(JSON.self, from: message)
+        guard let method = packet["method"]?.string else { return }
+        let id = packet["id"]
+        switch method {
+        case "initialize":
+            if let id {
+                try emit(.reply(id, result: [
+                    "protocolVersion": .integer(1),
+                    "agentCapabilities": ["loadSession": .boolean(true)],
+                ]))
+            }
+        case "session/load":
+            if let id { try emit(.reply(id, result: [:])) }
+        case "session/prompt":
+            let text = packet["params"]?["prompt"]?.array?.first?["text"]?.string ?? ""
+            receivedPrompts.append(text)
+            if receivedPrompts.count == 1 {
+                activePromptID = id
+            } else if let id {
+                try emit(.reply(id, result: ["stopReason": "end_turn"]))
+            }
+        case "session/cancel":
+            if let active = activePromptID {
+                activePromptID = nil
+                try emit(.reply(active, result: ["stopReason": "cancelled"]))
+            }
+            if let id { try emit(.reply(id, result: [:])) }
+        default:
+            if let id { try emit(.reply(id, result: [:])) }
         }
     }
 

@@ -106,7 +106,7 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
 
         hub = HTTPServer(("127.0.0.1", 0), FakeSignetHub)
         port = hub.server_address[1]
-        thread = threading.Thread(target=hub.serve_forever, daemon=True)
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         try:
             cfg = purchase_approval.PurchaseBridgeConfig(
@@ -158,6 +158,7 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         finally:
             hub.shutdown()
             hub.server_close()
+            thread.join(timeout=2.0)
 
     def test_advertise_host_capabilities_sets_signet_oauth(self) -> None:
         packet = {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {}}}
@@ -225,7 +226,8 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
 
         hub = HTTPServer(("127.0.0.1", 0), FullFakeHub)
         port = hub.server_address[1]
-        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
         try:
             cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
 
@@ -260,6 +262,7 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         finally:
             hub.shutdown()
             hub.server_close()
+            thread.join(timeout=2.0)
 
     def test_resolve_default_redirect_uri_from_ws_mux_config_and_caddy_block(self) -> None:
         import importlib.util
@@ -450,7 +453,8 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
 
         hub = HTTPServer(("127.0.0.1", 0), CronFakeHub)
         port = hub.server_address[1]
-        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
         try:
             cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
 
@@ -538,6 +542,336 @@ class TestSignetOAuthHostBridge(unittest.TestCase):
         finally:
             hub.shutdown()
             hub.server_close()
+            thread.join(timeout=2.0)
+
+    def test_update_agent_grants_preserves_rbac_rules_and_hidden_peer_grants(self) -> None:
+        posted_payloads: list[dict] = []
+        fail_agents_get = {"enabled": False}
+        stored_grants = [
+            {
+                "integration": "supabase",
+                "instance": "sable-house",
+                "deny": ["execute_sql"],
+                "hard_confirm": ["storage_delete_object"],
+                "allow": ["list_tables"],
+                "plain_english": "Read-only SQL and bounded storage deletes.",
+                "judged_storage_delete_prefixes": ["media/tmp/"],
+            },
+            {
+                "integration": "github",
+                "instance": "personal",
+            },
+            {
+                "integration": "peer",
+                "instance": "codex-vps",
+                "allow": ["ask_peer"],
+            },
+            {
+                "upstream": "peer/mac-helper",
+                "deny": ["run_shell"],
+            },
+        ]
+
+        class RBACFakeHub(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization") != "Bearer tok":
+                    self._reply(401, {"error": "unauthorized"})
+                    return
+                if self.path == "/admin/api/agents":
+                    if fail_agents_get["enabled"]:
+                        self._reply(500, {"error": "database unavailable"})
+                        return
+                    self._reply(200, {
+                        "agents": [
+                            {
+                                "id": "hermes",
+                                "name": "Hermes",
+                                "grants": list(stored_grants),
+                            }
+                        ]
+                    })
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization") != "Bearer tok":
+                    self._reply(401, {"error": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/admin/api/agents/hermes/grants":
+                    posted_payloads.append(payload)
+                    stored_grants[:] = payload["grants"]
+                    self._reply(200, {"agent": {"id": "hermes", "name": "Hermes", "grants": payload["grants"]}})
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def _reply(self, code: int, data: dict) -> None:
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        hub = HTTPServer(("127.0.0.1", 0), RBACFakeHub)
+        port = hub.server_address[1]
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
+
+            # Mobile UI sends stripped {integration, instance} grants removing github/personal and adding slack/work,
+            # while omitting hidden peer/* grants.
+            res = signet_oauth.update_signet_agent_grants_sync(
+                cfg,
+                agent_id="hermes",
+                grants=[
+                    {"integration": "supabase", "instance": "sable-house"},
+                    {"integration": "slack", "instance": "work"},
+                ],
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(posted_payloads), 1)
+            sent = posted_payloads[0]["grants"]
+
+            supa = next(g for g in sent if g.get("integration") == "supabase" and g.get("instance") == "sable-house")
+            self.assertEqual(supa["deny"], ["execute_sql"])
+            self.assertEqual(supa["hard_confirm"], ["storage_delete_object"])
+            self.assertEqual(supa["allow"], ["list_tables"])
+            self.assertEqual(supa["plain_english"], "Read-only SQL and bounded storage deletes.")
+            self.assertEqual(supa["judged_storage_delete_prefixes"], ["media/tmp/"])
+
+            self.assertTrue(any(g.get("integration") == "slack" and g.get("instance") == "work" for g in sent))
+            self.assertFalse(any(g.get("integration") == "github" for g in sent))
+
+            # Both hidden peer/* grant styles must be preserved verbatim.
+            peer_codex = next(g for g in sent if g.get("integration") == "peer" and g.get("instance") == "codex-vps")
+            self.assertEqual(peer_codex["allow"], ["ask_peer"])
+            peer_mac = next(g for g in sent if g.get("upstream") == "peer/mac-helper")
+            self.assertEqual(peer_mac["deny"], ["run_shell"])
+
+            # Fail closed if existing grants cannot be inspected: must NOT blindly overwrite via POST.
+            fail_agents_get["enabled"] = True
+            err_res = signet_oauth.update_signet_agent_grants_sync(
+                cfg,
+                agent_id="hermes",
+                grants=[{"integration": "slack", "instance": "work"}],
+            )
+            self.assertFalse(err_res["ok"])
+            self.assertEqual(len(posted_payloads), 1)
+        finally:
+            hub.shutdown()
+            hub.server_close()
+            thread.join(timeout=2.0)
+
+    def test_s4_006_create_signet_agent_handles_428_challenge_and_forwards_owner_auth(self) -> None:
+        import asyncio
+
+        received_payloads: list[dict] = []
+
+        class AgentCreateFakeHub(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                received_payloads.append(payload)
+                if self.path == "/admin/api/agents":
+                    if not payload.get("owner_signature_hex"):
+                        self._reply(428, {
+                            "ok": False,
+                            "decision": "owner_touchid_required",
+                            "reason": "Create agent requires Owner Face ID",
+                            "passkey_credential_ids": ["cred_1"],
+                            "challenge": {
+                                "challenge_id": "ch_create_1",
+                                "action": "upsert_agent",
+                                "target_id": payload["id"],
+                                "nonce": "nonce_create",
+                                "reason": "Create agent",
+                                "expires_at": 1999999999,
+                                "payload_to_sign": "signet:v1:ch_create_1",
+                            },
+                        })
+                        return
+                    self._reply(200, {
+                        "agent": {
+                            "id": payload["id"],
+                            "name": payload["name"],
+                            "description": payload.get("description", ""),
+                            "grants": payload.get("grants", []),
+                            "escalation_mode": payload.get("escalation_mode", "conversational_deny"),
+                            "enforce_lease": True,
+                            "revoked": False,
+                        },
+                        "token": "asig_agent_created_tok",
+                    })
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def _reply(self, code: int, data: dict) -> None:
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        hub = HTTPServer(("127.0.0.1", 0), AgentCreateFakeHub)
+        port = hub.server_address[1]
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
+
+            async def run_flow() -> None:
+                res428 = await signet_oauth.handle_signet_rpc(
+                    signet_oauth.SIGNET_AGENT_CREATE,
+                    {"id": "new-bot", "name": "New Bot", "grants": [{"integration": "github", "instance": "personal"}]},
+                    cfg,
+                )
+                self.assertFalse(res428["ok"])
+                self.assertTrue(res428["ownerAuthRequired"])
+                self.assertEqual(res428["challenge"]["challengeId"], "ch_create_1")
+                self.assertEqual(res428["challenge"]["action"], "upsert_agent")
+
+                created = await signet_oauth.handle_signet_rpc(
+                    signet_oauth.SIGNET_AGENT_CREATE,
+                    {
+                        "id": "new-bot",
+                        "name": "New Bot",
+                        "grants": [{"integration": "github", "instance": "personal"}],
+                        "ownerChallengeId": "ch_create_1",
+                        "ownerSignatureHex": "3045022100deadbeef",
+                    },
+                    cfg,
+                )
+                self.assertTrue(created["ok"])
+                self.assertEqual(created["agent"]["id"], "new-bot")
+                self.assertEqual(created["token"], "asig_agent_created_tok")
+
+            asyncio.run(run_flow())
+            self.assertEqual(received_payloads[1]["owner_challenge_id"], "ch_create_1")
+            self.assertEqual(received_payloads[1]["owner_signature_hex"], "3045022100deadbeef")
+        finally:
+            hub.shutdown()
+            hub.server_close()
+            thread.join(timeout=2.0)
+
+    def test_h2_002_s4_004_strict_url_and_redirect_validation(self) -> None:
+        import os
+        import tempfile
+        from unittest import mock
+
+        # Prefix-matching bypasses MUST be rejected; exact loopback/https/riptide allowed.
+        for bad_redir in (
+            "http://localhost.evil.example/cb",
+            "http://127.0.0.1.evil.example/cb",
+            "http://localhost@evil.example/cb",
+            "http://evil.example/cb",
+            "javascript:alert(1)",
+            "https:///missing-host",
+            "https://user:pass@example.com/cb",
+            "https://example.com/cb\nnewline",
+        ):
+            self.assertFalse(signet_oauth._is_valid_redirect_uri(bad_redir), bad_redir)
+
+        for good_redir in (
+            "http://localhost:8787/cb",
+            "http://127.0.0.1:8787/cb",
+            "http://[::1]:8787/cb",
+            "https://connect.example.com/signet/oauth/callback",
+            "riptide://signet/oauth/callback",
+        ):
+            self.assertTrue(signet_oauth._is_valid_redirect_uri(good_redir), good_redir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_cfg = Path(tmp) / "missing.json"
+            with mock.patch.dict(os.environ, {"SIGNET_OAUTH_REDIRECT_URI": "http://localhost.evil.example/cb"}):
+                self.assertEqual(
+                    signet_oauth.resolve_default_redirect_uri(missing_cfg),
+                    signet_oauth.SIGNET_REDIRECT_URI,
+                )
+
+        # Signet hub returning unsafe authorize_url or relative approve_url MUST fail closed.
+        responses = {
+            "authorize_url": "http://github.com/login/oauth/authorize",
+            "approve_url": "/ssh-approve/owner-key/okr_1?t=tok",
+            "enrolled": False,
+        }
+
+        class BadUrlHub(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                if self.path == "/admin/api/oauth/start":
+                    resp = {"ok": True, "authorize_url": responses["authorize_url"], "state": "st_123456789012"}
+                elif self.path == "/admin/api/owner-keys/enroll-request":
+                    resp = {
+                        "ok": True,
+                        "enrolled": responses["enrolled"],
+                        "request_id": "okr_1",
+                        "approve_url": responses["approve_url"],
+                        "expires_in_seconds": 300,
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        hub = HTTPServer(("127.0.0.1", 0), BadUrlHub)
+        port = hub.server_address[1]
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            cfg = purchase_approval.PurchaseBridgeConfig(base_url=f"http://127.0.0.1:{port}", admin_token="tok")
+
+            # Prefix bypass redirectUri rejected before reaching Signet
+            bad_req = signet_oauth.start_signet_oauth_sync(
+                cfg, integration_id="github", redirect_uri="http://localhost.evil.example/cb"
+            )
+            self.assertFalse(bad_req["ok"])
+
+            # Non-HTTPS authorize_url from Signet rejected
+            bad_auth = signet_oauth.start_signet_oauth_sync(cfg, integration_id="github")
+            self.assertFalse(bad_auth["ok"])
+
+            # Empty-host https:///path rejected
+            responses["authorize_url"] = "https:///login"
+            self.assertFalse(signet_oauth.start_signet_oauth_sync(cfg, integration_id="github")["ok"])
+
+            # Relative approve_url from Signet rejected (prevents ASWebAuthenticationSession crash)
+            bad_enroll = signet_oauth.enroll_signet_owner_key_sync(cfg, pubkey_hex="04" + "ab" * 64)
+            self.assertFalse(bad_enroll["ok"])
+
+            # Plaintext http:// approve_url rejected
+            responses["approve_url"] = "http://connect.example.com/ssh-approve/owner-key/okr_1"
+            self.assertFalse(signet_oauth.enroll_signet_owner_key_sync(cfg, pubkey_hex="04" + "ab" * 64)["ok"])
+
+            # Auto-enrolled (enrolled=True, empty approve_url) succeeds cleanly
+            responses["enrolled"] = True
+            responses["approve_url"] = ""
+            ok_enrolled = signet_oauth.enroll_signet_owner_key_sync(cfg, pubkey_hex="04" + "ab" * 64)
+            self.assertTrue(ok_enrolled["ok"])
+            self.assertTrue(ok_enrolled["enrolled"])
+        finally:
+            hub.shutdown()
+            hub.server_close()
+            thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

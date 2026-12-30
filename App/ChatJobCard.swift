@@ -288,7 +288,6 @@ struct ChatCronInvocationView: View {
     let invocation: CronInvocation
     var photos: [TranscriptPhoto] = []
     var model: AgentChatModel? = nil
-    var photoClient: CodexLiveClient? = nil
     var timestamp: Date? = nil
     var onOpenJobs: ((String?) -> Void)? = nil
 
@@ -406,7 +405,7 @@ struct ChatCronInvocationView: View {
             }
 
             if !photos.isEmpty {
-                TranscriptPhotoStrip(photos: photos, photoClient: photoClient)
+                TranscriptPhotoStrip(photos: photos)
             }
         }
         .transcriptTimestamp(timestamp, outgoing: false, alignment: .center)

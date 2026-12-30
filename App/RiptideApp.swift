@@ -28,12 +28,13 @@ struct RiptideApp: App {
         let environment = ProcessInfo.processInfo.environment
         let namespace = environment["RIPTIDE_FIXTURE_NAMESPACE"].flatMap(UUID.init(uuidString:))
         let demos = environment["RIPTIDE_DEMO"] == "1" || (namespace != nil && environment["RIPTIDE_DEMO"] != "0")
-        let historyDelay: Duration = {
-            if let ms = environment["RIPTIDE_DELAYED_CHAT_HISTORY_MS"].flatMap(Int.init), ms > 0 {
-                return .milliseconds(ms)
-            }
-            return environment["RIPTIDE_DELAYED_CHAT_HISTORY"] == "1" ? .seconds(14) : .zero
-        }()
+        let historyDelay = Self.demoFixtureDelay(
+            environment: environment,
+            flag: "RIPTIDE_DELAYED_CHAT_HISTORY",
+            msKey: "RIPTIDE_DELAYED_CHAT_HISTORY_MS",
+            standard: .seconds(14),
+            fast: .milliseconds(900)
+        )
         var targets = AgentTarget.demos
         let showAntigravityDemo = demos && environment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] == "1"
         let showMultiUserDemo = demos && environment["RIPTIDE_FIXTURE_MULTI_USER_DEMO"] == "1"
@@ -105,7 +106,7 @@ struct RiptideApp: App {
         #else
         remotes = RemoteStore(defaults: preferences, vault: KeychainRemoteVault())
         #endif
-        let state = WorkspaceState(roster: roster, localCodex: nil, remotes: remotes,
+        let state = WorkspaceState(roster: roster, remotes: remotes,
                                    defaults: preferences, avatarNamespace: namespace)
         #if DEBUG
         if environment["RIPTIDE_INITIAL_TAB"] == "jobs" {
@@ -143,7 +144,6 @@ struct RiptideApp: App {
             .defaultAppStorage(preferences)
             .task {
                 workspace.warmAllWorkspaces()
-                OnDeviceSpeechTranscriber.prewarm()
                 await seedBusyInbox()
             }
             #if DEBUG && targetEnvironment(simulator)
@@ -188,6 +188,22 @@ struct RiptideApp: App {
     }
 
     #if DEBUG
+    private static func demoFixtureDelay(
+        environment: [String: String],
+        flag: String,
+        msKey: String,
+        standard: Duration,
+        fast: Duration
+    ) -> Duration {
+        let fastMode = environment["RIPTIDE_DEMO_FAST_DELAYS"] == "1"
+        if let ms = environment[msKey].flatMap(Int.init), ms > 0 {
+            let explicit = Duration.milliseconds(ms)
+            return fastMode ? min(explicit, fast) : explicit
+        }
+        guard environment[flag] == "1" else { return .zero }
+        return fastMode ? fast : standard
+    }
+
     private static func makeDemo(_ target: AgentTarget, namespace: UUID?, catalog: [String] = [],
                                  historyDelay: Duration = .zero) -> AgentChatModel {
         var directory = URL.applicationSupportDirectory.appending(path: "RiptideFixtures", directoryHint: .isDirectory)
@@ -230,13 +246,44 @@ struct RiptideApp: App {
             let fixtureLocalSender = (multiUserDemo || actionCardDemo || actionCardRecoveryDemo)
                 ? (ProcessInfo.processInfo.environment["RIPTIDE_FIXTURE_LOCAL_SENDER"] ?? "Skye")
                 : nil
+            let environment = ProcessInfo.processInfo.environment
             let transport = try FixtureTransport(target: target, file: file, catalog: catalog,
                                                 historyDelay: historyDelay,
-                                                catalogDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_CATALOG"] == "1" ? .seconds(5) : .zero,
-                                                imageDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_CHAT_IMAGES"] == "1" ? .seconds(4) : .zero,
-                                                jobsDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_JOBS"] == "1" ? .seconds(4) : .zero,
-                                                usageDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_USAGE"] == "1" ? .seconds(4) : .zero,
-                                                signetDelay: ProcessInfo.processInfo.environment["RIPTIDE_DELAYED_SIGNET"] == "1" ? .seconds(4) : .zero,
+                                                catalogDelay: Self.demoFixtureDelay(
+                                                    environment: environment,
+                                                    flag: "RIPTIDE_DELAYED_CHAT_CATALOG",
+                                                    msKey: "RIPTIDE_DELAYED_CHAT_CATALOG_MS",
+                                                    standard: .seconds(5),
+                                                    fast: .milliseconds(800)
+                                                ),
+                                                imageDelay: Self.demoFixtureDelay(
+                                                    environment: environment,
+                                                    flag: "RIPTIDE_DELAYED_CHAT_IMAGES",
+                                                    msKey: "RIPTIDE_DELAYED_CHAT_IMAGES_MS",
+                                                    standard: .seconds(4),
+                                                    fast: .milliseconds(700)
+                                                ),
+                                                jobsDelay: Self.demoFixtureDelay(
+                                                    environment: environment,
+                                                    flag: "RIPTIDE_DELAYED_JOBS",
+                                                    msKey: "RIPTIDE_DELAYED_JOBS_MS",
+                                                    standard: .seconds(4),
+                                                    fast: .milliseconds(700)
+                                                ),
+                                                usageDelay: Self.demoFixtureDelay(
+                                                    environment: environment,
+                                                    flag: "RIPTIDE_DELAYED_USAGE",
+                                                    msKey: "RIPTIDE_DELAYED_USAGE_MS",
+                                                    standard: .seconds(4),
+                                                    fast: .milliseconds(700)
+                                                ),
+                                                signetDelay: Self.demoFixtureDelay(
+                                                    environment: environment,
+                                                    flag: "RIPTIDE_DELAYED_SIGNET",
+                                                    msKey: "RIPTIDE_DELAYED_SIGNET_MS",
+                                                    standard: .seconds(4),
+                                                    fast: .milliseconds(700)
+                                                ),
                                                 pairingDemo: pairingDemo,
                                                 progressDemo: progressDemo, observedTurnDemo: observedTurnDemo,
                                                 compactionDemo: compactionDemo,

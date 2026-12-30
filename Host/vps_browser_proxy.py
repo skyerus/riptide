@@ -135,7 +135,7 @@ class ProxySession:
                 if not self.closed:
                     await self.send_frame(MSG_RESET, stream_id)
         finally:
-            self._drop_stream(stream_id, close_writer=False)
+            self._drop_stream(stream_id, close_writer=True)
 
     async def _write_remote(self, stream_id, remote_writer, send_queue):
         try:
@@ -170,7 +170,7 @@ class ProxySession:
 
     async def _handle_open(self, stream_id, payload):
         try:
-            if len(self.streams) + len(self.opening) >= MAX_STREAMS:
+            if len(self.streams) + len(self.opening) > MAX_STREAMS:
                 await self.send_frame(MSG_OPEN_ERR, stream_id, b"limit")
                 return
             try:
@@ -223,6 +223,9 @@ class ProxySession:
                     if stream_id in self.streams or stream_id in self.opening:
                         await self.send_frame(MSG_OPEN_ERR, stream_id, b"duplicate")
                         continue
+                    if len(self.streams) + len(self.opening) >= MAX_STREAMS:
+                        await self.send_frame(MSG_OPEN_ERR, stream_id, b"limit")
+                        continue
                     self.opening.add(stream_id)
                     task = asyncio.create_task(self._handle_open(stream_id, payload))
                     open_tasks.add(task)
@@ -254,16 +257,38 @@ class ProxySession:
                 await asyncio.gather(*open_tasks, return_exceptions=True)
 
 
+class _StdoutProtocol(asyncio.BaseProtocol):
+    def __init__(self):
+        self.can_write = asyncio.Event()
+        self.can_write.set()
+        self.closed = False
+
+    def pause_writing(self):
+        self.can_write.clear()
+
+    def resume_writing(self):
+        self.can_write.set()
+
+    def connection_lost(self, exc):
+        self.closed = True
+        self.can_write.set()
+
+
 class _StdoutWriter:
-    def __init__(self, transport):
+    def __init__(self, transport, protocol=None):
         self.transport = transport
+        self.protocol = protocol
 
     def write(self, data):
         self.transport.write(data)
 
     async def drain(self):
-        # Yield briefly so the event loop flushes the pipe transport.
-        await asyncio.sleep(0)
+        if self.protocol is not None:
+            await self.protocol.can_write.wait()
+            if self.protocol.closed:
+                raise ConnectionResetError("stdout closed")
+        else:
+            await asyncio.sleep(0)
 
 
 async def serve_stdio():
@@ -272,12 +297,13 @@ async def serve_stdio():
     stdin_transport, _ = await loop.connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
     )
+    stdout_protocol = _StdoutProtocol()
     stdout_transport, _ = await loop.connect_write_pipe(
-        asyncio.BaseProtocol, sys.stdout.buffer
+        lambda: stdout_protocol, sys.stdout.buffer
     )
     session = ProxySession(
         reader,
-        _StdoutWriter(stdout_transport),
+        _StdoutWriter(stdout_transport, stdout_protocol),
         allow_private=_allow_private_targets(),
     )
     try:

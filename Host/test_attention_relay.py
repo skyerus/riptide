@@ -182,7 +182,7 @@ class AttentionRelayTests(unittest.TestCase):
 
     def test_read_and_publish_credentials_cannot_impersonate_each_other(self):
         with Relay(0, self.state, CLIENT, PUBLISHER) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             thread.start()
             base = f"http://127.0.0.1:{server.server_port}"
             try:
@@ -212,7 +212,7 @@ class AttentionRelayTests(unittest.TestCase):
                 self.assertEqual(self.state.devices[DEVICE]["callReplyMute"]["call"], CALL)
             finally:
                 server.shutdown()
-                thread.join(3)
+                thread.join(timeout=2.0)
 
     def test_apns_signs_the_request_and_only_previews_reply_events(self):
         try:
@@ -419,4 +419,48 @@ class AttentionRelayTests(unittest.TestCase):
             self.state.flush()
             self.now += 100
         self.assertEqual(len(attempts), 6)
+        self.assertEqual(self.state.pending, {})
+
+    def test_h1_004_blocking_apns_send_does_not_hold_state_lock_or_stall_http(self):
+        in_send = threading.Event()
+        release_send = threading.Event()
+        delivered = []
+
+        def blocking_send(device, event):
+            in_send.set()
+            release_send.wait(timeout=5.0)
+            delivered.append((device["id"], event.event_id))
+            return "sent"
+
+        self.state.send = blocking_send
+        self.state.devices[DEVICE]["policy"]["delivery"] = "always"
+        self.state.devices[DEVICE]["policy"]["replies"] = True
+        self.state.publish(self.event("reply", eventID="slow-apns", preview="Ready"))
+
+        with Relay(0, self.state, CLIENT, PUBLISHER) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                self.assertTrue(in_send.wait(timeout=2.0), "Background flush did not enter blocking APNs send")
+                # While APNs HTTP/2 call is blocked, HTTP handlers must acquire state_lock immediately.
+                req = urllib.request.Request(
+                    base + "/v1/presence",
+                    data=json.dumps({"workspace": "agent", "active": True}).encode(),
+                    headers={"Authorization": f"Bearer {PUBLISHER}"},
+                )
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    self.assertEqual(json.load(resp), {"ok": True})
+                get_req = urllib.request.Request(
+                    base + "/v1/presence?workspace=agent",
+                    headers={"Authorization": f"Bearer {CLIENT}"},
+                )
+                with urllib.request.urlopen(get_req, timeout=1.0) as resp:
+                    self.assertTrue(json.load(resp)["active"])
+            finally:
+                release_send.set()
+                server.shutdown()
+                thread.join(timeout=2.0)
+
+        self.assertEqual(delivered, [(DEVICE, "slow-apns")])
         self.assertEqual(self.state.pending, {})
