@@ -13,7 +13,7 @@ import UIKit
 /// signature hex matching `agent_signet.touchid.verify_p256_ecdsa_sha256`.
 @MainActor
 enum SignetOwnerSigning {
-    private static let keyTag = "app.riptide.client.signet-owner.p256.v2"
+    private nonisolated static let keyTag = "app.riptide.client.signet-owner.p256.v2"
     private static var activeEnrollSession: ASWebAuthenticationSession?
     private static var cachedAuthSymbol: String?
 

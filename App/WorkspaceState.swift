@@ -288,7 +288,7 @@ final class WorkspaceState {
                 unique[entry.id] = entry
             }
         }
-        return WorkspaceAttention.prioritized(unique.values)
+        return WorkspaceAttention.prioritized(Array(unique.values))
     }
 
     var approvalIDs: Set<WorkspaceAttention.ID> {
