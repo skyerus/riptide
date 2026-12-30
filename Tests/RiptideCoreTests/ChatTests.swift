@@ -178,7 +178,7 @@ struct ChatTests {
     }
 
     @Test func aStandardACPTurnCanStopAndQueueWithoutAdvertisingSteering() async throws {
-        let client = ACPClient(transport: try FixtureTransport(target: target), usesLegacyRiptideExtensions: false)
+        let client = ACPClient(transport: try FixtureTransport(target: target, pace: .milliseconds(5)), usesLegacyRiptideExtensions: false)
         let model = AgentChatModel(target: target, client: client)
         await model.showMain()
         #expect(model.submit("Show an approval"))
@@ -374,13 +374,13 @@ struct ChatTests {
         let first = try FixtureTransport(target: target)
         let second = try FixtureTransport(target: target)
         let clients = Mutex([ACPClient(transport: first), ACPClient(transport: second)])
-        let model = AgentChatModel(target: target, idleTimeout: .milliseconds(80),
+        let model = AgentChatModel(target: target, idleTimeout: .milliseconds(25),
                                    connect: { clients.withLock { $0.removeFirst() } })
         model.setConnectionInUse(true)
         await model.showMain()
         let transcript = model.selected.transcript.entries.map(\.content)
 
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(40))
         #expect(model.selected.loaded)
         model.setConnectionInUse(false)
         await model.showMain()

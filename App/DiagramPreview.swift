@@ -90,28 +90,43 @@ private struct DiagramCanvas: UIViewRepresentable {
         context.coordinator.parent = self
     }
 
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.cancelRender()
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate {
         var parent: DiagramCanvas
+        private var renderTask: Task<Void, Never>?
         let document = Bundle.main.url(
             forResource: "diagram", withExtension: "html", subdirectory: "RichContent"
         )
 
         init(_ parent: DiagramCanvas) { self.parent = parent }
 
+        func cancelRender() {
+            renderTask?.cancel()
+            renderTask = nil
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             action.targetFrame?.isMainFrame == true && action.request.url == document ? .allow : .cancel
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            Task { @MainActor in
+            renderTask?.cancel()
+            renderTask = Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView, !Task.isCancelled else { return }
                 let value = try? await webView.callAsyncJavaScript(
                     "return await window.renderDiagram(source);",
-                    arguments: ["source": parent.source], in: nil, contentWorld: .page
+                    arguments: ["source": self.parent.source], in: nil, contentWorld: .page
                 )
+                guard !Task.isCancelled else { return }
                 let height = (value as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0
-                guard height.isFinite, height > 0 else { parent.rendered(0); return }
+                guard height.isFinite, height > 0 else { self.parent.rendered(0); return }
                 webView.scrollView.isScrollEnabled = height > 400
-                parent.rendered(height)
+                self.parent.rendered(height)
             }
         }
 

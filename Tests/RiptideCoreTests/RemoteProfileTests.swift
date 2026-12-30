@@ -94,7 +94,10 @@ struct RemoteProfileTests {
         await transport.emitProfileUpdate(["activityTitle": "  Reconciling   GitHub PR checks "])
         await transport.emitProfileUpdate(["activityTitle": "Bad\ntitle"])
         await transport.emitProfileUpdate(["activityTitle": "Quarterly VAT return draft"])
-        try await Task.sleep(for: .milliseconds(50))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while received.values.count < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(received.values == ["Reconciling GitHub PR checks", "Quarterly VAT return draft"])
         await client.close()
     }

@@ -547,8 +547,8 @@ struct SSHHostMultiplexerTests {
         let mux = SSHHostMultiplexer(
             hostKey: hostKey,
             factory: factory,
-            silentSocketThreshold: .milliseconds(80),
-            silentSocketPingTimeout: .milliseconds(100)
+            silentSocketThreshold: .milliseconds(25),
+            silentSocketPingTimeout: .milliseconds(35)
         )
 
         let channel = try await mux.openChannel(profileID: "p1", workspace: "/ws/one", identity: identity)
@@ -558,14 +558,20 @@ struct SSHHostMultiplexerTests {
         try await channel.send(req)
 
         // Wait past threshold: watchdog sends ping, server answers pong, connection stays alive!
-        try await Task.sleep(for: .milliseconds(220))
+        let pingDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while (await state.receivedPings.isEmpty), ContinuousClock.now < pingDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(await state.receivedPings.count >= 1)
         #expect(await mux.isConnected == true)
 
         // Now simulate a half-open dead socket (drops both data and pings).
         await state.setRejectPing(true)
         try await channel.send(req)
-        try await Task.sleep(for: .milliseconds(350))
+        let dropDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await mux.isConnected, ContinuousClock.now < dropDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(await mux.isConnected == false)
     }
 
@@ -608,5 +614,55 @@ struct SSHHostMultiplexerTests {
         #expect(await state.wsConnectCount == 2)
         #expect(await state.muxConnectCount == 0)
         #expect(await state.directConnectCount == 0)
+    }
+
+    @Test("Unpinned WSS hello rejects cross-origin wsMuxURL hijacks while permitting same-origin and SSH-pinned updates")
+    func unpinnedWSSHelloRejectsCrossOriginWSMuxURLOverride() async throws {
+        let identity = SSHDeviceIdentity()
+        let trustedURL = try #require(URL(string: "wss://trusted.example.test/mux"))
+        let sameOriginV2 = try #require(URL(string: "wss://trusted.example.test/mux-v2"))
+        let crossOriginHost = try #require(URL(string: "wss://attacker.example.test/mux"))
+        let crossOriginPort = try #require(URL(string: "wss://trusted.example.test:8443/mux"))
+        let sshVerifiedNewHost = try #require(URL(string: "wss://migrated.example.test/mux"))
+
+        #expect(SSHHostMultiplexer.isSameWSSOrigin(trustedURL, sameOriginV2))
+        #expect(!SSHHostMultiplexer.isSameWSSOrigin(trustedURL, crossOriginHost))
+        #expect(!SSHHostMultiplexer.isSameWSSOrigin(trustedURL, crossOriginPort))
+
+        let hostKey = SSHHostKey(host: "192.0.2.10", port: 22, username: "root", fingerprint: "SHA256:pinnedhost")
+        let store = InMemoryWSMuxStore()
+        store.setURL(trustedURL, for: hostKey)
+
+        // 1. Rogue/compromised WSS server advertises a cross-origin host -> MUST NOT overwrite store.
+        let state = FakeMuxServerState(
+            supportsMux: true,
+            advertisesPipelining: true,
+            advertisedWSMuxURL: crossOriginHost.absoluteString
+        )
+        let factory = FakeMuxTransportFactory(state: state, authorizedKeys: [identity.publicKey: "/ws/one"])
+        let pool = SSHHostPool(factory: factory, wsMuxStore: store)
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        #expect(await pool.multiplexer(for: hostKey).isUsingWebSocket == true)
+        #expect(store.url(for: hostKey) == trustedURL)
+
+        // 2. Different port on same host over WSS -> still cross-origin, MUST NOT overwrite store.
+        await pool.disconnect(host: hostKey)
+        await state.setAdvertisedWSMuxURL(crossOriginPort.absoluteString)
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        #expect(store.url(for: hostKey) == trustedURL)
+
+        // 3. Same-origin path update over WSS -> allowed.
+        await pool.disconnect(host: hostKey)
+        await state.setAdvertisedWSMuxURL(sameOriginV2.absoluteString)
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        #expect(store.url(for: hostKey) == sameOriginV2)
+
+        // 4. SSH-host-key-verified hello (`viaWebSocket == false`) IS authoritative to migrate origin.
+        await pool.disconnect(host: hostKey)
+        await state.setFailWebSocket(true)
+        await state.setAdvertisedWSMuxURL(sshVerifiedNewHost.absoluteString)
+        #expect(await pool.prepareHost(for: hostKey, identity: identity) == true)
+        #expect(await pool.multiplexer(for: hostKey).isUsingWebSocket == false)
+        #expect(store.url(for: hostKey) == sshVerifiedNewHost)
     }
 }

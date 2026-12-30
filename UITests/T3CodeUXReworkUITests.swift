@@ -4,14 +4,26 @@ final class T3CodeUXReworkUITests: XCTestCase {
     @MainActor
     func testT3CodeUXWorkflowAndCaptureScreens() throws {
         continueAfterFailure = false
-        let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_UX_CAPTURE_DIR"] ?? "/tmp/riptide-ux-captures"
-        try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        let env = ProcessInfo.processInfo.environment
+        let explicitCaptureDir = env["RIPTIDE_UX_CAPTURE_DIR"]
+        let captureDir: String? = if let explicitCaptureDir, !explicitCaptureDir.isEmpty {
+            explicitCaptureDir
+        } else if env["RIPTIDE_DUMP_UI_SCREENSHOTS"] == "1" {
+            "/tmp/riptide-ux-captures"
+        } else {
+            nil
+        }
+        if let captureDir {
+            try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        }
 
         func saveScreenshot(_ name: String, app: XCUIApplication) {
-            let png = app.screenshot().pngRepresentation
-            let path = (captureDir as NSString).appendingPathComponent(name)
-            try? png.write(to: URL(fileURLWithPath: path))
-            let attachment = XCTAttachment(screenshot: app.screenshot())
+            let shot = app.screenshot()
+            if let captureDir {
+                let path = (captureDir as NSString).appendingPathComponent(name)
+                try? shot.pngRepresentation.write(to: URL(fileURLWithPath: path))
+            }
+            let attachment = XCTAttachment(screenshot: shot)
             attachment.name = name
             attachment.lifetime = .keepAlways
             add(attachment)
@@ -38,7 +50,6 @@ final class T3CodeUXReworkUITests: XCTestCase {
         // Let busy approvals finish seeding
         let approvalRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "thread-row-")).firstMatch
         XCTAssertTrue(approvalRow.waitForExistence(timeout: 8))
-        Thread.sleep(forTimeInterval: 1.0)
         saveScreenshot("01-threads-home.png", app: app)
 
         // Reveal on-demand search and filters, verify all filter controls exist, then collapse cleanly
@@ -47,7 +58,6 @@ final class T3CodeUXReworkUITests: XCTestCase {
         XCTAssertTrue(app.buttons["thread-filter-status-all"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["thread-filter-status-needs"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["thread-filter-status-working"].waitForExistence(timeout: 5))
-        Thread.sleep(forTimeInterval: 0.3)
         saveScreenshot("02-threads-search-filters.png", app: app)
         searchToggle.tap()
         XCTAssertTrue(app.buttons["thread-filter-status-all"].waitForNonExistence(timeout: 5))
@@ -66,14 +76,12 @@ final class T3CodeUXReworkUITests: XCTestCase {
         XCTAssertTrue(contextRing.waitForExistence(timeout: 8), app.debugDescription)
         let editor = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
         XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("02b-chat-idle-composer.png", app: app)
         editor.tap()
         editor.typeText("Run approval check and summarize status")
         app.buttons["send-message"].tap()
         let allowButton = app.buttons["approval-allow_once"]
         XCTAssertTrue(allowButton.waitForExistence(timeout: 10), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.5)
         saveScreenshot("03-thread-detail-chat.png", app: app)
 
         // 3. Open New Thread sheet directly from chat toolbar
@@ -81,7 +89,6 @@ final class T3CodeUXReworkUITests: XCTestCase {
         XCTAssertTrue(newThreadBtn.waitForExistence(timeout: 5), app.debugDescription)
         newThreadBtn.tap()
         XCTAssertTrue(app.buttons["new-thread-submit"].waitForExistence(timeout: 8), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("04-new-thread-sheet.png", app: app)
 
         // Dismiss New Thread sheet and navigate back to Unified Home -> open Settings sheet
@@ -94,7 +101,6 @@ final class T3CodeUXReworkUITests: XCTestCase {
         XCTAssertTrue(settingsBtn.waitForExistence(timeout: 8), app.debugDescription)
         settingsBtn.tap()
         XCTAssertTrue(app.staticTexts["Storage"].waitForExistence(timeout: 8), app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
         saveScreenshot("05-settings.png", app: app)
         app.buttons["settings-done"].tap()
     }
@@ -102,8 +108,18 @@ final class T3CodeUXReworkUITests: XCTestCase {
     @MainActor
     func testResponseWaitingShowsEmeraldGlow() throws {
         continueAfterFailure = false
-        let captureDir = ProcessInfo.processInfo.environment["RIPTIDE_UX_CAPTURE_DIR"] ?? "/tmp/riptide-ux-captures"
-        try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        let env = ProcessInfo.processInfo.environment
+        let explicitCaptureDir = env["RIPTIDE_UX_CAPTURE_DIR"]
+        let captureDir: String? = if let explicitCaptureDir, !explicitCaptureDir.isEmpty {
+            explicitCaptureDir
+        } else if env["RIPTIDE_DUMP_UI_SCREENSHOTS"] == "1" {
+            "/tmp/riptide-ux-captures"
+        } else {
+            nil
+        }
+        if let captureDir {
+            try FileManager.default.createDirectory(atPath: captureDir, withIntermediateDirectories: true)
+        }
 
         let app = XCUIApplication()
         app.launchEnvironment["RIPTIDE_DEMO"] = "1"
@@ -129,11 +145,12 @@ final class T3CodeUXReworkUITests: XCTestCase {
         let replyReady = NSPredicate(format: "value CONTAINS %@", "Reply waiting")
         let expectation = XCTNSPredicateExpectation(predicate: replyReady, object: hermes)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 14), .completed, app.debugDescription)
-        Thread.sleep(forTimeInterval: 0.4)
 
         let shot = app.screenshot()
-        let path = (captureDir as NSString).appendingPathComponent("06-response-waiting.png")
-        try? shot.pngRepresentation.write(to: URL(fileURLWithPath: path))
+        if let captureDir {
+            let path = (captureDir as NSString).appendingPathComponent("06-response-waiting.png")
+            try? shot.pngRepresentation.write(to: URL(fileURLWithPath: path))
+        }
         let attachment = XCTAttachment(screenshot: shot)
         attachment.name = "06-response-waiting.png"
         attachment.lifetime = .keepAlways

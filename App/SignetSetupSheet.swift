@@ -834,6 +834,7 @@ struct SignetAgentDetailScreen: View {
 /// Native iOS sheet for creating a new Agent Signet agent and copying its one-time token.
 struct SignetNewAgentSheet: View {
     let model: AgentChatModel
+    var overview: SignetOverview? = nil
     let onCreated: (SignetAgentRecord) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -940,19 +941,32 @@ struct SignetNewAgentSheet: View {
     }
 
     private func create() async {
+        guard !busy else { return }
         busy = true
         errorMessage = nil
         defer { busy = false }
         let cleanID = agentID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = cleanName.isEmpty ? cleanID : cleanName
+        let requestedGrants = grantAll ? [SignetAgentGrant(integration: "*", instance: "*")] : []
         do {
-            let created = try await model.createSignetAgent(
-                id: cleanID,
-                name: cleanName.isEmpty ? cleanID : cleanName,
-                grants: grantAll ? [SignetAgentGrant(integration: "*", instance: "*")] : []
-            )
+            let created = try await SignetOwnerSigning.executeWithOwnerAuth(
+                model: model,
+                overview: overview,
+                reason: "Create Agent Signet agent '\(resolvedName)'"
+            ) { challengeID, sigHex in
+                try await model.createSignetAgent(
+                    id: cleanID,
+                    name: resolvedName,
+                    grants: requestedGrants,
+                    ownerChallengeID: challengeID,
+                    ownerSignatureHex: sigHex
+                )
+            }
             createdToken = created.token
             onCreated(created.agent)
+        } catch SignetOwnerSigning.SigningError.cancelled {
+            // Cancelled cleanly.
         } catch {
             errorMessage = error.localizedDescription
         }

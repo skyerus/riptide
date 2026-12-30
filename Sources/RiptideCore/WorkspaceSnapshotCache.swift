@@ -217,7 +217,7 @@ public struct WorkspaceSnapshotCache: Sendable {
         shellFile = workspaceDir.appending(path: "shell.json")
     }
 
-    private static let ioQueue = DispatchQueue(label: "app.riptide.workspace-snapshot-cache", qos: .utility)
+    private static let ioQueue = DispatchQueue(label: "app.riptide.workspace-snapshot-cache", qos: .userInitiated)
 
     public func loadShell() -> WorkspaceShellSnapshot? {
         Self.ioQueue.sync {
@@ -267,23 +267,51 @@ public struct WorkspaceSnapshotCache: Sendable {
         }
     }
 
+    public func transcriptModifiedAtAsync(for sessionID: String) async -> Date? {
+        let url = chatFile(sessionID)
+        return await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                continuation.resume(returning: date)
+            }
+        }
+    }
+
     public func loadTranscript(for sessionID: String) -> CachedChatTranscript? {
         Self.ioQueue.sync {
-            let url = chatFile(sessionID)
-            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                  size <= Self.maxChatBytes,
-                  let data = try? Data(contentsOf: url) else { return nil }
-            do {
-                let decoded = try Self.decoder().decode(CachedChatTranscript.self, from: data)
-                guard decoded.schemaVersion == CachedChatTranscript.currentSchemaVersion else {
-                    try? FileManager.default.removeItem(at: url)
-                    return nil
+            readTranscriptSynchronously(for: sessionID)
+        }
+    }
+
+    public func loadTranscriptAsync(for sessionID: String) async -> (snapshot: CachedChatTranscript, modifiedAt: Date?)? {
+        let copy = self
+        return await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                guard let snapshot = copy.readTranscriptSynchronously(for: sessionID) else {
+                    continuation.resume(returning: nil)
+                    return
                 }
-                return decoded
-            } catch {
+                let modifiedAt = try? copy.chatFile(sessionID).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                continuation.resume(returning: (snapshot, modifiedAt))
+            }
+        }
+    }
+
+    private func readTranscriptSynchronously(for sessionID: String) -> CachedChatTranscript? {
+        let url = chatFile(sessionID)
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= Self.maxChatBytes,
+              let data = try? Data(contentsOf: url) else { return nil }
+        do {
+            let decoded = try Self.decoder().decode(CachedChatTranscript.self, from: data)
+            guard decoded.schemaVersion == CachedChatTranscript.currentSchemaVersion else {
                 try? FileManager.default.removeItem(at: url)
                 return nil
             }
+            return decoded
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return nil
         }
     }
 
@@ -336,14 +364,16 @@ public struct WorkspaceSnapshotCache: Sendable {
     }
 
     public func removeTranscript(for sessionID: String) {
-        Self.ioQueue.sync {
-            try? FileManager.default.removeItem(at: chatFile(sessionID))
+        let url = chatFile(sessionID)
+        Self.ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
     public func removeWorkspace() {
-        Self.ioQueue.sync {
-            try? FileManager.default.removeItem(at: directory)
+        let dir = directory
+        Self.ioQueue.async {
+            try? FileManager.default.removeItem(at: dir)
         }
     }
 
@@ -389,7 +419,7 @@ public struct WorkspaceSnapshotCache: Sendable {
     }
 
     public static func clearAllCaches(root: URL = defaultRoot) {
-        ioQueue.sync {
+        ioQueue.async {
             try? FileManager.default.removeItem(at: root)
         }
     }

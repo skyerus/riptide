@@ -312,6 +312,12 @@ final class NativeAgentCall: Identifiable, VoiceCallControls, SystemVoiceCall {
         guard !finished, !began else { return }
         began = true
         model.setVoiceConnectionInUse(true)
+        var started = false
+        defer {
+            if !started && !finished {
+                finish()
+            }
+        }
         do {
             try checkCurrent()
             if case .hermesTalk = link,
@@ -324,6 +330,7 @@ final class NativeAgentCall: Identifiable, VoiceCallControls, SystemVoiceCall {
             guard !finished, !Task.isCancelled else { return }
             if listenOnly { try startMedia(systemAudio: false) }
             else { try await NativeCallSystem.shared.start(self) }
+            started = true
         } catch {
             if !Task.isCancelled && !finished { finish(error.localizedDescription) }
         }
@@ -372,9 +379,9 @@ final class NativeAgentCall: Identifiable, VoiceCallControls, SystemVoiceCall {
                 try checkCurrent()
                 try await peer.accept(answer)
                 finalizeAnsweredIfReady()
-                while !finished {
+                while !finished && !Task.isCancelled {
                     let activity = try await talk.poll()
-                    if finished { break }
+                    if finished || Task.isCancelled { break }
                     try checkCurrent()
                     if let activity {
                         switch activity {
@@ -398,7 +405,9 @@ final class NativeAgentCall: Identifiable, VoiceCallControls, SystemVoiceCall {
                         try await Task.sleep(for: .seconds(1))
                     }
                 }
-                _ = try? await talk.poll()
+                if !finished && !Task.isCancelled {
+                    _ = try? await talk.poll()
+                }
             case .openClaw(let claw):
                 let session = try await model.openClawVoiceSessionKey(for: chatID)
                 let offer = try await peer.offer(listenOnly: listenOnly, dataChannel: false)
@@ -468,14 +477,12 @@ final class NativeAgentCall: Identifiable, VoiceCallControls, SystemVoiceCall {
                            transcript: replyPlayback?.lines ?? transcript.lines)
         }
         let startup = self.startup
-        let drainTalk: Bool
-        if case .hermesTalk = link { drainTalk = record != nil }
-        else { drainTalk = false }
+        self.startup = nil
         finished = true
         muted = true
         ringback.stop()
         status = message ?? "Call ended"
-        if !drainTalk { startup?.cancel() }
+        startup?.cancel()
         model.setVoiceConnectionInUse(false)
         deadline?.cancel()
         playbackTail?.cancel()
@@ -501,7 +508,6 @@ final class NativeAgentCall: Identifiable, VoiceCallControls, SystemVoiceCall {
             }
         case .hermesTalk(let talk, _):
             finishVoiceInBackground { [weak workspace, model, chatID] in
-                if drainTalk { await startup?.value }
                 let lines = await talk.end()
                 if var record {
                     if record.transcript.isEmpty && !lines.isEmpty {

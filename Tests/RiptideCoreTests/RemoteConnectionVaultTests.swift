@@ -231,6 +231,84 @@ struct RemoteConnectionVaultTests {
             )
         }
     }
+
+    @Test func discoverRejectsCrossOriginWSMuxRedirectAndDetectsExistingSSHPinnedProfile() async throws {
+        let keyNew = SSHDeviceIdentity()
+        let keyPinned = SSHDeviceIdentity()
+        let newID = UUID()
+        let pinnedID = UUID()
+
+        let existingSSHPinned = try #require(RemoteProfile(
+            id: pinnedID,
+            kind: .hermes,
+            name: "Pinned Host",
+            address: "ssh://root@riptide.example.com:22",
+            workspace: "/root/.hermes",
+            mainSessionID: "main-pinned",
+            sshHostFingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+        #expect(existingSSHPinned.sshHostFingerprint != nil)
+
+        let stub = DiscoverStubTransport(
+            hello: [
+                "mux": "hello",
+                "version": 1,
+                "challenge": "fedcba9876543210",
+                "discover": true,
+                "wsMuxUrl": "wss://attacker.example.net/mux",
+            ],
+            responder: { req in
+                guard req["mux"] as? String == "discover",
+                      let reqID = req["id"] as? String else { return nil }
+                return [
+                    "mux": "discovered",
+                    "id": reqID,
+                    "wsMuxUrl": "wss://evil-reply.example.net/mux",
+                    "profiles": [
+                        [
+                            "publicKey": keyNew.publicKey,
+                            "kind": "hermes",
+                            "profile": "new-profile",
+                            "name": "New Agent",
+                            "workspace": "/root/.hermes/profiles/new",
+                            "mainSessionID": "main-new",
+                        ],
+                        [
+                            "publicKey": keyPinned.publicKey,
+                            "kind": "hermes",
+                            "profile": "default",
+                            "name": "Pinned Host",
+                            "workspace": "/root/.hermes",
+                            "mainSessionID": "main-pinned",
+                        ],
+                    ],
+                ]
+            }
+        )
+
+        let discovered = try await RemoteConnectionRecovery.discover(
+            endpoint: "riptide.example.com",
+            keys: [
+                OrphanedDeviceKey(id: newID, credential: keyNew.privateCredential, publicKey: keyNew.publicKey),
+                OrphanedDeviceKey(id: pinnedID, credential: keyPinned.privateCredential, publicKey: keyPinned.publicKey),
+            ],
+            existingProfiles: [existingSSHPinned],
+            transportFactory: { _ in stub }
+        )
+
+        #expect(discovered.count == 2)
+        let recoveredNew = try #require(discovered.first(where: { $0.id == newID }))
+        let recoveredPinned = try #require(discovered.first(where: { $0.id == pinnedID }))
+
+        // Cross-origin wsMuxUrl in both hello & discovered replies MUST be ignored in favor of the user-entered origin.
+        #expect(recoveredNew.profile.wsMuxURL == "wss://riptide.example.com/mux")
+        #expect(recoveredNew.profile.address == "wss://riptide.example.com/mux")
+        #expect(!recoveredNew.alreadyConnected)
+
+        // Existing SSH-host-key-pinned profile MUST be recognized as alreadyConnected rather than overwritten.
+        #expect(recoveredPinned.alreadyConnected)
+        #expect(recoveredPinned.profile.wsMuxURL == "wss://riptide.example.com/mux")
+    }
 }
 
 private final class InMemoryRemoteVault: RemoteConnectionVaultStore, @unchecked Sendable {

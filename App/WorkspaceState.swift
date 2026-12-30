@@ -1492,6 +1492,7 @@ final class WorkspaceState {
            let credential = remotes.bearer(for: profile) {
             return profile.makeTerminalTransport(credential: credential)
         }
+        #if DEBUG
         if let model = roster.first(where: { $0.target.id == workspaceID }) {
             let slug = model.target.id.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
             let path = "/srv/\(slug.isEmpty ? "workspace" : slug)"
@@ -1501,6 +1502,7 @@ final class WorkspaceState {
                 hostPlatform: .linux
             )
         }
+        #endif
         return nil
     }
 

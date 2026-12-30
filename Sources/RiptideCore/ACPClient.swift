@@ -186,6 +186,9 @@ public actor ACPClient {
     private var resumingHistory: [String: [JSON]] = [:]
     private var resumingTurnWorking: [String: Bool] = [:]
     private var inflightResumeIDs: [String: Set<JSON>] = [:]
+    private var inflightResumeCleanupTasks: [JSON: Task<Void, Never>] = [:]
+    private let defaultRequestTimeout: Duration
+    private let orphanResumeDrainTimeout: Duration
     private var permissions: [UUID: (wireID: JSON, request: PermissionRequest)] = [:]
     private var activePrompts = Set<String>()
     private var voiceReplies: [String: String] = [:]
@@ -196,6 +199,8 @@ public actor ACPClient {
 
     public init(transport: any ACPTransport, restrictedSSH: Bool = false, requestsFastResume: Bool = false,
                 usesLegacyRiptideExtensions: Bool = true,
+                requestTimeout: Duration = .seconds(25),
+                orphanResumeDrainTimeout: Duration = .seconds(5),
                 onDisplayName: (@MainActor @Sendable (String) -> Void)? = nil,
                 onActivityTitle: (@MainActor @Sendable (String) -> Void)? = nil,
                 onProfilePhoto: (@MainActor @Sendable (UUID, Data) async -> Void)? = nil,
@@ -204,6 +209,8 @@ public actor ACPClient {
         self.restrictedSSH = restrictedSSH
         self.requestsFastResume = requestsFastResume
         self.usesLegacyRiptideExtensions = usesLegacyRiptideExtensions
+        self.defaultRequestTimeout = requestTimeout
+        self.orphanResumeDrainTimeout = orphanResumeDrainTimeout
         self.onDisplayName = onDisplayName
         self.onActivityTitle = onActivityTitle
         self.onProfilePhoto = onProfilePhoto
@@ -513,7 +520,12 @@ public actor ACPClient {
         inflightResumeIDs[sessionID]?.isEmpty == false
     }
 
+    private func hasInflightResumeID(_ id: JSON) -> Bool {
+        inflightResumeIDs.values.contains { $0.contains(id) }
+    }
+
     private func clearInflightResumeID(_ id: JSON) {
+        inflightResumeCleanupTasks.removeValue(forKey: id)?.cancel()
         for sessionID in Array(inflightResumeIDs.keys) {
             inflightResumeIDs[sessionID]?.remove(id)
             if inflightResumeIDs[sessionID]?.isEmpty == true {
@@ -1096,14 +1108,25 @@ public actor ACPClient {
         id: String,
         name: String,
         description: String = "",
-        grants: [SignetAgentGrant] = []
+        grants: [SignetAgentGrant] = [],
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
     ) async throws -> SignetCreatedAgent {
-        let result = try await callSignetRPC("_riptide/signet/agent/create", params: [
+        var params: [String: JSON] = [
             "id": .string(id),
             "name": .string(name),
             "description": .string(description),
             "grants": .array(grants.map(\.wireJSON)),
-        ])
+        ]
+        if let ownerChallengeID, !ownerChallengeID.isEmpty,
+           let ownerSignatureHex, !ownerSignatureHex.isEmpty {
+            params["ownerChallengeId"] = .string(ownerChallengeID)
+            params["ownerSignatureHex"] = .string(ownerSignatureHex)
+        }
+        let result = try await callSignetRPC("_riptide/signet/agent/create", params: .object(params))
+        if let authRequired = SignetOwnerAuthRequiredError(wire: result) {
+            throw authRequired
+        }
         guard let created = SignetCreatedAgent(wire: result) else {
             throw SignetOAuthError.rejected(result["error"]?.string ?? "Could not create agent.")
         }
@@ -1431,15 +1454,16 @@ public actor ACPClient {
     }
 
     private func call(_ method: String, _ params: JSON,
-                      timeout: Duration = .seconds(25),
+                      timeout: Duration? = nil,
                       timeoutError: (any Error)? = nil,
                       onWritten: (@Sendable () async -> Void)? = nil) async throws -> JSON {
         try Task.checkCancellation()
         guard !disconnected else { throw ACPError.disconnected }
         nextID += 1
         let id = JSON.integer(nextID)
+        let effectiveTimeout = timeout ?? defaultRequestTimeout
         let timeoutTask: Task<Void, Never>? = method == "session/prompt" ? nil : Task { [weak self] in
-            do { try await Task.sleep(for: timeout) } catch { return }
+            do { try await Task.sleep(for: effectiveTimeout) } catch { return }
             await self?.fail(id, error: timeoutError ?? ACPError.rejected("The agent did not respond in time."))
         }
         defer { timeoutTask?.cancel() }
@@ -1671,6 +1695,24 @@ public actor ACPClient {
 
     private func fail(_ id: JSON, error: any Error) {
         pending.removeValue(forKey: id)?.resume(throwing: error)
+        if error is CancellationError {
+            // Keep the cancelled request ID tracked briefly so stray wire notifications from an
+            // in-flight orphaned response cannot interleave with an immediate retry, but bound
+            // the window so an unanswered request never permanently wedges fast resume.
+            if hasInflightResumeID(id), inflightResumeCleanupTasks[id] == nil {
+                let drainTimeout = orphanResumeDrainTimeout
+                inflightResumeCleanupTasks[id] = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: drainTimeout)
+                    } catch {
+                        return
+                    }
+                    await self?.clearInflightResumeID(id)
+                }
+            }
+        } else {
+            clearInflightResumeID(id)
+        }
     }
 
     private func closePermissions(in sessionID: String) {
@@ -1686,6 +1728,8 @@ public actor ACPClient {
 
     private func disconnect() {
         disconnected = true
+        for task in inflightResumeCleanupTasks.values { task.cancel() }
+        inflightResumeCleanupTasks.removeAll()
         inflightResumeIDs.removeAll()
         markInitFirstRequestWritten()
         let waiting = pending.values

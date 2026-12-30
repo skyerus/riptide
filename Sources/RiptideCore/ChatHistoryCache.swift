@@ -55,7 +55,7 @@ public struct ChatHistoryCache: Sendable {
         directory = root.appending(path: Self.key(workspace))
     }
 
-    private static let ioQueue = DispatchQueue(label: "app.riptide.chat-history-cache", qos: .utility)
+    private static let ioQueue = DispatchQueue(label: "app.riptide.chat-history-cache", qos: .userInitiated)
 
     func read(_ chat: String) -> ChatHistorySnapshot? {
         Self.ioQueue.sync {
@@ -95,6 +95,16 @@ public struct ChatHistoryCache: Sendable {
         }
     }
 
+    func modifiedAtAsync(_ chat: String) async -> Date? {
+        let target = file(chat)
+        return await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                let date = try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                continuation.resume(returning: date)
+            }
+        }
+    }
+
     func write(_ snapshot: ChatHistorySnapshot, chat: String, writtenAt: Date = .now) {
         let copy = self
         Self.ioQueue.async {
@@ -123,14 +133,16 @@ public struct ChatHistoryCache: Sendable {
     }
 
     func remove(_ chat: String) {
-        Self.ioQueue.sync {
-            try? FileManager.default.removeItem(at: file(chat))
+        let target = file(chat)
+        Self.ioQueue.async {
+            try? FileManager.default.removeItem(at: target)
         }
     }
 
     public func removeWorkspace() {
-        Self.ioQueue.sync {
-            try? FileManager.default.removeItem(at: directory)
+        let dir = directory
+        Self.ioQueue.async {
+            try? FileManager.default.removeItem(at: dir)
         }
     }
 

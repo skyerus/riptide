@@ -13,8 +13,9 @@ import UIKit
 /// signature hex matching `agent_signet.touchid.verify_p256_ecdsa_sha256`.
 @MainActor
 enum SignetOwnerSigning {
-    private static let keyTag = "app.riptide.client.signet-owner.p256.v1"
+    private static let keyTag = "app.riptide.client.signet-owner.p256.v2"
     private static var activeEnrollSession: ASWebAuthenticationSession?
+    private static var cachedAuthSymbol: String?
 
     enum SigningError: LocalizedError {
         case cancelled
@@ -43,6 +44,13 @@ enum SignetOwnerSigning {
     }
 
     static var authSymbol: String {
+        if let cached = cachedAuthSymbol { return cached }
+        let resolved = computeAuthSymbol()
+        cachedAuthSymbol = resolved
+        return resolved
+    }
+
+    nonisolated static func computeAuthSymbol() -> String {
         let context = LAContext()
         _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
         switch context.biometryType {
@@ -70,27 +78,54 @@ enum SignetOwnerSigning {
         #endif
     }
 
-    /// Returns this device's permanent 65-byte uncompressed P-256 public key hex without prompting Face ID.
+    /// Read-only inspection of an already-provisioned device public key hex.
+    /// NEVER generates a new Secure Enclave or Keychain key as a side effect and is safe to call off-main-thread.
+    nonisolated static func existingPublicKeyHex() -> String? {
+        #if targetEnvironment(simulator)
+        return loadExistingSoftwarePublicKeyHex()
+        #else
+        return loadExistingSecureEnclavePublicKeyHex()
+        #endif
+    }
+
+    /// Loads device signing status (existing public key hex + biometry icon) off `@MainActor`
+    /// without creating any key or performing synchronous IPC inside SwiftUI `View.body`.
+    static func loadDeviceSigningStatus() async -> (publicKeyHex: String, authSymbol: String) {
+        let status = await Task.detached(priority: .userInitiated) {
+            (
+                publicKeyHex: existingPublicKeyHex() ?? "",
+                authSymbol: computeAuthSymbol()
+            )
+        }.value
+        cachedAuthSymbol = status.authSymbol
+        return status
+    }
+
+    /// Returns (creating on demand) this device's permanent 65-byte uncompressed P-256 public key hex
+    /// without prompting Face ID. Should only be called during explicit enrollment/signing flows.
     static func publicKeyHex() throws -> String {
-        if let sePub = try? secureEnclavePublicKeyHex() {
-            return sePub
-        }
+        #if targetEnvironment(simulator)
         return try softwarePublicKeyHex()
+        #else
+        return try secureEnclavePublicKeyHex()
+        #endif
     }
 
     /// Prompts Face ID / device passcode and signs the Hub's exact `payloadToSign` bytes.
     static func signChallenge(_ challenge: SignetOwnerChallenge, reason: String) async throws -> String {
+        let authContext = LAContext()
+        let biometryAvailable = authContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+
         if !isFixtureDemo {
-            let context = LAContext()
             let policy = LAPolicy.deviceOwnerAuthentication
-            guard context.canEvaluatePolicy(policy, error: nil) else {
+            guard authContext.canEvaluatePolicy(policy, error: nil) else {
                 throw SigningError.authenticationUnavailable
             }
             let promptReason = reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (challenge.reason.isEmpty ? "Authorize Agent Signet policy change" : challenge.reason)
                 : reason
             do {
-                let ok = try await context.evaluatePolicy(policy, localizedReason: promptReason)
+                let ok = try await authContext.evaluatePolicy(policy, localizedReason: promptReason)
                 guard ok else { throw SigningError.authenticationFailed }
             } catch let error as LAError {
                 switch error.code {
@@ -107,10 +142,15 @@ enum SignetOwnerSigning {
         }
 
         let payload = Data(challenge.payloadToSign.utf8)
-        if let seSig = try? signWithSecureEnclave(message: payload) {
-            return seSig
-        }
+        #if targetEnvironment(simulator)
         return try signWithSoftwareKey(message: payload)
+        #else
+        return try signWithSecureEnclave(
+            message: payload,
+            authContext: authContext,
+            biometryAvailable: biometryAvailable
+        )
+        #endif
     }
 
     /// Enrolls this device's Secure Enclave P-256 Owner Key with Agent Signet (1-time Passkey confirmation
@@ -130,10 +170,16 @@ enum SignetOwnerSigning {
             return true
         }
 
+        #if targetEnvironment(simulator)
+        let keyType = "ios_keychain_p256"
+        #else
+        let keyType = "ios_secure_enclave"
+        #endif
+
         let started = try await model.enrollSignetOwnerKey(
             pubkeyHex: pubkeyHex,
             label: deviceLabel,
-            keyType: SecureEnclave.isAvailable ? "ios_secure_enclave" : "ios_keychain_p256"
+            keyType: keyType
         )
         if started.enrolled {
             return true
@@ -207,9 +253,35 @@ enum SignetOwnerSigning {
 
     // MARK: - Secure Enclave & Keychain P-256 Storage
 
+    #if !targetEnvironment(simulator)
+    private nonisolated static func loadExistingSecureEnclavePublicKeyHex() -> String? {
+        guard SecureEnclave.isAvailable else { return nil }
+        let tagData = Data(keyTag.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: tagData,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
+            kSecReturnRef as String: true,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let item, CFGetTypeID(item) == SecKeyGetTypeID() else { return nil }
+        let key = (item as! SecKey)
+        guard let publicKey = SecKeyCopyPublicKey(key) else { return nil }
+        var pubError: Unmanaged<CFError>?
+        guard let pubData = SecKeyCopyExternalRepresentation(publicKey, &pubError) as Data?,
+              pubData.count == 65, pubData.first == 0x04 else {
+            return nil
+        }
+        return pubData.map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func secureEnclavePublicKeyHex() throws -> String {
         guard SecureEnclave.isAvailable else { throw SigningError.keyGenerationFailed }
-        let key = try loadOrCreateSecureEnclaveKey()
+        let context = LAContext()
+        let biometryAvailable = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        let key = try loadOrCreateSecureEnclaveKey(authContext: nil, preferBiometryCurrentSet: biometryAvailable)
         guard let publicKey = SecKeyCopyPublicKey(key) else { throw SigningError.keyGenerationFailed }
         var pubError: Unmanaged<CFError>?
         guard let pubData = SecKeyCopyExternalRepresentation(publicKey, &pubError) as Data?,
@@ -219,9 +291,16 @@ enum SignetOwnerSigning {
         return pubData.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func signWithSecureEnclave(message: Data) throws -> String {
+    private static func signWithSecureEnclave(
+        message: Data,
+        authContext: LAContext,
+        biometryAvailable: Bool
+    ) throws -> String {
         guard SecureEnclave.isAvailable else { throw SigningError.keyGenerationFailed }
-        let key = try loadOrCreateSecureEnclaveKey()
+        let key = try loadOrCreateSecureEnclaveKey(
+            authContext: authContext,
+            preferBiometryCurrentSet: biometryAvailable
+        )
         var sigError: Unmanaged<CFError>?
         guard let sigData = SecKeyCreateSignature(
             key,
@@ -234,30 +313,47 @@ enum SignetOwnerSigning {
         return sigData.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func loadOrCreateSecureEnclaveKey() throws -> SecKey {
+    private static func loadOrCreateSecureEnclaveKey(
+        authContext: LAContext?,
+        preferBiometryCurrentSet: Bool
+    ) throws -> SecKey {
         let tagData = Data(keyTag.utf8)
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: tagData,
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecReturnRef as String: true,
         ]
+        if let authContext {
+            query[kSecUseAuthenticationContext as String] = authContext
+        } else {
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
+        }
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecSuccess, let item, CFGetTypeID(item) == SecKeyGetTypeID() {
             return (item as! SecKey)
         }
 
+        let aclFlags: SecAccessControlCreateFlags = preferBiometryCurrentSet
+            ? [.privateKeyUsage, .biometryCurrentSet]
+            : [.privateKeyUsage, .userPresence]
         var accessError: Unmanaged<CFError>?
-        guard let access = SecAccessControlCreateWithFlags(
+        let access = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage],
+            aclFlags,
             &accessError
-        ) else {
+        ) ?? SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            [.privateKeyUsage, .userPresence],
+            &accessError
+        )
+        guard let access else {
             throw SigningError.keyGenerationFailed
         }
-        let attributes: [String: Any] = [
+        var attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeySizeInBits as String: 256,
             kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
@@ -267,14 +363,38 @@ enum SignetOwnerSigning {
                 kSecAttrAccessControl as String: access,
             ],
         ]
+        if let authContext {
+            attributes[kSecUseAuthenticationContext as String] = authContext
+        }
         var createError: Unmanaged<CFError>?
         guard let created = SecKeyCreateRandomKey(attributes as CFDictionary, &createError) else {
             throw SigningError.keyGenerationFailed
         }
         return created
     }
+    #endif
 
-    private static func loadOrCreateSoftwareKey() -> P256.Signing.PrivateKey {
+    #if targetEnvironment(simulator)
+    private nonisolated static func loadExistingSoftwarePublicKeyHex() -> String? {
+        let account = "\(keyTag).software"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keyTag,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let raw = item as? Data,
+              let restored = try? P256.Signing.PrivateKey(rawRepresentation: raw) else {
+            return nil
+        }
+        let x963 = restored.publicKey.x963Representation
+        guard x963.count == 65, x963.first == 0x04 else { return nil }
+        return x963.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func loadOrCreateSoftwareKey() throws -> P256.Signing.PrivateKey {
         let account = "\(keyTag).software"
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -294,16 +414,19 @@ enum SignetOwnerSigning {
             kSecAttrService as String: keyTag,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(deleteQuery as CFDictionary)
+        _ = SecItemDelete(deleteQuery as CFDictionary)
         var addQuery = deleteQuery
         addQuery[kSecValueData as String] = fresh.rawRepresentation
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        SecItemAdd(addQuery as CFDictionary, nil)
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw SigningError.keyGenerationFailed
+        }
         return fresh
     }
 
     private static func softwarePublicKeyHex() throws -> String {
-        let key = loadOrCreateSoftwareKey()
+        let key = try loadOrCreateSoftwareKey()
         let x963 = key.publicKey.x963Representation
         guard x963.count == 65, x963.first == 0x04 else {
             throw SigningError.keyGenerationFailed
@@ -312,8 +435,9 @@ enum SignetOwnerSigning {
     }
 
     private static func signWithSoftwareKey(message: Data) throws -> String {
-        let key = loadOrCreateSoftwareKey()
+        let key = try loadOrCreateSoftwareKey()
         let sig = try key.signature(for: message)
         return sig.derRepresentation.map { String(format: "%02x", $0) }.joined()
     }
+    #endif
 }

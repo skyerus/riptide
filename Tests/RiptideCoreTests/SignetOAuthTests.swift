@@ -209,4 +209,104 @@ struct SignetOAuthTests {
         // Falls back to .first when neither matches
         #expect(catalogItem.preferredOAuthClient(clientKey: nil, instanceID: "other")?.id == "vault:google-workspace-personal")
     }
+
+    @Test func createSignetAgentHandlesHTTP428OwnerChallengeAndForwardsSignatureOnRetry() async throws {
+        let transport = SignetAgentCreate428Transport()
+        let client = ACPClient(transport: transport)
+
+        // First attempt without owner auth receives HTTP 428 challenge.
+        var receivedChallenge: SignetOwnerChallenge?
+        do {
+            _ = try await client.createSignetAgent(
+                id: "ops-bot",
+                name: "Ops Bot",
+                grants: [SignetAgentGrant(integration: "*", instance: "*")]
+            )
+            Issue.record("Expected SignetOwnerAuthRequiredError")
+        } catch let authRequired as SignetOwnerAuthRequiredError {
+            receivedChallenge = authRequired.challenge
+        }
+
+        let challenge = try #require(receivedChallenge)
+        #expect(challenge.challengeID == "chal_create_agent_1")
+        #expect(challenge.payloadToSign == "signet-owner-v1:upsert_agent:ops-bot")
+
+        // Retrying with ownerChallengeID + ownerSignatureHex forwards both wire fields and succeeds.
+        let created = try await client.createSignetAgent(
+            id: "ops-bot",
+            name: "Ops Bot",
+            grants: [SignetAgentGrant(integration: "*", instance: "*")],
+            ownerChallengeID: challenge.challengeID,
+            ownerSignatureHex: "3045022100deadbeef"
+        )
+        #expect(created.agent.id == "ops-bot")
+        #expect(created.token == "sig_created_ops_bot_token")
+        let recorded = await transport.createRequests
+        #expect(recorded.count == 2)
+        #expect(recorded[0]["ownerChallengeId"] == nil)
+        #expect(recorded[1]["ownerChallengeId"] == .string("chal_create_agent_1"))
+        #expect(recorded[1]["ownerSignatureHex"] == .string("3045022100deadbeef"))
+        await client.close()
+    }
+}
+
+private actor SignetAgentCreate428Transport: ACPTransport {
+    nonisolated let incoming: AsyncThrowingStream<Data, any Error>
+    private let output: AsyncThrowingStream<Data, any Error>.Continuation
+    private(set) var createRequests: [JSON] = []
+
+    init() {
+        (incoming, output) = AsyncThrowingStream.makeStream()
+    }
+
+    deinit { output.finish() }
+
+    func send(_ message: Data) async throws {
+        let packet = try JSONDecoder().decode(JSON.self, from: message)
+        guard let method = packet["method"]?.string, let id = packet["id"] else { return }
+        switch method {
+        case "initialize":
+            try emit(.reply(id, result: [
+                "protocolVersion": .integer(1),
+                "agentCapabilities": [
+                    "loadSession": .boolean(true),
+                    "_meta": ["riptide.app/signet-oauth": .integer(1)],
+                ],
+            ]))
+        case "_riptide/signet/agent/create":
+            let params = packet["params"] ?? [:]
+            createRequests.append(params)
+            if params["ownerChallengeId"]?.string == "chal_create_agent_1",
+               params["ownerSignatureHex"]?.string == "3045022100deadbeef" {
+                try emit(.reply(id, result: [
+                    "ok": .boolean(true),
+                    "agent": .object([
+                        "id": .string("ops-bot"),
+                        "name": .string("Ops Bot"),
+                        "grants": .array([.object(["integration": .string("*"), "instance": .string("*")])]),
+                    ]),
+                    "token": .string("sig_created_ops_bot_token"),
+                ]))
+            } else {
+                try emit(.reply(id, result: [
+                    "ok": .boolean(false),
+                    "ownerAuthRequired": .boolean(true),
+                    "reason": .string("Authorize creating agent ops-bot"),
+                    "challenge": .object([
+                        "challengeId": .string("chal_create_agent_1"),
+                        "payloadToSign": .string("signet-owner-v1:upsert_agent:ops-bot"),
+                        "action": .string("upsert_agent"),
+                        "reason": .string("Authorize creating agent ops-bot"),
+                        "expiresInSeconds": .integer(120),
+                    ]),
+                ]))
+            }
+        default:
+            try emit(.failure(id, code: -32601, message: "Unsupported"))
+        }
+    }
+
+    private func emit(_ packet: JSON) throws {
+        output.yield(try JSONEncoder().encode(packet))
+    }
 }

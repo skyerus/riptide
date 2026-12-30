@@ -420,6 +420,114 @@ struct HistoryIntegrityTests {
         #expect(!model.refreshingList)
         #expect(model.sessions.contains(where: { $0.title == "New Side Chat" }))
     }
+
+    @Test func timedOutAndUnansweredCancelledFastResumesReleaseInflightLockSoSubsequentResumesRecover() async throws {
+        let chat = target.mainSessionID
+        let cp1 = try checkpoint(rows: 2, digit: "a")
+        let cp2 = try checkpoint(rows: 3, digit: "b")
+
+        // 1. Timed-out resume (server never replies to request 1) clears inflightResumeIDs immediately.
+        let timeoutTransport = GatedResumeTransport(sessionID: chat, firstCheckpoint: cp1, secondCheckpoint: cp2)
+        let timeoutClient = ACPClient(
+            transport: timeoutTransport,
+            restrictedSSH: true,
+            requestsFastResume: true,
+            requestTimeout: .milliseconds(40)
+        )
+        _ = try await timeoutClient.warmInitialize()
+        await #expect(throws: ACPError.self) {
+            _ = try await timeoutClient.fastResumeHistory(sessionID: chat, cwd: target.cwd, cachedHistory: nil)
+        }
+        // Immediately after timeout, a subsequent resume MUST NOT be permanently wedged!
+        let recoveredAfterTimeout = try await timeoutClient.fastResumeHistory(
+            sessionID: chat,
+            cwd: target.cwd,
+            cachedHistory: nil
+        )
+        #expect(recoveredAfterTimeout?.historySnapshot?.checkpoint == cp2)
+        #expect(await timeoutTransport.resumeRequests == 2)
+        await timeoutClient.close()
+
+        // 2. Cancelled resume whose response is NEVER answered on the wire clears after orphanResumeDrainTimeout.
+        let cancelTransport = GatedResumeTransport(sessionID: chat, firstCheckpoint: cp1, secondCheckpoint: cp2)
+        let cancelClient = ACPClient(
+            transport: cancelTransport,
+            restrictedSSH: true,
+            requestsFastResume: true,
+            orphanResumeDrainTimeout: .milliseconds(45)
+        )
+        _ = try await cancelClient.warmInitialize()
+        let cancelled = Task {
+            try await cancelClient.fastResumeHistory(sessionID: chat, cwd: target.cwd, cachedHistory: nil)
+        }
+        try await waitUntil { await cancelTransport.firstResumeStarted }
+        cancelled.cancel()
+        _ = try? await cancelled.value
+
+        // Immediately after cancellation, overlapping resume is still guarded while orphan drains.
+        #expect(try await cancelClient.fastResumeHistory(sessionID: chat, cwd: target.cwd, cachedHistory: nil) == nil)
+
+        // Once the bounded orphan drain window expires without any server reply, fast resume self-heals.
+        try await waitUntil {
+            let resumed = try? await cancelClient.fastResumeHistory(sessionID: chat, cwd: target.cwd, cachedHistory: nil)
+            return resumed?.historySnapshot?.checkpoint == cp2
+        }
+        #expect(await cancelTransport.resumeRequests == 2)
+        await cancelClient.close()
+    }
+
+    @Test func asyncCacheHydrationPrefersFresherCacheWithoutBlockingMainActor() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "async-cache-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let chat = target.mainSessionID
+        let historyCache = ChatHistoryCache(workspace: target.id, root: root.appending(path: "history"))
+        let snapshotCache = WorkspaceSnapshotCache(workspace: target.id, root: root.appending(path: "snapshots"))
+
+        let cp = try checkpoint(rows: 1, digit: "c")
+        let olderDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let newerDate = Date(timeIntervalSince1970: 1_700_000_500)
+        let historyUpdate: JSON = [
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "hist-1",
+            "content": ["type": "text", "text": "Fresher fast-history reply"],
+        ]
+        historyCache.write(ChatHistorySnapshot(checkpoint: cp, updates: [historyUpdate]), chat: chat, writtenAt: newerDate)
+
+        var snapshotTranscript = Transcript()
+        snapshotTranscript.appendCachedMessage(
+            id: UUID(),
+            messageID: "snap-1",
+            role: .assistant,
+            text: "Older snapshot reply",
+            sender: nil,
+            timestamp: olderDate
+        )
+        snapshotCache.saveTranscript(CachedChatTranscript(transcript: snapshotTranscript, savedAt: olderDate), for: chat)
+
+        // Verify async reads on both caches succeed cleanly.
+        let loadedAsyncSnapshot = await snapshotCache.loadTranscriptAsync(for: chat)
+        #expect(loadedAsyncSnapshot?.snapshot.entries.count == 1)
+        let loadedAsyncHistory = await historyCache.readAsync(chat)
+        #expect(loadedAsyncHistory?.snapshot.checkpoint == cp)
+
+        let transport = GatedLoadTransport(sessionID: chat, replyText: "Live reply", listedTitle: "Main")
+        let model = AgentChatModel(
+            target: target,
+            historyCache: historyCache,
+            snapshotCache: snapshotCache
+        ) {
+            ACPClient(transport: transport, restrictedSSH: true, requestsFastResume: false)
+        }
+        // Start opening; load() awaits readCachedHistoryAsync + hydrateCachedTranscriptAsync.
+        let openTask = Task { await model.showMain() }
+        try await waitUntil { await transport.loadStarted }
+        #expect(model.selected.hasDisplayHistory)
+        try await transport.releaseLoad()
+        await openTask.value
+        #expect(model.selected.loaded)
+        #expect(model.selected.transcript.entries.map(\.content) == [.message(.assistant, "Live reply")])
+    }
 }
 
 private actor GatedLoadTransport: ACPTransport {

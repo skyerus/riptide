@@ -44,6 +44,8 @@ struct SignetAccountsScreen: View {
     @State private var showingNewAgent = false
     @State private var cronEditorTarget: CronEditorTarget?
     @State private var enrollingFaceID = false
+    @State private var devicePublicKeyHex = ""
+    @State private var deviceAuthSymbol = "lock.shield"
     @State private var pendingRevokeMandate: SignetCronMandateRecord?
     @State private var pendingDisconnect: SignetConnectedInstance?
     @State private var expandedConnectedIDs: Set<String> = []
@@ -191,6 +193,9 @@ struct SignetAccountsScreen: View {
             }
         }
         .task {
+            let signingStatus = await SignetOwnerSigning.loadDeviceSigningStatus()
+            devicePublicKeyHex = signingStatus.publicKeyHex
+            deviceAuthSymbol = signingStatus.authSymbol
             await loadOverview()
         }
         .sheet(item: $setupTarget) { target in
@@ -221,7 +226,7 @@ struct SignetAccountsScreen: View {
         }
         .sheet(isPresented: $showingNewAgent) {
             if let model = activeModel {
-                SignetNewAgentSheet(model: model) { created in
+                SignetNewAgentSheet(model: model, overview: overview) { created in
                     bannerMessage = "Created agent \(created.name)."
                     Task { await loadOverview() }
                 }
@@ -802,12 +807,11 @@ struct SignetAccountsScreen: View {
 
     @ViewBuilder
     private func cronsContent(_ overview: SignetOverview) -> some View {
-        let devicePub = (try? SignetOwnerSigning.publicKeyHex()) ?? ""
-        let isEnrolled = !devicePub.isEmpty && overview.ownerKeys.isDevicePubkeyEnrolled(devicePub)
+        let isEnrolled = !devicePublicKeyHex.isEmpty && overview.ownerKeys.isDevicePubkeyEnrolled(devicePublicKeyHex)
 
         Section {
             HStack(spacing: 12) {
-                Image(systemName: isEnrolled ? "checkmark.shield.fill" : SignetOwnerSigning.authSymbol)
+                Image(systemName: isEnrolled ? "checkmark.shield.fill" : deviceAuthSymbol)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(isEnrolled ? ChatTheme.sidebarAccent : ChatTheme.attention)
                     .frame(width: 28, height: 28)
@@ -874,7 +878,7 @@ struct SignetAccountsScreen: View {
                         cronEditorTarget = CronEditorTarget(existing: nil, fixedAgentID: nil)
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: SignetOwnerSigning.authSymbol)
+                            Image(systemName: deviceAuthSymbol)
                                 .font(.caption.weight(.semibold))
                             Text("Seal Cron Mandate")
                                 .font(.caption.weight(.semibold))
@@ -1214,6 +1218,9 @@ struct SignetAccountsScreen: View {
         defer { enrollingFaceID = false }
         do {
             _ = try await SignetOwnerSigning.enrollDeviceIfNeeded(model: model, overview: overview)
+            let signingStatus = await SignetOwnerSigning.loadDeviceSigningStatus()
+            devicePublicKeyHex = signingStatus.publicKeyHex
+            deviceAuthSymbol = signingStatus.authSymbol
             bannerMessage = "Authorized this iPhone for Face ID signing."
             await loadOverview()
         } catch SignetOwnerSigning.SigningError.cancelled {

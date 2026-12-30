@@ -78,6 +78,7 @@ final class AgentChatsUITests: XCTestCase {
         app.terminate()
 
         app.launchEnvironment["RIPTIDE_DELAYED_CHAT_HISTORY"] = "1"
+        app.launchEnvironment["RIPTIDE_DEMO_FAST_DELAYS"] = "1"
         app.launch()
         let chat = app.buttons["inbox-last-opened-chat"]
         XCTAssertTrue(chat.waitForExistence(timeout: 5))
@@ -118,6 +119,7 @@ final class AgentChatsUITests: XCTestCase {
         app.terminate()
 
         app.launchEnvironment["RIPTIDE_DELAYED_CHAT_CATALOG"] = "1"
+        app.launchEnvironment["RIPTIDE_DEMO_FAST_DELAYS"] = "1"
         app.launch()
         let lastChat = app.buttons["inbox-last-opened-chat"]
         XCTAssertTrue(lastChat.waitForExistence(timeout: 5))
@@ -989,6 +991,7 @@ final class AgentChatsUITests: XCTestCase {
         cachedApp.terminate()
 
         cachedApp.launchEnvironment["RIPTIDE_DELAYED_CHAT_HISTORY_MS"] = "6000"
+        cachedApp.launchEnvironment["RIPTIDE_DEMO_FAST_DELAYS"] = "1"
         cachedApp.launchEnvironment["RIPTIDE_FIXTURE_SHRINK_PHASE"] = "2"
         cachedApp.launch()
         let threadRow = cachedApp.buttons["thread-row-hermes-demo-hermes-main"]

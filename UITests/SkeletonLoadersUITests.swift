@@ -9,6 +9,7 @@ final class SkeletonLoadersUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launchEnvironment["RIPTIDE_FIXTURE_CHAT_IMAGE_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_DELAYED_CHAT_IMAGES"] = "1"
+        app.launchEnvironment["RIPTIDE_DEMO_FAST_DELAYS"] = "1"
         app.launch()
 
         app.openAgentMainChat("hermes")
@@ -34,6 +35,7 @@ final class SkeletonLoadersUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launchEnvironment["RIPTIDE_INITIAL_TAB"] = "jobs"
         app.launchEnvironment["RIPTIDE_DELAYED_JOBS"] = "1"
+        app.launchEnvironment["RIPTIDE_DEMO_FAST_DELAYS"] = "1"
         app.launch()
 
         let skeleton = app.descendants(matching: .any).matching(identifier: "jobs-list-skeleton").firstMatch
@@ -54,6 +56,7 @@ final class SkeletonLoadersUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launchEnvironment["RIPTIDE_FIXTURE_ANTIGRAVITY_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_DELAYED_USAGE"] = "1"
+        app.launchEnvironment["RIPTIDE_DEMO_FAST_DELAYS"] = "1"
         app.launch()
 
         app.openAgentMainChat("antigravity")
@@ -81,6 +84,7 @@ final class SkeletonLoadersUITests: XCTestCase {
         app.launchEnvironment["RIPTIDE_DEMO"] = "1"
         app.launchEnvironment["RIPTIDE_FIXTURE_NAMESPACE"] = UUID().uuidString
         app.launchEnvironment["RIPTIDE_DELAYED_SIGNET"] = "1"
+        app.launchEnvironment["RIPTIDE_DEMO_FAST_DELAYS"] = "1"
         app.launch()
 
         let settingsButton = app.buttons["sidebar-settings"]

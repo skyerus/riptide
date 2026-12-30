@@ -699,6 +699,8 @@ public final class AgentChatModel {
     @ObservationIgnored private var autoReconnectActive = false
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectDelay: @Sendable (Int) -> Duration = ReconnectBackoff.delay(forAttempt:)
+    @ObservationIgnored private var foregroundProbeTimeout: Duration?
     @ObservationIgnored private var idleTimeout: Duration?
     @ObservationIgnored private var idleDeadline: ContinuousClock.Instant?
     @ObservationIgnored private var idleTask: Task<Void, Never>?
@@ -911,6 +913,8 @@ public final class AgentChatModel {
     public init(target: AgentTarget, idleTimeout: Duration = .seconds(3_600), historyCache: ChatHistoryCache? = nil,
                 snapshotCache: WorkspaceSnapshotCache? = nil,
                 initialLocalSender: String? = nil,
+                reconnectDelay: @escaping @Sendable (Int) -> Duration = ReconnectBackoff.delay(forAttempt:),
+                foregroundProbeTimeout: Duration? = nil,
                 recentSideChats: @escaping @MainActor () -> [(id: String, title: String)] = { [] },
                 connect: @escaping @Sendable () -> ACPClient) {
         self.target = target
@@ -919,6 +923,8 @@ public final class AgentChatModel {
         self.historyCache = historyCache
         self.snapshotCache = snapshotCache
         self.localSender = SenderAttribution.validName(initialLocalSender)
+        self.reconnectDelay = reconnectDelay
+        self.foregroundProbeTimeout = foregroundProbeTimeout
         self.recentSideChats = recentSideChats
         makeClient = connect
         hydrateFromSnapshotCache()
@@ -1119,7 +1125,7 @@ public final class AgentChatModel {
         // blindly tearing down a warm SSH/Hermes session. A socket that answers has delivered
         // every earlier update; a socket that fails or times out is recycled immediately.
         if let existing = client {
-            let probeTimeout: Duration = kind == .reconnect ? .milliseconds(500) : .milliseconds(850)
+            let probeTimeout: Duration = foregroundProbeTimeout ?? (kind == .reconnect ? .milliseconds(500) : .milliseconds(850))
             let alive = await existing.probeLiveness(timeout: probeTimeout)
             guard self.client === existing, !Task.isCancelled else { return }
             if alive {
@@ -1447,6 +1453,7 @@ public final class AgentChatModel {
     private func hasCachedSnapshot(for sessionID: String) -> Bool {
         if chats[sessionID]?.hasDisplayHistory == true { return true }
         if cachedSessionMetadata[sessionID] != nil { return true }
+        if cachedHistorySnapshots[sessionID] != nil || cachedHistoryModifiedAt[sessionID] != nil { return true }
         if snapshotCache?.hasTranscript(for: sessionID) == true { return true }
         if historyCache?.modifiedAt(sessionID) != nil { return true }
         return false
@@ -1506,7 +1513,7 @@ public final class AgentChatModel {
 
     private func hydrateCachedTranscript(for sessionID: String) {
         guard chats[sessionID]?.loaded != true, chats[sessionID]?.hasDisplayHistory != true else { return }
-        let fastDate = historyCache?.modifiedAt(sessionID)
+        let fastDate = cachedHistoryModifiedAt[sessionID] ?? historyCache?.modifiedAt(sessionID)
         let snapshotDate = snapshotCache?.transcriptModifiedAt(for: sessionID)
 
         if fastDate != nil && (snapshotDate == nil || (fastDate ?? .distantPast) >= (snapshotDate ?? .distantPast)) {
@@ -1525,6 +1532,65 @@ public final class AgentChatModel {
             return
         }
         if let fastHistory = readCachedHistory(sessionID) {
+            showCachedHistory(fastHistory, in: sessionID)
+        }
+    }
+
+    /// Hydrates a cached transcript without blocking `@MainActor` on `ioQueue.sync`,
+    /// reusing already-loaded fast-history snapshot/timestamp metadata whenever available.
+    private func hydrateCachedTranscriptAsync(
+        for sessionID: String,
+        preloadedHistory: ChatHistorySnapshot? = nil,
+        preloadedHistoryDate: Date? = nil
+    ) async {
+        guard chats[sessionID]?.loaded != true, chats[sessionID]?.hasDisplayHistory != true else { return }
+        var fastHistory = preloadedHistory ?? cachedHistorySnapshots[sessionID]
+        var fastDate = preloadedHistoryDate ?? cachedHistoryModifiedAt[sessionID]
+        if fastHistory == nil, let historyCache {
+            if let loaded = await historyCache.readAsync(sessionID) {
+                if cachedHistorySnapshots[sessionID] == nil {
+                    cachedHistorySnapshots[sessionID] = loaded.snapshot
+                }
+                if let modifiedAt = loaded.modifiedAt, cachedHistoryModifiedAt[sessionID] == nil {
+                    cachedHistoryModifiedAt[sessionID] = modifiedAt
+                }
+                fastHistory = cachedHistorySnapshots[sessionID]
+                fastDate = fastDate ?? loaded.modifiedAt
+            }
+        } else if fastDate == nil, let historyCache {
+            if let modifiedAt = await historyCache.modifiedAtAsync(sessionID) {
+                cachedHistoryModifiedAt[sessionID] = modifiedAt
+                fastDate = modifiedAt
+            }
+        }
+
+        let snapshotDate: Date?
+        if let snapshotCache {
+            snapshotDate = await snapshotCache.transcriptModifiedAtAsync(for: sessionID)
+        } else {
+            snapshotDate = nil
+        }
+
+        guard !Task.isCancelled, chats[sessionID]?.loaded != true, chats[sessionID]?.hasDisplayHistory != true else {
+            return
+        }
+
+        if fastHistory != nil && (snapshotDate == nil || (fastDate ?? .distantPast) >= (snapshotDate ?? .distantPast)) {
+            if let fastHistory {
+                showCachedHistory(fastHistory, in: sessionID)
+                return
+            }
+        }
+
+        if let snapshotCache, let loadedSnapshot = await snapshotCache.loadTranscriptAsync(for: sessionID) {
+            guard !Task.isCancelled, chats[sessionID]?.loaded != true, chats[sessionID]?.hasDisplayHistory != true else {
+                return
+            }
+            showSnapshotTranscript(loadedSnapshot.snapshot, in: sessionID)
+            return
+        }
+
+        if let fastHistory {
             showCachedHistory(fastHistory, in: sessionID)
         }
     }
@@ -1641,7 +1707,7 @@ public final class AgentChatModel {
         reconnectAttempt += 1
         let attempt = reconnectAttempt
         connectionPhase = .reconnecting(attempt: attempt)
-        let delay = ReconnectBackoff.delay(forAttempt: attempt)
+        let delay = reconnectDelay(attempt)
         reconnectTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: delay)
@@ -1702,7 +1768,12 @@ public final class AgentChatModel {
         }
         let cached = await readCachedHistoryAsync(sessionID)
         guard !Task.isCancelled, self.client === client else { return }
-        hydrateCachedTranscript(for: sessionID)
+        await hydrateCachedTranscriptAsync(
+            for: sessionID,
+            preloadedHistory: cached,
+            preloadedHistoryDate: cachedHistoryModifiedAt[sessionID]
+        )
+        guard !Task.isCancelled, self.client === client else { return }
         let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
         let fastResume = allowFastResume && historyCache != nil
         let needsImmediateFullReply = chats[sessionID]?.notificationReply.map { !$0.complete } ?? false
@@ -2214,6 +2285,68 @@ public final class AgentChatModel {
         drainQueue(in: sessionID)
     }
 
+    /// Dispatches a specific queued message immediately:
+    /// - When the turn is active, steers with `allowQueueFallback: false` and restores the message
+    ///   at its original queue index if steering is not delivered or fails.
+    /// - When the turn is idle or the queue is paused, starts a prompt for the tapped message
+    ///   specifically instead of draining from the queue head.
+    public func sendQueuedMessageNow(_ id: UUID, in sessionID: String) async -> Bool {
+        guard let chat = chats[sessionID],
+              let originalIndex = chat.queuedMessages.firstIndex(where: { $0.id == id }),
+              chat.sendingQueuedID == nil else { return false }
+        let message = chat.queuedMessages[originalIndex]
+
+        if !chat.working {
+            chats[sessionID]?.queuedMessages.remove(at: originalIndex)
+            if chats[sessionID]?.queuedMessages.isEmpty == true {
+                chats[sessionID]?.queuePaused = false
+            }
+            recordQueuedState(sessionID)
+            let started: Bool
+            if message.attachments.isEmpty {
+                started = startPrompt(message.text, in: sessionID)
+            } else {
+                started = startPrompt(message.text, attachments: message.attachments, in: sessionID)
+            }
+            if !started {
+                var restored = chats[sessionID]?.queuedMessages ?? []
+                if !restored.contains(where: { $0.id == message.id }) {
+                    restored.insert(message, at: min(originalIndex, restored.count))
+                    chats[sessionID]?.queuedMessages = restored
+                    recordQueuedState(sessionID)
+                }
+            }
+            return started
+        }
+
+        guard chat.canSteer(attachments: message.attachments) else { return false }
+        let activeClient = client
+        chats[sessionID]?.queuedMessages.remove(at: originalIndex)
+        recordQueuedState(sessionID)
+        chats[sessionID]?.sendingQueuedID = message.id
+        let sent = await steer(
+            message.text,
+            attachments: message.attachments,
+            in: sessionID,
+            allowQueueFallback: false
+        )
+        guard self.client === activeClient else { return false }
+        if chats[sessionID]?.sendingQueuedID == message.id {
+            chats[sessionID]?.sendingQueuedID = nil
+        }
+        if !sent {
+            var restored = chats[sessionID]?.queuedMessages ?? []
+            if !restored.contains(where: { $0.id == message.id }) {
+                restored.insert(message, at: min(originalIndex, restored.count))
+                chats[sessionID]?.queuedMessages = restored
+                recordQueuedState(sessionID)
+            }
+        } else if chats[sessionID]?.queuedMessages.isEmpty == true {
+            chats[sessionID]?.queuePaused = false
+        }
+        return sent
+    }
+
     private func drainQueue(in sessionID: String) {
         guard let chat = chats[sessionID], !chat.steering, chat.sendingQueuedID == nil,
               let index = chat.queuedMessages.firstIndex(where: { !chat.queuePaused || $0.confirmedUndelivered }) else { return }
@@ -2633,10 +2766,19 @@ public final class AgentChatModel {
         id: String,
         name: String,
         description: String = "",
-        grants: [SignetAgentGrant] = []
+        grants: [SignetAgentGrant] = [],
+        ownerChallengeID: String? = nil,
+        ownerSignatureHex: String? = nil
     ) async throws -> SignetCreatedAgent {
         guard let client else { throw SignetOAuthError.unavailable }
-        return try await client.createSignetAgent(id: id, name: name, description: description, grants: grants)
+        return try await client.createSignetAgent(
+            id: id,
+            name: name,
+            description: description,
+            grants: grants,
+            ownerChallengeID: ownerChallengeID,
+            ownerSignatureHex: ownerSignatureHex
+        )
     }
 
     public func updateSignetJudge(provider: String, model: String, baseURL: String = "") async throws {
@@ -2898,7 +3040,6 @@ public final class AgentChatModel {
               prompts[sessionID] == nil else { return }
         observedReconciliations.removeValue(forKey: sessionID)?.task.cancel()
         let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
-        let cached = readCachedHistory(sessionID)
         let token = takeTaskToken()
         let task = Task { [weak self] in
             defer {
@@ -2906,6 +3047,8 @@ public final class AgentChatModel {
                     self.observedReconciliations.removeValue(forKey: sessionID)
                 }
             }
+            let cached = await self?.readCachedHistoryAsync(sessionID)
+            guard self?.client === client, !Task.isCancelled else { return }
             let opened: OpenedSession?
             do {
                 opened = try await client.fastResumeHistory(
@@ -2998,7 +3141,8 @@ public final class AgentChatModel {
         }
         observedReconciliations.removeValue(forKey: sessionID)?.task.cancel()
         let cwd = sessions.first { $0.id == sessionID }?.cwd ?? target.cwd
-        let cached = readCachedHistory(sessionID)
+        let cached = await readCachedHistoryAsync(sessionID)
+        guard !Task.isCancelled, self.client === client else { return }
         let token = takeTaskToken()
         let task = Task { [weak self] in
             defer {
